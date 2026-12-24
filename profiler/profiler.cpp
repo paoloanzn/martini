@@ -12,12 +12,19 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mach/arm/thread_status.h>
 #include <mach/host_info.h>
 #include <mach/kern_return.h>
 #include <mach/mach_host.h>
 #include <mach/mach_init.h>
 #include <mach/mach_port.h>
 #include <mach/message.h>
+#include <mach/port.h>
+#include <mach/task.h>
+#include <mach/task_info.h>
+#include <mach/thread_act.h>
+#include <mach/thread_info.h>
+#include <mach/thread_status.h>
 #include <mach/vm_statistics.h>
 #include <mutex>
 #include <pthread.h>
@@ -29,6 +36,22 @@
 #include <unistd.h>
 
 namespace martini::profile {
+
+uint32_t Pressure::update(uint64_t now, uint32_t vm, uint64_t footprint, uint64_t target) {
+    // Metal's reported allocation includes untouched address ranges; footprint and VM
+    // pressure are independent evidence. Avoid filling a cache back up between bursts.
+    const bool soft = vm >= 2 || (target && footprint >= target - target / 10);
+    const bool hard = vm >= 4 || (vm >= 2 && target && footprint >= target);
+    const auto requested = hard ? 2U : static_cast<unsigned>(soft);
+    if (requested >= level) {
+        level = requested;
+        relax_after = now + 15 * second;
+    } else if (now >= relax_after) {
+        --level;
+        relax_after = now + 15 * second;
+    }
+    return level;
+}
 
 MartiniBlock schedule(uint64_t age, bool cycle, bool freeze) {
     constexpr auto warm = 12 * second;
@@ -105,6 +128,81 @@ bool write_all(int fd, const void* data, size_t size) {
     }
     return true;
 }
+
+struct Memory {
+    uint32_t pressure = 0;
+    task_vm_info_data_t vm{};
+
+    void sample() {
+        size_t bytes = sizeof(pressure);
+        if (sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &bytes, nullptr, 0)) {
+            pressure = 0;
+        }
+        mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+        if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm), &count) !=
+            KERN_SUCCESS) {
+            vm = {};
+        }
+    }
+};
+
+// Track the most recent producer and submission lane without enumerating all Wine
+// threads. A send right outlives thread exit; only the writer samples it.
+struct Lane {
+    std::mutex lock;
+    uint64_t id = 0;
+    uint64_t boundary = 0;
+    decltype(mach_thread_self()) port = MACH_PORT_NULL;
+
+    void mark(uint64_t now) {
+        const auto tid = thread_id();
+        std::unique_lock guard(lock, std::try_to_lock);
+        if (!guard) {
+            return;
+        }
+        boundary = now;
+        if (tid != id) {
+            if (port) {
+                mach_port_deallocate(mach_task_self(), port);
+            }
+            port = mach_thread_self();
+            id = tid;
+        }
+    }
+
+    void sample(uint32_t role) {
+        std::unique_lock guard(lock, std::try_to_lock);
+        if (!guard || !port) {
+            return;
+        }
+        const auto now = martini_clock();
+        thread_basic_info_data_t info{};
+        mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+        if (thread_info(port, THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &count) !=
+            KERN_SUCCESS) {
+            return;
+        }
+        const auto state = role << 8U | static_cast<uint32_t>(info.run_state);
+        const auto cpu = ns(info.user_time) + ns(info.system_time);
+        martini_event({now, now, cpu, 0, id, now - boundary, MpThread, state});
+        if (now - boundary < 4'000'000) {
+            return;
+        }
+        arm_thread_state64_t regs{};
+        count = ARM_THREAD_STATE64_COUNT;
+        const auto result = thread_get_state(
+            port, ARM_THREAD_STATE64, reinterpret_cast<thread_state_t>(&regs), &count);
+        const auto pc = result == KERN_SUCCESS ? arm_thread_state64_get_pc(regs) : 0;
+        const auto lr = result == KERN_SUCCESS ? arm_thread_state64_get_lr(regs) : 0;
+        martini_event({now, now, lr, 0, id, pc, MpPc, state});
+    }
+
+    static uint64_t ns(time_value_t t) {
+        return static_cast<uint64_t>(t.seconds) * second +
+               static_cast<uint64_t>(t.microseconds) * 1000;
+    }
+};
+Lane producer, worker;
 
 // Only the writer touches the file. The lock protects a buffer swap or a
 // single fixed-size copy, never allocation, a system query or disk I/O.
@@ -211,10 +309,14 @@ private:
         pthread_setname_np("martini.trace");
         unsigned tick = 0;
         while (enabled.load()) {
-            if (tick++ % 10 == 0) {
+            if (tick++ % 5 == 0) {
                 system_sample();
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            for (unsigned i = 0; i < 5; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                producer.sample(1);
+                worker.sample(2);
+            }
             if (!flush(false)) {
                 return;
             }
@@ -301,13 +403,77 @@ void martini_end_span(MartiniStamp stamp, uint32_t phase, uint64_t id, uint64_t 
     }
 }
 
+namespace {
+void memory_request(uint64_t* r) {
+    static const bool control = option("MARTINI_MEMORY", "1");
+    static martini::profile::Pressure policy;
+    static std::mutex mutex;
+    const std::lock_guard guard(mutex);
+    Memory memory;
+    memory.sample();
+    const auto now = martini_clock();
+    const auto& vm = memory.vm;
+    const auto level = control ? policy.update(now, memory.pressure, vm.phys_footprint, r[3]) : 0U;
+    r[5] = level;
+    if (martini_tracing()) {
+        recorder().append({now,
+                           now,
+                           vm.compressed,
+                           vm.resident_size,
+                           vm.phys_footprint,
+                           vm.internal,
+                           MpFootprint,
+                           memory.pressure});
+        martini_event({now, now, r[3], 0, r[1], r[2], MpPressure, level});
+        martini_event({now, now, 0, 0, r[1], r[4], MpCache, level});
+    }
+}
+
+void producer_entry(uint64_t* r, MartiniStamp stamp) {
+    if (r[1] == MpBatch || r[1] == MpIdle) {
+        worker.mark(stamp.wall);
+    }
+    if (r[1] != MpExecute) {
+        return;
+    }
+    producer.mark(stamp.wall);
+    thread_local MartiniStamp previous{};
+    if (previous.wall) {
+        martini_event(
+            {previous.wall, stamp.wall, stamp.cpu - previous.cpu, 0, r[2], r[3], MpProducer, 0});
+    }
+    previous = stamp;
+}
+} // namespace
+
 void martini_rust(uint64_t request[6]) {
-    if (request == nullptr || request[0] != 0x4d505201 || request[1] > MpRecording ||
+    if (!request) {
+        return;
+    }
+    if (request[0] == 0x4d505202) {
+        memory_request(request);
+        return;
+    }
+    if (request[0] == 0x4d505203) {
+        martini_event({0,
+                       0,
+                       request[2],
+                       0,
+                       request[1],
+                       request[3],
+                       MpCache,
+                       0x80000000U | static_cast<uint32_t>(request[5])});
+        martini_event({0, 0, 0, 0, request[1], request[4], MpCache, 0x40000000U});
+        return;
+    }
+    if (request[0] != 0x4d505201 ||
+        (request[1] > MpRecording && request[1] != MpGovernor && request[1] != MpEviction) ||
         !martini_tracing()) {
         return;
     }
     if (request[4] == 0) {
         const auto stamp = martini_begin_span();
+        producer_entry(request, stamp);
         request[4] = stamp.wall;
         request[5] = stamp.cpu;
         return;

@@ -4,6 +4,7 @@
 #include "render_pass/compiler.h"
 
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
@@ -29,6 +30,17 @@ void blocks() {
     require(schedule(29 * second, true, false).mode == MpAdaptive, "adaptive block");
     require(schedule(50 * second, false, true).mode == MpFrozen, "fixed freeze");
     require(schedule(0, false, false).mode == MpAdaptive, "fixed adaptive");
+}
+
+void pressure() {
+    martini::profile::Pressure p;
+    require(!p.update(0, 0, 0, 0), "unknown VM state");
+    require(p.update(second, 1, 960, 1000) == 1, "footprint");
+    require(p.update(second, 2, 1100, 1000) == 2, "warning plus high footprint");
+    require(p.update(10 * second, 1, 500, 1000) == 2, "cache hysteresis");
+    require(p.update(16 * second, 1, 500, 1000) == 1, "paced recovery");
+    require(!p.update(31 * second, 1, 500, 1000), "normal cache budget");
+    require(p.update(32 * second, 4, 0, 0) == 2, "critical VM");
 }
 
 void filter() {
@@ -111,12 +123,20 @@ void overlap() {
     emit(MpSubmit, 0, 5, 1);
     emit(MpGpuReal, 20, 30, 1);
     emit(MpGpu, 5, 25, 1);
+    emit(MpGpu, 33, 34, 2);
+    emit(MpEnqueue, 31, 31, 7);
     emit(MpFrame, 40, 40, 2);
+    martini_event({0, 0, 123, 0, 1, 125000, MpOperation, 4});
+    martini_event({0, 0, 456, 0, 1, 7, MpWave, 1});
+    martini_event({0, 0, 456, 0, 1, 1234, MpDispatch, 0});
+    martini_event({0, 0, 0, 0, 1, 3, MpCommands, 24});
+    martini_event({0, 0, 2100000, 0, 19, 2000000, MpTileScore, 0x80000008U});
 }
 } // namespace
 
 int main() {
     blocks();
+    pressure();
     filter();
     martini_profile_init();
     require(martini_tracing(), "trace not open");
@@ -127,6 +147,13 @@ int main() {
     for (auto& thread : threads) {
         thread.join();
     }
+    std::array<Word, 6> memory{0x4d505202, 123, 600, 700, 400, 0};
+    martini_rust(memory.data());
+    require(memory[5] <= 2, "memory level");
+    std::array<Word, 6> worker{0x4d505201, MpIdle, 0, 0, 0, 0};
+    martini_rust(worker.data());
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    martini_rust(worker.data());
     overlap();
     std::puts("PASS: treatment blocks, filtering, freeze, multi-thread trace and Rust ABI");
 }
