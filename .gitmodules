@@ -1,0 +1,4 @@
+[submodule "vendor/WinMac"]
+	path = vendor/WinMac
+	url = https://github.com/sahib453/WinMac.git
+	branch = main
