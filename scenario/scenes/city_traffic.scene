@@ -1,0 +1,9 @@
+# Midday downtown with the title's own crowd and traffic: draw count and streaming.
+scene city_traffic
+place -858.0 -799.8 4.75
+camera -18 -18 9 look 12 12 2 fov 70
+time 12:00
+weather am_clear
+density 1 1
+settle 20
+measure 20

@@ -1,0 +1,16 @@
+# Muzzle flashes, tracers, blood, ragdolls, smoke and two explosions, on a rainy night.
+scene shootout
+place -510.0 -458.5 4.54
+camera -14 -14 6 look 0 6 1 fov 60
+time 23:00
+weather am_heavyrain
+density 0 0
+settle 10
+measure 15
+at 0 ped police s_m_x_pg_policeambient_00 -4 0 0.5 heading 0 count 10 spacing 2 arm lo_police_officer
+at 0 ped guards s_m_x_aa_privatesecurityhighend_00 -4 16 0.5 heading 180 count 10 spacing 2 arm lo_police_officer
+at 0 vehicle ambulance -8 6 0.5 heading 90
+at 0 vehicle ambulance2 8 9 0.5 heading 80
+at 1 fight police guards
+at 6 explode grenade 2 14 0.5
+at 10 explode car 8 9 0.5

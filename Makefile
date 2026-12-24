@@ -20,6 +20,7 @@ files := $(sources) $(programs) $(wildcard render_pass/*.h profiler/*.h tests/*.
 objects := $(sources:%.cpp=.build/%.o)
 library := .build/libmartini.a
 log = @printf '[%s] %-9s %s\n' "$$(date +%T)" '$(1)' '$(2)'
+include scenario/scenes.mk
 
 .PHONY: build check test bench format format-check lint clean help log
 build: $(library)
@@ -175,6 +176,7 @@ bridge: preflight $(library) $(bridge_patch) $(profile_patch)
 	    git apply --whitespace=error --directory="$$stage" --include="$$stage/tools/*" $(profile_patch); \
 	    grep -q martini_profile_init "$$stage/tools/macos/metal-bridge.sh"; \
 	    printf '[%s] BRIDGE    arm64 + arm64ec\n' "$$(date +%T)"; \
+	    git apply --whitespace=error --directory="$$stage" $(scene_patch); \
 	    MARTINI_ROOT="$(CURDIR)" LLVM_CONFIG="$(LLVM_CONFIG)" WINMAC_BRIDGE_ARCH=arm64 \
 	        WINMAC_BUILD_FSR4=0 sh "$$stage/tools/macos/metal-bridge.sh" \
 	        "$(CURDIR)/$(bridge_root)" "$(bridge_cc)"
@@ -208,6 +210,9 @@ help:
 	    '                   Interpreter only: MARTINI_JIT=0. Deep: MARTINI_DEEP=1 WINMAC_METAL_GPU_TIMES=1' \
 	    '                   .build/analyze TRACE [--events|--layouts] writes CSV, diagnostics to stderr' \
 	    'make sample PID=N  Optional 3s stack capture from the isolated executable only' \
+	    'make scenes        Build all that scenario/run.py needs to play scenes in the title' \
+	    'make scene-test    Scene files, director, recorder and report, without the title' \
+	    'make scene-plugin-test | scene-bridge-test   Plugin under Wine; recorder through Metal' \
 	    'make test | bench  Run native tests or the synthetic replay benchmark' \
 	    'make format | lint Format Martini files or run clang-tidy' \
 	    'make complexity    Report nonzero function scores, highest first' \

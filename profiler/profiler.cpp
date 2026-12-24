@@ -1,5 +1,7 @@
 #include "profiler.h"
 
+#include "scenario/recorder.h"
+
 #include <_time.h>
 #include <array>
 #include <atomic>
@@ -67,6 +69,9 @@ bool jit = false;
 
 void select_block(uint64_t age) {
     auto plan = martini::profile::schedule(age, cycle, freeze);
+    if (const int arm = scene_arm(); arm >= 0) {
+        plan = {arm != 0 ? MpAdaptive : MpInterpreter, 0, false}; // A scene run picks the side.
+    }
     if (!jit) {
         plan = {MpInterpreter, 0, false};
     }

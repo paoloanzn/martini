@@ -1,0 +1,32 @@
+diff --git base/tools/macos/metal-bridge.sh src/tools/macos/metal-bridge.sh
+index 05f28df..3ede2bb 100755
+--- base/tools/macos/metal-bridge.sh
++++ src/tools/macos/metal-bridge.sh
+@@ -2348,6 +2348,7 @@ static BOOL fg_drawable_fallback(void)
+ 
+ static void mfx_prewarm(void);
+ static NTSTATUS present_impl(void *p);
++#include "scenario/metal.h"
+ static NTSTATUS present(void *p)
+ {
+     struct present_args *a = p;
+@@ -2355,6 +2356,7 @@ static NTSTATUS present(void *p)
+     NTSTATUS status = present_impl(p);
+     martini_end_span(stamp, MpPresent, a->frame, a->ok);
+     martini_presented(a->frame);
++    scene_after_present(a->frame, a->texture);
+     return status;
+ }
+ 
+diff --git base/tools/metal/bridge/mtl4-cmd-submit.h src/tools/metal/bridge/mtl4-cmd-submit.h
+index 274a050..9acdb7b 100644
+--- base/tools/metal/bridge/mtl4-cmd-submit.h
++++ src/tools/metal/bridge/mtl4-cmd-submit.h
+@@ -452,6 +452,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+         struct MartiniStamp prepare_stamp = martini_begin_span();
+         if (fg_composite_target && fg_tail_target_write_op(fg_composite_target, w, 0, a->words)) fg_composite_target = nil;
+         mtl4_check_queue_health_locked();
++        scene_observe(w, a->words);
+ 
+         if (atomic_load(&mtl4_gpu_halted)) {
+             a->serial = last_serial;

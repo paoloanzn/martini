@@ -1,0 +1,9 @@
+# Wet streets, reflections, street lights and the rain layer. Nothing happens on purpose.
+scene night_rain
+place -510.0 -458.5 4.54
+camera -20 -20 5 look 10 10 3 fov 65
+time 22:30
+weather am_thunder_storm
+density 1 1
+settle 15
+measure 15

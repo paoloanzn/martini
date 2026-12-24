@@ -1,0 +1,10 @@
+# A bank lobby. The place is a mission's published start point; frame the camera from the
+# first picture, since nobody has checked yet that it stands inside.
+scene interior
+place -939.2 -1250.3 4.88
+camera -3 -3 1.7 look 3 3 1.2 fov 70
+time 14:00
+weather am_clear
+density 1 0
+settle 15
+measure 12
