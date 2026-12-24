@@ -13,7 +13,7 @@ class LLJIT;
 
 namespace martini {
 
-// Returns zero on guard failure, one after encoding. Caller checks the span length first.
+// Zero on guard failure, otherwise 1 + elided command count. Caller checks span length.
 using NativePass = std::uint32_t (*)(void*, const Word*);
 
 class NativeCompiler {

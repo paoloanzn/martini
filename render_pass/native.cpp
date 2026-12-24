@@ -64,12 +64,13 @@ public:
         ir_.SetInsertPoint(fallback);
         ir_.CreateRet(ir_.getInt32(0));
         ir_.SetInsertPoint(encode);
+        llvm::Value* result = ir_.getInt32(1);
         for (const auto& command : layout.sequence().first(layout.count - 1)) {
             const auto index = static_cast<std::size_t>(command.kind);
-            emit_command(command, previous_[index], encoders[index]);
+            result = emit_command(command, previous_[index], encoders[index], result);
             previous_[index] = &command;
         }
-        ir_.CreateRet(ir_.getInt32(1));
+        ir_.CreateRet(result);
     }
 
 private:
@@ -108,12 +109,17 @@ private:
         return same;
     }
 
-    void emit_command(const Command& command, const Command* previous, Encode handler) {
+    llvm::Value* emit_command(const Command& command,
+                              const Command* previous,
+                              Encode handler,
+                              llvm::Value* result) {
         llvm::BasicBlock* next = nullptr;
         if (previous != nullptr && previous->length == command.length && comparable(command)) {
             next = block("next");
             auto* changed = block("changed");
-            ir_.CreateCondBr(equal_operands(command, *previous), next, changed);
+            auto* same = equal_operands(command, *previous);
+            result = ir_.CreateAdd(result, ir_.CreateZExt(same, ir_.getInt32Ty()));
+            ir_.CreateCondBr(same, next, changed);
             ir_.SetInsertPoint(changed);
         }
         // Only trusted, immutable host function addresses become code constants.
@@ -124,6 +130,7 @@ private:
             ir_.CreateBr(next);
             ir_.SetInsertPoint(next);
         }
+        return result;
     }
 
     llvm::IRBuilder<> ir_;

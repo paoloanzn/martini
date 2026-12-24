@@ -1,12 +1,16 @@
+#include "render_pass/bridge.h"
 #include "render_pass/compiler.h"
 #include "stream.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <span>
+#include <string_view>
+#include <thread>
 
 namespace martini::test {
 namespace {
@@ -115,10 +119,16 @@ void state_changes(PassCompiler& compiler) {
     append(expected, Kind::Draw, {3, 6, 6, 1, 0});
     const auto end = append(stream, Kind::EndPass, {});
     warm(compiler, stream);
+    const auto before = compiler.stats();
     expect_replay(compiler, stream, end, expected);
+    const auto after = compiler.stats();
+    require(after.replays == before.replays + 1 && after.commands == before.commands + 5,
+            "replay counters");
+    require(after.elided == before.elided + 1, "unchanged command must be counted");
     stream[repeated + 3] = 32;
     expected.assign(stream.begin(), stream.end() - 1);
     expect_replay(compiler, stream, end, expected);
+    require(compiler.stats().elided == after.elided, "changed state must not count as elided");
 }
 
 void invalid_layouts(PassCompiler& compiler) {
@@ -150,6 +160,41 @@ void invalid_layouts(PassCompiler& compiler) {
     expect_fallback(missing, packet);
 }
 
+void bridge_contract() {
+    auto table = handlers();
+    auto* lane = martini_init(table.data());
+    const char* setting = std::getenv("MARTINI_JIT");
+    if (setting == nullptr || std::string_view(setting) != "1") {
+        require(lane == nullptr, "disabled bridge must not initialize");
+        return;
+    }
+    require(lane != nullptr, "failed to initialize bridge");
+    table.fill(nullptr); // The temporary registration table is no longer live.
+    const Stream packet{0x30007, 1, 0, 0x6000e, 3, 0, 3, 1, 0, 0x20006, 1};
+    std::span<Word> empty;
+    require(martini_try_encode(nullptr, packet.data(), packet.size(), &empty) == 0,
+            "null lane must fall back");
+    require(martini_try_encode(lane, nullptr, 0, &empty) == 0, "empty submission");
+    for (unsigned i = 0; i < 3; ++i) {
+        require(martini_try_encode(lane, packet.data(), packet.size(), &empty) == 0,
+                "cold bridge must fall back");
+    }
+    Stream observed(9);
+    std::span<Word> pending{observed};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    std::size_t consumed = 0;
+    while (consumed == 0) {
+        require(std::chrono::steady_clock::now() < deadline, "bridge compilation timeout");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        consumed = martini_try_encode(lane, packet.data(), packet.size(), &pending);
+    }
+    require(consumed == observed.size(), "bridge consumed EndPass or skipped a command");
+    require(pending.empty() && std::equal(observed.begin(), observed.end(), packet.begin()),
+            "bridge replay changed live operands");
+    require(martini_try_encode(lane, packet.data(), packet.size() - 1, &empty) == 0,
+            "truncated EndPass must fall back");
+}
+
 } // namespace
 } // namespace martini::test
 
@@ -158,7 +203,8 @@ int main() try {
     martini::test::live_operands(compiler);
     martini::test::state_changes(compiler);
     martini::test::invalid_layouts(compiler);
-    std::puts("PASS: native replay, live operands, state changes, boundaries and fallback");
+    martini::test::bridge_contract();
+    std::puts("PASS: native replay, live operands, state changes, boundaries, fallback and bridge");
     return EXIT_SUCCESS;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "FAIL: %s\n", error.what());

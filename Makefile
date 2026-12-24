@@ -45,7 +45,8 @@ test_objects := $(programs:%.cpp=.build/%.o)
 
 test: .build/pass
 	$(call log,TEST,$<)
-	@$<
+	@MARTINI_JIT=0 $<
+	@MARTINI_JIT=1 $<
 
 bench: .build/benchmark
 	$(call log,BENCH,$<)
@@ -83,7 +84,7 @@ complexity:
 # ORC entry points have no Clang UBSan function-type prefix. Keep all other UB checks.
 sanitize: .build/sanitized
 	$(call log,SANITIZE,$<)
-	@$<
+	@MARTINI_JIT=1 $<
 
 .build/sanitized: $(sources) tests/pass.cpp $(filter %.h,$(files)) Makefile
 	$(call log,CXX,$@)
@@ -92,6 +93,42 @@ sanitize: .build/sanitized
 	    -fsanitize=address,undefined -fno-sanitize=function -fno-sanitize-recover=all \
 	    $(filter %.cpp,$^) $(LDFLAGS) $(LLVM_LIBS) -o $@
 
+# Build only from the pinned Git object. The patch also depends on command IDs and
+# pre-switch bookkeeping outside its hunks, so require review when WinMac changes.
+winmac := vendor/WinMac
+bridge_patch := patches/metal4-render-pass.patch
+bridge_rev := 54821e14e7588f72310a304f45ef5698b7982ac4
+bridge_cc := $(CURDIR)/$(winmac)/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang
+bridge_so := .build/metal-bridge/aarch64-unix/winmac_metal.so
+bridge_dll := .build/metal-bridge/aarch64-windows/winmac_metal.dll
+
+.PHONY: bridge
+bridge: $(library) $(bridge_patch)
+	$(call log,PATCH,$(bridge_patch))
+	@test "$$(git rev-parse :$(winmac))" = "$(bridge_rev)" || \
+	    { echo 'WinMac pin changed: review $(bridge_patch) and bridge_rev first.' >&2; exit 1; }
+	@test -x "$(bridge_cc)" || { echo 'Missing ARM64EC compiler: $(bridge_cc)' >&2; exit 1; }
+	@test ! -L .build && test ! -L .build/metal-bridge
+	@mkdir -p .build/metal-bridge
+	@test -z "$$(find .build/metal-bridge -type l -print -quit)" || \
+	    { echo 'Refusing to build into a bridge tree containing symlinks.' >&2; exit 1; }
+	@set -eo pipefail; \
+	    stage=$$(mktemp -d .build/metal-bridge/stage.XXXXXX); \
+	    trap 'rm -rf "$$stage"' EXIT; \
+	    git -C $(winmac) archive $(bridge_rev) tools/macos/metal-bridge.sh tools/metal/bridge \
+	        'tools/metal/frame-replay/*.h' 'tools/metal/fg-projection/*.h' | tar -xf - -C "$$stage"; \
+	    git apply --whitespace=error --directory="$$stage" $(bridge_patch); \
+	    printf '[%s] BRIDGE    arm64 + arm64ec\n' "$$(date +%T)"; \
+	    MARTINI_ROOT="$(CURDIR)" LLVM_CONFIG="$(LLVM_CONFIG)" WINMAC_BRIDGE_ARCH=arm64 \
+	        WINMAC_BUILD_FSR4=0 sh "$$stage/tools/macos/metal-bridge.sh" \
+	        "$(CURDIR)/.build/metal-bridge" "$(bridge_cc)"
+	@codesign --verify --strict $(bridge_so)
+	@cmp $(bridge_so) .build/metal-bridge/arm64-unix/winmac_metal.dylib
+	@lipo -verify_arch arm64 $(bridge_so)
+	@$(LLVM_BIN)/llvm-readobj --file-headers $(bridge_dll) | grep -q 'Format: COFF-ARM64EC'
+	@otool -L $(bridge_so) | grep -q libLLVM
+	$(call log,OK,Experimental bridge: $(bridge_so))
+
 # Optional transcript. Keep live output and the original build's exit status.
 GOAL ?= check
 log:
@@ -99,12 +136,16 @@ log:
 	@set -o pipefail; $(MAKE) $(GOAL) 2>&1 | tee .build/latest.log
 
 clean:
+	@test ! -L .build
+	@rm -rf .build/metal-bridge
 	@rm -f $(objects) $(objects:.o=.d) $(test_objects) $(test_objects:.o=.d) \
 	    $(library) .build/pass .build/benchmark .build/sanitized
 
 help:
 	@printf '%s\n' 'make [-j4] check   Format check, clang-tidy and native tests (default)' \
 	    'make build         Build .build/libmartini.a' \
+	    'make bridge        Build and sign the isolated Metal 4 bridge in .build/metal-bridge' \
+	    '                   Enable at runtime: MARTINI_JIT=1 [MARTINI_JIT_STATS=1]' \
 	    'make test | bench  Run native tests or the synthetic replay benchmark' \
 	    'make format | lint Format Martini files or run clang-tidy' \
 	    'make complexity    Report nonzero function scores, highest first' \
