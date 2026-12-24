@@ -24,6 +24,11 @@ constexpr unsigned array_stride(Kind kind) {
     }
 }
 
+constexpr bool is_boundary(Kind kind) {
+    return kind == Kind::EndPass || kind == Kind::Barrier || kind == Kind::Geometry ||
+           kind == Kind::Indirect;
+}
+
 // Only the structure survives submission. Never retain a handle, pointer or argument byte.
 struct Command {
     Kind kind;
@@ -42,13 +47,34 @@ struct Layout {
     std::size_t body_words = 0;
     std::uint64_t fingerprint = 0;
 
-    // Includes the EndPass sentinel so the generated guard checks the entire boundary.
+    bool needs_pipeline = false;
+
+    // Includes the first unconsumed packet. Never encode or elide this sentinel.
+    [[nodiscard]] const Command& boundary() const {
+        return commands[count - 1];
+    }
+
+    [[nodiscard]] std::uint16_t body_count() const {
+        return static_cast<std::uint16_t>(count - 1);
+    }
+
+    [[nodiscard]] bool more() const {
+        return count == capacity && !is_boundary(boundary().kind);
+    }
+
     [[nodiscard]] std::span<const Command> sequence() const {
         return std::span{commands}.first(count);
     }
 };
 
-// Only called on a prediction miss. Reject the entire pass on any unsupported command.
-[[nodiscard]] bool decode(std::span<const Word> words, const Encoders& encoders, Layout& layout);
+// Do not duplicate WinMac's own raster, blend and stencil shadow comparisons.
+constexpr bool comparable(const Command& command) {
+    return (command.kind == Kind::Scissors || command.kind == Kind::Viewports) &&
+           command.length <= 8;
+}
+
+enum class Decoded : std::uint8_t { Ready, Invalid, NoDraw };
+[[nodiscard]] Decoded
+decode(std::span<const Word> words, const Encoders& encoders, Entry entry, Layout& layout);
 
 } // namespace martini

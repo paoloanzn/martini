@@ -1,5 +1,7 @@
 #include "render_pass/bridge.h"
+#include "render_pass/cache.h"
 #include "render_pass/compiler.h"
+#include "render_pass/layout.h"
 #include "stream.h"
 
 #include <algorithm>
@@ -160,6 +162,177 @@ void invalid_layouts(PassCompiler& compiler) {
     expect_fallback(missing, packet);
 }
 
+void check_segment(PassCompiler& compiler,
+                   std::span<const Word> body,
+                   Entry entry,
+                   std::size_t words,
+                   bool more = false) {
+    Stream observed(words);
+    std::span<Word> pending{observed};
+    const auto run = compiler.try_segment(body, &pending, entry);
+    require(run.replayed && run.words == words && run.more == more, "incorrect segment cursor");
+    require(pending.empty() && std::equal(observed.begin(), observed.end(), body.begin()),
+            "segment changed commands or operands");
+}
+
+void warm_segment(PassCompiler& compiler,
+                  std::span<const Word> body,
+                  Entry entry,
+                  std::size_t words,
+                  bool more = false) {
+    std::span<Word> empty;
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto run = compiler.try_segment(body, &empty, entry);
+        require(!run.replayed && run.words == words && run.more == more, "cold segment cursor");
+    }
+    compiler.finish_compilation();
+}
+
+void mixed_passes() {
+    PassCompiler compiler(handlers());
+    Stream stream;
+    append(stream, Kind::Pipeline, {5, 0});
+    append(stream, Kind::Scissors, {1, 0, 64});
+    append(stream, Kind::Draw, {3, 0, 3, 1, 0});
+    const auto barrier = append(stream, Kind::Barrier, {0x188});
+    const auto tail = append(stream, Kind::Scissors, {1, 0, 64});
+    const auto args = append(stream, Kind::Args, {1, 42, 16, 11, 12});
+    append(stream, Kind::Draw, {3, 3, 3, 1, 0});
+    const auto end = append(stream, Kind::EndPass, {1});
+    append(stream, Kind::Pipeline, {77, 1});
+    const auto suffix = std::span{stream}.subspan(tail);
+    warm_segment(compiler, stream, Entry::Begin, barrier);
+    warm_segment(compiler, suffix, Entry::Bound, end - tail);
+    stream[args + 2] = 777;
+    check_segment(compiler, stream, Entry::Begin, barrier);
+    check_segment(compiler, suffix, Entry::Bound, end - tail);
+    const auto before = compiler.stats();
+    require(before.partial_replays == 2 && before.elided == 0, "state leaked across a barrier");
+    require(before.commands == 6 && before.fallback_commands == 18, "incorrect segment weighting");
+    expect_fallback(compiler, stream);
+    expect_fallback(compiler, suffix);
+    std::span<Word> empty;
+    require(!compiler.try_segment(suffix, &empty, Entry::Resume).replayed, "missing pipeline");
+    const auto cut = std::span{stream}.first(barrier + 1);
+    require(!compiler.try_segment(cut, &empty, Entry::Begin).replayed, "truncated barrier");
+    stream[args + 1] = 4;
+    require(!compiler.try_segment(suffix, &empty, Entry::Bound).replayed, "late invalid stage");
+    require(compiler.stats().prediction_misses == before.prediction_misses,
+            "rejection counted as prediction miss");
+}
+
+void other_boundaries() {
+    PassCompiler compiler(handlers());
+    for (const Word header : {0x10002U, 0xb0013U, 0x110015U}) {
+        Stream stream{0x30007, 1, 0, 0x6000e, 3, 0, 3, 1, 0, header};
+        stream.resize(9 + (header >> 16U));
+        append(stream, Kind::EndPass, {});
+        warm_segment(compiler, stream, Entry::Begin, 9);
+        check_segment(compiler, stream, Entry::Begin, 9);
+        expect_fallback(compiler, stream);
+        stream[9] += (Word{1} << 16U);
+        std::span<Word> empty;
+        require(!compiler.try_segment(stream, &empty, Entry::Begin).replayed,
+                "bad boundary length");
+    }
+}
+
+void long_pass() {
+    PassCompiler compiler(handlers());
+    Stream stream;
+    append(stream, Kind::Pipeline, {1, 0});
+    for (unsigned i = 0; i < Layout::capacity; ++i) {
+        append(stream, Kind::Draw, {3, i, 3, 1, 0});
+    }
+    const auto end = append(stream, Kind::EndPass, {});
+    constexpr auto split = 3 + (Layout::capacity - 2) * 6;
+    const auto suffix = std::span{stream}.subspan(split);
+    warm_segment(compiler, stream, Entry::Begin, split, true);
+    warm_segment(compiler, suffix, Entry::Bound, end - split);
+    check_segment(compiler, stream, Entry::Begin, split, true);
+    check_segment(compiler, suffix, Entry::Bound, end - split);
+    expect_fallback(compiler, stream);
+    require(compiler.stats().commands == Layout::capacity + 1, "lost or duplicate draw at split");
+}
+
+Stream variant(std::size_t id) {
+    Stream stream;
+    append(stream, Kind::Pipeline, {id + 1, 0});
+    // Encode the index in the command kinds, never in the lookup key's operands.
+    for (unsigned bit = 0; bit < 9; ++bit) {
+        const auto kind = ((id >> bit) & 1U) != 0 ? Kind::BlendColor : Kind::StencilRef;
+        append(stream, kind, {id, bit});
+    }
+    append(stream, Kind::Draw, {3, 0, 3, 1, 0});
+    append(stream, Kind::EndPass, {});
+    return stream;
+}
+
+void prediction_collisions() {
+    PassCompiler compiler(handlers());
+    const auto left = variant(0);
+    const auto right = variant(1);
+    const Stream short_pass{0x30007, 1, 0, 0x6000e, 3, 0, 3, 1, 0, 0x10006};
+    warm(compiler, left);
+    warm(compiler, right);
+    warm(compiler, short_pass);
+    for (const auto* stream : {&left, &short_pass, &right, &short_pass, &right, &left}) {
+        expect_replay(
+            compiler, *stream, stream->size() - 1, Stream(stream->begin(), stream->end() - 1));
+    }
+    const auto stats = compiler.stats();
+    require(stats.guard_failures > 0 && stats.length_hits > 0, "did not exercise competing hints");
+    require(stats.prediction_hits + stats.prediction_misses + 1 == stats.replays,
+            "first replay has no predecessor");
+}
+
+void cache_turnover() {
+    PassCompiler compiler(handlers());
+    for (std::size_t id = 0; id <= PassCache::capacity; ++id) {
+        const auto stream = variant(id);
+        const Stream expected(stream.begin(), stream.end() - 1);
+        Stream observed(expected.size());
+        for (unsigned attempt = 0; attempt < 16; ++attempt) {
+            std::span<Word> pending{observed};
+            if (compiler.try_encode(stream, &pending) != 0) {
+                require(pending.empty() && observed == expected, "wrong code during eviction");
+                break;
+            }
+            require(pending.size() == observed.size(), "partial fallback during eviction");
+        }
+        compiler.finish_compilation();
+        expect_replay(compiler, stream, expected.size(), expected);
+    }
+    const auto stats = compiler.stats();
+    require(stats.compiled > PassCache::capacity && stats.evictions != 0, "cache never adapted");
+    require(stats.failures == 0 && stats.saturated == 0, "code replacement failed");
+    require(stats.comparisons == 0, "duplicated bridge state checks");
+    require(stats.replays + stats.cold + stats.unavailable == stats.attempts, "attempt accounting");
+}
+
+void bridge_sampling(MartiniLane* lane, const Stream& packet) {
+    Stream observed(9);
+    const Stream state{0x30007, 1, 0, 0x10002};
+    std::span<Word> empty;
+    unsigned samples = 0;
+    for (unsigned i = 0; i < 4096; ++i) {
+        std::span<Word> pending{observed};
+        const auto hit =
+            martini_try_segment(lane, packet.data(), packet.size(), &pending, MartiniBegin);
+        require(hit.replayed != 0 && pending.empty() && hit.words == 9, "bridge segment hit");
+        const auto miss =
+            martini_try_segment(lane, state.data(), state.size(), &empty, MartiniBegin);
+        require(miss.replayed == 0 && miss.words == 3 && miss.more == 0, "bridge segment fallback");
+        if (miss.fallback_start_ns != 0) {
+            ++samples;
+            martini_finish_fallback(lane, miss.fallback_start_ns);
+        }
+    }
+    const char* setting = std::getenv("MARTINI_JIT_STATS");
+    const bool logging = setting != nullptr && std::string_view(setting) == "1";
+    require((samples != 0) == logging, "fallback timing must be opt-in");
+}
+
 void bridge_contract() {
     auto table = handlers();
     auto* lane = martini_init(table.data());
@@ -193,6 +366,7 @@ void bridge_contract() {
             "bridge replay changed live operands");
     require(martini_try_encode(lane, packet.data(), packet.size() - 1, &empty) == 0,
             "truncated EndPass must fall back");
+    bridge_sampling(lane, packet);
 }
 
 } // namespace
@@ -203,8 +377,13 @@ int main() try {
     martini::test::live_operands(compiler);
     martini::test::state_changes(compiler);
     martini::test::invalid_layouts(compiler);
+    martini::test::mixed_passes();
+    martini::test::other_boundaries();
+    martini::test::long_pass();
+    martini::test::prediction_collisions();
+    martini::test::cache_turnover();
     martini::test::bridge_contract();
-    std::puts("PASS: native replay, live operands, state changes, boundaries, fallback and bridge");
+    std::puts("PASS: replay, state, boundaries, split passes, cache turnover and bridge");
     return EXIT_SUCCESS;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "FAIL: %s\n", error.what());

@@ -1,169 +1,166 @@
 #include "compiler.h"
 
+#include "cache.h"
 #include "layout.h"
-#include "native.h"
 
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstddef>
-#include <cstdint>
-#include <dispatch/dispatch.h>
 #include <memory>
 #include <span>
 
 namespace martini {
 namespace {
 
-struct Slot {
-    Layout layout;
-    std::atomic<NativePass> entry{nullptr};
-    Slot* successor = nullptr; // Submission lane only: predict A -> B -> C across frames.
-
-    [[nodiscard]] std::size_t
-    replay(std::span<const Word> body, void* context, PassStats& stats) const noexcept {
-        const auto run = entry.load(std::memory_order_acquire);
-        const auto& end = layout.commands[layout.count - 1];
-        if (run == nullptr || body.size() < layout.body_words + end.length) {
-            return 0;
-        }
-        const auto result = run(context, body.data());
-        if (result == 0) {
-            return 0;
-        }
-        ++stats.replays;
-        stats.commands += layout.count - 1;
-        stats.elided += result - 1;
-        return layout.body_words;
+// Cheap rejection before a speculative call into a large unrolled guard. The native
+// guard still checks every header and dynamic count before the first callback.
+bool candidate(const Layout& layout, std::span<const Word> body, Entry entry) {
+    const auto& end = layout.boundary();
+    if (entry == Entry::Whole && end.kind != Kind::EndPass) {
+        return false;
     }
-};
-
-struct Observation {
-    std::uint64_t fingerprint = 0;
-    unsigned sightings = 0;
-
-    bool hot(std::uint64_t key) {
-        if (fingerprint != key) {
-            *this = {key, 0};
-        }
-        return ++sightings >= 3;
+    if (layout.needs_pipeline && entry != Entry::Bound) {
+        return false;
     }
-};
+    return body.size() >= layout.body_words + end.length &&
+           body.front() == layout.commands.front().header() &&
+           body[layout.body_words] == end.header();
+}
 
 } // namespace
 
 struct PassCompiler::State {
-    explicit State(const Encoders& handlers) : encoders(handlers) {}
+    explicit State(const Encoders& handlers) : encoders(handlers), cache(handlers) {}
 
     const Encoders encoders;
-    // Fixed addresses: no eviction or reclamation while a generated function can run.
-    std::array<Slot, 64> slots{};
-    std::size_t reserved = 0;
-    std::array<Observation, 256> observations{};
-    Slot* last = nullptr;
-
-    // Only the serial queue touches these two fields. Publish the result, never a partial function.
-    std::unique_ptr<NativeCompiler> compiler;
-    std::size_t next = 0;
-    dispatch_queue_t queue = dispatch_queue_create("martini.render_pass", DISPATCH_QUEUE_SERIAL);
-
+    PassCache cache;
+    // Reuse storage instead of clearing 128 commands on every miss.
+    Layout scratch;
+    PassCache::Slot* last = nullptr;
+    // WinMac already finds EndPass in its split scan. Length discriminates variable
+    // draw counts even if the previous pass offers no clue. Hints name stable slots,
+    // never code pointers: replacements still require a fresh guard and acquire.
+    std::array<PassCache::Slot*, 1024> lengths{};
     PassStats counts;
-    std::atomic<std::uint64_t> compiled{0};
-    std::atomic<std::uint64_t> failures{0};
-    std::atomic<std::uint64_t> compile_us{0};
 
-    NativePass compile(std::size_t id) noexcept try {
-        if (!compiler) {
-            compiler = std::make_unique<NativeCompiler>();
+    Segment replay(PassCache::Slot& slot, std::span<const Word> body, void* context, Entry entry) {
+        const auto& layout = slot.layout;
+        if (!candidate(layout, body, entry) || slot.pending.load(std::memory_order_acquire) ||
+            slot.run == nullptr) {
+            return {};
         }
-        return compiler->compile(slots[id].layout, encoders, id);
-    } catch (...) {
-        // Never unwind through libdispatch. A null entry keeps the interpreter in charge.
-        return nullptr;
-    }
-
-    static void compile_next(void* opaque) noexcept {
-        auto& self = *static_cast<State*>(opaque);
-        const auto id = self.next++;
-        const auto start = std::chrono::steady_clock::now();
-        const auto run = self.compile(id);
-        const auto elapsed = std::chrono::steady_clock::now() - start;
-        const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
-        self.compile_us.fetch_add(static_cast<std::uint64_t>(micros), std::memory_order_relaxed);
-        auto& counter = run != nullptr ? self.compiled : self.failures;
-        counter.fetch_add(1, std::memory_order_relaxed);
-        self.slots[id].entry.store(run, std::memory_order_release);
-    }
-
-    void remember(Slot& current) {
-        if (last != nullptr) {
-            last->successor = &current;
+        const auto result = slot.run(context, body.data());
+        if (result == 0) {
+            ++counts.guard_failures;
+            return {};
         }
-        last = &current;
+        slot.last_use = counts.attempts;
+        ++counts.replays;
+        counts.partial_replays += entry == Entry::Resume || entry == Entry::Bound ||
+                                  layout.boundary().kind != Kind::EndPass;
+        counts.comparisons += slot.comparisons;
+        counts.commands += layout.count - 1;
+        counts.elided += result - 1;
+        return {layout.body_words, true, layout.more(), layout.body_count(), layout.fingerprint};
     }
 
-    std::size_t miss(std::span<const Word> body, void* context) {
-        Layout layout;
-        if (!decode(body, encoders, layout)) {
+    Segment fallback() {
+        counts.fallback_commands += scratch.body_count();
+        return {
+            scratch.body_words, false, scratch.more(), scratch.body_count(), scratch.fingerprint};
+    }
+
+    Segment lookup(std::span<const Word> body, void* context, Entry entry) {
+        const auto status = decode(body, encoders, entry, scratch);
+        if (status == Decoded::Invalid) {
             ++counts.rejected;
-            return 0;
+            return {};
         }
-        const auto key = layout.fingerprint;
-        for (auto& slot : std::span{slots}.first(reserved)) {
-            if (slot.layout.fingerprint == key) {
-                remember(slot);
-                const auto consumed = slot.replay(body, context, counts);
-                counts.unavailable += consumed == 0;
-                return consumed;
-            }
+        if (status == Decoded::NoDraw) {
+            ++counts.no_draw;
+            ++counts.rejected;
+            return fallback();
         }
-        if (reserved == slots.size()) {
-            ++counts.saturated;
-            return 0;
+        auto* slot = cache.lookup(scratch, counts);
+        if (slot == nullptr) {
+            return fallback();
         }
-        ++counts.cold;
-        if (observations[key % observations.size()].hot(key)) {
-            auto& slot = slots[reserved++];
-            slot.layout = layout;
-            slot.successor = &slot;
-            remember(slot);
-            dispatch_async_f(queue, this, compile_next);
+        const auto result = replay(*slot, body, context, entry);
+        if (!result.replayed) {
+            ++counts.unavailable;
+            return fallback();
         }
-        return 0;
+        if (last != nullptr) {
+            ++counts.prediction_misses;
+            last->successor = slot;
+        }
+        last = slot;
+        return result;
     }
 };
 
 PassCompiler::PassCompiler(const Encoders& encoders) : state_(std::make_unique<State>(encoders)) {}
 
-PassCompiler::~PassCompiler() {
-    finish_compilation();
-    dispatch_release(state_->queue);
-}
+PassCompiler::~PassCompiler() = default;
 
 std::size_t PassCompiler::try_encode(std::span<const Word> body, void* context) noexcept {
+    const auto result = try_segment(body, context, Entry::Whole);
+    return result.replayed ? result.words : 0;
+}
+
+Segment PassCompiler::try_segment(std::span<const Word> body, void* context, Entry entry) noexcept {
     ++state_->counts.attempts;
-    if (state_->last != nullptr) {
-        auto* predicted = state_->last->successor;
-        const auto consumed = predicted->replay(body, context, state_->counts);
-        if (consumed != 0) {
-            state_->last = predicted;
-            return consumed;
-        }
-        ++state_->counts.prediction_misses;
+    state_->counts.passes += entry == Entry::Whole || entry == Entry::Begin;
+    auto*& hint = state_->lengths[body.size() % state_->lengths.size()];
+    if (state_->last == nullptr) {
+        const auto first = state_->lookup(body, context, entry);
+        hint = state_->last;
+        return first;
     }
-    return state_->miss(body, context);
+    auto* predicted = state_->last->successor;
+    const auto fast = state_->replay(*predicted, body, context, entry);
+    if (fast.replayed) {
+        state_->last = predicted;
+        ++state_->counts.prediction_hits;
+        return fast;
+    }
+    if (hint != nullptr && hint != predicted) {
+        const auto result = state_->replay(*hint, body, context, entry);
+        if (result.replayed) {
+            state_->last->successor = hint;
+            state_->last = hint;
+            ++state_->counts.length_hits;
+            ++state_->counts.prediction_hits;
+            return result;
+        }
+    }
+    const auto result = state_->lookup(body, context, entry);
+    if (result.replayed) {
+        hint = state_->last;
+    }
+    return result;
 }
 
 PassStats PassCompiler::stats() const noexcept {
     auto snapshot = state_->counts;
-    snapshot.compiled = state_->compiled.load(std::memory_order_relaxed);
-    snapshot.failures = state_->failures.load(std::memory_order_relaxed);
-    snapshot.compile_us = state_->compile_us.load(std::memory_order_relaxed);
+    state_->cache.snapshot(snapshot);
     return snapshot;
 }
 
+Segment PassCompiler::inspect(std::span<const Word> body, Entry entry) noexcept {
+    auto& layout = state_->scratch;
+    if (decode(body, state_->encoders, entry, layout) != Decoded::Ready) {
+        return {};
+    }
+    return {layout.body_words, false, layout.more(), layout.body_count(), layout.fingerprint};
+}
+
+void PassCompiler::realtime(bool frozen) noexcept {
+    state_->cache.realtime(frozen);
+}
+
 void PassCompiler::finish_compilation() {
-    dispatch_sync_f(state_->queue, nullptr, [](void*) {});
+    state_->cache.finish();
 }
 
 } // namespace martini

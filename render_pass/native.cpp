@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstddef>
+#include <llvm/ExecutionEngine/Orc/Core.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/ExecutionEngine/Orc/ThreadSafeModule.h>
 #include <llvm/IR/BasicBlock.h>
@@ -22,24 +23,10 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace martini {
 namespace {
-
-// State may be compared across draws, but never across passes. Resources and pipeline
-// changes carry additional bridge bookkeeping and always reach their handlers.
-bool comparable(const Command& command) {
-    switch (command.kind) {
-    case Kind::Raster:
-    case Kind::Viewports:
-    case Kind::Scissors:
-    case Kind::BlendColor:
-    case Kind::StencilRef:
-        return command.length <= 8;
-    default:
-        return false;
-    }
-}
 
 class Emitter {
 public:
@@ -145,7 +132,28 @@ void report(llvm::Error error) {
 
 } // namespace
 
-NativeCompiler::NativeCompiler() {
+struct NativeCompiler::State {
+    std::unique_ptr<llvm::orc::LLJIT> jit;
+    std::vector<llvm::orc::ResourceTrackerSP> modules;
+
+    // Called exclusively on the compiler queue, after the submission lane detached the
+    // old entry. Reuse its symbol only after ORC has released all code and metadata.
+    bool prepare(std::size_t id) {
+        if (modules.size() <= id) {
+            modules.resize(id + 1);
+        }
+        if (modules[id]) {
+            if (auto error = modules[id]->remove()) {
+                report(std::move(error));
+                return false;
+            }
+        }
+        modules[id] = jit->getMainJITDylib().createResourceTracker();
+        return true;
+    }
+};
+
+NativeCompiler::NativeCompiler() : state_(std::make_unique<State>()) {
     static const bool unavailable =
         llvm::InitializeNativeTarget() || llvm::InitializeNativeTargetAsmPrinter();
     if (unavailable) {
@@ -156,30 +164,31 @@ NativeCompiler::NativeCompiler() {
         report(jit.takeError());
         return;
     }
-    jit_ = std::move(*jit);
+    state_->jit = std::move(*jit);
 }
 
 NativeCompiler::~NativeCompiler() = default;
 
 NativePass NativeCompiler::compile(const Layout& layout, const Encoders& encoders, std::size_t id) {
-    if (!jit_) {
+    auto& jit = state_->jit;
+    if (!jit || !state_->prepare(id)) {
         return nullptr;
     }
     const auto name = "martini_pass_" + std::to_string(id);
     auto context = std::make_unique<llvm::LLVMContext>();
     auto module = std::make_unique<llvm::Module>(name, *context);
-    module->setDataLayout(jit_->getDataLayout());
-    module->setTargetTriple(jit_->getTargetTriple());
+    module->setDataLayout(jit->getDataLayout());
+    module->setTargetTriple(jit->getTargetTriple());
     Emitter(*module, name).emit(layout, encoders);
     if (llvm::verifyModule(*module, &llvm::errs())) {
         return nullptr;
     }
     llvm::orc::ThreadSafeModule unit(std::move(module), std::move(context));
-    if (auto error = jit_->addIRModule(std::move(unit))) {
+    if (auto error = jit->addIRModule(state_->modules[id], std::move(unit))) {
         report(std::move(error));
         return nullptr;
     }
-    auto symbol = jit_->lookup(name);
+    auto symbol = jit->lookup(name);
     if (!symbol) {
         report(symbol.takeError());
         return nullptr;

@@ -11,6 +11,8 @@
 #include <ratio>
 #include <span>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace martini::test {
 namespace {
@@ -83,7 +85,7 @@ struct Result {
     Word checksum;
 };
 
-template <typename EncodePass> Result measure(std::array<Stream, 2>& inputs, EncodePass encode) {
+template <typename EncodePass> Result measure(std::span<Stream> inputs, EncodePass encode) {
     constexpr std::size_t iterations = 100000;
     Encoder encoder;
     const auto start = Clock::now();
@@ -103,8 +105,26 @@ double median(Samples samples) {
     return samples[samples.size() / 2];
 }
 
-void benchmark(PassCompiler& compiler, Word second_draws) {
-    std::array<Stream, 2> inputs{workload(32), workload(second_draws)};
+// A short, irregular stream: changing scissors and no redundant state to hide
+// dispatch costs. Use a fixed sequence so changes to the predictor are comparable.
+std::vector<Stream> shuffled() {
+    std::vector<Stream> inputs;
+    unsigned seed = 7;
+    for (unsigned i = 0; i < 1024; ++i) {
+        seed = seed * 1664525U + 1013904223U;
+        Stream stream;
+        append(stream, Kind::Pipeline, {1, 0});
+        for (unsigned j = 0; j < 1 + (seed >> 29U); ++j) {
+            append(stream, Kind::Scissors, {1, 0, j + 1});
+            append(stream, Kind::Draw, {3, i, 3, 1, 0});
+        }
+        append(stream, Kind::EndPass, {});
+        inputs.push_back(std::move(stream));
+    }
+    return inputs;
+}
+
+void benchmark(PassCompiler& compiler, const char* name, std::vector<Stream> inputs) {
     Encoder scratch;
     for (const auto& stream : inputs) {
         for (int i = 0; i < 3; ++i) {
@@ -112,6 +132,7 @@ void benchmark(PassCompiler& compiler, Word second_draws) {
         }
     }
     compiler.finish_compilation();
+    const auto initial = compiler.stats();
     Samples baseline{};
     Samples compiled{};
     for (std::size_t i = 0; i < baseline.size(); ++i) {
@@ -125,10 +146,15 @@ void benchmark(PassCompiler& compiler, Word second_draws) {
         baseline[i] = before.ns;
         compiled[i] = after.ns;
     }
-    std::printf("%s: switch %.1f ns/pass, JIT %.1f ns/pass (median of 9, matching results)\n",
-                second_draws == 32 ? "Repeated 32 draws" : "Alternating 32/16 draws",
+    const auto stats = compiler.stats();
+    const auto hits = static_cast<double>(stats.prediction_hits - initial.prediction_hits);
+    const auto replays = static_cast<double>(stats.replays - initial.replays);
+    std::printf("%s: switch %.1f ns/pass, JIT %.1f ns/pass (median of 9, matching results, %.1f%% "
+                "predicted)\n",
+                name,
                 median(baseline),
-                median(compiled));
+                median(compiled),
+                100.0 * hits / replays);
 }
 
 } // namespace
@@ -141,8 +167,10 @@ int main() try {
     handlers[14] = martini::test::draw;
     martini::PassCompiler compiler(handlers);
     std::puts("Synthetic CPU dispatch only; excludes JIT warmup and Metal.");
-    martini::test::benchmark(compiler, 32);
-    martini::test::benchmark(compiler, 16);
+    using martini::test::workload;
+    martini::test::benchmark(compiler, "Repeated 32 draws", {workload(32), workload(32)});
+    martini::test::benchmark(compiler, "Alternating 32/16 draws", {workload(32), workload(16)});
+    martini::test::benchmark(compiler, "Shuffled 1-8 draws", martini::test::shuffled());
     return EXIT_SUCCESS;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "FAIL: %s\n", error.what());

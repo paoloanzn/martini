@@ -41,10 +41,30 @@ index 9fe2a6e2c78e354d4f322f97f07d40d79dd431cb..349d5b5fac4f21ff71721bae1c033d0e
  nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
  mv -f "$so_tmp" "$so"
 diff --git base/tools/metal/bridge/mtl4-cmd-submit.h src/tools/metal/bridge/mtl4-cmd-submit.h
-index 95b339ed7f9ff78948bf34781f97bebd302b71ab..e7383129e2dfa42c86363590bbc132ae60c3e9b2 100644
+index 95b339ed7f9ff78948bf34781f97bebd302b71ab..2cb4683201903259dc98af7d0bb57850841fcfc6 100644
 --- base/tools/metal/bridge/mtl4-cmd-submit.h
 +++ src/tools/metal/bridge/mtl4-cmd-submit.h
-@@ -184,6 +184,257 @@ static int mtl4_shadow_encode(
+@@ -53,13 +53,17 @@ static void mtl4_dispatch_clamp_batch(
+         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+ }
+
+-static int mtl4_pass_has_inpass_split(const u64 *w, u64 from, u64 words)
++static int mtl4_pass_has_inpass_split(const u64 *w, u64 from, u64 words, u64 *limit)
+ {
++    *limit = words;
+     int saw_draw = 0;
+     for (u64 i = from; i < words;) {
+         u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
+         if (!l || l > words - i) break;
+-        if (k == K_END_PASS || k == K_PASS) break;
++        if (k == K_END_PASS || k == K_PASS) {
++            if (k == K_END_PASS) *limit = i + l;
++            break;
++        }
+         if (k == K_DRAW || k == K_DRAW_INDEXED || k == K_DRAW_MESH || k == K_DRAW_GEOMETRY
+             || (k == K_INDIRECT && l == 17 && w[i + 1] != 2)) {
+             saw_draw = 1;
+@@ -184,6 +188,257 @@ static int mtl4_shadow_encode(
      return 1;
  }
 
@@ -302,7 +322,7 @@ index 95b339ed7f9ff78948bf34781f97bebd302b71ab..e7383129e2dfa42c86363590bbc132ae
  static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0))
  {
      @autoreleasepool {
-@@ -712,6 +963,22 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+@@ -712,6 +967,49 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
      blas_cb_count = 0; \
  } while (0)
 
@@ -321,11 +341,38 @@ index 95b339ed7f9ff78948bf34781f97bebd302b71ab..e7383129e2dfa42c86363590bbc132ae
 +            .tlab = &tlab_ptr, .gpu = &tlab_gpu, .capacity = &tlab_cap, .used = &tlab_used,
 +            .retain = &cb_retain, .unres = &unres_list,
 +        };
++        u64 martini_at = ~0ull, sampled_end = ~0ull, sampled_start = 0;
++        u64 martini_limit = a->words; // Reuse the split scan's EndPass; never scan twice.
++        int martini_begin = 0;
 +
          // Main stream decode loop.
          while (at < a->words) {
++            if (at == sampled_end) {
++                martini_finish_fallback(martini_lane, sampled_start);
++                sampled_end = ~0ull;
++            }
++            if (at == martini_at && r4) {
++                enum MartiniEntry entry = martini_begin ? MartiniBegin :
++                    (cur_rpipe ? MartiniBound : MartiniResume);
++                const u64 limit = martini_limit > at ? martini_limit : a->words;
++                struct MartiniRun run = martini_try_segment(martini_lane, w + at, limit - at, &render, entry);
++                martini_begin = 0;
++                martini_at = run.more ? at + run.words : ~0ull;
++                if (run.replayed) {
++                    // Fold the preamble only for commands handled by the shared callbacks.
++                    // Re-enter at the first unconsumed packet, including EndPass and barriers.
++                    rt_run.buffer = 0;
++                    adj = 0;
++                    at += run.words;
++                    continue;
++                }
++                if (run.fallback_start_ns) {
++                    sampled_start = run.fallback_start_ns;
++                    sampled_end = at + run.words;
++                }
++            }
              u64 header = w[at];
-@@ -723,9 +990,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+@@ -723,9 +1021,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                  if (adj && kind == K_BARRIER && profile_cpu) atomic_fetch_add(&bp_bar, 1);
                  adj = 0;
              }
@@ -337,25 +384,25 @@ index 95b339ed7f9ff78948bf34781f97bebd302b71ab..e7383129e2dfa42c86363590bbc132ae
 
              switch (kind) {
              case K_DISPATCH: {
-@@ -1667,6 +1933,17 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
-                     fg_draw_writes = 0;
-                     fg_draw_rev_z = -1;
+@@ -875,7 +1172,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+                                 [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)];
+                                 gt_n++; gt_cur = NULL;
+                             }
+-                            BOOL more_splits = mtl4_pass_has_inpass_split(w, peek, a->words) ? YES : NO;
++                            BOOL more_splits = mtl4_pass_has_inpass_split(w, peek, a->words, &martini_limit) ? YES : NO;
+                             MTL4RenderPassDescriptor *reopen = mtl4_make_render_pass_desc(saved_begin, YES, more_splits);
+                             if (gt4_heap && gt_n < GT_MAX) {
+                                 [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)];
+@@ -1619,7 +1916,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+                     }
                  }
-+                if (ok && martini_lane) {
-+                    const u64 body = at + len;
-+                    size_t consumed = martini_try_encode(martini_lane, w + body, a->words - body, &render);
-+                    if (consumed) {
-+                        // Every accepted body contains a draw and no barrier or RT opcode.
-+                        // Fold the loop preamble once. The next iteration still owns EndPass.
-+                        rt_run.buffer = 0;
-+                        adj = 0;
-+                        at += consumed;
-+                    }
-+                }
-                 break;
-             }
-             case K_END_PASS:
-@@ -1676,183 +1953,48 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+                 M4_END_CE4();
+-                BOOL will_split = mtl4_pass_has_inpass_split(w, at + len, a->words) ? YES : NO;
++                BOOL will_split = mtl4_pass_has_inpass_split(w, at + len, a->words, &martini_limit) ? YES : NO;
+                 MTL4RenderPassDescriptor *rpd4 = mtl4_make_render_pass_desc(o, NO, will_split);
+                 if (gt4_heap && gt_n < GT_MAX) {
+                     [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)];
+@@ -1676,183 +1973,48 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                  break;
              case K_RENDER_PIPELINE:
                  if (len != 3 || !r4) { ok = 0; break; }
@@ -556,7 +603,21 @@ index 95b339ed7f9ff78948bf34781f97bebd302b71ab..e7383129e2dfa42c86363590bbc132ae
                  break;
              case K_DRAW_GEOMETRY: {
                  if (len != 11 || !r4) { ok = 0; break; }
-@@ -3518,6 +3660,6 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
+@@ -3385,6 +3547,13 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+             }
+             if (!ok) break;
+             at += len;
++            // Retry once per stretch, never once per interpreted command. A barrier
++            // can close or replace the encoder, so check live state after the switch.
++            if (martini_lane && (kind == K_PASS || kind == K_BARRIER ||
++                    kind == K_DRAW_GEOMETRY || kind == K_INDIRECT) && r4 && cur_begin) {
++                martini_begin = kind == K_PASS;
++                martini_at = at;
++            }
+         }
+
+         int stamped_mark = 0;
+@@ -3518,6 +3687,6 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
 
  #else
 

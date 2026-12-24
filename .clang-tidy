@@ -1,5 +1,5 @@
 InheritParentConfig: false
-HeaderFilterRegex: '(^|/)(render_pass|tests)/.*'
+HeaderFilterRegex: '(^|/)(render_pass|profiler|tests)/.*'
 WarningsAsErrors: '*'
 Checks: >-
   -*,

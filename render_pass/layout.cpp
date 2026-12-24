@@ -36,6 +36,11 @@ bool valid_packet(Kind kind, std::span<const Word> packet) {
         return packet.size() == 9;
     case Kind::DrawMesh:
         return packet.size() == 7;
+    case Kind::Geometry:
+        return packet.size() == 11;
+    case Kind::Indirect:
+        return packet.size() == 17;
+    case Kind::Barrier:
     case Kind::EndPass:
         return packet.size() == 1 || packet.size() == 2;
     }
@@ -49,46 +54,58 @@ bool supported(const Command& command, std::span<const Word> remaining, const En
     if (!valid_packet(command.kind, remaining.first(command.length))) {
         return false;
     }
-    return command.kind == Kind::EndPass ||
-           encoders[static_cast<std::size_t>(command.kind)] != nullptr;
+    return is_boundary(command.kind) || encoders[static_cast<std::size_t>(command.kind)] != nullptr;
 }
 
-bool is_draw(Kind kind) {
-    return kind == Kind::Draw || kind == Kind::DrawIndexed || kind == Kind::DrawMesh;
-}
+struct Bindings {
+    bool pipeline = false;
+    bool draw = false;
+
+    void observe(Kind kind, Layout& layout) {
+        pipeline |= kind == Kind::Pipeline;
+        if (kind == Kind::Draw || kind == Kind::DrawIndexed || kind == Kind::DrawMesh) {
+            layout.needs_pipeline |= !pipeline;
+            draw = true;
+        }
+    }
+
+    [[nodiscard]] Decoded finish(const Layout& layout, Entry entry) const {
+        if (entry == Entry::Whole && layout.boundary().kind != Kind::EndPass) {
+            return Decoded::Invalid;
+        }
+        if (layout.needs_pipeline && entry != Entry::Bound) {
+            return Decoded::Invalid;
+        }
+        return draw ? Decoded::Ready : Decoded::NoDraw;
+    }
+};
 
 } // namespace
 
-bool decode(std::span<const Word> words, const Encoders& encoders, Layout& layout) {
-    bool has_draw = false;
-    bool has_pipeline = false;
+Decoded decode(std::span<const Word> words, const Encoders& encoders, Entry entry, Layout& layout) {
+    Bindings bindings;
     layout.count = 0;
     layout.fingerprint = 0;
+    layout.needs_pipeline = false;
     std::uint32_t offset = 0;
-    while (!words.empty() && layout.count < Layout::capacity) {
-        // supported() round-trips the full header, including the unused high opcode bits.
+    while (!words.empty()) {
         const Command command{static_cast<Kind>(words.front() & 0xffffU),
                               static_cast<std::uint16_t>(words.front() >> 16U),
                               offset};
         if (!supported(command, words, encoders)) {
-            return false;
+            return Decoded::Invalid;
         }
         layout.commands[layout.count++] = command;
-        // A lookup hint only. Generated code checks every header, even on a cache hit.
         layout.fingerprint = (layout.fingerprint ^ command.header()) * 1099511628211ULL;
-        if (command.kind == Kind::EndPass) {
+        if (is_boundary(command.kind) || layout.count == Layout::capacity) {
             layout.body_words = offset;
-            return has_draw;
+            return bindings.finish(layout, entry);
         }
-        has_pipeline |= command.kind == Kind::Pipeline;
-        if (is_draw(command.kind) && !has_pipeline) {
-            return false;
-        }
-        has_draw |= is_draw(command.kind);
+        bindings.observe(command.kind, layout);
         words = words.subspan(command.length);
         offset += command.length;
     }
-    return false;
+    return Decoded::Invalid;
 }
 
 } // namespace martini

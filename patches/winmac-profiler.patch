@@ -1,0 +1,750 @@
+diff --git base/crates/winmac-gpu/src/frame.rs src/crates/winmac-gpu/src/frame.rs
+index f28685c68f7ad1125211a5c2b2ec174c92cb39a6..bad8605748e8e4924530bef98ee301dd2d353bdc 100644
+--- base/crates/winmac-gpu/src/frame.rs
++++ src/crates/winmac-gpu/src/frame.rs
+@@ -218,6 +218,8 @@ pub(crate) extern "system" fn wait(
+     flags: u32,
+     token: *mut u64,
+ ) -> HRESULT {
++    #[cfg(windows)]
++    let _tick = crate::metal::profile::begin(23, current(), u64::from(kind));
+     let origin = kind == ORIGIN;
+     let limit = Duration::from_millis(u64::from(timeout_ms));
+     // The tick is only logged (diagnostics); taking it is what counts.
+diff --git base/crates/winmac-gpu/src/list/metal.rs src/crates/winmac-gpu/src/list/metal.rs
+index f9502c436184db1264de8e49145807eb680d1fab..44f87fb7c7d7159c2d28061fea064a6feb233469 100644
+--- base/crates/winmac-gpu/src/list/metal.rs
++++ src/crates/winmac-gpu/src/list/metal.rs
+@@ -2130,6 +2130,7 @@ fn list_uploads(this: This) -> Vec<Arc<super::Upload>> {
+ }
+ 
+ extern "system" fn close(this: This) -> crate::object::HRESULT {
++    let _close = crate::metal::profile::begin(17, crate::frame::current(), 0);
+     let uploads = list_uploads(this);
+     let done = with_state(this, |r| {
+         r.close_with(uploads);
+@@ -2371,6 +2372,7 @@ impl Recording {
+ }
+ 
+ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
++    let _record = crate::metal::profile::recording(14);
+     super::count_draw();
+     super::count_masked(this);
+     with(this, |r| {
+@@ -2403,6 +2405,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
+ }
+ 
+ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
++    let _record = crate::metal::profile::recording(15);
+     super::count_draw();
+     super::count_masked(this);
+     with(this, |r| {
+@@ -2442,6 +2445,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
+ }
+ 
+ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
++    let _record = crate::metal::profile::recording(16);
+     super::count_draw();
+     super::count_masked(this);
+     with(this, |r| {
+@@ -2823,6 +2827,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
+ }
+ 
+ extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
++    let _record = crate::metal::profile::recording(1);
+     super::count_dispatch();
+     dispatch_with(this, [x, y, z], 0);
+ }
+@@ -4048,6 +4053,7 @@ impl Recording {
+ }
+ 
+ extern "system" fn execute_indirect(this: This, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) {
++    let _record = crate::metal::profile::recording(21);
+     super::count_draw();
+     with(this, |r| {
+         let _ = r.indirect(this, signature, max, (records, offset), (count, count_offset));
+diff --git base/crates/winmac-gpu/src/metal/mod.rs src/crates/winmac-gpu/src/metal/mod.rs
+index 3b277943d2604a189dab007e40ec84079a970574..acc5b6ce43df2189988629e55dd4d249ece7f8dc 100644
+--- base/crates/winmac-gpu/src/metal/mod.rs
++++ src/crates/winmac-gpu/src/metal/mod.rs
+@@ -8,6 +8,65 @@
+ //! stream directly into Metal command buffers and `CAMetalLayer`.
+ 
+ pub(crate) mod bridge;
++
++// The profiling bridge accepts a synchronous, versioned six-word request at the
++// otherwise empty probe entry. A stock bridge ignores it; ABI 40 stays unchanged.
++#[cfg(windows)]
++pub(crate) mod profile {
++    use super::{Call, made};
++    use std::sync::OnceLock;
++
++    pub(crate) struct Span([u64; 6]);
++
++    fn send(words: &mut [u64; 6]) {
++        if let Some(m) = made() {
++            // SAFETY: the native request is synchronous and retains no references.
++            unsafe { m.bridge.call(Call::Nop, words) };
++        }
++    }
++
++    pub(crate) fn begin(kind: u64, id: u64, count: u64) -> Span {
++        static ENABLED: OnceLock<bool> = OnceLock::new();
++        let mut words = [0x4d505201, kind, id, count, 0, 0];
++        if *ENABLED.get_or_init(|| std::env::var_os("MARTINI_TRACE").is_some()) {
++            send(&mut words);
++        }
++        Span(words)
++    }
++
++    // Do not pay a Wine round trip on every draw. Only deep captures sample
++    // recording, with a different stream position on successive frames.
++    #[inline]
++    pub(crate) fn recording(opcode: u64) -> Option<Span> {
++        static DEEP: OnceLock<bool> = OnceLock::new();
++        if !*DEEP.get_or_init(|| std::env::var_os("MARTINI_TRACE").is_some()
++            && std::env::var("MARTINI_DEEP").as_deref() == Ok("1")) {
++            return None;
++        }
++        thread_local! { static SEED: std::cell::Cell<u32> = const { std::cell::Cell::new(1) }; }
++        let mut x = SEED.get();
++        x ^= x << 13;
++        x ^= x >> 17;
++        x ^= x << 5;
++        SEED.set(x);
++        (x & 127 == 0).then(|| begin(25, crate::frame::current(), opcode))
++    }
++
++    impl Span {
++        pub(crate) fn result(&mut self, value: u64) {
++            self.0[3] = value;
++        }
++    }
++
++    impl Drop for Span {
++        fn drop(&mut self) {
++            if self.0[4] != 0 {
++                send(&mut self.0);
++            }
++        }
++    }
++}
++
+ pub(crate) mod format;
+ #[cfg(windows)]
+ pub(crate) mod governor;
+@@ -454,6 +513,7 @@ impl Metal {
+ 
+     // Call 16 replaces its input mode with the success flag.
+     fn allocate_buffer(&self, len: usize, mode: u64) -> Option<SharedBuffer> {
++        let _allocate = profile::begin(22, crate::frame::current(), len as u64);
+         let mut a = NewBufferArgs { len: len as u64, ok: mode, ..Default::default() };
+         // SAFETY: the entry's struct.
+         unsafe { self.bridge.call(Call::NewBuffer, &mut a) };
+@@ -766,6 +826,7 @@ impl Metal {
+     /// Waits until the GPU has finished `serial` or `timeout` passed; the
+     /// last serial finished.
+     pub(crate) fn wait(&self, serial: u64, timeout: Duration) -> u64 {
++        let _fence = profile::begin(18, serial, 0);
+         let mut a = WaitArgs { serial, timeout_ms: timeout.as_millis() as u64, done: 0 };
+         // SAFETY: the entry's struct.
+         unsafe { self.bridge.call(Call::Wait, &mut a) };
+@@ -1126,6 +1187,7 @@ impl Metal {
+     /// height) when known, in WinMac's window. `pq`: the plane is the title's
+     /// HDR10 picture (`WINMAC_HDR`), shown as it is on the HDR10 layer.
+     pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, pq: bool, overlay: Handle) {
++        let _present = profile::begin(20, frame, 0);
+         let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
+         if p.window.is_none() && !self.find_layer(&mut p, size) {
+             return;
+diff --git base/crates/winmac-gpu/src/metal/queue.rs src/crates/winmac-gpu/src/metal/queue.rs
+index 0c3be79d88a131bad0b8f551daa2d3357f367eef..7000f7c120a7b321d783f3788d92eeda164b5527 100644
+--- base/crates/winmac-gpu/src/metal/queue.rs
++++ src/crates/winmac-gpu/src/metal/queue.rs
+@@ -300,6 +300,7 @@ pub(crate) fn present(
+     {
+         let depth = present_depth();
+         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
++        let _depth = super::profile::begin(14, frame, *pending);
+         let wait_start = (*pending >= depth && stats_timing_on()).then(std::time::Instant::now);
+         while *pending >= depth {
+             pending = PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner());
+@@ -309,6 +310,7 @@ pub(crate) fn present(
+         }
+         *pending += 1;
+     }
++    let _enqueue = super::profile::begin(24, frame, 0);
+     enqueue_submit(SubmitJob::Present { frame, size, texture, pq, overlay });
+ }
+ 
+@@ -410,6 +412,7 @@ fn enqueue_submit(mut job: SubmitJob) {
+     match &mut job {
+         SubmitJob::Batch { seq, .. } | SubmitJob::Uploads { seq, .. } => {
+             *seq = ENQUEUED_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
++            let _enqueue = super::profile::begin(11, *seq, crate::frame::current());
+         }
+         _ => {}
+     }
+@@ -423,6 +426,7 @@ pub(crate) fn flush_submits() {
+         return;
+     }
+     workers();
++    let _flush = super::profile::begin(13, crate::frame::current(), 0);
+     let pair = Arc::new((Mutex::new(false), Condvar::new()));
+     {
+         let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
+@@ -544,6 +548,7 @@ fn pump(s: &mut State) -> u32 {
+                     None
+                 } else {
+                     let t = stats_timing_on().then(std::time::Instant::now);
++                    let _resolve = super::profile::begin(10, crate::frame::current(), 0);
+                     let (res, resolved_pins) = super::memory::collecting(|| {
+                         segment.stream.resolved(|va, len, root_view| {
+                             if root_view { super::memory::resolve_root_view(va) } else { super::memory::resolve(va, len) }
+@@ -690,6 +695,8 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
+ /// order behind their waits, then what may run.
+ pub(crate) fn execute(queue: This, lists: &[This]) {
+     workers();
++    let frame = crate::frame::current();
++    let _execute = super::profile::begin(1, frame, lists.len() as u64);
+     let timed = stats_timing_on();
+     if timed {
+         EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
+@@ -697,6 +704,7 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
+     // Notify `watch` of any title-memory pages shaders wrote via the page table
+     // so tracked descriptor heaps and textures refresh before this submission.
+     let t_bm = timed.then(std::time::Instant::now);
++    let bitmap = super::profile::begin(4, frame, 0);
+     super::pages::drain_bitmap();
+     if let Some(t) = t_bm {
+         BITMAP_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+@@ -704,10 +712,12 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
+     // What the title wrote into its heaps as bytes, before the lists that
+     // index them run (as the D3D12 path syncs before each submission).
+     let t_sub = timed.then(std::time::Instant::now);
++    drop(bitmap);
+     let _ = super::memory::drain_subsumed_wraps();
+     if let Some(t) = t_sub {
+         SUB_DRAIN_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+     }
++    let sync_span = super::profile::begin(2, frame, 0);
+     let t_sync = timed.then(std::time::Instant::now);
+     crate::descriptor::sync_heaps();
+     if let Some(t) = t_sync {
+@@ -725,13 +735,17 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
+             SYNC_HEAPS_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+         }
+     }
++    drop(sync_span);
++    let shadow = super::profile::begin(3, frame, 0);
+     let t_shadow = timed.then(std::time::Instant::now);
+     crate::descriptor::metal::refresh_shadow_typed();
+     if let Some(t) = t_shadow {
+         SHADOW_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+     }
++    drop(shadow);
+     upload_viewed();
+     complete();
++    let _pump = super::profile::begin(16, frame, 0);
+     let mut s = state();
+     for &list in lists {
+         for segment in crate::list::metal::segments(list) {
+@@ -850,12 +864,15 @@ fn upload_viewed() {
+         return;
+     }
+     let started = std::time::Instant::now();
++    let refresh = super::profile::begin(if full { 5 } else { 8 }, frame, 0);
+     let mut uploads = super::Stream::default();
+     let mut staging = if full {
+         super::texture::refresh_viewed(frame, &mut uploads)
+     } else {
+         super::texture::refresh_untried(frame, &mut uploads)
+     };
++    drop(refresh);
++    let patches = super::profile::begin(9, frame, 0);
+     // `WINMAC_MIPS_ON_CARD`: the mip handles' uploads, card copies and exchanges, in the order queued; the
+     // slots an exchange writes again take their entries late, below.
+     if crate::mips::on() {
+@@ -868,6 +885,7 @@ fn upload_viewed() {
+     let coalesce_hint = late_staging.is_some() || page_staging.is_some() || crate::descriptor::metal::late_entries();
+     staging.extend(late_staging);
+     staging.extend(page_staging);
++    drop(patches);
+     let elapsed = started.elapsed().as_nanos() as u64;
+     UPLOAD_NS.fetch_add(elapsed, Ordering::Relaxed);
+     UPLOAD_ALL_NS.fetch_add(elapsed, Ordering::Relaxed);
+@@ -965,6 +983,7 @@ fn workers() {
+             loop {
+                 let job = {
+                     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
++                    let idle = super::profile::begin(15, 0, 0);
+                     let wait_start = (q.is_empty() && stats_timing_on()).then(std::time::Instant::now);
+                     while q.is_empty() {
+                         q = SUBMIT_CV.wait(q).unwrap_or_else(|e| e.into_inner());
+@@ -972,6 +991,7 @@ fn workers() {
+                     if let Some(t) = wait_start {
+                         SUBMIT_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                     }
++                    drop(idle);
+                     let first = q.pop_front().unwrap();
+                     // When uploads carry GPU-ordered patches (or `WINMAC_METAL_LATE_ENTRIES`),
+                     // `execute` enqueues its batch right after: wait briefly to commit them together.
+@@ -1024,6 +1044,7 @@ fn workers() {
+                 match job {
+                     SubmitJob::Batch { seq, words, keep_bytes, owed } => {
+                         if words.is_empty() {
++                            let mut batch = super::profile::begin(12, seq, 0);
+                             let (pay_now, last) = {
+                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
+                                 let last = c.last;
+@@ -1036,6 +1057,8 @@ fn workers() {
+                                 };
+                                 (p, last)
+                             };
++                            batch.result(last);
++                            drop(batch);
+                             record_committed_token(seq, last);
+                             if let Some(owed) = pay_now {
+                                 pay(owed);
+@@ -1044,7 +1067,10 @@ fn workers() {
+                             }
+                             continue;
+                         }
++                        let mut batch = super::profile::begin(12, seq, 0);
+                         let res = m.submit_words(words.payload(&mut scratch));
++                        batch.result(res.as_ref().copied().unwrap_or(0));
++                        drop(batch);
+                         if scratch.capacity() > 128 * 1024 {
+                             scratch = Vec::new();
+                         }
+@@ -1081,7 +1107,10 @@ fn workers() {
+                         record_committed_token(seq, s);
+                     }
+                     SubmitJob::Uploads { seq, mut stream, staging, .. } => {
++                        let mut batch = super::profile::begin(12, seq, 0);
+                         let res = m.submit(&mut stream);
++                        batch.result(res.as_ref().copied().unwrap_or(0));
++                        drop(batch);
+                         let s = {
+                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
+                             match res {
+diff --git base/crates/winmac-gpu/src/metal/texture.rs src/crates/winmac-gpu/src/metal/texture.rs
+index f0382e33e861b42e332289bd2f588f7bf58e8de0..0adab68f4e654533cf387267eb27a34a8aed56a1 100644
+--- base/crates/winmac-gpu/src/metal/texture.rs
++++ src/crates/winmac-gpu/src/metal/texture.rs
+@@ -1374,6 +1374,7 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
+             .count();
+         STALE_BINDS.fetch_add(stale as u64, Ordering::Relaxed);
+     }
++    let tracking = super::profile::begin(6, frame, 0);
+     let untried = |t: &Arc<MetalTexture>| {
+         (late || !t.tried.load(Ordering::Relaxed) || t.needs_mip_upload.load(Ordering::Acquire)) && !t.gpu_written.load(Ordering::Relaxed)
+     };
+@@ -1395,6 +1396,8 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
+             }
+         }
+     }
++    drop(tracking);
++    let _convert = super::profile::begin(7, frame, work.len() as u64);
+     if work.is_empty() {
+         return Vec::new();
+     }
+@@ -1407,6 +1410,7 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
+         let results: Vec<(Vec<UploadCmd>, Option<Staging>)> = buckets
+             .into_par_iter()
+             .map(|slice| {
++                let _worker = super::profile::begin(19, frame, slice.len() as u64);
+                 let mut cmds = Vec::new();
+                 let mut batch = StagingBatch::default();
+                 for dw in slice {
+@@ -1585,6 +1589,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
+     if compact && sweep {
+         TRACKERS_SWEPT.store(TRACKERS_TAKEN.load(Ordering::Acquire), Ordering::Relaxed);
+     }
++    let tracking = super::profile::begin(6, frame, todo.len() as u64);
+     // Phase 1 (single-threaded): attach trackers and take dirty pages without
+     // spawning a multi-thread convoy on `watch::PROTECT_SYSCALL`. From
+     // `WINMAC_WATCH_TAKE_MANY`: in shared holds of the
+@@ -1600,6 +1605,8 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
+             }
+         }
+     }
++    drop(tracking);
++    let _convert = super::profile::begin(7, frame, work.len() as u64);
+     // Phase 2 (parallel): read memory, hash/detile dirty subresources/rows with
+     // zero `watch` locks held.
+     let stagings: Vec<Staging> = if work.is_empty() {
+@@ -1630,7 +1637,8 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
+             buckets[best].push(idx);
+             loads[best] = loads[best].saturating_add(weight);
+         }
+-        let encode = |jobs: &[DirtyWork], bucket: &[usize]| {
++        let encode = move |jobs: &[DirtyWork], bucket: &[usize]| {
++            let _worker = super::profile::begin(19, frame, bucket.len() as u64);
+             let mut cmds = Vec::new();
+             let mut batch = StagingBatch::default();
+             for &position in bucket {
+@@ -3064,6 +3072,7 @@ impl StagingBatch {
+             if let Some((old, _)) = self.current.take() {
+                 self.done.push(old);
+             }
++            let _acquire = super::profile::begin(21, crate::frame::current(), aligned as u64);
+             let chunk = StagingChunk::acquire(aligned)?;
+             self.current = Some((chunk, 0));
+         }
+diff --git base/tools/macos/metal-bridge.sh src/tools/macos/metal-bridge.sh
+index 349d5b5fac4f21ff71721bae1c033d0e7dd5cffe..05f28df18e17823e5fd7c57dbcaedc41ad4e4ac6 100755
+--- base/tools/macos/metal-bridge.sh
++++ src/tools/macos/metal-bridge.sh
+@@ -663,6 +663,7 @@ static int native_lod_bias_on(void)
+ #endif
+ }
+ 
++#include "profiler/profiler.h"
+ static int mtl4_cmd_active(void);
+ static void mtl4_cmd_init(void);
+ static void martini_mtl4_init(void);
+@@ -716,7 +717,10 @@ static NTSTATUS init(void *p)
+             prebuild_init_flag = (a->flags & 2) != 0;
+             init_cache(a->cache, !(a->flags & 1));
+             mtl4_cmd_init();
+-            martini_mtl4_init();
++            if (!prebuild_init_flag) {
++                martini_profile_init();
++                martini_mtl4_init();
++            }
+ #if WINMAC_HAVE_MFX_FG
+             if (@available(macOS 26.0, *)) {
+                 const char *opt = getenv("WINMAC_METALFX_FG_PROJECT");
+@@ -756,7 +760,7 @@ static NTSTATUS init(void *p)
+ // 1: nothing; the cost of a call.
+ static NTSTATUS nop(void *p)
+ {
+-    (void)p;
++    if (p) martini_rust(p);
+     return 0;
+ }
+ 
+@@ -2343,7 +2347,18 @@ static BOOL fg_drawable_fallback(void)
+ }
+ 
+ static void mfx_prewarm(void);
++static NTSTATUS present_impl(void *p);
+ static NTSTATUS present(void *p)
++{
++    struct present_args *a = p;
++    struct MartiniStamp stamp = martini_begin_span();
++    NTSTATUS status = present_impl(p);
++    martini_end_span(stamp, MpPresent, a->frame, a->ok);
++    martini_presented(a->frame);
++    return status;
++}
++
++static NTSTATUS present_impl(void *p)
+ {
+     if (tl_on()) { os_unfair_lock_lock(&tl_lock); double nowt = tl_now();
+         if (tl_phead && nowt - tl_pres[(tl_phead - 1) % 32] > 0.045 && nowt - tl_slow_at > 6.0 && nowt - tl_last_dump > 2.0) { tl_slow = 1; tl_slow_at = nowt; }
+@@ -2365,9 +2380,11 @@ static NTSTATUS present(void *p)
+                            || atomic_load_explicit(&fg_pass_ready, memory_order_acquire))
+                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
+         u64 before_fg = pace_on() ? now_ns() : 0;
++        struct MartiniStamp drawable_stamp = martini_begin_span();
+         id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
+         u64 before_real = before_fg && want_fg ? now_ns() : before_fg;
+         id<CAMetalDrawable> drawable = [layer nextDrawable];
++        martini_end_span(drawable_stamp, MpDrawable, a->frame, want_fg);
+         a->waited_ns = now_ns() - asked;
+         u64 real_ns = asked + a->waited_ns - before_real;
+         if (!drawable && drawable_interp && fg_drawable_fallback()) {
+@@ -2418,7 +2435,9 @@ static NTSTATUS present(void *p)
+         // waits and updates as they are encoded, so a command buffer must
+         // be committed in the order its fence waits were encoded, or one
+         // waits for an update committed after it and the queue stalls.
++        struct MartiniStamp present_lock_stamp = martini_begin_span();
+         pthread_mutex_lock(&submit_lock);
++        martini_end_span(present_lock_stamp, MpLock, a->frame, 1);
+         if (mtl4_cmd_active() && mtl4_fx_enabled()
+             && !replay_request(a->frame) && !frame_levels_on()) {
+             if (present_mtl4_body(a, drawable, drawable_interp, target, fit, viewport,
+diff --git base/tools/metal/bridge/mtl4-cmd-state.h src/tools/metal/bridge/mtl4-cmd-state.h
+index c320d176fc10016bd3a772bdd083d836c2a1e163..c3a23ff1e7ed07dcc3b59a05f6e6a6816b4f2a6a 100644
+--- base/tools/metal/bridge/mtl4-cmd-state.h
++++ src/tools/metal/bridge/mtl4-cmd-state.h
+@@ -350,7 +350,7 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
+     return 0;
+ }
+ 
+-static int mtl4_wait_sem(dispatch_semaphore_t sem, const char *where)
++static int mtl4_wait_sem_impl(dispatch_semaphore_t sem, const char *where)
+ {
+     int limit_s = mtl4_wait_secs();
+     int waited = 0;
+@@ -369,6 +369,14 @@ static int mtl4_wait_sem(dispatch_semaphore_t sem, const char *where)
+     return 0;
+ }
+ 
++static int mtl4_wait_sem(dispatch_semaphore_t sem, const char *where)
++{
++    struct MartiniStamp stamp = martini_begin_span();
++    int ok = mtl4_wait_sem_impl(sem, where);
++    martini_end_span(stamp, MpRing, 0, ok);
++    return ok;
++}
++
+ // --- TLAB bump allocator (replaces Metal 3 setBytes) ---
+ 
+ static uint64_t mtl4_tlab_push(
+@@ -840,14 +848,24 @@ static void mtl4_gt_release(id h) API_AVAILABLE(macos(26.0))
+     os_unfair_lock_unlock(&gt4_pool_lock);
+ }
+ 
+-static void mtl4_gt_account_and_release(id h, const struct gt_rec *rec, int n) API_AVAILABLE(macos(26.0))
++static void mtl4_gt_account_and_release(id h, const struct gt_rec *rec, int n, u64 serial) API_AVAILABLE(macos(26.0))
+ {
+     if (!h) return;
+     if (n > 0) {
+         id<MTL4CounterHeap> ch = (id<MTL4CounterHeap>)h;
+         NSData *data = [ch resolveCounterRange:NSMakeRange(0, (NSUInteger)(2 * n))];
+         if (data && data.length >= (NSUInteger)(16 * n)) {
+-            gt_account_timestamps((const uint64_t *)data.bytes, rec, n, 1);
++            const uint64_t *ticks = data.bytes;
++            if (martini_tracing() && [device respondsToSelector:@selector(queryTimestampFrequency)]) {
++                const uint64_t hz = [device queryTimestampFrequency];
++                for (int i = 0; hz && i < n; ++i) {
++                    const u64 a = ticks[2*i], b = ticks[2*i+1];
++                    if (a && b > a && b != ~0ull)
++                        martini_event((struct MartiniEvent){.id=serial, .value=(u64)((b-a)*(1e9/hz)),
++                            .phase=MpEncoder, .detail=rec[i].kind, .cpu=rec[i].pipe});
++                }
++            }
++            gt_account_timestamps(ticks, rec, n, 1);
+         }
+     }
+     mtl4_gt_release(h);
+diff --git base/tools/metal/bridge/mtl4-cmd-submit.h src/tools/metal/bridge/mtl4-cmd-submit.h
+index 2cb4683201903259dc98af7d0bb57850841fcfc6..274a050a85a98ef5b376ff3e130c1603acdbd977 100644
+--- base/tools/metal/bridge/mtl4-cmd-submit.h
++++ src/tools/metal/bridge/mtl4-cmd-submit.h
+@@ -443,7 +443,13 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+ {
+     @autoreleasepool {
+         const u64 *w = (const u64 *)(uintptr_t)a->stream;
++        struct MartiniStamp lock_stamp = martini_begin_span();
+         pthread_mutex_lock(&submit_lock);
++        const u64 trace_serial = last_serial + 1;
++        martini_end_span(lock_stamp, MpLock, trace_serial, 0);
++        const int use_jit = martini_submission(martini_lane);
++        const int tracing = martini_tracing();
++        struct MartiniStamp prepare_stamp = martini_begin_span();
+         if (fg_composite_target && fg_tail_target_write_op(fg_composite_target, w, 0, a->words)) fg_composite_target = nil;
+         mtl4_check_queue_health_locked();
+ 
+@@ -631,6 +637,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+             rect_offs = calloc((size_t)rect_expands, sizeof(u64));
+         }
+ 
++        martini_end_span(prepare_stamp, MpPrepare, trace_serial, a->words);
+         // Acquire initial command buffer ring slot.
+         int slot = (int)(mtl4_ring_idx++ & (MTL4_CMD_RING - 1));
+         if (!mtl4_wait_sem(mtl4_sem[slot], "submit_mtl4")) {
+@@ -916,7 +923,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+     uint32_t _mid_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed); \
+     MTL4CommitOptions *_mopts = [MTL4CommitOptions new]; \
+     u64 _mid_commit_ns = now_ns(); \
++    u64 trace_mid = tracing ? martini_clock() : 0; \
+     [_mopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { \
++        martini_gpu(MpGpuMid, trace_serial, trace_mid, fb.GPUStartTime, fb.GPUEndTime, fb.error != nil); \
+         atomic_fetch_sub(&cb_inflight, 1); \
+         mtl4_slow_note("mid", _mid_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime); \
+         atomic_store(&cb_last_done_ns, now_ns()); \
+@@ -927,7 +936,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+         } else if (gpu_word && fb.GPUEndTime > fb.GPUStartTime && (fb.GPUEndTime - fb.GPUStartTime) < 60.0) { \
+             atomic_fetch_add(gpu_word, (u64)((fb.GPUEndTime - fb.GPUStartTime) * 1e9)); \
+         } \
+-        if (_mid_gth) mtl4_gt_account_and_release(_mid_gth, _mid_gtr, _mid_gtr ? _mid_gtn : 0); \
++        if (_mid_gth) mtl4_gt_account_and_release(_mid_gth, _mid_gtr, _mid_gtr ? _mid_gtn : 0, trace_serial); \
+         free(_mid_gtr); \
+         if (_mid_post) { for (void (^blk)(int) in _mid_post) blk(_fb_ok); } \
+         if (_mid_unres) { for (id<MTLAllocation> _al in _mid_unres) unresident(_al); } \
+@@ -986,6 +995,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+         u64 martini_limit = a->words; // Reuse the split scan's EndPass; never scan twice.
+         int martini_begin = 0;
+ 
++        // Aggregate packet timings locally. Deep mode adds two clock reads
++        // per interpreted packet, but never a trace write per packet.
++        const int deep = tracing && getenv("MARTINI_DEEP") && !strcmp(getenv("MARTINI_DEEP"), "1");
++        u64 packet_ns[64] = {0}, packet_count[64] = {0}, filtered[23] = {0};
++        struct MartiniStamp encoding = martini_begin_span();
+         // Main stream decode loop.
+         while (at < a->words) {
+             if (at == sampled_end) {
+@@ -1024,6 +1038,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+             // Direct draws count in m4_note_draw, for both replay and interpretation.
+             if (gt_cur && r4 && kind == K_DRAW_GEOMETRY) gt_cur->calls++;
+ 
++            const u64 packet_start = deep ? martini_clock() : 0;
+             switch (kind) {
+             case K_DISPATCH: {
+                 if (len != 12) { ok = 0; break; }
+@@ -3546,13 +3561,30 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+                 ok = 0;
+             }
+             if (!ok) break;
++            if (tracing && kind < 64) {
++                ++packet_count[kind];
++                if (deep) packet_ns[kind] += martini_clock() - packet_start;
++            }
+             at += len;
+-            // Retry once per stretch, never once per interpreted command. A barrier
+-            // can close or replace the encoder, so check live state after the switch.
+-            if (martini_lane && (kind == K_PASS || kind == K_BARRIER ||
++            // Retry once per stretch. Short, boundary-heavy sequences stay
++            // in the interpreter without crossing the C++ ABI or decoding twice.
++            if (use_jit && (kind == K_PASS || kind == K_BARRIER ||
+                     kind == K_DRAW_GEOMETRY || kind == K_INDIRECT) && r4 && cur_begin) {
+-                martini_begin = kind == K_PASS;
+-                martini_at = at;
++                if (martini_worth_probe(w + at, a->words - at)) {
++                    martini_begin = kind == K_PASS;
++                    martini_at = at;
++                } else {
++                    ++filtered[kind];
++                }
++            }
++        }
++        martini_end_span(encoding, MpEncode, trace_serial, tlab_used);
++        if (tracing) {
++            for (unsigned k = 0; k < 64; ++k) {
++                if (packet_count[k]) martini_event((struct MartiniEvent){.id=trace_serial,
++                    .value=packet_count[k], .cpu=packet_ns[k], .phase=MpCommands, .detail=k});
++                if (k < 23 && filtered[k]) martini_event((struct MartiniEvent){.id=trace_serial,
++                    .value=filtered[k], .phase=MpFiltered, .detail=k});
+             }
+         }
+ 
+@@ -3597,7 +3629,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+             return 0;
+         }
+ 
++        struct MartiniStamp resident_lock_stamp = martini_begin_span();
+         os_unfair_lock_lock(&residency_lock);
++        martini_end_span(resident_lock_stamp, MpResidencyLock, trace_serial, 0);
++        struct MartiniStamp resident_stamp = martini_begin_span();
+         drain_pending_residency();
+         if (residency_dirty) {
+             u64 t0 = commit_begin();
+@@ -3606,6 +3641,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+             residency_dirty = 0;
+             commit_took(t0, "submit_mtl4");
+         }
++        martini_end_span(resident_stamp, MpResidency, trace_serial, 0);
+         os_unfair_lock_unlock(&residency_lock);
+ 
+         [cb4 endCommandBuffer];
+@@ -3627,7 +3663,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+         uint32_t cb_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
+         MTL4CommitOptions *opts = [MTL4CommitOptions new];
+         u64 end_commit_ns = now_ns();
++        u64 trace_submit = tracing ? martini_clock() : 0;
+         [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
++            martini_gpu(MpGpu, serial, trace_submit, fb.GPUStartTime, fb.GPUEndTime, fb.error != nil);
+             atomic_fetch_sub(&cb_inflight, 1);
+             mtl4_slow_note("submit", end_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
+             atomic_store(&cb_last_done_ns, now_ns());
+@@ -3638,7 +3676,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+             } else if (gpu_word && fb.GPUEndTime > fb.GPUStartTime && (fb.GPUEndTime - fb.GPUStartTime) < 60.0) {
+                 atomic_fetch_add(gpu_word, (u64)((fb.GPUEndTime - fb.GPUStartTime) * 1e9));
+             }
+-            if (done_gth) mtl4_gt_account_and_release(done_gth, done_gtr, done_gtr ? done_gtn : 0);
++            if (done_gth) mtl4_gt_account_and_release(done_gth, done_gtr, done_gtr ? done_gtn : 0, serial);
+             free(done_gtr);
+             if (cb_post_done) { for (void (^blk)(int) in cb_post_done) blk(fb_ok); }
+             if (unres_list) { for (id<MTLAllocation> al in unres_list) unresident(al); }
+@@ -3650,8 +3688,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+ 
+         atomic_fetch_add(&cb_inflight, 1);
+         atomic_store(&cb_last_commit_ns, now_ns());
++        struct MartiniStamp commit_stamp = martini_begin_span();
+         [q4 commit:&cb4 count:1 options:opts];
+         [q4 signalEvent:event value:serial];
++        martini_end_span(commit_stamp, MpCommit, serial, 0);
+         if (stamped_mark) mtl4_mark_expected = serial;
+         mtl4_last_on_m3 = 0;
+ 
+@@ -3681,7 +3721,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+ 
+ static NTSTATUS submit_mtl4(struct submit_args *a)
+ {
+-    if (@available(macOS 26.0, *)) return submit_mtl4_impl(a);
++    if (@available(macOS 26.0, *)) {
++        struct MartiniStamp stamp = martini_begin_span();
++        NTSTATUS status = submit_mtl4_impl(a);
++        martini_end_span(stamp, MpSubmit, a->serial, a->words);
++        return status;
++    }
+     return 0;
+ }
+ 
+diff --git base/tools/metal/bridge/mtl4-fx.h src/tools/metal/bridge/mtl4-fx.h
+index ae9e2580e2d0e642a4e280257f4398ad88929f64..9011489371f11554281eb635f45891df27dfffb7 100644
+--- base/tools/metal/bridge/mtl4-fx.h
++++ src/tools/metal/bridge/mtl4-fx.h
+@@ -502,7 +502,9 @@ static int fg_pass_capture_mtl4(
+     dispatch_semaphore_t csem = mtl4_pres_sem[cap_slot];
+     MTL4CommitOptions *copts = [MTL4CommitOptions new];
+     uint32_t cap_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
++    u64 trace_copts = martini_tracing() ? martini_clock() : 0;
+     [copts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
++        martini_gpu(MpGpuFx, 0, trace_copts, fb.GPUStartTime, fb.GPUEndTime, fb.error != nil);
+         (void)cap_retain;
+         if (cap_unres) { for (id<MTLAllocation> al in cap_unres) unresident(al); }
+         if (fb.error) {
+@@ -956,7 +958,9 @@ static BOOL present_mtl4_body_impl(
+                             }
+                             uint32_t fg_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
+                             MTL4CommitOptions *fgopts = [MTL4CommitOptions new];
++                            u64 trace_fgopts = martini_tracing() ? martini_clock() : 0;
+                             [fgopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
++                                martini_gpu(MpGpuFx, frame_id, trace_fgopts, fb.GPUStartTime, fb.GPUEndTime, fb.error != nil);
+                                 (void)fg_retain;
+                                 if (fb.error) {
+                                     if (error_word) atomic_fetch_add(error_word, 1);
+@@ -966,7 +970,7 @@ static BOOL present_mtl4_body_impl(
+                                     if (pace_id) fprintf(stderr, "pace32 interp frame=%llu projected=%d gpu_ns=%llu\n", pace_id, pace_projected, cb_ns);
+                                     atomic_fetch_add(gpu_word, cb_ns);
+                                 }
+-                                if (fg_gth) mtl4_gt_account_and_release(fg_gth, fg_gtr_copy, fg_gtr_copy ? fg_gtn : 0);
++                                if (fg_gth) mtl4_gt_account_and_release(fg_gth, fg_gtr_copy, fg_gtr_copy ? fg_gtn : 0, 0);
+                                 free(fg_gtr_copy);
+                                 dispatch_semaphore_signal(fgsem);
+                             }];
+@@ -1078,7 +1082,9 @@ static BOOL present_mtl4_body_impl(
+             dispatch_semaphore_t ssem = mtl4_pres_sem[seed_slot];
+             uint32_t seed_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
+             MTL4CommitOptions *sopts = [MTL4CommitOptions new];
++            u64 trace_sopts = martini_tracing() ? martini_clock() : 0;
+             [sopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
++                martini_gpu(MpGpuFx, frame_id, trace_sopts, fb.GPUStartTime, fb.GPUEndTime, fb.error != nil);
+                 (void)seed_retain;
+                 if (fb.error) {
+                     if (error_word) atomic_fetch_add(error_word, 1);
+@@ -1215,7 +1221,9 @@ static BOOL present_mtl4_body_impl(
+         uint32_t idisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
+         MTL4CommitOptions *iopts = [MTL4CommitOptions new];
+         u64 interp_commit_ns = now_ns();
++        u64 trace_iopts = martini_tracing() ? martini_clock() : 0;
+         [iopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
++            martini_gpu(MpGpuGenerated, frame_id, trace_iopts, fb.GPUStartTime, fb.GPUEndTime, fb.error != nil);
+             (void)disp_i_retain;
+             mtl4_slow_note("present of a made frame", interp_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
+             if (disp_i_unres) { for (id<MTLAllocation> al in disp_i_unres) unresident(al); }
+@@ -1363,7 +1371,9 @@ static BOOL present_mtl4_body_impl(
+     NSMutableArray<id<MTLAllocation>> *real_defer_unres = defer_unresident_take();
+     MTL4CommitOptions *ropts = [MTL4CommitOptions new];
+     u64 real_commit_ns = now_ns();
++    u64 trace_ropts = martini_tracing() ? martini_clock() : 0;
+     [ropts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
++        martini_gpu(MpGpuReal, frame_id, trace_ropts, fb.GPUStartTime, fb.GPUEndTime, fb.error != nil);
+         (void)real_retain;
+         defer_unresident_drain(real_defer_unres);
+         mtl4_slow_note("present", real_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
