@@ -15,7 +15,8 @@ CXXFLAGS ?= -O3 -gline-tables-only
 LLVM_LIBS := $(shell $(LLVM_CONFIG) --ldflags --link-shared --libs orcjit native)
 
 sources := $(wildcard render_pass/*.cpp tile_graph/*.cpp) profiler/profiler.cpp
-programs := $(wildcard tests/*.cpp) profiler/analyze.cpp
+# The stand-in is Windows code; scenario/Makefile builds it.
+programs := $(filter-out tests/scene_standin.cpp,$(wildcard tests/*.cpp)) profiler/analyze.cpp
 files := $(sources) $(programs) $(wildcard render_pass/*.h profiler/*.h tests/*.h tile_graph/*.h tests/*.m)
 objects := $(sources:%.cpp=.build/%.o)
 library := .build/libmartini.a
@@ -124,7 +125,7 @@ $(tidy_jobs): lint/%: % | verify-config
 # Report nonzero scores separately. The actual enforcement threshold lives in .clang-tidy.
 .PHONY: complexity sanitize
 metric := readability-function-cognitive-complexity
-score_config := {Checks: "-*,$(metric)", HeaderFilterRegex: "(^|/)(render_pass|profiler|tile_graph|tests)/.*", \
+score_config := {Checks: "-*,$(metric)", HeaderFilterRegex: "(^|/)(render_pass|profiler|scenario|tile_graph|tests)/.*", \
                  CheckOptions: {$(metric).Threshold: "0", $(metric).DescribeBasicIncrements: "false"}}
 complexity:
 	$(call log,SCORES,Cognitive complexity by function)

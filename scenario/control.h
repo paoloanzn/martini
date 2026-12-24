@@ -24,7 +24,7 @@ struct SceneControl {
     uint64_t magic;
     uint64_t sequence;
     uint32_t scene, run;
-    uint32_t arm; // 0: Martini's rewrites off, 1: on.
+    uint32_t arm; // 0: pass compiler and tile graph off, 1: as set.
     uint32_t stage;
     uint32_t streams; // Frames to save command streams of, right after a measurement.
     uint32_t failed;  // This run did not set up as written. Never compare it.

@@ -6,9 +6,9 @@ extern "C" __declspec(dllexport) char standin_space[0xb060000];
 char standin_space[0xb060000];
 #else
 
-#include "control.h"
-#include "director.h"
-#include "plan.h"
+#include "scenario/control.h"
+#include "scenario/director.h"
+#include "scenario/plan.h"
 
 #include <array>
 #include <cstdint>
@@ -18,7 +18,6 @@ char standin_space[0xb060000];
 #include <iterator>
 #include <map>
 #include <string>
-
 #include <windows.h>
 
 extern "C" unsigned long _tls_index;

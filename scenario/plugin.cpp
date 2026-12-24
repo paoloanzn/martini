@@ -20,10 +20,10 @@
 #include <utility>
 #include <vector>
 
-// The order matters: psapi.h needs windows.h.
+// clang-format off: psapi.h needs windows.h before it.
 #include <windows.h>
-
 #include <psapi.h>
+// clang-format on
 
 namespace martini::scene {
 namespace {
@@ -213,9 +213,9 @@ Result invoke(const Native& function, const std::uint64_t* cells, std::size_t co
     std::memcpy(arguments.data(), cells, count * sizeof(*cells));
     CallContext context{arguments.data(), result.data(), static_cast<std::int32_t>(count), 0};
     last_call = function.name;
-    const auto address =
-        function.rva == native::player.rva ? original
-                                           : reinterpret_cast<Handler>(image + function.rva);
+    const auto address = function.rva == native::player.rva
+                             ? original
+                             : reinterpret_cast<Handler>(image + function.rva);
     address(&context);
     return {result[0], result[1], result[2], result[3]};
 }
@@ -227,8 +227,8 @@ public:
     }
 
     int begin(const Native& create, const Cells& cells) override {
-        const auto token = script.token(
-            create.rva == native::create_ped.rva ? build::ped_task : build::vehicle_task);
+        const auto token = script.token(create.rva == native::create_ped.rva ? build::ped_task
+                                                                             : build::vehicle_task);
         if (token == 0) {
             return -1;
         }

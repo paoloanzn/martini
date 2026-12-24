@@ -6,7 +6,7 @@ scene_patch := patches/scenario.patch
 scene_sources := $(addprefix scenario/,plan.cpp director.cpp recorder.cpp)
 sources += $(scene_sources)
 objects += $(scene_sources:%.cpp=.build/%.o)
-files += $(scene_sources) $(wildcard scenario/*.h)
+files += $(scene_sources) $(wildcard scenario/*.h) scenario/plugin.cpp tests/scene_standin.cpp
 
 test: run-streams scene-test
 bridge: $(scene_patch) scenario/metal.h
@@ -27,7 +27,7 @@ scene-test: .build/scene-test
 	$(call log,TEST,$<)
 	@$< scenario/scenes/*.scene
 	@set -e; dir=$$(mktemp -d "$(CURDIR)/.build/scene.XXXXXX"); MARTINI_SCENE_DIR="$$dir" $<
-	@scenario/run_test.py
+	@tests/scene_run.py
 
 # The plugin runs inside the title, so it is x86-64 like the title. The stand-in has no title
 # code: one process of each kind runs the plugin through a whole session under Wine.
@@ -44,28 +44,30 @@ scene-plugin: .build/win/director.asi
 	@mkdir -p $(@D)
 	@$(wine_tools)/x86_64-w64-mingw32-clang++ $(plugin_flags) -shared $(filter %.cpp,$^) -o $@
 
-.build/win/standin.dll: scenario/standin.cpp Makefile
+.build/win/standin.dll: tests/scene_standin.cpp Makefile
 	@mkdir -p $(@D)
 	@$(wine_tools)/x86_64-w64-mingw32-clang++ $(plugin_flags) -shared -DSTANDIN_IMAGE $< -o $@
 
-.build/win/standin-%.exe: scenario/standin.cpp $(plugin_code) $(scene_headers)
+.build/win/standin-%.exe: tests/scene_standin.cpp $(plugin_code) $(scene_headers)
 	@mkdir -p $(@D)
 	@$(wine_tools)/$*-w64-mingw32-clang++ $(plugin_flags) $(filter %.cpp,$^) -o $@
 
 scene-plugin-test: $(addprefix .build/win/,director.asi standin.dll standin-x86_64.exe standin-arm64ec.exe)
 	$(call log,TEST,$<)
-	@scenario/standin.sh "$(CURDIR)" "$(scene_winmac)/target"
+	@tests/scene_standin.sh "$(CURDIR)" "$(scene_winmac)/target"
 
-.build/scene-bridge-test: scenario/bridge_test.m scenario/control.h Makefile
+.build/scene-bridge-test: tests/scene_bridge.m scenario/control.h Makefile
 	@xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -I. -framework Foundation -framework Metal $< -o $@
 
-scene-bridge-test: bridge .build/scene-bridge-test
+scene-bridge-test: bridge .build/scene-bridge-test .build/analyze
 	$(call log,TEST,$(bridge_so))
 	@set -e; dir=$$(mktemp -d "$(CURDIR)/.build/scene.XXXXXX"); \
-	    WINMAC_METAL_NO_CACHE=1 WINMAC_METAL4_CMD=1 MARTINI_SCENE_DIR="$$dir" \
+	    WINMAC_METAL_NO_CACHE=1 WINMAC_METAL4_CMD=1 WINMAC_METAL_GPU_TIMES=0 \
+	        MARTINI_TILEGRAPH=verify MARTINI_TRACE="$$dir/bridge.trace" MARTINI_SCENE_DIR="$$dir" \
 	        .build/scene-bridge-test $(bridge_so); \
-	    awk -F, '$$4==3 && $$12==1 {measured++} {gpu+=$$9} END {exit !(measured==4 && gpu>0)}' "$$dir/frames.csv"; \
+	    awk -F, '$$4==3 && $$12==2 {measured++} {gpu+=$$9} END {exit !(measured==4 && gpu>0)}' "$$dir/frames.csv"; \
 	    test "$$(xxd -s 8 -l 4 -p "$$dir/picture-0-0.bgra")" = 0080ffff; \
 	    test "$$(stat -f %z "$$dir/picture-0-0.bgra")" = 8200; \
-	    test "$$(stat -f %z "$$dir/stream-0-0.mmstream")" = 528; \
-	    echo "PASS: frames, picture and stream through the bridge in $$dir"
+	    test "$$(stat -f %z "$$dir/stream-0-0.mmstream")" = 968; \
+	    .build/analyze "$$dir/bridge.trace" --events | awk -F, '$$1=="tile_plan" && $$8%8==5 {on++} END {exit !(on==6)}'; \
+	    echo "PASS: frames, picture, stream and the off side through the bridge in $$dir"

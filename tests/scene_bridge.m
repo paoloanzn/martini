@@ -1,13 +1,13 @@
-#import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
 #include "scenario/control.h"
 
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
-// The built bridge through its real unix-call ABI, without a window or the title: a clear is
+// The built bridge through its real unix-call ABI, without a window or the title: clears are
 // submitted and presented while control records play the director. The Make target then
 // looks at the files the recorder wrote.
 typedef uint64_t Word;
@@ -22,12 +22,12 @@ static void check(BOOL condition, const char* message) {
     }
 }
 
-static void control(const char* folder, Word sequence, uint32_t stage, uint32_t streams) {
+static void control(const char* folder, Word sequence, uint32_t arm, uint32_t stage) {
     struct SceneControl c = {.magic = SCENE_MAGIC,
                              .sequence = sequence,
-                             .arm = 1,
+                             .arm = arm,
                              .stage = stage,
-                             .streams = streams};
+                             .streams = stage == SceneShot ? 1 : 0};
     c.check = scene_check(&c);
     NSString* path = [@(folder) stringByAppendingPathComponent:@"control"];
     // In place, as the director does: the recorder keeps the file open.
@@ -40,16 +40,27 @@ static void present(Word frame, id<MTLTexture> picture) {
     check(!calls[3](args), "present");
 }
 
-static void clear(id<MTLTexture> target) {
+static void clear(Word* pass, id<MTLTexture> target) {
     const float color[] = {1, 0.5f, 0, 1};
-    Word stream[54] = {53U << 16U | 5U, (Word)(__bridge void*)target, 0, 1};
-    memcpy(stream + 4, color, sizeof(color));
-    stream[49] = target.width;
-    stream[50] = target.height;
-    stream[51] = stream[52] = 1;
-    stream[53] = 1U << 16U | 6U;
-    Word args[5] = {(Word)stream, 54};
+    pass[0] = 53U << 16U | 5U;
+    pass[1] = (Word)(__bridge void*)target;
+    pass[3] = 1;
+    memcpy(pass + 4, color, sizeof(color));
+    pass[49] = target.width;
+    pass[50] = target.height;
+    pass[51] = pass[52] = 1;
+    pass[53] = 1U << 16U | 6U;
+}
+
+// Two full clears in a row: the tile graph can drop the first one's store.
+static Word draw(id<MTLTexture> target) {
+    Word stream[109] = {0};
+    clear(stream, target);
+    stream[54] = 1U << 16U | 2U;
+    clear(stream + 55, target);
+    Word args[5] = {(Word)stream, 109};
     check(!calls[7](args) && args[2], "submit");
+    return args[3];
 }
 
 int main(int argc, char** argv) {
@@ -73,20 +84,29 @@ int main(int argc, char** argv) {
         check(!calls[9](made) && made[10], "texture");
         id<MTLTexture> target = (__bridge id<MTLTexture>)(void*)made[11];
 
-        control(folder, 1, SceneMeasure, 0);
+        // Six submissions with the arm on, then three with it off. The Make target counts
+        // the rewrites in the trace.
+        control(folder, 1, 1, SceneMeasure);
         present(1, target);
         for (Word frame = 2; frame < 5; ++frame) {
-            clear(target);
+            draw(target);
             present(frame, target);
         }
-        control(folder, 2, SceneShot, 1);
-        clear(target);
+        control(folder, 2, 1, SceneShot);
+        draw(target);
         present(5, target); // Takes up the shot stage.
-        clear(target);
+        draw(target);
         present(6, target);
-        clear(target);
-        control(folder, 3, SceneDone, 0);
+        draw(target);
+        control(folder, 3, 0, SceneSettle);
         present(7, target);
+        Word last = 0;
+        for (Word frame = 8; frame < 11; ++frame) {
+            last = draw(target);
+            present(frame, target);
+        }
+        Word wait[3] = {last, 5000};
+        check(!calls[8](wait) && wait[2] >= last, "wait");
         check(!errors, "GPU errors");
     }
     return 0;

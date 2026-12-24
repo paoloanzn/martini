@@ -1,8 +1,8 @@
 diff --git base/tools/macos/metal-bridge.sh src/tools/macos/metal-bridge.sh
-index 05f28df..3ede2bb 100755
+index dc77bb1..8f269a6 100755
 --- base/tools/macos/metal-bridge.sh
 +++ src/tools/macos/metal-bridge.sh
-@@ -2348,6 +2348,7 @@ static BOOL fg_drawable_fallback(void)
+@@ -2354,6 +2354,7 @@ static BOOL fg_drawable_fallback(void)
  
  static void mfx_prewarm(void);
  static NTSTATUS present_impl(void *p);
@@ -10,7 +10,7 @@ index 05f28df..3ede2bb 100755
  static NTSTATUS present(void *p)
  {
      struct present_args *a = p;
-@@ -2355,6 +2356,7 @@ static NTSTATUS present(void *p)
+@@ -2361,6 +2362,7 @@ static NTSTATUS present(void *p)
      NTSTATUS status = present_impl(p);
      martini_end_span(stamp, MpPresent, a->frame, a->ok);
      martini_presented(a->frame);
@@ -19,10 +19,10 @@ index 05f28df..3ede2bb 100755
  }
  
 diff --git base/tools/metal/bridge/mtl4-cmd-submit.h src/tools/metal/bridge/mtl4-cmd-submit.h
-index 274a050..9acdb7b 100644
+index cf5112a..db2013f 100644
 --- base/tools/metal/bridge/mtl4-cmd-submit.h
 +++ src/tools/metal/bridge/mtl4-cmd-submit.h
-@@ -452,6 +452,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+@@ -458,6 +458,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
          struct MartiniStamp prepare_stamp = martini_begin_span();
          if (fg_composite_target && fg_tail_target_write_op(fg_composite_target, w, 0, a->words)) fg_composite_target = nil;
          mtl4_check_queue_health_locked();
@@ -30,3 +30,15 @@ index 274a050..9acdb7b 100644
  
          if (atomic_load(&mtl4_gpu_halted)) {
              a->serial = last_serial;
+@@ -1022,8 +1023,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
+         const int deep = tracing && getenv("MARTINI_DEEP") && !strcmp(getenv("MARTINI_DEEP"), "1");
+         u64 packet_ns[64] = {0}, packet_count[64] = {0}, filtered[23] = {0};
+         struct MartiniStamp encoding = martini_begin_span();
+-        struct MartiniStamp mp_scan = tg_mode ? martini_begin_span() : (struct MartiniStamp){0};
+-        const struct TilePlan tg = tg_mode ? tile_compile(w, a->words, tg_mode, tg_guard) : (struct TilePlan){0};
++        const enum TileMode scene_mode = scene_arm() == 0 ? TileOff : tg_mode; // A scene run picks the side.
++        struct MartiniStamp mp_scan = scene_mode ? martini_begin_span() : (struct MartiniStamp){0};
++        const struct TilePlan tg = scene_mode ? tile_compile(w, a->words, scene_mode, tg_guard) : (struct TilePlan){0};
+         if (mp_scan.wall) martini_event((struct MartiniEvent){.start=mp_scan.wall,.end=martini_clock(),
+             .cpu=tile_reasons(),.id=trace_serial,.value=tg.region.rewrite!=0,.phase=MpAdmission,.detail=tg.region.rewrite});
+         bool tg_ready = false, tg_consumed = false;

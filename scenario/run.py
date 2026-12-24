@@ -86,6 +86,7 @@ def environment(folder, bridge, host):
     target = WINMAC / "target"
     defaults = {
         "MARTINI_JIT": "1",
+        "MARTINI_TILEGRAPH": "adaptive",
         "WINMAC_SET": "16gb" if os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") <= 17 << 30 else "",
         "WINMAC_METALFX_FG": "0",  # Rendered frames only.
         "WINEPREFIX": str(target / "wineprefix-arm64-play"),
@@ -321,7 +322,8 @@ def scene_report(index, name, runs, old, folder):
                      f"| {1000 / r['mean']:.1f} | {r['median']:.2f} | {r['p99']:.2f} | {r['gpu']:.2f} "
                      f"| {r['draws']:.0f} | {link} |")
     if len({r["arm"] for r in runs.values()}) == 2:
-        lines += ["", "Martini on against off:", "", *compare(arm_pairs(runs))]
+        lines += ["", "On against off. Off turns off the pass compiler and the tile graph; every other "
+                  "`MARTINI_` switch is the same on both sides.", "", *compare(arm_pairs(runs))]
     if old is not None:
         lines += ["", "Against the baseline session:", "", *compare(baseline_pairs(old, runs))]
     return lines + [""]
@@ -359,7 +361,7 @@ def main():
     parser.add_argument("scenes", nargs="*", help="names in scenario/scenes, or .scene files (default: all)")
     parser.add_argument("--game", help="the title's executable, from your own copy (or MARTINI_GAME)")
     parser.add_argument("--runs", type=int, default=3, help="measured runs of each scene and side (3)")
-    parser.add_argument("--compare", action="store_true", help="also run with Martini off, in ABBA order")
+    parser.add_argument("--compare", action="store_true", help="also run without the pass compiler and tile graph, in ABBA order")
     parser.add_argument("--streams", type=int, default=0, help="frames of command streams to save after each run")
     parser.add_argument("--saves", type=Path, default=SUPPORT, help="saves to copy; never written")
     parser.add_argument("--out", help="new session folder, outside any repository")

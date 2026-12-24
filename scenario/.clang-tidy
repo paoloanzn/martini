@@ -1,2 +1,0 @@
-InheritParentConfig: true
-HeaderFilterRegex: '(^|/)(render_pass|profiler|scenario|tests)/.*'

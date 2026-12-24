@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs the plugin inside the stand-in under WinMac's ARM64 Wine, once in an x86-64 process and
-# once in an ARM64EC one (as winmac.exe is). Usage: standin.sh REPOSITORY WINMAC_TARGET
+# once in an ARM64EC one (as winmac.exe is). Usage: scene_standin.sh REPOSITORY WINMAC_TARGET
 set -euo pipefail
 root=$1
 wine=$2/wine-arm64/bin/wine
