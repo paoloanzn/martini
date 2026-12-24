@@ -20,7 +20,7 @@ files := $(sources) $(programs) $(wildcard render_pass/*.h profiler/*.h tests/*.
 objects := $(sources:%.cpp=.build/%.o)
 library := .build/libmartini.a
 log = @printf '[%s] %-9s %s\n' "$$(date +%T)" '$(1)' '$(2)'
-include scenario/scenes.mk
+include scenario/Makefile
 
 .PHONY: build check test bench format format-check lint clean help log
 build: $(library)

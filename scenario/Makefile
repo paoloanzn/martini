@@ -1,4 +1,5 @@
-# Included by the Makefile. Scenes: scripted, measured pieces of the running title.
+# Scenes: scripted, measured pieces of the running title. The root Makefile includes this
+# file, so run make from the repository root; paths here are relative to it.
 # See `make help`, scenario/run.py --help and the examples in scenario/scenes.
 scene_winmac := vendor/WinMac
 scene_patch := patches/scenario.patch
