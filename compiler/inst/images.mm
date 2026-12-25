@@ -612,20 +612,52 @@ void materialChecks(id<MTLDevice> device, id<MTLCommandQueue> queue, const auto 
     // CBV byte offsets in export order, independently decoded from the original shaders.
     constexpr struct {
         const char *path, *sha;
-        unsigned count;
         std::array<unsigned, 5> offsets;
     } programs[] = {
+        {"02/02e297d5288e24b0ba6377ce26a6cde3bc0b6f1632f1acc63de3cb76e9c4b8b6.bin",
+         "e7e7d28f7cdc25f1e3c7d57bbda730dcaada1684d976e6c09c021da919365c24",
+         {32}},
+        {"04/04d4092f9b76973ce3ddd2e4006500066b41082023f005fba7e709ec43b244f6.bin",
+         "350e1efd6ac9b102878c41bb01b3850b4e8ac35e9be1a77270a7ec6cc06f29fd",
+         {32, 48}},
+        {"05/05f96becf9c4e3416f523d381c4c42ae8317c86996e00983ad43d05b16592bd6.bin",
+         "eb2b7c1aa3084000fb21104fa0f46cdc14c645661bcf7760312e3e0b6ec98c52",
+         {32, 64}},
+        {"0a/0ad3724567c563b1c36a008c34f473adae5a4b171a6b48bf0869686893acd7e0.bin",
+         "9f7d2e56bf402a1b9c439df46c5024b577c1cceb02c9e380e4699af8578731c6",
+         {32, 80}},
         {"0d/0d2f4e89f13dde98f7ea29bb160bfea7fbfc445fd868c2259b805a4ed01837a2.bin",
          "bd01ee0e6e80ed214c97e7ce45190eefc0452af1ac44da31f6d798216b74cde3",
-         2,
          {32, 96}},
+        {"00/0007edff6531e906a33df72a4c18e22d4609e135b4214590ff38ddf9826ce7ce.bin",
+         "9facdc4f9f43f91024ef20705ea0253dffe679289c0590bcdc240b18de98e0a4",
+         {32, 48, 64}},
         {"61/6165239867942290fe4bb00c07aaba2393e8df9e31b0e7bc21ee89bc81fd8043.bin",
          "98716a8ad61a71d1ab1b73c4d5d0c719e0087dfbcae01d68d5ad26779cdd7b9a",
-         3,
          {32, 48, 80}},
+        {"16/16b025221415c1496cb566facf45e349062b91946ebc9df0167c76eaaa8d55f0.bin",
+         "8301fd528f4ec07ad6223f8a69c89099980391461cdb2cd62ce1d2c5673f7d40",
+         {32, 48, 96}},
+        {"09/09655186803e25a8637b8c89d1066abff77e6e1f992c607702249cd13615d914.bin",
+         "fd7702918b88079a47a36cf3179aa19a94566e653e223524e0e370792c1fd687",
+         {32, 64, 80}},
+        {"01/013cec26864cbd96dada2e9497deb1c328ff70ca0ff0ad21f278ede8ac3b256b.bin",
+         "020de16a2e0538aebdbb17748560c1951f146822265ba09bb2c14caec630dd2e",
+         {32, 64, 96}},
+        {"26/26fa47489ed79e2c3054c4f4246e0c94deebb49a270ac5cbc9eaf5e71ec6a292.bin",
+         "d570127c5ac5c41bb302ae61f2f8181addaf09baf799a2c764dc62c806ce0668",
+         {32, 80, 96}},
+        {"0b/0ba011716ffeeff128c75aa35a01f44e76a00ad4a408f11e42a04e67dcf4299b.bin",
+         "10884ef1882e9e26f5b2e7932451e89aa50cd13513aeb0fdc6d014bfae69a6a7",
+         {32, 48, 64, 80}},
+        {"0e/0e5b35cb0d397825c5bd0b232536f7335c8474b2fb2901ea97f9a3d6590f3605.bin",
+         "dc2fe4aaa706cbe78de1fe34f61364848b81d78974ff51e51283e8ab4888dac7",
+         {32, 48, 64, 96}},
+        {"34/34e92f387d0125c2913f9b6098929694db0bcf9f75f83bc5b7bbe48b19b72be5.bin",
+         "c3cf8d1ef31c0ae8cd7e9d4bd93ba77d224ea25fda460fa342364066161691d6",
+         {32, 48, 80, 96}},
         {"04/04357bdd338e36d9ca7d33b7b616b0c22858120632c6ec5666f4b53b2da21e00.bin",
          "33e9ed9a01e3db532def739dad5e9f2641b5766566882ad95cedf38f0ab30127",
-         5,
          {32, 48, 64, 80, 96}},
     };
     constexpr unsigned w = 64, h = 32;
@@ -655,20 +687,22 @@ void materialChecks(id<MTLDevice> device, id<MTLCommandQueue> queue, const auto 
     auto input = [](unsigned t, unsigned i) { return i % 19 ? 0xbf000000u + (t << 16) + i : 0u; };
     auto seed = [](unsigned t, unsigned i) { return 0x40000000u + (t << 16) + i; };
     std::array<uint32_t, w * h * 4> words;
-    for (auto [path, sha, count, offsets] : programs)
+    for (auto [path, sha, offsets] : programs)
         @autoreleasepool {
             auto fragment = compile(path, sha, native::Route::Material, @"specialized");
             const auto &k = fragment.kernel;
-            if (k.materialCount != count ||
-                !std::equal(offsets.begin(), offsets.begin() + count, k.materialOffsets.begin()))
+            unsigned count = std::find(offsets.begin(), offsets.end(), 0u) - offsets.begin();
+            if (k.materialCount != count || k.materialOffsets != offsets)
                 throw std::runtime_error(std::string("unexpected material layout: ") + path);
             auto pipeline = [MTLRenderPipelineDescriptor new];
             pipeline.vertexFunction = vertex.function;
             pipeline.fragmentFunction = fragment.function;
             auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
             Texture sources[5]{};
-            // Equal range endpoints at bytes 120 and 124 skip the layer loop.
+            // The unsigned layer range [start, end) at bytes 120 and 124 is empty.
             std::array<uint32_t, 32> params{};
+            params[30] = 7;
+            params[31] = 5;
             std::vector<native::MaterialSlot> slots;
             for (unsigned t = 0; t < count; ++t) {
                 desc.usage = MTLTextureUsageShaderRead;
@@ -694,6 +728,10 @@ void materialChecks(id<MTLDevice> device, id<MTLCommandQueue> queue, const auto 
                 color.loadAction = MTLLoadActionLoad;
                 color.storeAction = MTLStoreActionStore;
             }
+            auto live = params;
+            live[30] = live[31] - 1;
+            if (native::canLinkMaterial(vertex.kernel, k, draw, live, slots))
+                throw std::runtime_error(std::string("accepted live material loop: ") + path);
             if (!native::canLinkMaterial(vertex.kernel, k, draw, params, slots))
                 throw std::runtime_error(std::string("unsupported material draw: ") + path);
             NSError *error = nil;
@@ -730,7 +768,7 @@ void materialChecks(id<MTLDevice> device, id<MTLCommandQueue> queue, const auto 
                 }
             }
         }
-    puts("2, 3 and 5 material targets matched exact samples and untouched pixels");
+    printf("%zu material layouts matched exact samples and untouched pixels\n", std::size(programs));
 }
 void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root,
                        unsigned samples) {
