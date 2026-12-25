@@ -8,7 +8,7 @@ use winmac_shader::{
     Container, FourCC, HwStage, ResourceType, RootType, io, native_programs, range, resource,
 };
 
-// Mirror of Record in native.cpp. Source operands are SSA numbers or
+// Mirror of Record in compiler.cpp. Source operands are SSA numbers or
 // (1<<32 | literal). Dword ranges need not have contiguous SSA numbers.
 #[repr(C)]
 #[derive(Default)]
@@ -97,7 +97,7 @@ fn binding(
 }
 // Optional coverage scan. Never transfer machine code, register contents or
 // descriptor data into the report. Counts are static, not GPU profiles.
-// Match RegisterValue in native.h. Keep implicit reads (including EXEC and
+// Match RegisterValue in compiler.h. Keep implicit reads (including EXEC and
 // old VGPRs), which are not interchangeable with decoded ALU operands.
 fn register(reg: Reg) -> u32 {
     match reg {
