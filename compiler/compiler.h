@@ -58,9 +58,10 @@ struct MeshDraw {
 struct Kernel {
     Route route;
     Binding meshlets{}, meshObject{}, meshView{};
-    bool acceptsMesh(const MeshDraw &draw, std::span<const uint32_t> geometry,
-                     std::span<const uint32_t> vertices, std::span<const float> object,
-                     std::span<const float> view) const;
+    // Zero rejects the draw. Dispatch the returned width, never fewer threads.
+    unsigned meshThreads(const MeshDraw &draw, std::span<const uint32_t> geometry,
+                         std::span<const uint32_t> vertices, std::span<const float> object,
+                         std::span<const float> view) const;
     // Depth is a candidate only. Bindings describe the original immutable
     // SRV spans required by canLinkDepth, not Metal arguments.
     Binding depthFrame{}, depthThreshold{};

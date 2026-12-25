@@ -1355,29 +1355,29 @@ bool ClearPass::fullOverwrite() const {
     return fullViewport && fullScissor && fullRenderArea && solidRasterization && unconditionalCoverage &&
            onlyDraw && unobserved && exclusiveTarget && store && singleLayer && noAlphaToOne;
 }
-bool Kernel::acceptsMesh(const MeshDraw &draw, std::span<const uint32_t> geometry,
-                         std::span<const uint32_t> vertices, std::span<const float> object,
-                         std::span<const float> view) const {
+unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geometry,
+                             std::span<const uint32_t> vertices, std::span<const float> object,
+                             std::span<const float> view) const {
     if (route != Route::Mesh || !draw.groups || draw.groups > 65535 || (draw.root & (1u << 28)) ||
         !draw.directGrid || !draw.verifiedBindings || !draw.immutable || !draw.depthOnly ||
         !draw.noFragment || !draw.matchingRaster || !draw.preciseMath || geometry.size() < 3 ||
         vertices.size() < 32 || object.size() < 16 || view.size() < 104)
-        return false;
+        return 0;
     size_t records = geometry[0] & 0x1ffffu, base = 3 + 4 * records;
     if (draw.groups > records || geometry.size() < base)
-        return false;
+        return 0;
     // Reject denormals and nonfinite values at each rounding point. The legacy
     // multiply returns positive zero for a zero operand. Keep translation separate.
     auto safe = [](float x) { return std::bit_cast<uint32_t>(x) == 0 || std::isnormal(x); };
     view = view.subspan(88, 16);
     if (!std::ranges::all_of(object.first(16), safe) || !std::ranges::all_of(view, safe))
-        return false;
+        return 0;
     std::array<float, 3> scale, bias;
     for (unsigned j = 0; j < 3; ++j) {
         scale[j] = std::bit_cast<float>(vertices[28 + j]);
         bias[j] = std::bit_cast<float>(vertices[24 + j]);
         if (!safe(scale[j]) || !safe(bias[j]))
-            return false;
+            return 0;
     }
     auto transform = [&](std::span<const float> m, std::array<float, 4> &v, bool translate) {
         auto input = v;
@@ -1397,40 +1397,45 @@ bool Kernel::acceptsMesh(const MeshDraw &draw, std::span<const uint32_t> geometr
         }
         return true;
     };
+    // No inter-lane dependencies remain. Suppress idle waves only in the
+    // measured small-meshlet regime, and size for the entire draw.
+    unsigned threadsNeeded = 32;
     for (unsigned group = 0; group < draw.groups; ++group) {
         uint32_t a = geometry[3 + 4 * group], b = geometry[4 + 4 * group];
         unsigned nv = 1 + (a & 127), np = 1 + ((a >> 7) & 127);
+        if (nv > 16 || np > 18)
+            threadsNeeded = 128;
         size_t first = base + (b >> 16) + ((a & 0x8000) << 1);
         if (first + np > geometry.size())
-            return false;
+            return 0;
         for (uint32_t t : geometry.subspan(first, np))
             if ((t & 127) >= nv || ((t >> 7) & 127) >= nv || ((t >> 14) & 127) >= nv)
-                return false; // The original culls this primitive, never wrap the index.
+                return 0; // The original culls this primitive, never wrap the index.
         size_t remap = 2 * (base + geometry[1]) + (b & 65535) + ((a & 0x4000) << 2);
         if (remap + nv > (1u << 30) || (remap + nv - 1) / 2 >= geometry.size())
-            return false;
+            return 0;
         for (size_t i = remap; i < remap + nv; ++i) {
             uint32_t id = (geometry[i / 2] >> (16 * (i & 1))) & 65535;
             size_t pos = ((vertices[0] >> 9) & 0x7fffff) + id * ((vertices[0] >> 5) & 15);
             if (pos + 2 > vertices.size())
-                return false;
+                return 0;
             uint32_t lo = vertices[pos], hi = vertices[pos + 1];
             uint32_t q[] = {lo >> 8, (lo & 255) | ((hi & 65535) << 8), hi >> 16};
             std::array<float, 4> v{};
             for (unsigned j = 0; j < 3; ++j) {
                 v[j] = std::fma(float(q[j]), scale[j], bias[j]);
                 if (!safe(v[j]))
-                    return false;
+                    return 0;
             }
             if (vertices[27] == 0)
                 std::swap(v[0], v[2]);
             else if (vertices[27] == 1)
                 std::rotate(v.begin(), v.begin() + 1, v.begin() + 3);
             if (!transform(object, v, true) || !transform(view, v, false))
-                return false;
+                return 0;
         }
     }
-    return true;
+    return threadsNeeded;
 }
 bool Kernel::acceptsCopy(unsigned groupsX, unsigned groupsY, CopyView src, CopyView dst,
                          std::span<const uint32_t> p) const {

@@ -52,12 +52,12 @@ static void checkMesh(const native::Kernel &k) {
     std::array<float, 104> view{};
     for (unsigned j = 0; j < 16; j += 5)
         object[j] = view[88 + j] = 1.f;
-    auto accepts = [&] { return k.acceptsMesh(draw, geometry, vertices, object, view); };
-    assert(accepts());
-    assert(!k.acceptsMesh(draw, std::span(geometry).first(9), vertices, object, view));
-    assert(!k.acceptsMesh(draw, geometry, std::span(vertices).first(37), object, view));
-    assert(!k.acceptsMesh(draw, geometry, vertices, std::span(object).first(15), view));
-    assert(!k.acceptsMesh(draw, geometry, vertices, object, std::span(view).first(103)));
+    auto accepts = [&] { return k.meshThreads(draw, geometry, vertices, object, view); };
+    assert(accepts() == 32);
+    assert(!k.meshThreads(draw, std::span(geometry).first(9), vertices, object, view));
+    assert(!k.meshThreads(draw, geometry, std::span(vertices).first(37), object, view));
+    assert(!k.meshThreads(draw, geometry, vertices, std::span(object).first(15), view));
+    assert(!k.meshThreads(draw, geometry, vertices, object, std::span(view).first(103)));
     for (auto field :
          {&native::MeshDraw::directGrid, &native::MeshDraw::verifiedBindings, &native::MeshDraw::immutable,
           &native::MeshDraw::depthOnly, &native::MeshDraw::noFragment, &native::MeshDraw::matchingRaster,
@@ -102,9 +102,9 @@ static void checkMesh(const native::Kernel &k) {
         many[3 + 4 * i] = 2;
     std::copy_n(geometry.begin() + 7, 3, many.end() - 3);
     draw.groups = n - 1;
-    assert(k.acceptsMesh(draw, many, vertices, object, view));
+    assert(k.meshThreads(draw, many, vertices, object, view));
     draw.groups = n;
-    assert(!k.acceptsMesh(draw, many, vertices, object, view));
+    assert(!k.meshThreads(draw, many, vertices, object, view));
 }
 
 // Read-only corpus checks. The GPU validation drivers separately pin their inputs.

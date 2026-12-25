@@ -53,7 +53,7 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
         throw std::runtime_error("invalid container");
     if (k.route == native::Route::Mesh && device) {
         verifyGraphics(device, k);
-        printf("position-only mesh: require acceptsMesh; 128 threads, table 9 + %u/%u/%u, root SRV 11, root "
+        printf("position-only mesh: use meshThreads (32 or 128), table 9 + %u/%u/%u, root SRV 11, root "
                "word 13\n",
                k.meshlets.offset, k.meshObject.offset, k.meshView.offset);
         puts(k.source.c_str());

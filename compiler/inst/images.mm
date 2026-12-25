@@ -1780,6 +1780,7 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
     std::vector<uint16_t> indices;
     std::vector<std::array<float, 4>> positions;
     std::vector<std::array<unsigned, 3>> coords;
+    std::array<size_t, 2> indexCounts{};
     for (unsigned group = 0; group < draw.groups; ++group) {
         unsigned edge = group ? 8 : 2;
         unsigned first = positions.size(), primitive = indices.size() / 3;
@@ -1813,6 +1814,7 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
                 triangle(a, a + 1, b);
                 triangle(b, a + 1, b + 1);
             }
+        indexCounts[group] = indices.size();
     }
     const std::array<float, 16> object{1, 0, 0,        0.0625f, 0.0625f, 0.5f,    0.03457f, 0,
                                        0, 0, 0.47351f, 0,       0.0625f, -0.125f, 0.5f,     1};
@@ -1823,7 +1825,7 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
     badIndex[base + triangles - 1] = 81; // First invalid local ID in group 1's last triangle.
     auto pos = buffer(positions), idx = buffer(indices);
     auto m = buffer(geometry), a = buffer(object), b = buffer(view);
-    auto render = [&](id<MTLBuffer> vertices) {
+    auto render = [&](const native::MeshDraw &grid, id<MTLBuffer> vertices, unsigned threads) {
         auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.depthAttachment.texture = depth;
         pass.depthAttachment.loadAction = MTLLoadActionClear;
@@ -1839,13 +1841,13 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
             [enc setMeshBuffer:vertices offset:0 atIndex:1];
             [enc setMeshBuffer:a offset:0 atIndex:2];
             [enc setMeshBuffer:b offset:0 atIndex:3];
-            [enc drawMeshThreadgroups:MTLSizeMake(draw.groups, 1, 1)
+            [enc drawMeshThreadgroups:MTLSizeMake(grid.groups, 1, 1)
                 threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
-                  threadsPerMeshThreadgroup:MTLSizeMake(128, 1, 1)];
+                  threadsPerMeshThreadgroup:MTLSizeMake(threads, 1, 1)];
         } else {
             [enc setVertexBuffer:pos offset:0 atIndex:0];
             [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                            indexCount:indices.size()
+                            indexCount:indexCounts[grid.groups - 1]
                              indexType:MTLIndexTypeUInt16
                            indexBuffer:idx
                      indexBufferOffset:0];
@@ -1862,7 +1864,13 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
             mipmapLevel:0];
         return result;
     };
-    auto expected = render(nil);
+    // Only the first meshlet is dispatched in the small draw, even though both are bound.
+    auto small = draw;
+    small.groups = 1;
+    auto first = render(small, nil, 0);
+    auto expected = render(draw, nil, 0);
+    if (first == expected || first[height / 2 * width + width / 4] >= 0x3f800000u)
+        throw std::runtime_error("invalid small mesh reference");
     for (auto x : {width / 4, 3 * width / 4})
         if (expected[height / 2 * width + x] >= 0x3f800000u)
             throw std::runtime_error("empty indexed mesh reference");
@@ -1887,18 +1895,23 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
         }
         auto indirect = draw;
         indirect.root = 0x10000000u;
-        if (!k.acceptsMesh(draw, geometry, vertices, object, view) ||
-            k.acceptsMesh(indirect, geometry, vertices, object, view) ||
-            k.acceptsMesh(draw, badIndex, vertices, object, view) ||
-            k.acceptsMesh(draw, geometry, vertices, std::span(object).first(15), view) ||
-            k.acceptsMesh(draw, std::span(geometry).first(geometry.size() - 1), vertices, object, view) ||
-            k.acceptsMesh(draw, geometry, std::span(vertices).first(vertices.size() - 2), object, view) ||
-            k.acceptsMesh(draw, geometry, vertices, object, std::span(view).first(103)))
+        auto smallThreads = k.meshThreads(small, geometry, vertices, object, view);
+        auto mixedThreads = k.meshThreads(draw, geometry, vertices, object, view);
+        if (smallThreads != 32 || mixedThreads != 128 ||
+            k.meshThreads(indirect, geometry, vertices, object, view) ||
+            k.meshThreads(draw, badIndex, vertices, object, view) ||
+            k.meshThreads(draw, geometry, vertices, std::span(object).first(15), view) ||
+            k.meshThreads(draw, std::span(geometry).first(geometry.size() - 1), vertices, object, view) ||
+            k.meshThreads(draw, geometry, std::span(vertices).first(vertices.size() - 2), object, view) ||
+            k.meshThreads(draw, geometry, vertices, object, std::span(view).first(103)))
             throw std::runtime_error("unexpected mesh draw contract");
-        if (render(buffer(vertices)) != expected)
-            throw std::runtime_error("mesh depth mismatch for mode " + std::to_string(mode));
+        auto packed = buffer(vertices);
+        if (render(small, packed, smallThreads) != first)
+            throw std::runtime_error("small mesh depth mismatch for mode " + std::to_string(mode));
+        if (render(draw, packed, mixedThreads) != expected)
+            throw std::runtime_error("mixed mesh depth mismatch for mode " + std::to_string(mode));
     }
-    puts("two meshlets matched indexed depth for all three position permutations");
+    puts("32-thread small and 128-thread mixed mesh draws matched indexed depth for all three permutations");
 }
 void tileFills(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
     // Literal words from the four original image stores, independent of the Metal lowering.
