@@ -1723,7 +1723,7 @@ void tileFills(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::files
                                                                               height:h
                                                                            mipmapped:NO];
                 desc.storageMode = MTLStorageModeShared;
-                desc.usage = MTLTextureUsageShaderWrite;
+                desc.usage = MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
                 auto dst = [device newTextureWithDescriptor:desc];
                 if (!dst)
                     throw std::runtime_error("missing tile target");
@@ -1753,6 +1753,43 @@ void tileFills(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::files
                     if (words[i] != (filled ? bits : 0x40000000u + i))
                         throw std::runtime_error("tile mismatch at word " + std::to_string(i) + ": " + path);
                 }
+                native::ClearPass full{.fullViewport = true,
+                                       .fullScissor = true,
+                                       .fullRenderArea = true,
+                                       .solidRasterization = true,
+                                       .unconditionalCoverage = true,
+                                       .onlyDraw = true,
+                                       .unobserved = true,
+                                       .exclusiveTarget = true,
+                                       .store = true,
+                                       .singleLayer = true,
+                                       .noAlphaToOne = true,
+                                       .renderableRGBA32Float = true};
+                if (k.tileClear(w, h, 0, groups, indices, params, full))
+                    throw std::runtime_error("accepted sparse clear");
+                std::vector<uint32_t> all;
+                if (based)
+                    all.push_back(UINT32_MAX);
+                for (unsigned y = 0; y < 3; ++y)
+                    for (unsigned x = 0; x < 4; ++x)
+                        all.push_back((y << 16) | x);
+                auto value = k.tileClear(w, h, 0, 12, all, params, full);
+                if (!value)
+                    throw std::runtime_error("rejected complete tile grid");
+                auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                auto color = pass.colorAttachments[0];
+                color.texture = dst;
+                color.loadAction = MTLLoadActionClear;
+                color.clearColor = MTLClearColorMake(*value, *value, *value, *value);
+                color.storeAction = MTLStoreActionStore;
+                auto clear = [queue commandBuffer];
+                [[clear renderCommandEncoderWithDescriptor:pass] endEncoding];
+                [clear commit];
+                [clear waitUntilCompleted];
+                [dst getBytes:words.data() bytesPerRow:w * 16 fromRegion:region mipmapLevel:0];
+                if (clear.status != MTLCommandBufferStatusCompleted ||
+                    !std::ranges::all_of(words, [&](auto v) { return v == bits; }))
+                    throw std::runtime_error("tile clear mismatch");
             }
         }
     printf("%zu tile fills matched exact colors, clipped edges and untouched cells\n", std::size(programs));

@@ -72,6 +72,9 @@ struct Kernel {
     uint32_t tileBits = 0;
     bool acceptsTiles(unsigned width, unsigned height, unsigned baseMip, size_t groups,
                       std::span<const uint32_t> indices, std::span<const uint32_t> params) const;
+    std::optional<double> tileClear(unsigned width, unsigned height, unsigned baseMip, size_t groups,
+                                    std::span<const uint32_t> indices, std::span<const uint32_t> params,
+                                    const ClearPass &pass) const;
     bool acceptsZeroClear(unsigned width, unsigned height, const ClearPass &pass) const;
     // One Xbox group, one output row. R32Uint views, width == threads.
     // Direct launches one group of that width. Parallel modes require
@@ -248,7 +251,7 @@ struct ClearPass {
     bool solidRasterization = false, unconditionalCoverage = false, onlyDraw = false;
     bool unobserved = false, exclusiveTarget = false, store = false;
     bool singleLayer = false, noAlphaToOne = false;
-    bool renderableRGBA16Uint = false;
+    bool renderableRGBA16Uint = false, renderableRGBA32Float = false;
     // Original compute grid in threads, not the texture or group size.
     std::array<unsigned, 3> grid{};
     bool fullOverwrite() const;

@@ -1353,8 +1353,8 @@ bool ClearPass::fullOverwrite() const {
 }
 bool Kernel::acceptsTiles(unsigned width, unsigned height, unsigned baseMip, size_t groups,
                           std::span<const uint32_t> indices, std::span<const uint32_t> params) const {
-    if (route != Route::Metal || !tileFill || baseMip || !groups || !width || !height || width > 16384 ||
-        height > 16384 || params.size_bytes() < uniform.step)
+    if (route != Route::Metal || !tileFill || baseMip || !groups || groups > 65535 || !width || !height ||
+        width > 16384 || height > 16384 || params.size_bytes() < uniform.step)
         return false;
     size_t base = uniform.step ? params[6] : 0;
     size_t cols = (width + 15) / 16, tiles = cols * ((height + 15) / 16);
@@ -1373,6 +1373,17 @@ bool Kernel::acceptsTiles(unsigned width, unsigned height, unsigned baseMip, siz
         seen[id / 64] |= bit;
     }
     return true;
+}
+std::optional<double> Kernel::tileClear(unsigned width, unsigned height, unsigned baseMip, size_t groups,
+                                        std::span<const uint32_t> indices, std::span<const uint32_t> params,
+                                        const ClearPass &pass) const {
+    // Distinct in-range tiles form a complete cover iff their count equals
+    // the whole grid, including the final guarded row and column.
+    if (!pass.renderableRGBA32Float || !pass.fullOverwrite() ||
+        groups != (size_t(width) + 15) / 16 * ((size_t(height) + 15) / 16) ||
+        !acceptsTiles(width, height, baseMip, groups, indices, params))
+        return std::nullopt;
+    return std::bit_cast<float>(tileBits);
 }
 bool Kernel::acceptsZeroClear(unsigned width, unsigned height, const ClearPass &pass) const {
     // Only replace an exact grid over the entire texture. No source, extra
