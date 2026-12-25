@@ -36,3 +36,10 @@ bench: offline
 .build/martini: .build/compiler.o .build/metal.o
 	$(OFFLINE_CXX) $^ -L$(LLVM_DIR) -Wl,-rpath,$(LLVM_DIR) $(shell $(LLVM_CONFIG) --libs) -framework Metal -framework Foundation -o $@
 -include .build/compiler.d .build/metal.d
+
+# Whole-shader comparisons need Apple's Metal Shader Converter SDK.
+.PHONY: replay
+replay: .build/replay
+	@.build/replay "$(SHADERS)" "$(SAMPLES)"
+.build/replay: compiler/replay.mm | .build
+	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -fobjc-arc -isystem /usr/local/include $< -o $@ -framework Metal -framework Foundation -L/usr/local/lib -Wl,-rpath,/usr/local/lib -lmetalirconverter
