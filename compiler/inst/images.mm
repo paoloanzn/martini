@@ -1697,14 +1697,7 @@ fragment void sampleAlpha(V v [[stage_in]], texture2d<float> tex [[texture(0)]],
     printf("%zu fullscreen pairs matched exact constants and untouched pixels\n",
            vertices.size() * std::size(fragmentPrograms));
 }
-void meshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
-    auto bytes =
-        native::read(root / "0d/0d437e1790b1959ed921d29e0ee2677920c0038d5c63163fe0025a44b30b8fce.bin");
-    if (native::digest(bytes) != "b1935b3570dd4d0b9aceb3d341687e7750df32ea20568089d23c7614cec91844")
-        throw std::runtime_error("unexpected mesh fixture");
-    auto k = native::compile(bytes, {});
-    if (k.route != native::Route::Mesh)
-        throw std::runtime_error("missing mesh specialization");
+void checkMeshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const native::Kernel &k) {
     auto options = [MTLCompileOptions new];
     options.languageVersion = MTLLanguageVersion3_0;
     options.mathMode = MTLMathModeSafe;
@@ -1799,8 +1792,12 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
                 float u = a / 128.f - 1, v = b / 128.f - 1, w = c / 128.f - 1;
                 float rx = u + v / 16 + 0.0625f, ry = v / 2 - 0.125f,
                       rz = std::fma(w, 0.47351f, v * 0.03457f) + 0.5f;
+                // Keep varying object W in the buffer even when the shader must ignore it.
                 float rw = 1.f + u / 16;
-                positions.push_back({rx - 0.03125f * rw, ry + rx / 8, std::fma(0.12713f, rw, rz), rw});
+                if (k.meshAffine)
+                    positions.push_back({rx - 0.03125f, ry + rx / 8, rz + 0.12713f, 1.f});
+                else
+                    positions.push_back({rx - 0.03125f * rw, ry + rx / 8, std::fma(0.12713f, rw, rz), rw});
             }
         }
         auto triangle = [&](unsigned a, unsigned b, unsigned c) {
@@ -1911,7 +1908,35 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
         if (render(draw, packed, mixedThreads) != expected)
             throw std::runtime_error("mixed mesh depth mismatch for mode " + std::to_string(mode));
     }
-    puts("32-thread small and 128-thread mixed mesh draws matched indexed depth for all three permutations");
+}
+void meshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
+    constexpr struct {
+        const char *path, *sha;
+        bool affine;
+    } programs[] = {
+        {"0d/0d437e1790b1959ed921d29e0ee2677920c0038d5c63163fe0025a44b30b8fce.bin",
+         "b1935b3570dd4d0b9aceb3d341687e7750df32ea20568089d23c7614cec91844", false},
+        {"61/6147414a47c716d2a6dd7307e77b9284437cb3194b931987d4d9273e79e7a245.bin",
+         "a56870cc3ad489e3b2aab187e8d699c3c80a14b7a18e9ef5712e4a40f2b6d2a6", true},
+        {"51/51ac2cddc9a90c46559a3ade03878e64267f9aac3264e87a76baad0ac212965d.bin",
+         "4c635f7d813053e02d0aa61f60a40f7b2adab2d16b075a9f1b1e94abed335f8a", true},
+    };
+    for (auto [path, sha, affine] : programs)
+        @autoreleasepool {
+            auto bytes = native::read(root / path);
+            if (native::digest(bytes) != sha)
+                throw std::runtime_error(std::string("unexpected mesh fixture: ") + path);
+            auto k = native::compile(bytes, {});
+            // Affine programs load the view descriptor before the object descriptor.
+            if (k.route != native::Route::Mesh || k.meshAffine != affine ||
+                k.meshlets != native::Binding{9, affine ? 32u : 64u, 1} ||
+                k.meshObject != native::Binding{9, affine ? 64u : 128u, 64} ||
+                k.meshView != native::Binding{9, affine ? 96u : 160u, 416})
+                throw std::runtime_error(std::string("unexpected mesh specialization: ") + path);
+            checkMeshDepth(device, queue, k);
+            printf("%.12s: 32/128-thread mesh draws matched indexed depth for all three permutations\n",
+                   path + 3);
+        }
 }
 void tileFills(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
     // Literal words from the four original image stores, independent of the Metal lowering.

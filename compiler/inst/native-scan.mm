@@ -53,9 +53,10 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
         throw std::runtime_error("invalid container");
     if (k.route == native::Route::Mesh && device) {
         verifyGraphics(device, k);
-        printf("position-only mesh: use meshThreads (32 or 128), table 9 + %u/%u/%u, root SRV 11, root "
-               "word 13\n",
-               k.meshlets.offset, k.meshObject.offset, k.meshView.offset);
+        printf("position-only mesh: use meshThreads (32 or 128), table 9 + %u/%u/%u, root SRV %u, root "
+               "word %u\n",
+               k.meshlets.offset, k.meshObject.offset, k.meshView.offset, k.meshVertexRoot,
+               k.meshConstantRoot);
         puts(k.source.c_str());
         return 0;
     }
@@ -204,6 +205,7 @@ int main(int argc, char **argv) try {
         unsigned pixels = 0, pixelFallback = 0, uniforms = 0, parity = 0, radial = 0, alpha = 0,
                  materials = 0, depths = 0;
         std::string verifiedFragment, verifiedVertices[2];
+        bool verifiedMesh[2]{};
         unsigned vertices = 0, attributes = 0, vertexFallback = 0, meshes = 0, meshCandidates = 0;
         fs::create_directories(".build/native");
         // Fixed offline specialization. Only root constants, not table addresses.
@@ -269,7 +271,7 @@ int main(int argc, char **argv) try {
                         label = "vertex";
                         break;
                     case native::Route::Mesh:
-                        label = "mesh-position";
+                        label = k.meshAffine ? "mesh-affine" : "mesh-position";
                         break;
                     case native::Route::MeshFallback:
                         label = "mesh-fallback";
@@ -291,8 +293,10 @@ int main(int argc, char **argv) try {
                 }
                 switch (k.route) {
                 case native::Route::Mesh:
-                    if (!meshCandidates)
+                    if (!verifiedMesh[k.meshAffine]) {
                         verifyGraphics(device, k);
+                        verifiedMesh[k.meshAffine] = true;
+                    }
                     ++meshCandidates;
                     continue;
                 case native::Route::MeshFallback:

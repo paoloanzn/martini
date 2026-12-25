@@ -233,7 +233,7 @@ impl Report {
     // Mesh diagnostics: counts refer to static sites, not emitted geometry.
     fn mesh(&mut self, n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
         use winmac_shader::structure::Bool;
-        if self.emit.is_none() && (n.vgprs != 16 || n.used.len() != 5) {
+        if self.emit.is_none() && (!matches!(n.vgprs, 9 | 16) || n.used.len() != 5) {
             return None;
         }
         self.add("vgprs", usize::from(n.vgprs));

@@ -1,6 +1,6 @@
 //! Position-only meshlets. Prove the decoded program, not a particular
 //! register table layout. This is a candidate: the direct path requires
-//! frozen user dword 13 bit 28 clear and validated geometry spans at launch.
+//! bit 28 clear in the frozen root constant and validated geometry spans at launch.
 use super::Record;
 use super::pixel_ops::{load, s as scalar, sop, v, valu};
 use winmac_shader::gfx10::{Fields, Operand, Operand::Literal as lit, Sdwa, Valu};
@@ -64,9 +64,49 @@ fn exp(target: u8, src: [Option<Operand>; 4]) -> Fields {
     }
 }
 
+// The compact affine schedule has one fewer preceding root argument.
+// Keep register allocation, descriptor order and user-data layout coupled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Variant {
+    Projective,
+    Affine,
+    CompactAffine,
+}
+impl Variant {
+    fn affine(self) -> bool {
+        self != Self::Projective
+    }
+    fn compact(self) -> bool {
+        self == Self::CompactAffine
+    }
+    fn raw_user(self) -> u8 {
+        if self.compact() { 10 } else { 11 }
+    }
+    fn meshlet_site(self) -> usize {
+        if self.compact() { 4 } else { 7 }
+    }
+    fn meshlet_base(self) -> u8 {
+        match self {
+            Self::Projective => 32,
+            Self::Affine => 16,
+            Self::CompactAffine => 24,
+        }
+    }
+    fn object_base(self) -> u8 {
+        match self {
+            Self::Projective => 4,
+            Self::Affine => 20,
+            Self::CompactAffine => 16,
+        }
+    }
+    fn heap_offset(self) -> u8 {
+        if self.compact() { 4 } else { 6 }
+    }
+}
+
 // A block must have exactly the indicated instructions. Fields equality
 // includes operand widths, modifiers, SDWA, cache flags and branch immediates.
-fn code(p: &Program, [geometry, object, view]: [i32; 3]) -> Option<()> {
+fn code(p: &Program, variant: Variant, [geometry, object, view]: [i32; 3]) -> Option<()> {
     let block = |index: usize, ops: &[(&str, Fields)]| {
         let insts = &p.blocks[index].insts;
         (insts.len() == ops.len()
@@ -79,37 +119,75 @@ fn code(p: &Program, [geometry, object, view]: [i32; 3]) -> Option<()> {
     let exec = pair(126);
     let vcc = pair(106);
     let table = pair(10);
-    let meshlets = scalar(32, 4);
+    let meshlets = scalar(variant.meshlet_base(), 4);
     let vertices = scalar(0, 4);
-    let vertex_count = s(38);
-    let triangle_count = s(40);
+    let saved = match variant {
+        Variant::Projective => 36,
+        Variant::Affine => 24,
+        Variant::CompactAffine => 20,
+    };
+    let vertex_count = s(saved + 2);
+    let stream_base = s(saved + 3);
+    let triangles = if variant.affine() { 28 } else { 40 };
+    let triangle_count = s(triangles);
+    let limit = if variant == Variant::Affine {
+        s(6)
+    } else {
+        s(14)
+    };
+    let flags = s(variant.raw_user() + 10);
     let lane = v(0);
     // Two Wave64 waves. v5 is the group base, s3[27:24] the wave index.
     // Preserve the root SRV pointer and build its raw-buffer descriptor.
-    block(
-        0,
-        &[
-            ("s_mov_b32", sop(s(4), &[s(23)])),
-            ("s_mov_b32", sop(s(1), &[s(20)])),
-            ("s_mov_b32", sop(s(0), &[s(19)])),
-            ("s_mov_b32", sop(s(10), &[s(17)])),
-            ("s_mov_b64", sop(exec, &[ALL])),
-            ("s_mov_b32", sop(s(11), &[k(0)])),
-            ("v_mbcnt_lo_u32_b32", valu(lane, &[ALL, k(0)])),
-            ("s_load_dwordx4", load(meshlets, table, geometry)),
-            ("v_readfirstlane_b32", valu(s(2), &[v(5)])),
-            ("s_bfe_u32", sop(s(3), &[s(3), lit(0x40018)])),
-            ("v_mbcnt_hi_u32_b32", valu(lane, &[ALL, lane])),
-            ("s_lshr_b32", sop(s(12), &[s(2), k(7)])),
-            ("s_or_b32", sop(s(1), &[s(20), lit(1 << 16)])),
-            ("s_mov_b32", sop(s(2), &[ALL])),
-            ("v_lshl_add_u32", valu(lane, &[s(3), k(6), lane])),
-            ("s_and_b32", sop(s(3), &[s(21), lit(1 << 28)])),
-            ("s_cmp_eq_u32", cmp(s(3), k(0))),
-            ("s_mov_b32", sop(s(3), &[lit(285298604)])),
-            ("s_cbranch_scc0", control(9)),
-        ],
-    )?;
+    if variant.compact() {
+        block(
+            0,
+            &[
+                ("s_mov_b32", sop(s(10), &[s(17)])),
+                ("s_mov_b64", sop(exec, &[ALL])),
+                ("s_mov_b32", sop(s(11), &[k(0)])),
+                ("v_mbcnt_lo_u32_b32", valu(lane, &[ALL, k(0)])),
+                ("s_load_dwordx4", load(meshlets, table, geometry)),
+                ("v_readfirstlane_b32", valu(s(0), &[v(5)])),
+                ("s_bfe_u32", sop(s(1), &[s(3), lit(0x40018)])),
+                ("s_mov_b32", sop(s(2), &[ALL])),
+                ("v_mbcnt_hi_u32_b32", valu(lane, &[ALL, lane])),
+                ("s_lshr_b32", sop(s(12), &[s(0), k(7)])),
+                ("s_mov_b32", sop(s(0), &[s(18)])),
+                ("v_lshl_add_u32", valu(lane, &[s(1), k(6), lane])),
+                ("s_or_b32", sop(s(1), &[s(19), lit(1 << 16)])),
+                ("s_and_b32", sop(s(3), &[flags, lit(1 << 28)])),
+                ("s_cmp_eq_u32", cmp(s(3), k(0))),
+                ("s_mov_b32", sop(s(3), &[lit(285298604)])),
+                ("s_cbranch_scc0", control(9)),
+            ],
+        )?;
+    } else {
+        block(
+            0,
+            &[
+                ("s_mov_b32", sop(s(4), &[s(23)])),
+                ("s_mov_b32", sop(s(1), &[s(20)])),
+                ("s_mov_b32", sop(s(0), &[s(19)])),
+                ("s_mov_b32", sop(s(10), &[s(17)])),
+                ("s_mov_b64", sop(exec, &[ALL])),
+                ("s_mov_b32", sop(s(11), &[k(0)])),
+                ("v_mbcnt_lo_u32_b32", valu(lane, &[ALL, k(0)])),
+                ("s_load_dwordx4", load(meshlets, table, geometry)),
+                ("v_readfirstlane_b32", valu(s(2), &[v(5)])),
+                ("s_bfe_u32", sop(s(3), &[s(3), lit(0x40018)])),
+                ("v_mbcnt_hi_u32_b32", valu(lane, &[ALL, lane])),
+                ("s_lshr_b32", sop(s(12), &[s(2), k(7)])),
+                ("s_or_b32", sop(s(1), &[s(20), lit(1 << 16)])),
+                ("s_mov_b32", sop(s(2), &[ALL])),
+                ("v_lshl_add_u32", valu(lane, &[s(3), k(6), lane])),
+                ("s_and_b32", sop(s(3), &[flags, lit(1 << 28)])),
+                ("s_cmp_eq_u32", cmp(s(3), k(0))),
+                ("s_mov_b32", sop(s(3), &[lit(285298604)])),
+                ("s_cbranch_scc0", control(9)),
+            ],
+        )?;
+    }
     // Direct indexing selects meshlet zero (not an empty group) on overflow.
     block(
         1,
@@ -123,14 +201,19 @@ fn code(p: &Program, [geometry, object, view]: [i32; 3]) -> Option<()> {
     )?;
     // The alternate arm indexes the resource heap. Check it too, but do
     // not turn a dynamic descriptor into a static binding in the candidate.
+    let heap_base = if variant.compact() { 22 } else { 4 };
+    let offset = s(variant.heap_offset());
     block(
         2,
         &[
-            ("s_and_b32", sop(s(6), &[s(21), lit(1023)])),
-            ("s_mov_b32", sop(s(5), &[k(0)])),
-            ("s_lshl_b32", sop(s(6), &[s(6), k(5)])),
-            ("s_lshr_b32", sop(s(8), &[s(21), k(6)])),
-            ("s_load_dwordx4", indirect(scalar(4, 4), pair(4), 6)),
+            ("s_and_b32", sop(offset, &[flags, lit(1023)])),
+            ("s_mov_b32", sop(s(heap_base + 1), &[k(0)])),
+            ("s_lshl_b32", sop(offset, &[offset, k(5)])),
+            ("s_lshr_b32", sop(s(8), &[flags, k(6)])),
+            (
+                "s_load_dwordx4",
+                indirect(scalar(4, 4), pair(heap_base), variant.heap_offset()),
+            ),
             ("s_and_b32", sop(s(8), &[s(8), lit(0x1ffff0)])),
             ("s_add_i32", sop(s(8), &[s(8), s(12)])),
             ("v_mov_b32", valu(v(1), &[s(8)])),
@@ -147,7 +230,7 @@ fn code(p: &Program, [geometry, object, view]: [i32; 3]) -> Option<()> {
             ("s_lshl_b32", sop(s(6), &[s(4), k(4)])),
             ("s_buffer_load_dwordx2", load(pair(4), meshlets, 0)),
             ("s_or_b32", sop(s(6), &[s(6), k(12)])),
-            ("s_mov_b64", sop(pair(36), &[exec])),
+            ("s_mov_b64", sop(pair(saved), &[exec])),
             ("s_buffer_load_dwordx2", indirect(pair(6), meshlets, 6)),
             ("s_lshl_b32", sop(s(8), &[s(4), k(4)])),
             ("s_mov_b32", sop(s(4), &[lit(1 << 16)])),
@@ -155,12 +238,15 @@ fn code(p: &Program, [geometry, object, view]: [i32; 3]) -> Option<()> {
             ("s_and_b32", sop(vertex_count, &[s(6), lit(127)])),
             ("s_lshl_b32", sop(s(9), &[s(6), k(1)])),
             ("s_bfe_u32", sop(triangle_count, &[s(6), lit(0x70007)])),
-            ("s_lshr_b32", sop(s(41), &[s(7), k(16)])),
+            ("s_lshr_b32", sop(s(triangles + 1), &[s(7), k(16)])),
             ("s_add_i32", sop(vertex_count, &[vertex_count, k(1)])),
-            ("s_and_b32", sop(s(42), &[s(9), s(4)])),
-            ("s_or_b32", sop(s(39), &[s(8), k(12)])),
+            ("s_and_b32", sop(s(triangles + 2), &[s(9), s(4)])),
+            ("s_or_b32", sop(stream_base, &[s(8), k(12)])),
             ("v_cmpx_gt_u32", valu(exec, &[vertex_count, lane])),
-            ("s_cbranch_execz", control(110)),
+            (
+                "s_cbranch_execz",
+                control(if variant.affine() { 113 } else { 110 }),
+            ),
         ],
     )?;
     // Read a 16-bit vertex remap, then the packed position. SDWA picks
@@ -175,13 +261,16 @@ fn code(p: &Program, [geometry, object, view]: [i32; 3]) -> Option<()> {
             ("s_or_b32", sop(s(4), &[s(4), s(7)])),
             ("s_buffer_load_dword", load(s(8), vertices, 0)),
             ("s_lshl_b32", sop(s(4), &[s(4), k(1)])),
-            ("s_add_i32", sop(s(4), &[s(4), s(39)])),
+            ("s_add_i32", sop(s(4), &[s(4), stream_base])),
             ("s_add_i32", sop(s(4), &[s(4), s(5)])),
             ("v_lshl_add_u32", valu(v(1), &[lane, k(1), s(4)])),
             ("s_buffer_load_dwordx4", load(scalar(4, 4), vertices, 96)),
             ("v_and_b32", valu(v(2), &[lit(0x7ffffffc), v(1)])),
             ("v_lshrrev_b32", valu(v(1), &[k(1), v(1)])),
-            ("buffer_load_dword", buffer(2, 1, 2, 32, false)),
+            (
+                "buffer_load_dword",
+                buffer(2, 1, 2, variant.meshlet_base(), false),
+            ),
             ("v_and_b32", valu(v(1), &[k(1), v(1)])),
             ("s_lshr_b32", sop(s(9), &[s(8), k(3)])),
             ("s_lshr_b32", sop(s(8), &[s(8), k(7)])),
@@ -231,51 +320,18 @@ fn code(p: &Program, [geometry, object, view]: [i32; 3]) -> Option<()> {
             ("v_mov_b32", valu(v(3), &[v(4)])),
         ],
     )?;
-    // Preserve the accumulation order (including the fourth component's
-    // delayed translation) and legacy multiply versus fused accumulation.
-    let mut transforms = vec![
-        ("s_load_dwordx4", load(scalar(4, 4), table, object)),
-        ("s_load_dwordx4", load(vertices, table, view)),
-        (
-            "s_buffer_load_dwordx16",
-            load(scalar(16, 16), scalar(4, 4), 0),
-        ),
-        ("s_buffer_load_dwordx16", load(scalar(0, 16), vertices, 352)),
-    ];
-    let accum = [4, 15, 11, 7];
-    for (base, coord) in [(16, 3), (20, 2), (24, 1)] {
-        let op = if base == 16 {
-            "v_mul_legacy_f32"
-        } else {
-            "v_fmac_f32"
-        };
-        for (i, d) in accum.into_iter().enumerate() {
-            transforms.push((op, valu(v(d), &[s(base + i as u8), v(coord)])));
-        }
-    }
-    for (i, d) in [(0, 4), (1, 15), (2, 11)] {
-        transforms.push(("v_add_f32", valu(v(4 + i), &[s(28 + i), v(d)])));
-    }
-    for (base, coord) in [(0, 4), (4, 5), (8, 6), (12, 5)] {
-        if base == 8 {
-            transforms.push(("v_add_f32", valu(v(5), &[s(31), v(7)])));
-        }
-        let op = if base == 0 {
-            "v_mul_legacy_f32"
-        } else {
-            "v_fmac_f32"
-        };
-        for i in 0..4 {
-            transforms.push((op, valu(v(1 + i), &[s(base + i), v(coord)])));
-        }
-    }
+    let transforms = if variant.affine() {
+        affine_transform(variant.object_base(), object, view)
+    } else {
+        projective_transform(object, view)
+    };
     block(6, &transforms)?;
     block(
         7,
         &[
-            ("s_mov_b64", sop(exec, &[pair(36)])),
+            ("s_mov_b64", sop(exec, &[pair(saved)])),
             ("s_add_i32", sop(triangle_count, &[triangle_count, k(1)])),
-            ("s_or_b32", sop(s(2), &[s(42), s(41)])),
+            ("s_or_b32", sop(s(2), &[s(triangles + 2), s(triangles + 1)])),
             ("s_mov_b64", sop(pair(0), &[exec])),
             ("v_cmpx_gt_u32", valu(exec, &[triangle_count, lane])),
             ("s_cbranch_execz", control(17)),
@@ -286,8 +342,11 @@ fn code(p: &Program, [geometry, object, view]: [i32; 3]) -> Option<()> {
         8,
         &[
             ("v_add_nc_u32", valu(v(5), &[s(2), lane])),
-            ("v_lshl_add_u32", valu(v(5), &[v(5), k(2), s(39)])),
-            ("buffer_load_dword", buffer(5, 1, 5, 32, false)),
+            ("v_lshl_add_u32", valu(v(5), &[v(5), k(2), stream_base])),
+            (
+                "buffer_load_dword",
+                buffer(5, 1, 5, variant.meshlet_base(), false),
+            ),
             ("v_lshlrev_b32", valu(v(6), &[k(3), v(5)])),
             ("v_lshlrev_b32", valu(v(7), &[k(6), v(5)])),
             ("v_and_b32", valu(v(5), &[lit(127), v(5)])),
@@ -306,7 +365,7 @@ fn code(p: &Program, [geometry, object, view]: [i32; 3]) -> Option<()> {
             (
                 "s_movk_i32",
                 Fields::Sop {
-                    dst: Some(s(14)),
+                    dst: Some(limit),
                     src: vec![],
                     imm: Some(128),
                 },
@@ -314,9 +373,9 @@ fn code(p: &Program, [geometry, object, view]: [i32; 3]) -> Option<()> {
             ("s_cselect_b64", sop(pair(0), &[exec, k(0)])),
             ("s_cmp_eq_u32", cmp(triangle_count, k(0))),
             ("s_cselect_b64", sop(pair(2), &[exec, k(0)])),
-            ("s_cmp_lt_u32", cmp(s(14), vertex_count)),
+            ("s_cmp_lt_u32", cmp(limit, vertex_count)),
             ("s_cselect_b64", sop(pair(4), &[exec, k(0)])),
-            ("s_cmp_lt_u32", cmp(s(14), triangle_count)),
+            ("s_cmp_lt_u32", cmp(limit, triangle_count)),
             ("s_cselect_b64", sop(pair(6), &[exec, k(0)])),
             ("s_or_b64", sop(pair(0), &[pair(0), pair(2)])),
             ("s_or_b64", sop(pair(2), &[pair(4), pair(6)])),
@@ -401,7 +460,107 @@ fn code(p: &Program, [geometry, object, view]: [i32; 3]) -> Option<()> {
     block(16, &[("s_endpgm", control(0))])
 }
 
-fn flow(p: &Program, st: &Structured) -> Option<()> {
+fn projective_transform(object: i32, view: i32) -> Vec<(&'static str, Fields)> {
+    let table = pair(10);
+    let vertices = scalar(0, 4);
+    // Preserve the accumulation order (including the fourth component's
+    // delayed translation) and legacy multiply versus fused accumulation.
+    let mut transforms = vec![
+        ("s_load_dwordx4", load(scalar(4, 4), table, object)),
+        ("s_load_dwordx4", load(vertices, table, view)),
+        (
+            "s_buffer_load_dwordx16",
+            load(scalar(16, 16), scalar(4, 4), 0),
+        ),
+        ("s_buffer_load_dwordx16", load(scalar(0, 16), vertices, 352)),
+    ];
+    let accum = [4, 15, 11, 7];
+    for (base, coord) in [(16, 3), (20, 2), (24, 1)] {
+        let op = if base == 16 {
+            "v_mul_legacy_f32"
+        } else {
+            "v_fmac_f32"
+        };
+        for (i, d) in accum.into_iter().enumerate() {
+            transforms.push((op, valu(v(d), &[s(base + i as u8), v(coord)])));
+        }
+    }
+    for (i, d) in [(0, 4), (1, 15), (2, 11)] {
+        transforms.push(("v_add_f32", valu(v(4 + i), &[s(28 + i), v(d)])));
+    }
+    for (base, coord) in [(0, 4), (4, 5), (8, 6), (12, 5)] {
+        if base == 8 {
+            transforms.push(("v_add_f32", valu(v(5), &[s(31), v(7)])));
+        }
+        let op = if base == 0 {
+            "v_mul_legacy_f32"
+        } else {
+            "v_fmac_f32"
+        };
+        for i in 0..4 {
+            transforms.push((op, valu(v(1 + i), &[s(base + i), v(coord)])));
+        }
+    }
+    transforms
+}
+
+// View descriptor first. The object transform produces XYZ only: the
+// fourth view row is added directly, never multiplied by an object W.
+fn affine_transform(base: u8, object: i32, view: i32) -> Vec<(&'static str, Fields)> {
+    let descriptor = scalar(base, 4);
+    let mut ops = vec![
+        ("s_load_dwordx4", load(scalar(0, 4), pair(10), view)),
+        ("s_load_dwordx4", load(descriptor, pair(10), object)),
+    ];
+    for (dst, offset) in [(4, 0), (8, 16), (12, 32), (base, 48)] {
+        ops.push((
+            "s_buffer_load_dwordx4",
+            load(scalar(dst, 4), descriptor, offset),
+        ));
+    }
+    let accum = [4, 7, 3];
+    for (row, coord) in [(4, 3), (8, 2), (12, 1)] {
+        let op = if row == 4 {
+            "v_mul_legacy_f32"
+        } else {
+            "v_fmac_f32"
+        };
+        for (i, d) in accum.into_iter().enumerate() {
+            ops.push((op, valu(v(d), &[s(row + i as u8), v(coord)])));
+        }
+    }
+    ops.push((
+        "s_buffer_load_dwordx16",
+        load(scalar(0, 16), scalar(0, 4), 352),
+    ));
+    for (i, d) in accum.into_iter().enumerate() {
+        ops.push((
+            "v_add_f32",
+            valu(v(4 + i as u8), &[s(base + i as u8), v(d)]),
+        ));
+    }
+    // X and Y reuse v3; Z and W accumulate in parallel in v3/v4.
+    for components in [0..1, 1..2, 2..4] {
+        for (row, coord) in [(0, 4), (4, 5), (8, 6)] {
+            let op = if row == 0 {
+                "v_mul_legacy_f32"
+            } else {
+                "v_fmac_f32"
+            };
+            for i in components.clone() {
+                let acc = if i == 3 { v(4) } else { v(3) };
+                ops.push((op, valu(acc, &[s(row + i), v(coord)])));
+            }
+        }
+        for i in components {
+            let acc = if i == 3 { v(4) } else { v(3) };
+            ops.push(("v_add_f32", valu(v(1 + i), &[s(12 + i), acc])));
+        }
+    }
+    ops
+}
+
+fn flow(p: &Program, st: &Structured, variant: Variant) -> Option<()> {
     let (yes, no) = (Bool::TRUE, Bool::FALSE);
     use Exit::{End, Jump};
     let branch = |taken, not_taken| Exit::Branch { taken, not_taken };
@@ -424,7 +583,13 @@ fn flow(p: &Program, st: &Structured) -> Option<()> {
         Jump(16),
         End,
     ];
-    if !st.discards.is_empty() || st.guards.iter().flatten().any(Option::is_some) {
+    if !st.discards.is_empty()
+        || st.exits.len() != exits.len()
+        || st.guards.len() != exits.len()
+        || st.guards.iter().zip(&p.blocks).any(|(guards, block)| {
+            guards.len() != block.insts.len() || guards.iter().any(Option::is_some)
+        })
+    {
         return None;
     }
     let write = |b: usize, i: usize, r| p.blocks[b].insts[i].write(r);
@@ -446,7 +611,11 @@ fn flow(p: &Program, st: &Structured) -> Option<()> {
             ) if (taken, not_taken) == (t, f) => {
                 let node = st.bools.node(when)?;
                 let expected = match b {
-                    0 => (Atom::Uniform(write(0, 16, Reg::Scc)?), yes, no),
+                    0 => (
+                        Atom::Uniform(write(0, if variant.compact() { 14 } else { 16 }, Reg::Scc)?),
+                        yes,
+                        no,
+                    ),
                     3 | 7 | 9 => {
                         let i = p.blocks[b].insts.len() - 2;
                         (Atom::Lane(write(b, i, S(126))?), yes, no)
@@ -521,17 +690,26 @@ fn outputs(n: &NativeProgram, p: &Program) -> Option<()> {
 // Track every memory operation, including the root SRV's constructed
 // descriptor and the indirect arm. A table address tracks to a common
 // parameter, not necessarily the range of the individual descriptor.
-fn provenance(n: &NativeProgram, p: &Program, st: &Structured, offsets: [i32; 3]) -> Option<()> {
+fn provenance(
+    n: &NativeProgram,
+    p: &Program,
+    st: &Structured,
+    offsets: [i32; 3],
+    variant: Variant,
+) -> Option<()> {
     use ResourceType::{Cbv, Srv};
     use RootType::{Constants, Descriptor, ResourceHeap, Table};
     let res = resource::track(p, &n.layout, n.stage, Some(st)).ok()?;
+    let user = variant.raw_user();
+    let slot = if variant.compact() { 2 } else { 3 };
+    let geometry_site = (0, variant.meshlet_site());
     let mut params = [0; 5];
     for (i, (reg, kind, user, slot, size, word)) in [
         (17, Table, 9, 1, 1, 0),
-        (19, Descriptor, 11, 3, 2, 0),
-        (20, Descriptor, 11, 3, 2, 1),
-        (21, Constants, 13, 4, 2, 0),
-        (23, ResourceHeap, 15, 0, 1, 0),
+        (8 + user, Descriptor, user, slot, 2, 0),
+        (9 + user, Descriptor, user, slot, 2, 1),
+        (10 + user, Constants, user + 2, slot + 1, 2, 0),
+        (12 + user, ResourceHeap, user + 4, 0, 1, 0),
     ]
     .into_iter()
     .enumerate()
@@ -546,11 +724,15 @@ fn provenance(n: &NativeProgram, p: &Program, st: &Structured, offsets: [i32; 3]
         params[i] = index;
     }
     let [table, raw, high, _, heap] = params;
-    if res.params.len() != 5 || raw != high || res.scalar.len() != 4 || res.descriptors.len() != 12
-    {
+    if res.params.len() != 5 || raw != high || res.scalar.len() != 4 {
         return None;
     }
     let [geometry, object, view] = offsets.map(|x| x as u32);
+    let (first, second) = if variant.affine() {
+        (view, object)
+    } else {
+        (object, view)
+    };
     let direct = |param, offset| Address {
         param,
         offset,
@@ -558,17 +740,17 @@ fn provenance(n: &NativeProgram, p: &Program, st: &Structured, offsets: [i32; 3]
     };
     if res.scalar
         != [
-            ((0, 7), direct(table, geometry)),
+            (geometry_site, direct(table, geometry)),
             (
                 (2, 4),
                 Address {
                     param: heap,
                     offset: 0,
-                    dynamic: Some(p.blocks[2].insts[2].write(S(6))?),
+                    dynamic: Some(p.blocks[2].insts[2].write(S(variant.heap_offset()))?),
                 },
             ),
-            ((6, 0), direct(table, object)),
-            ((6, 1), direct(table, view)),
+            ((6, 0), direct(table, first)),
+            ((6, 1), direct(table, second)),
         ]
     {
         return None;
@@ -579,20 +761,28 @@ fn provenance(n: &NativeProgram, p: &Program, st: &Structured, offsets: [i32; 3]
         bits: 65536,
         words: [u32::MAX, 285298604],
     };
-    for (desc, (site, source)) in res.descriptors.iter().zip([
-        ((1, 0), loaded((0, 7))),
+    let mut accesses = vec![
+        ((1, 0), loaded(geometry_site)),
         ((2, 8), loaded((2, 4))),
-        ((3, 1), loaded((0, 7))),
-        ((3, 4), loaded((0, 7))),
+        ((3, 1), loaded(geometry_site)),
+        ((3, 4), loaded(geometry_site)),
         ((4, 5), built.clone()),
         ((4, 10), built.clone()),
-        ((4, 13), loaded((0, 7))),
+        ((4, 13), loaded(geometry_site)),
         ((4, 25), built.clone()),
         ((4, 26), built),
-        ((6, 2), loaded((6, 0))),
-        ((6, 3), loaded((6, 1))),
-        ((8, 2), loaded((0, 7))),
-    ]) {
+    ];
+    if variant.affine() {
+        accesses.extend((2..=5).map(|i| ((6, i), loaded((6, 1)))));
+        accesses.push(((6, 15), loaded((6, 0))));
+    } else {
+        accesses.extend([((6, 2), loaded((6, 0))), ((6, 3), loaded((6, 1)))]);
+    }
+    accesses.push(((8, 2), loaded(geometry_site)));
+    if accesses.len() != res.descriptors.len() {
+        return None;
+    }
+    for (desc, (site, source)) in res.descriptors.iter().zip(accesses) {
         if desc.site != site || desc.role != Role::Resource || desc.source != source {
             return None;
         }
@@ -603,8 +793,8 @@ fn provenance(n: &NativeProgram, p: &Program, st: &Structured, offsets: [i32; 3]
         (Table, Srv, 9, 1, geometry, 1),
         (Table, Srv, 9, 1, object, 64),
         (Table, Cbv, 9, 1, view, 0),
-        (Descriptor, Srv, 11, 3, 0, 1),
-        (Constants, Cbv, 13, 4, 0, 0),
+        (Descriptor, Srv, user, slot, 0, 1),
+        (Constants, Cbv, user + 2, slot + 1, 0, 0),
     ] {
         let mut used = n.used.iter().filter(|u| {
             u.root == root
@@ -634,13 +824,16 @@ fn provenance(n: &NativeProgram, p: &Program, st: &Structured, offsets: [i32; 3]
 }
 
 /// Four records: header (group width, root SRV and constants user dwords),
-/// then meshlet, object and view descriptor loads. The view matrix starts
+/// then descriptor loads in program order. Header displacement 0 means
+/// meshlet/object/view; 1 means affine meshlet/view/object. The view starts
 /// 352 bytes into its buffer. The original CFG still gates both matrices.
 pub(super) fn export(n: &NativeProgram, p: &Program, st: &Structured) -> Option<Vec<Record>> {
     let StageIo::Ms(ms) = &n.io else { return None };
     if n.stage != HwStage::Ms
         || !n.wave64
-        || n.vgprs != 16
+        || !p.wave64
+        || p.thread_counts
+        || !matches!(n.vgprs, 9 | 16)
         || n.used.len() != 5
         || !ms.outputs.is_empty()
         || ms.clip_cntl != 0
@@ -650,32 +843,56 @@ pub(super) fn export(n: &NativeProgram, p: &Program, st: &Structured) -> Option<
         || ms.topology != 2
         || ms.lds_bytes != 0
         || p.blocks.len() != 17
-        || p.blocks.iter().map(|b| b.insts.len()).sum::<usize>() != 205
     {
         return None;
     }
+    let variant = match (
+        n.vgprs,
+        p.blocks.iter().map(|b| b.insts.len()).sum::<usize>(),
+    ) {
+        (16, 205) => Variant::Projective,
+        (9, 204) => Variant::Affine,
+        (9, 202) => Variant::CompactAffine,
+        _ => return None,
+    };
     let offset = |b: usize, i: usize| match p.blocks[b].insts.get(i)?.fields {
         Fields::Smem { offset, .. } if offset >= 0 && offset % 32 == 0 => Some(offset),
         _ => None,
     };
-    let offsets = [offset(0, 7)?, offset(6, 0)?, offset(6, 1)?];
+    let meshlet_index = variant.meshlet_site();
+    let offsets = [offset(0, meshlet_index)?, offset(6, 0)?, offset(6, 1)?];
     if offsets[0] == offsets[1] || offsets[0] == offsets[2] || offsets[1] == offsets[2] {
         return None;
     }
-    code(p, offsets)?;
-    flow(p, st)?;
+    let mut semantic = offsets;
+    if variant.affine() {
+        semantic.swap(1, 2);
+    }
+    code(p, variant, semantic)?;
+    flow(p, st, variant)?;
     outputs(n, p)?;
-    provenance(n, p, st, offsets)?;
+    provenance(n, p, st, semantic, variant)?;
     let mut header = Record::new("mesh_position")?;
     header.width = 128;
-    header.table = 11;
-    header.offset = 13;
+    header.table = variant.raw_user().into();
+    header.offset = header.table + 2;
+    header.displacement = u32::from(variant.affine());
     let mut out = vec![header];
-    for ((b, i, base, stride, displacement), offset) in
-        [(0, 7, 32, 1, 0), (6, 0, 4, 64, 0), (6, 1, 0, 0, 352)]
-            .into_iter()
-            .zip(offsets)
-    {
+    let meshlets = (0, meshlet_index, variant.meshlet_base(), 1, 0);
+    let object = (
+        6,
+        usize::from(variant.affine()),
+        variant.object_base(),
+        64,
+        0,
+    );
+    let view = (6, usize::from(!variant.affine()), 0, 0, 352);
+    let descriptors = if variant.affine() {
+        [meshlets, view, object]
+    } else {
+        [meshlets, object, view]
+    };
+    for ((b, i, base, stride, displacement), offset) in descriptors.into_iter().zip(offsets) {
         let inst = &p.blocks[b].insts[i];
         let mut r = Record::new(inst.name())?;
         r.block = b as u32;

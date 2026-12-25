@@ -58,6 +58,8 @@ struct MeshDraw {
 struct Kernel {
     Route route;
     Binding meshlets{}, meshObject{}, meshView{};
+    bool meshAffine = false;
+    unsigned meshVertexRoot = 0, meshConstantRoot = 0;
     // Zero rejects the draw. Dispatch the returned width, never fewer threads.
     unsigned meshThreads(const MeshDraw &draw, std::span<const uint32_t> geometry,
                          std::span<const uint32_t> vertices, std::span<const float> object,

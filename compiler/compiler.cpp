@@ -1379,9 +1379,9 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
         if (!safe(scale[j]) || !safe(bias[j]))
             return 0;
     }
-    auto transform = [&](std::span<const float> m, std::array<float, 4> &v, bool translate) {
+    auto transform = [&](std::span<const float> m, std::array<float, 4> &v, bool objectSpace) {
         auto input = v;
-        for (unsigned j = 0; j < 4; ++j) {
+        for (unsigned j = 0; j < (objectSpace && meshAffine ? 3u : 4u); ++j) {
             float x = m[j] == 0 || input[0] == 0 ? 0.f : m[j] * input[0];
             if (!safe(x))
                 return false;
@@ -1391,7 +1391,7 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
             x = std::fma(m[j + 8], input[2], x);
             if (!safe(x))
                 return false;
-            v[j] = translate ? x + m[j + 12] : std::fma(m[j + 12], input[3], x);
+            v[j] = (objectSpace || meshAffine) ? x + m[j + 12] : std::fma(m[j + 12], input[3], x);
             if (!safe(v[j]))
                 return false;
         }
@@ -1872,17 +1872,23 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
                    !(r.offset % 32) && r.stride == stride && r.displacement == displacement &&
                    r.block == block && r.index == index;
         };
+        bool affine = h.displacement == 1, compact = h.table == 10;
+        unsigned object = affine ? 3 : 2, view = affine ? 2 : 3;
         if (mode != Reduction::Direct || count != 4 || ir.blocks.size() != 17 || h.width != 128 ||
-            h.table != 11 || h.offset != 13 || !descriptor(1, 0, 7, 1, 0) || !descriptor(2, 6, 0, 64, 0) ||
-            !descriptor(3, 6, 1, 0, 352)) {
+            h.displacement > 1 || (h.table != 11 && !(compact && affine)) || h.offset != h.table + 2 ||
+            !descriptor(1, 0, compact ? 4 : 7, 1, 0) || !descriptor(object, 6, object - 2, 64, 0) ||
+            !descriptor(view, 6, view - 2, 0, 352)) {
             ir.rejection = "lower:mesh-position";
             return {Route::MeshFallback};
         }
         Kernel k{Route::Mesh};
         k.threads = h.width;
+        k.meshAffine = affine;
+        k.meshVertexRoot = h.table;
+        k.meshConstantRoot = h.offset;
         k.meshlets = {9, ir.operations[1].offset, 1};
-        k.meshObject = {9, ir.operations[2].offset, 64};
-        k.meshView = {9, ir.operations[3].offset, 416};
+        k.meshObject = {9, ir.operations[object].offset, 64};
+        k.meshView = {9, ir.operations[view].offset, 416};
         k.source = R"MSL(#include <metal_stdlib>
 using namespace metal;
 struct Vertex { float4 position [[position]]; };
@@ -1912,7 +1918,10 @@ float4 legacy(float4 a, float b) {
         r = fma(object[2],t.z,r) + object[3];
         float4 pos = fma(view[23],r.y,legacy(view[22],r.x));
         pos = fma(view[24],r.z,pos);
-        out.set_vertex(i,Vertex{fma(view[25],r.w,pos)});
+)MSL";
+        k.source += affine ? "        out.set_vertex(i,Vertex{pos + view[25]});"
+                           : "        out.set_vertex(i,Vertex{fma(view[25],r.w,pos)});";
+        k.source += R"MSL(
     }
     if (i < count) {
         uint t = m[base+(b>>16)+((a&0x8000)<<1)+i];

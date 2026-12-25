@@ -139,6 +139,15 @@ int main(int argc, char **argv) {
     assert(directMesh.meshlets.offset == 64 && directMesh.meshObject.offset == 128 &&
            directMesh.meshView.offset == 160);
     assert(native::compile(packedMesh, {}, native::Reduction::SIMD).route == Route::MeshFallback);
+    for (unsigned root : {10u, 11u}) {
+        auto bytes = load(root == 10 ? "51ac2cddc9a9" : "6147414a47c7");
+        auto affine = native::compile(bytes, {}, native::Reduction::Direct, &meshIR);
+        assert(affine.meshAffine && affine.meshVertexRoot == root && affine.meshConstantRoot == root + 2);
+        assert(meshIR.validSSA() && meshIR.validSites());
+        assert(native::compile(bytes, {}).source == affine.source && affine.source != directMesh.source);
+        checkMesh(affine);
+    }
+    assert(native::compile(load("d7f0c4d4434b"), {}).route == Route::MeshFallback);
     auto pixel = load("612ac8dd504c");
     native::Coverage fragmentIR;
     auto fragment = native::compile(pixel, {}, native::Reduction::Direct, &fragmentIR);
