@@ -151,6 +151,9 @@ int main(int argc, char **argv) {
     }
     for (auto mode : {native::Reduction::Tiled, native::Reduction::Tiled8})
         assert(native::compile(sum, roots, mode).route == Route::Fallback);
+    auto packed = native::compile(sum, roots, native::Reduction::Packed);
+    assert(packed.packed && packed.accepts(256, 1024, 16));
+    assert(!packed.accepts(64, 1024, 16) && !packed.accepts(256, 1023, 16));
     uint32_t atomicRoots[] = {0, 0, 0, 0, 0, 16};
     auto increment = load("f6678ddd3d0a");
     auto atomic = native::compile(increment, atomicRoots);

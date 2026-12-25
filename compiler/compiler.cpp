@@ -321,6 +321,7 @@ struct Lower {
     Reduction mode = Reduction::Direct;
     Coverage *coverage = nullptr;
     std::string guard;
+    const Record *packedLoad = nullptr;
     void uniform(const Record &r) {
         require(!kernel.image && r.width <= 4 && r.displacement <= 65536);
         auto &b = kernel.uniform;
@@ -335,7 +336,12 @@ struct Lower {
         bufferSeen = true;
         kernel.guarded = true;
         guard = get(r.src[0]).msl() + " > " + get(r.src[1]).msl();
-        if (mode == Reduction::Direct)
+        if (mode == Reduction::Packed) {
+            auto limit = get(r.src[0]), index = get(r.src[1]);
+            require(limit.kind == Kind::Literal && index.kind == Kind::Linear && index.number == 1 &&
+                    !kernel.input.step && kernel.threads == 64);
+            kernel.limitX = limit.number;
+        } else if (mode == Reduction::Direct)
             body += "    if (!(" + guard + ")) return;\n";
         else
             body += "    uint contribution=0;\n    if (" + guard + ") {\n";
@@ -353,7 +359,22 @@ struct Lower {
         auto sum = get(r.src[1]).msl();
         auto dest = "out+" + address.msl();
         if (mode != Reduction::Direct) {
-            body += "    contribution=" + sum + ";\n    }\n    uint total=simd_sum(contribution);\n";
+            if (mode == Reduction::Packed) {
+                require(packedLoad && packedLoad->dst[0] == r.src[1] && !kernel.uniform.step);
+                kernel.packed = true;
+                // The caller launches exactly one thread per four original
+                // lanes. Even a limit beyond the dispatch cannot read past it.
+                body = "    uint b=i*4, contribution=0, limit=" + to_string(kernel.limitX) + R"(u;
+    if(b+3<limit) {
+        uint4 v=((device const uint4*)in)[i];
+        contribution=v.x+v.y+v.z+v.w;
+    } else {
+        for(uint j=b;j<limit;++j) contribution+=in[j];
+    }
+)";
+            } else
+                body += "    contribution=" + sum + ";\n    }\n";
+            body += "    uint total=simd_sum(contribution);\n";
             if (mode == Reduction::Group) {
                 require(kernel.threads % 32 == 0);
                 body += "    threadgroup uint scratch[32];\n"
@@ -597,6 +618,10 @@ struct Lower {
         auto &binding = store ? kernel.output : kernel.input;
         require(!binding.step || binding == b);
         binding = b;
+        if (mode == Reduction::Packed) {
+            require(kernel.guarded && !store && !packedLoad && step == 4 && r.width == 1 && !r.displacement);
+            packedLoad = &r;
+        }
         auto index = [&](unsigned j) {
             return "i*" + to_string(step / 4) + "u+" + to_string(r.displacement / 4 + j) + "u";
         };
@@ -626,7 +651,8 @@ struct Lower {
         if (coverage)
             coverage->rejection = "loop:shape";
         auto &blocks = ir.blocks;
-        require(kernel.rows == 1 && blocks.size() == 6 && blocks[0].successors.size() == 2);
+        require(mode != Reduction::Packed && kernel.rows == 1 && blocks.size() == 6 &&
+                blocks[0].successors.size() == 2);
         auto jump = [&](unsigned from) {
             require(blocks[from].successors.size() == 1);
             return blocks[from].successors[0];
@@ -1079,6 +1105,8 @@ bool Kernel::accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t unifo
     auto fits = [&](unsigned step, size_t length) {
         return !step || (lanes <= UINT32_MAX / step && lanes <= length / step);
     };
+    if (packed && lanes % 256)
+        return false;
     if (initializer)
         return route == Route::Metal && threads && lanes == threads && outBytes >= output.step &&
                uniformBytes >= uniform.step;

@@ -596,7 +596,20 @@ void run(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &
         }
     }
 #endif
+    // Packed is diagnostic only. The contract counts original lanes, not uint4 loads.
+    const unsigned packed = variants.size();
+    if (!test && (!samples || count == 262144) && count % 256 == 0 && in.gpuAddress % 16 == 0) {
+        auto k = native::compile(bytes, roots, native::Reduction::Packed);
+        if (!k.guarded || k.atomicBytes != 16 || !k.accepts(count, in.length, 16, params.length))
+            throw std::runtime_error("unexpected packed atomic contract");
+        auto p = native::compileMetal(device, k.source);
+        if (p.state.threadExecutionWidth == 32 && p.state.maxTotalThreadsPerThreadgroup >= 64)
+            variants.push_back(p);
+    }
     auto launch = [&](unsigned variant, unsigned group, unsigned repeats) {
+        const unsigned lanes = variant == packed ? count / 4 : count;
+        if (variant == packed)
+            group = 64;
         @autoreleasepool {
             auto cb = [queue commandBuffer];
             auto e = [cb computeCommandEncoder];
@@ -605,7 +618,7 @@ void run(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &
             [e setBuffer:out offset:0 atIndex:1];
             [e setBuffer:params offset:0 atIndex:2];
             for (unsigned n = 0; n < repeats; ++n)
-                [e dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+                [e dispatchThreads:MTLSizeMake(lanes, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
             [e endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
@@ -618,7 +631,7 @@ void run(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &
     for (unsigned group : {original, 256u}) {
         if (group != original && (test || !samples))
             continue;
-        if (std::any_of(variants.begin(), variants.end(),
+        if (std::any_of(variants.begin(), variants.begin() + packed,
                         [&](auto &v) { return group > v.state.maxTotalThreadsPerThreadgroup; }))
             continue;
         for (unsigned j = 0; j < variants.size(); ++j) {
@@ -642,13 +655,17 @@ void run(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &
         for (unsigned j = 0; j < times.size(); ++j) {
             auto v = times[j];
             std::sort(v.begin(), v.end());
-            printf(" %s %.2f us", label[j], v[samples / 2]);
-            if (j) {
+            printf(" %s %.2f us", j == packed ? "packed64" : label[j], v[samples / 2]);
+            auto savings = [&](unsigned candidate, unsigned baseline, const char *prefix) {
                 for (unsigned n = 0; n < samples; ++n)
-                    v[n] = 100 * (1 - times[j][n] / times[0][n]);
+                    v[n] = 100 * (1 - times[candidate][n] / times[baseline][n]);
                 std::sort(v.begin(), v.end());
-                printf(" (%+.1f%% p10 %+.1f%%)", v[samples / 2], v[(samples - 1) / 10]);
-            }
+                printf(" (%s%+.1f%% p10 %+.1f%%)", prefix, v[samples / 2], v[(samples - 1) / 10]);
+            };
+            if (j)
+                savings(j, 0, "");
+            if (j && j < packed && packed < times.size())
+                savings(packed, j, "packed64 vs this ");
         }
         puts("");
     }
@@ -685,6 +702,10 @@ int main(int argc, char **argv) try {
                 @autoreleasepool {
                     run(device, queue, argv[1], test, 2048, limit, 0);
                 }
+        for (unsigned limit : {2u, 3u, 4u, 5u, 127u, 128u, 129u, 255u, 256u, 257u, 2045u, 2046u, 2047u})
+            @autoreleasepool {
+                run(device, queue, argv[1], 0, 2048, limit, 0);
+            }
         puts("11 guarded kernels passed all CPU and padding checks");
         for (unsigned count : {4096u, 262144u, 1048576u})
             @autoreleasepool {

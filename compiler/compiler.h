@@ -15,7 +15,7 @@ struct Binding {
     unsigned table, offset, step;
     bool operator==(const Binding &) const = default;
 };
-enum class Reduction { Direct, SIMD, Group, Tiled, Tiled8 };
+enum class Reduction { Direct, SIMD, Group, Tiled, Tiled8, Packed };
 struct Kernel {
     Route route;
     unsigned threads = 0, rows = 1;
@@ -47,6 +47,9 @@ struct Kernel {
     Binding uniform{};
     // A nonzero size denotes a single atomic target, not a lane array.
     unsigned atomicBytes = 0;
+    // Packed atomic sum: 16-byte aligned input, original lanes multiple of
+    // 256. Launch lanes/4 threads in groups of 64, SIMD32 only.
+    bool packed = false;
     // Frozen non-aliasing index/value pairs. Caller must keep this exact
     // snapshot immutable until GPU completion. Ordinary accepts rejects it.
     bool scatter = false;
