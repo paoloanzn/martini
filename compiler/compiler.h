@@ -45,6 +45,7 @@ struct Kernel {
     Binding depthFrame{}, depthThreshold{};
     unsigned colorWords = 0;
     std::array<uint32_t, 4> colorBits{}; // Exact R32Float or RGBA32Float bits.
+    bool radialBypass = false;           // Require a uniform branch around all dynamic sampling.
     bool fullscreenUV = false;           // Original Generic row 1 is (U,V,0,1).
     bool fullscreenFar = false;          // Position.Z is 1 instead of 0 for fullscreen vertices.
     unsigned threads = 0, rows = 1;

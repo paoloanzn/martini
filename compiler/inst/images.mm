@@ -815,7 +815,7 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
     constexpr struct {
         const char *path, *sha;
         unsigned offset;
-        bool radial = false;
+        bool radial = false, bypass = false;
     } depthPrograms[] = {
         {"61/614f1d30ab9f88c05f75999e1999d5c0dcf7a606cf05b52b7f3a8e923f1c250d.bin",
          "2777d88d0fd8ddffd00dc966689c202970bf59c534fdf3faaeb60b0f39338939", 0},
@@ -823,6 +823,8 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
          "ae635931e94381bcd1a10aca26d8e7bbf1315c199bd3618071a007ca69706df5", 32},
         {"61/6137c843ffc869ebd34e05a25d4aa0d91c23d55f586b87ac34c9bfd8dc990fa3.bin",
          "f20b4faa360722c8243ab78cd2794150e7eaf756374adc3c043bc8b0b9b00f87", 160, true},
+        {"61/61eb9a7f423e7ced6f8c63a6c555cc57e03b608a157d9b231d6a72eed60a6cc4.bin",
+         "0696d74baae44cedf38f9d85a3beaa3eca32dc82a744f53193c86b7f73ba9b45", 96, true, true},
     };
     MTLTextureDescriptor *depthDesc = [desc copy];
     depthDesc.pixelFormat = MTLPixelFormatDepth32Float;
@@ -847,10 +849,12 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
     params[420 / 4] = std::bit_cast<uint32_t>(-2.f);
     params[428 / 4] = std::bit_cast<uint32_t>(1.f);
     size_t depthPairs = 0;
-    for (auto [path, sha, offset, radial] : depthPrograms) {
+    for (auto [path, sha, offset, radial, bypass] : depthPrograms) {
         auto fragment =
             compile(path, sha, radial ? native::Route::Radial : native::Route::Depth, @"specialized");
         const auto &k = fragment.kernel;
+        if (k.radialBypass != bypass)
+            throw std::runtime_error(std::string("unexpected radial bypass flag: ") + path);
         if (radial ? k.uniform != native::Binding{9, offset, 432}
                    : k.depthThreshold != native::Binding{9, offset, 4} ||
                          k.depthFrame != native::Binding{8, 1152, 1524})
@@ -865,6 +869,14 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                     throw std::runtime_error("unexpected radial link: " + pair);
                 if (!vertex.kernel.fullscreenUV)
                     continue;
+                if (bypass) {
+                    auto invalid = params;
+                    for (uint32_t control : {0x3f800000u, 0x7fc00000u, 0xff800000u}) {
+                        invalid[424 / 4] = control;
+                        if (native::canLinkRadial(vertex.kernel, k, depthDraw, invalid))
+                            throw std::runtime_error("accepted invalid radial bypass: " + pair);
+                    }
+                }
             } else if (!native::canLinkDepth(vertex.kernel, k, depthDraw, frame, threshold))
                 throw std::runtime_error("unsupported depth pair: " + pair);
             auto pipeline = [MTLRenderPipelineDescriptor new];
@@ -938,12 +950,22 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                                                  pair);
                 }
             };
-            check(MTLCompareFunctionLess, true, !far);
-            check(MTLCompareFunctionGreater, true, far);
-            check(MTLCompareFunctionAlways, false, false);
-            check(MTLCompareFunctionAlways, true, true, true, false);
-            if (!radial)
-                check(MTLCompareFunctionAlways, true, true, true, true);
+            auto verifyDepth = [&] {
+                check(MTLCompareFunctionLess, true, !far);
+                check(MTLCompareFunctionGreater, true, far);
+                check(MTLCompareFunctionAlways, false, false);
+                check(MTLCompareFunctionAlways, true, true, true, false);
+                if (!radial)
+                    check(MTLCompareFunctionAlways, true, true, true, true);
+            };
+            verifyDepth();
+            if (bypass) {
+                auto negative = params;
+                negative[424 / 4] = std::bit_cast<uint32_t>(-1.f);
+                if (!native::canLinkRadial(vertex.kernel, k, depthDraw, negative))
+                    throw std::runtime_error("rejected negative radial bypass: " + pair);
+                verifyDepth();
+            }
             ++depthPairs;
         }
     }

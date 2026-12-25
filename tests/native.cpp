@@ -59,7 +59,6 @@ int main(int argc, char **argv) {
     assert(fragment.route == Route::Fragment && !fragment.accepts(1, 0, 4));
     assert(fragmentIR.validSSA() && fragmentIR.validSites() && fragmentIR.counts.at("exp") == 1);
     assert(native::compile(pixel, {}, native::Reduction::SIMD).route == Route::PixelFallback);
-    assert(native::compile(load("61eb9a7f423e"), {}).route == Route::PixelFallback);
     assert(native::compile(load("61efd85e554c"), {}).route == Route::VertexFallback);
     auto near = native::compile(load("506b9f66f2"), {});
     auto far = native::compile(load("666e629240"), {});
@@ -182,6 +181,13 @@ int main(int argc, char **argv) {
     cb[103] = cb[104] = 0x3f800000;
     assert(!native::canLinkRadial(near, radial, raster, cb));
     raster.unitViewport = true;
+    assert(native::canLinkRadial(near, radial, raster, cb));
+    auto bypass = native::compile(load("61eb9a7f423e"), {}, native::Reduction::Direct, &radialIR);
+    assert(bypass.radialBypass && radialIR.blocks.size() == 5 && radialIR.validSSA() &&
+           radialIR.validSites());
+    assert(native::canLinkRadial(near, bypass, raster, cb));
+    cb[106] = 0x00800000u;
+    assert(!native::canLinkRadial(near, bypass, raster, cb));
     assert(native::canLinkRadial(near, radial, raster, cb));
     assert(!native::canLinkRadial(far, radial, raster, cb));
     assert(!native::canLinkRadial(near, radial, raster, std::span(cb).first(107)));

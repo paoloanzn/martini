@@ -1169,6 +1169,8 @@ bool canLinkRadial(const Kernel &vertex, const Kernel &depth, const DepthDraw &d
         !draw.unitViewport || params.size_bytes() < 432)
         return false;
     auto f = [&](size_t offset) { return std::bit_cast<float>(params[offset / 4]); };
+    if (depth.radialBypass && !(std::isfinite(f(424)) && f(424) <= 0))
+        return false;
     // Row 1 is (U,V,0,1), W=1. Even helper lanes one pixel beyond
     // the viewport have bounded coordinates. Length is finite and >=0;
     // scale*(bias+length) >= 1. The absolute slope term is nonnegative,
@@ -1430,7 +1432,7 @@ std::vector<uint8_t> read(const std::filesystem::path &path) {
 }
 static bool pixelStage(std::string_view stage) {
     return stage == "pixel" || stage == "uniform_pixel" || stage == "parity_pixel" ||
-           stage == "radial_depth" || stage == "depth";
+           stage == "radial_depth" || stage == "bypass_depth" || stage == "depth";
 }
 bool ShaderIR::validSites() const {
     if (blocks.empty() || operations.empty() || operations.front().block != UINT32_MAX)
@@ -1599,9 +1601,11 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         vertex.source += ", 1.0f);\n}\n";
         return vertex;
     }
-    if (std::string_view(ir.operations.front().name) == "radial_depth") {
-        const auto &scale = ir.operations[1], &rest = ir.operations.back();
-        if (count != 3 || mode != Reduction::Direct || ir.blocks.size() != 3 ||
+    bool bypass = std::string_view(ir.operations.front().name) == "bypass_depth";
+    if (bypass || std::string_view(ir.operations.front().name) == "radial_depth") {
+        const auto &scale = bypass ? ir.operations.back() : ir.operations[1];
+        const auto &rest = bypass ? ir.operations[1] : ir.operations.back();
+        if (count != 3 || mode != Reduction::Direct || ir.blocks.size() != (bypass ? 5 : 3) ||
             std::string_view(scale.name) != "s_buffer_load_dword" || scale.displacement != 412 ||
             scale.width != 1 || std::string_view(rest.name) != "s_buffer_load_dwordx4" ||
             rest.displacement != 416 || rest.width != 4 || scale.table != 9 || scale.table != rest.table ||
@@ -1610,6 +1614,7 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
             return {Route::PixelFallback};
         }
         Kernel k{Route::Radial};
+        k.radialBypass = bypass;
         k.uniform = {scale.table, scale.offset, 432};
         k.source = R"(#include <metal_stdlib>
 using namespace metal;

@@ -55,6 +55,8 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
     }
     if (k.route == native::Route::Radial && device) {
         verifyGraphics(device, k);
+        if (k.radialBypass)
+            puts("requires finite CBV float at byte 424 <= 0 to skip sampling");
         printf("radial depth: require canLinkRadial with row 1 UV and CBV user[%u]+%u\n", k.uniform.table,
                k.uniform.offset);
         puts(k.source.c_str());
@@ -195,7 +197,7 @@ int main(int argc, char **argv) try {
                         label = "uniform-fragment";
                         break;
                     case native::Route::Radial:
-                        label = "radial-depth";
+                        label = k.radialBypass ? "radial-bypass" : "radial-depth";
                         break;
                     case native::Route::Parity:
                         label = "parity";
