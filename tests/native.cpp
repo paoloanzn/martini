@@ -205,7 +205,21 @@ int main(int argc, char **argv) {
             assert(!native::canLinkRadial(near, radial, raster, invalid));
         }
     }
+    auto planState = raster;
+    planState.unobservedFragment = planState.unitDepthRange = planState.noDepthBounds = true;
+    planState.alwaysCompare = planState.depthWrites = true;
+    using native::RadialPlan;
+    auto radialChoice = [&] { return native::radialPlan(near, radial, planState, pass, cb); };
+    assert(radialChoice() == RadialPlan::Clear);
+    planState.alwaysCompare = false;
+    assert(radialChoice() == RadialPlan::VertexOnly);
+    planState.unitDepthRange = false;
+    assert(radialChoice() == RadialPlan::Fragment);
+    planState.unitDepthRange = true;
+    planState.noDepthBounds = false;
+    assert(radialChoice() == RadialPlan::Fragment);
     cb[103] = 0x3f7fffff;
+    assert(radialChoice() == RadialPlan::Fallback);
     assert(!native::canLinkRadial(near, radial, raster, cb));
     std::array<uint32_t, 381> frame{};
     uint32_t threshold[] = {std::bit_cast<uint32_t>(1.f)};

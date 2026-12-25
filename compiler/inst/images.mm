@@ -610,6 +610,16 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
         native::Kernel kernel;
         id<MTLFunction> function;
     };
+    auto metalFunction = [&](const std::string &source, NSString *entry, const char *path) {
+        NSError *error = nil;
+        auto library = [device newLibraryWithSource:@(source.c_str()) options:nil error:&error];
+        if (!library)
+            throw std::runtime_error(error.localizedDescription.UTF8String);
+        auto function = [library newFunctionWithName:entry];
+        if (!function)
+            throw std::runtime_error(std::string("missing render entry point: ") + path);
+        return function;
+    };
     auto compile = [&](const char *path, const char *sha, native::Route route, NSString *entry) {
         auto bytes = native::read(root / path);
         if (native::digest(bytes) != sha)
@@ -617,13 +627,7 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
         auto k = native::compile(bytes, {});
         if (k.route != route)
             throw std::runtime_error(std::string("unexpected fullscreen route: ") + path);
-        NSError *error = nil;
-        auto library = [device newLibraryWithSource:@(k.source.c_str()) options:nil error:&error];
-        if (!library)
-            throw std::runtime_error(error.localizedDescription.UTF8String);
-        auto function = [library newFunctionWithName:entry];
-        if (!function)
-            throw std::runtime_error(std::string("missing render entry point: ") + path);
+        auto function = metalFunction(k.source, entry, path);
         return Stage{path, std::move(k), function};
     };
     constexpr struct {
@@ -831,6 +835,20 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
     auto depth = [device newTextureWithDescriptor:depthDesc];
     if (!depth)
         throw std::runtime_error("missing depth target");
+    using Plan = native::RadialPlan;
+    auto depthPipeline = [&](id<MTLFunction> vs, id<MTLFunction> ps) {
+        auto pipeline = [MTLRenderPipelineDescriptor new];
+        pipeline.vertexFunction = vs;
+        pipeline.fragmentFunction = ps;
+        pipeline.depthAttachmentPixelFormat = depth.pixelFormat;
+        NSError *error = nil;
+        auto state = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
+        if (!state)
+            throw std::runtime_error(error.localizedDescription.UTF8String);
+        return state;
+    };
+    auto farVertex = metalFunction(native::fullscreenSource(true), @"fullscreen", "far vertex");
+    auto vertexOnly = depthPipeline(farVertex, nil);
     const native::DepthDraw depthDraw{.width = width,
                                       .height = height,
                                       .firstVertex = 0,
@@ -869,27 +887,12 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                     throw std::runtime_error("unexpected radial link: " + pair);
                 if (!vertex.kernel.fullscreenUV)
                     continue;
-                if (bypass) {
-                    auto invalid = params;
-                    for (uint32_t control : {0x3f800000u, 0x7fc00000u, 0xff800000u}) {
-                        invalid[424 / 4] = control;
-                        if (native::canLinkRadial(vertex.kernel, k, depthDraw, invalid))
-                            throw std::runtime_error("accepted invalid radial bypass: " + pair);
-                    }
-                }
             } else if (!native::canLinkDepth(vertex.kernel, k, depthDraw, frame, threshold))
                 throw std::runtime_error("unsupported depth pair: " + pair);
-            auto pipeline = [MTLRenderPipelineDescriptor new];
-            pipeline.vertexFunction = vertex.function;
-            pipeline.fragmentFunction = fragment.function;
-            pipeline.depthAttachmentPixelFormat = depth.pixelFormat;
-            NSError *error = nil;
-            auto state = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
-            if (!state)
-                throw std::runtime_error(error.localizedDescription.UTF8String);
+            auto state = depthPipeline(vertex.function, fragment.function);
             bool far = radial || vertex.kernel.fullscreenFar;
-            auto check = [&](MTLCompareFunction compare, bool write, bool changed, bool full = false,
-                             bool clear = false) {
+            auto check = [&](Plan plan, const auto &snapshot, MTLCompareFunction compare, bool write,
+                             bool changed, bool full = false) {
                 auto test = [MTLDepthStencilDescriptor new];
                 test.depthCompareFunction = compare;
                 test.depthWriteEnabled = write;
@@ -907,13 +910,14 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                 draw.alwaysCompare = compare == MTLCompareFunctionAlways;
                 draw.depthWrites = write;
                 draw.noDepthBounds = draw.unitDepthRange = true;
+                draw.unobservedFragment = plan != Plan::Fragment;
                 native::ClearPass coverage{.fullViewport = true,
                                            .fullScissor = full,
                                            .fullRenderArea = true,
                                            .solidRasterization = true,
                                            .unconditionalCoverage = true,
                                            .onlyDraw = true,
-                                           .unobserved = true,
+                                           .unobserved = !radial || plan != Plan::Fragment,
                                            .exclusiveTarget = true,
                                            .store = true,
                                            .singleLayer = true,
@@ -921,14 +925,34 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                 auto value = native::depthClear(vertex.kernel, k, draw, coverage, frame, threshold);
                 if (value.has_value() != (full && !radial))
                     throw std::runtime_error("unexpected depth clear eligibility: " + pair);
+                if (radial) {
+                    auto expectPlan = [&](const auto &cb, Plan expected) {
+                        if (native::canLinkRadial(vertex.kernel, k, draw, cb) !=
+                                (expected != Plan::Fallback) ||
+                            native::radialPlan(vertex.kernel, k, draw, coverage, cb) != expected)
+                            throw std::runtime_error("unexpected radial plan: " + pair);
+                    };
+                    expectPlan(snapshot, plan);
+                    auto invalid = snapshot;
+                    invalid[412 / 4] = std::bit_cast<uint32_t>(-1.f);
+                    expectPlan(invalid, Plan::Fallback);
+                    if (bypass) {
+                        invalid = snapshot;
+                        for (uint32_t control : {0x3f800000u, 0x7fc00000u, 0xff800000u}) {
+                            invalid[424 / 4] = control;
+                            expectPlan(invalid, Plan::Fallback);
+                        }
+                    }
+                }
+                bool clear = plan == Plan::Clear;
                 pass.depthAttachment.loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
                 if (clear)
-                    pass.depthAttachment.clearDepth = value.value();
+                    pass.depthAttachment.clearDepth = radial ? 1.0 : value.value();
                 pass.depthAttachment.storeAction = MTLStoreActionStore;
                 auto cb = [queue commandBuffer];
                 auto enc = [cb renderCommandEncoderWithDescriptor:pass];
                 if (!clear) {
-                    [enc setRenderPipelineState:state];
+                    [enc setRenderPipelineState:plan == Plan::VertexOnly ? vertexOnly : state];
                     [enc setDepthStencilState:ds];
                     [enc setViewport:MTLViewport{0, 0, width, height, 0, 1}];
                     [enc setCullMode:MTLCullModeNone];
@@ -950,21 +974,23 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                                                  pair);
                 }
             };
-            auto verifyDepth = [&] {
-                check(MTLCompareFunctionLess, true, !far);
-                check(MTLCompareFunctionGreater, true, far);
-                check(MTLCompareFunctionAlways, false, false);
-                check(MTLCompareFunctionAlways, true, true, true, false);
-                if (!radial)
-                    check(MTLCompareFunctionAlways, true, true, true, true);
+            auto verifyDepth = [&](const auto &snapshot) {
+                for (auto plan : {Plan::Fragment, Plan::VertexOnly}) {
+                    if (!radial && plan == Plan::VertexOnly)
+                        continue;
+                    check(plan, snapshot, MTLCompareFunctionLess, true, !far);
+                    check(plan, snapshot, MTLCompareFunctionGreater, true, far);
+                    check(plan, snapshot, MTLCompareFunctionAlways, false, false);
+                    check(plan, snapshot, MTLCompareFunctionAlways, true, true);
+                }
+                check(Plan::Fragment, snapshot, MTLCompareFunctionAlways, true, true, true);
+                check(Plan::Clear, snapshot, MTLCompareFunctionAlways, true, true, true);
             };
-            verifyDepth();
+            verifyDepth(params);
             if (bypass) {
                 auto negative = params;
                 negative[424 / 4] = std::bit_cast<uint32_t>(-1.f);
-                if (!native::canLinkRadial(vertex.kernel, k, depthDraw, negative))
-                    throw std::runtime_error("rejected negative radial bypass: " + pair);
-                verifyDepth();
+                verifyDepth(negative);
             }
             ++depthPairs;
         }

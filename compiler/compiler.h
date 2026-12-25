@@ -153,8 +153,15 @@ struct DepthDraw {
     bool noBias = false, lateTests = false, immutableInputs = false;
     // Additional facts required to substitute an unconditional depth clear.
     bool alwaysCompare = false, depthWrites = false, noDepthBounds = false, unitDepthRange = false;
-    bool unitViewport = false; // Origin (0,0), size width x height, ordinary pixel centers.
+    bool unobservedFragment = false; // No queries or counters observing fragment execution.
+    bool unitViewport = false;       // Origin (0,0), size width x height, ordinary pixel centers.
 };
+enum class RadialPlan { Fallback, Fragment, VertexOnly, Clear };
+// VertexOnly uses fullscreenSource(true) without a fragment function.
+// Clear always writes 1, including for near-plane vertices.
+std::string fullscreenSource(bool far);
+RadialPlan radialPlan(const Kernel &vertex, const Kernel &depth, const DepthDraw &draw, const ClearPass &pass,
+                      std::span<const uint32_t> params);
 bool canLinkRadial(const Kernel &vertex, const Kernel &depth, const DepthDraw &draw,
                    std::span<const uint32_t> params);
 bool canLinkDepth(const Kernel &vertex, const Kernel &depth, const DepthDraw &draw,

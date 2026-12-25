@@ -1157,6 +1157,13 @@ std::optional<uint32_t> parityMask(const Kernel &vertex, const Kernel &fragment,
     }
     return mask;
 }
+std::string fullscreenSource(bool far) {
+    std::string source = "#include <metal_stdlib>\nusing namespace metal;\n"
+                         "vertex float4 fullscreen(uint i [[vertex_id]]) {\n"
+                         "    return float4(i == 2 ? 3.0f : -1.0f, i == 1 ? -3.0f : 1.0f, ";
+    source += far ? "1.0f" : "0.0f";
+    return source + ", 1.0f);\n}\n";
+}
 static bool compatibleDepth(const Kernel &vertex, const DepthDraw &draw) {
     return vertex.route == Route::Vertex && draw.width && draw.height && draw.width <= 16384 &&
            draw.height <= 16384 && !draw.firstVertex && draw.vertexCount == 3 && draw.nonIndexedFullscreen &&
@@ -1178,6 +1185,22 @@ bool canLinkRadial(const Kernel &vertex, const Kernel &depth, const DepthDraw &d
     return f(412) >= 1 && f(412) <= 2 && f(416) >= 1 && f(416) <= 2 && std::abs(f(420)) <= 2 &&
            std::abs(f(428)) <= 1;
 }
+static bool overwritesDepth(const DepthDraw &draw, const ClearPass &pass) {
+    return draw.alwaysCompare && draw.depthWrites && draw.noDepthBounds && draw.unitDepthRange &&
+           pass.fullOverwrite();
+}
+RadialPlan radialPlan(const Kernel &vertex, const Kernel &depth, const DepthDraw &draw, const ClearPass &pass,
+                      std::span<const uint32_t> params) {
+    if (!canLinkRadial(vertex, depth, draw, params))
+        return RadialPlan::Fallback;
+    if (!draw.unobservedFragment || !draw.unitDepthRange || !draw.noDepthBounds)
+        return RadialPlan::Fragment;
+    if (overwritesDepth(draw, pass))
+        return RadialPlan::Clear;
+    // The replacement triangle has identical XY and W. Unit depth range,
+    // no bias or clipping and Z=W preserve the explicit fragment depth 1.
+    return RadialPlan::VertexOnly;
+}
 bool canLinkDepth(const Kernel &vertex, const Kernel &depth, const DepthDraw &draw,
                   std::span<const uint32_t> frame, std::span<const uint32_t> threshold) {
     if (depth.route != Route::Depth || !compatibleDepth(vertex, draw) ||
@@ -1193,8 +1216,7 @@ bool canLinkDepth(const Kernel &vertex, const Kernel &depth, const DepthDraw &dr
 std::optional<double> depthClear(const Kernel &vertex, const Kernel &depth, const DepthDraw &draw,
                                  const ClearPass &pass, std::span<const uint32_t> frame,
                                  std::span<const uint32_t> threshold) {
-    if (!draw.alwaysCompare || !draw.depthWrites || !draw.noDepthBounds || !draw.unitDepthRange ||
-        !pass.fullOverwrite() || !canLinkDepth(vertex, depth, draw, frame, threshold))
+    if (!overwritesDepth(draw, pass) || !canLinkDepth(vertex, depth, draw, frame, threshold))
         return std::nullopt;
     return vertex.fullscreenFar ? 1.0 : 0.0;
 }
@@ -1594,11 +1616,7 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         Kernel vertex{Route::Vertex};
         vertex.fullscreenFar = z != 0;
         vertex.fullscreenUV = ir.operations.front().offset == 1;
-        vertex.source = "#include <metal_stdlib>\nusing namespace metal;\n"
-                        "vertex float4 fullscreen(uint i [[vertex_id]]) {\n"
-                        "    return float4(i == 2 ? 3.0f : -1.0f, i == 1 ? -3.0f : 1.0f, ";
-        vertex.source += z ? "1.0f" : "0.0f";
-        vertex.source += ", 1.0f);\n}\n";
+        vertex.source = fullscreenSource(vertex.fullscreenFar);
         return vertex;
     }
     bool bypass = std::string_view(ir.operations.front().name) == "bypass_depth";
