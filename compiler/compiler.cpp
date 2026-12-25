@@ -568,23 +568,31 @@ struct Lower {
         require(!kernel.image && kernel.rows == 1);
         bufferSeen = true;
         auto addr = get(r.src[0]);
+        bool typed = std::string_view(r.name) == "buffer_store_format_xyzw";
+        if (typed)
+            require(store && r.stride == 4 && !r.displacement && r.width == 4 && mode == Reduction::Direct);
+        if (store) {
+            require(!kernel.output.step || kernel.r32Output == typed);
+            kernel.r32Output = typed;
+        }
+        unsigned width = typed ? 1u : r.width;
         if (kernel.single || kernel.initializer) {
             // Fixed byte intervals in a single active lane. No intervening
             // observers or other groups can race these writes.
-            require(addr.kind == Kind::Literal && r.width >= 1 && r.width <= 4 && r.displacement % 4 == 0 &&
+            require(addr.kind == Kind::Literal && width >= 1 && width <= 4 && r.displacement % 4 == 0 &&
                     r.stride);
             if (std::string_view(r.name) == "buffer_load_format_x") {
                 require(r.stride == 4 && !r.displacement);
                 kernel.r32Input = true;
             }
             uint64_t start = uint64_t(r.stride) * addr.number + r.displacement;
-            uint64_t end = start + r.width * 4;
+            uint64_t end = start + width * 4;
             require(start % 4 == 0 && end <= UINT32_MAX &&
-                    (r.stride == 1 || r.displacement + 4 * r.width <= r.stride));
+                    (r.stride == 1 || r.displacement + 4 * width <= r.stride));
             auto &b = store ? kernel.output : kernel.input;
             require(!b.step || (b.table == r.table && b.offset == r.offset));
             b = {r.table, r.offset, std::max(b.step, unsigned(end))};
-            for (unsigned j = 0; j < r.width; ++j) {
+            for (unsigned j = 0; j < width; ++j) {
                 auto idx = to_string(start / 4 + j);
                 if (store)
                     body += "    out[" + idx + "] = " + get(r.src[j + 1]).msl() + ";\n";
@@ -595,31 +603,31 @@ struct Lower {
         }
         if (addr.kind == Kind::Index && store) {
             require(!kernel.output.step && kernel.input.step == 8 && r.stride == 4 && !r.displacement &&
-                    r.width == 1 && std::string_view(r.name) == "buffer_store_dword");
+                    width == 1 && std::string_view(r.name) == "buffer_store_dword");
             kernel.output = {r.table, r.offset, 4};
             kernel.scatter = true;
             body += "    out[" + addr.msl() + "] = " + get(r.src[1]).msl() + ";\n";
             return;
         }
-        require(addr.kind == Kind::Linear && r.width >= 1 && r.width <= 4);
+        require(addr.kind == Kind::Linear && width >= 1 && width <= 4);
         std::string name = store ? "buffer_store_dword" : "buffer_load_dword";
-        if (r.width > 1)
-            name += "x" + to_string(r.width);
-        require(name == r.name);
+        if (width > 1)
+            name += "x" + to_string(width);
+        require(typed || name == r.name);
         uint64_t step = uint64_t(addr.number) * r.stride;
         // Every access lies wholly inside a lane-private interval. This also
         // excludes record overlap, misaligned dwords and 32-bit wraparound
         // when combined with the launch-time size check in accepts().
         require(step <= UINT32_MAX && step % 4 == 0 && r.displacement % 4 == 0 &&
-                uint64_t(r.displacement) + 4 * r.width <= step);
+                uint64_t(r.displacement) + 4 * width <= step);
         if (r.stride != 1)
-            require(r.displacement + 4 * r.width <= r.stride);
+            require(r.displacement + 4 * width <= r.stride);
         Binding b{r.table, r.offset, uint32_t(step)};
         auto &binding = store ? kernel.output : kernel.input;
         require(!binding.step || binding == b);
         binding = b;
         if (mode == Reduction::Packed) {
-            require(kernel.guarded && !store && !packedLoad && step == 4 && r.width == 1 && !r.displacement);
+            require(kernel.guarded && !store && !packedLoad && step == 4 && width == 1 && !r.displacement);
             packedLoad = &r;
         }
         auto index = [&](unsigned j) {
@@ -627,15 +635,15 @@ struct Lower {
         };
         // Vectorize only aligned full records. uint3 has 16-byte alignment
         // and must never overwrite the unobserved fourth word.
-        bool wide = store && (r.width == 2 || r.width == 4) && step == 4 * r.width;
+        bool wide = store && (width == 2 || width == 4) && step == 4 * width;
         if (wide) {
-            auto type = "uint" + to_string(r.width);
+            auto type = "uint" + to_string(width);
             body += "    ((device " + type + "*)out)[i] = " + type + "(";
-            for (unsigned j = 0; j < r.width; ++j)
+            for (unsigned j = 0; j < width; ++j)
                 body += (j ? ", " : "") + get(r.src[j + 1]).msl();
             body += ");\n";
         } else
-            for (unsigned j = 0; j < r.width; ++j) {
+            for (unsigned j = 0; j < width; ++j) {
                 if (store)
                     body += "    out[" + index(j) + "] = " + get(r.src[j + 1]).msl() + ";\n";
                 else
@@ -1101,7 +1109,10 @@ bool Kernel::acceptsScatter(size_t lanes, std::span<const uint32_t> pairs, size_
     }
     return true;
 }
-bool Kernel::accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t uniformBytes) const {
+bool Kernel::accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t uniformBytes,
+                     bool identityR32Output) const {
+    if (r32Output && !identityR32Output)
+        return false;
     auto fits = [&](unsigned step, size_t length) {
         return !step || (lanes <= UINT32_MAX / step && lanes <= length / step);
     };
@@ -1216,7 +1227,7 @@ bool interpretSingle(std::span<const uint8_t> container, std::span<const uint32_
             require(r.displacement % 4 == 0 && r.displacement / 4 < params.size());
             set(params[r.displacement / 4]);
         } else if (op == "buffer_load_format_x" || op == "buffer_atomic_add" ||
-                   op.starts_with("buffer_store_dword")) {
+                   op == "buffer_store_format_xyzw" || op.starts_with("buffer_store_dword")) {
             uint64_t address = uint64_t(src(0)) * r.stride + r.displacement;
             require(address % 4 == 0);
             size_t index = address / 4;
@@ -1227,8 +1238,9 @@ bool interpretSingle(std::span<const uint8_t> container, std::span<const uint32_
                 require(index < output.size());
                 output[index] += src(1);
             } else {
-                require(index + r.width <= output.size());
-                for (unsigned j = 0; j < r.width; ++j)
+                auto width = op == "buffer_store_format_xyzw" ? 1u : r.width;
+                require(index + width <= output.size());
+                for (unsigned j = 0; j < width; ++j)
                     output[index + j] = src(1 + j);
             }
         } else

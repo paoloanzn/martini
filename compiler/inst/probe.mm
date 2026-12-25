@@ -391,6 +391,117 @@ void branchInitializers(Device device, id<MTLCommandQueue> queue, const std::fil
           });
     puts("3 branch initializers passed CPU and padding checks");
 }
+void r32Outputs(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
+    enum Writes { ClearOne, ResetFour, Sparse, CopyCount, ClearAll, RootLimit, ProductLimit };
+    struct Program {
+        const char *path, *sha;
+        Writes writes;
+        unsigned singleBytes, paramBytes;
+    };
+    constexpr Program programs[] = {
+        {"1f/1f32b2302bce7ce478f84e13e93e624713ea66312858fdcd1649d9f5c8e49d38.bin",
+         "dad88f4fe4dbd9d62c55dacfdec03eb1030b46801492ddb6ea7639967c90930a", ClearOne, 4, 0},
+        {"9d/9d3ff491fc2f5d847da796dee674315dc5cdcb373c0925e172c90bf0c565540f.bin",
+         "302194621852cb9df35d1ffab84c35acf030f5eabee003048168c2c87ddc6bb0", ResetFour, 16, 0},
+        {"65/654ee96fe022c59d1110e54d9d0b0a5275f5414af5e2cc7e5cce9b269f8d84a9.bin",
+         "533818eddf7bd83e2f45139439a7cb8d7b22e36d694d8c44a1837dfac76d8ea8", Sparse, 44, 0},
+        {"1c/1c7e5f3b44c8904084707f2e2460756c2005dadbdd79398c36f903f0311dbcba.bin",
+         "36c3c801a4c15a534e3014a302cfa32c72af9c279ff40a28e6634cc0a68e4e78", CopyCount, 16, 4},
+        {"84/84c6f4ea5aeb0dde05d0c6311db3ea5988bc928abeb9b32e3e4143e0c702c2ec.bin",
+         "973aa106328b404bec1e6450529754b98f2686eaa25cf14e05cd6955dcfcf50e", ClearAll, 0, 0},
+        {"15/1580e5a72e54fcdf2dc13a3c8a419d92f02d7374d7ffb3c7295ad351ac5b1fc2.bin",
+         "2125e59bb094a42e48a9bff967ad190c8c87802e54ce3c83df777b9ea5361d82", ClearAll, 0, 0},
+        {"91/91b10a73e48b21924879a9619e20a7c0bfac13a60b9b03b556de7e098d7412c4.bin",
+         "a483b272c6437729bc7a21586282a756697db28a7aa17819a23cac1749ed99dd", RootLimit, 0, 0},
+        {"de/dede4add85d1b30065f881bca4ce61a3d75c45deacaae16556c63bc04c4a8d83.bin",
+         "1297e2947fd870facb8edc225b72df46c5d57fed21d74a43cc2b43859d478d92", RootLimit, 0, 0},
+        {"76/76fdb58dbf701cbed15eb784b74a5579d4f3875fe57de74165eb819f1b0ef62d.bin",
+         "ba76b8c48bdc1f2303751127ccf0a90c1f5be294181390839832d9a3921fff35", ProductLimit, 0, 152},
+    };
+    std::mt19937 rng(32);
+    for (auto [path, sha, writes, singleBytes, paramBytes] : programs) {
+        auto bytes = native::read(root / path);
+        if (native::digest(bytes) != sha)
+            throw std::runtime_error(std::string("unexpected R32Uint program: ") + path);
+        unsigned lanes = singleBytes ? 1 : 192;
+        unsigned size = singleBytes ? singleBytes : lanes * 4;
+        // Identity R32Uint: one unconverted X word per element, no view gap or alias.
+        auto out = [device newBufferWithLength:size + 256 options:MTLResourceStorageModeShared];
+        if (!out)
+            throw std::runtime_error("R32Uint output allocation failed");
+        native::Compiled pipeline{};
+        for (uint32_t limit : {0u, 1u, 63u, 64u, 65u, 191u, 192u, UINT32_MAX})
+            @autoreleasepool {
+                uint32_t roots[] = {0, 0, 0, 0, 0, limit};
+                auto k = native::compile(bytes, roots, native::Reduction::Direct);
+                if (!k.r32Output || k.single != bool(singleBytes) || k.threads != (singleBytes ? 1u : 64u) ||
+                    k.accepts(lanes, 0, out.length, paramBytes) ||
+                    !k.accepts(lanes, 0, size, paramBytes, true) ||
+                    k.accepts(lanes, 0, size - 1, paramBytes, true) ||
+                    k.accepts(lanes + 1, 0, out.length, paramBytes, true) ||
+                    (paramBytes && k.accepts(lanes, 0, size, paramBytes - 1, true)))
+                    throw std::runtime_error(std::string("unexpected R32Uint contract: ") + path);
+                if (!pipeline.state || writes == RootLimit)
+                    pipeline = native::compileMetal(device, k.source);
+                uint32_t params[38];
+                for (auto &word : params)
+                    word = rng();
+                std::vector<uint32_t> expected(out.length / 4);
+                for (auto &word : expected)
+                    word = rng() | 1u;
+                memcpy(out.contents, expected.data(), out.length);
+                switch (writes) {
+                case ClearOne:
+                    expected[0] = 0;
+                    break;
+                case ResetFour:
+                    expected[0] = expected[1] = expected[3] = 0;
+                    expected[2] = UINT32_MAX;
+                    break;
+                case Sparse:
+                    expected[0] = expected[8] = 0;
+                    expected[1] = expected[2] = expected[9] = expected[10] = 1;
+                    break;
+                case CopyCount:
+                    expected[0] = 6;
+                    expected[1] = params[0];
+                    expected[2] = expected[3] = 0;
+                    break;
+                case ClearAll:
+                    std::fill_n(expected.begin(), lanes, 0);
+                    break;
+                case RootLimit:
+                    std::fill_n(expected.begin(), std::min(lanes, limit), 0);
+                    break;
+                case ProductLimit:
+                    // Exercise partial groups and wraparound in both multiply and shift.
+                    if (limit == UINT32_MAX) {
+                        params[36] = params[37] = UINT32_MAX;
+                    } else if (limit < lanes) {
+                        params[36] = limit == 64 ? 0x20000001u : limit % 8;
+                        params[37] = 3;
+                    }
+                    std::fill_n(expected.begin(), std::min(lanes, (params[36] * params[37]) << 3), 0);
+                    break;
+                }
+                auto cb = [queue commandBuffer];
+                auto e = [cb computeCommandEncoder];
+                [e setComputePipelineState:pipeline.state];
+                [e setBuffer:out offset:0 atIndex:1];
+                if (paramBytes)
+                    [e setBytes:params length:paramBytes atIndex:2];
+                [e dispatchThreads:MTLSizeMake(lanes, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(k.threads, 1, 1)];
+                [e endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted ||
+                    memcmp(out.contents, expected.data(), out.length))
+                    throw std::runtime_error(std::string("R32Uint output mismatch: ") + path);
+            }
+    }
+    puts("9 identity R32Uint outputs matched CPU references including padding");
+}
 void singleLane(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
     struct Program {
         const char *path, *sha;
@@ -696,6 +807,7 @@ int main(int argc, char **argv) try {
         maskedShuffles(device, queue);
         mipAgreement(device, queue);
         branchInitializers(device, queue, argv[1]);
+        r32Outputs(device, queue, argv[1]);
         singleLane(device, queue, argv[1]);
         for (unsigned test = 0; test < std::size(fixtures); ++test)
             for (unsigned limit : {0u, 1u, 31u, 32u, 33u, 65u, 2048u})

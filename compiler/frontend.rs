@@ -934,7 +934,18 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                     && !cache.dlc
                     && (1..=4).contains(dwords) =>
                 {
-                    let store = name.starts_with("buffer_store_dword")
+                    // Preserve all four VGPRs. Only the backend's identity R32Uint
+                    // output contract permits storing X as a single dword.
+                    let formatted = name == "buffer_store_format_xyzw"
+                        && !init
+                        && !counted
+                        && rows == 1
+                        && *dwords == 4
+                        && !*offen
+                        && *offset == 0
+                        && i.writes.is_empty();
+                    let store = formatted
+                        || name.starts_with("buffer_store_dword")
                         || (name == "buffer_atomic_add" && *dwords == 1 && i.writes.is_empty());
                     if !store
                         && !name.starts_with("buffer_load_dword")
@@ -963,7 +974,10 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                             return None;
                         }
                     }
-                    if (*offen && r.stride != 1) || (*idxen && r.stride % 4 != 0) {
+                    if (formatted && r.stride != 4)
+                        || (*offen && r.stride != 1)
+                        || (*idxen && r.stride % 4 != 0)
+                    {
                         return None;
                     }
                     r.width = (*dwords).into();

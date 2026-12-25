@@ -124,6 +124,14 @@ int main(int argc, char **argv) {
     images[0].transient = true;
     assert(pair(rg, red).route == Route::Fallback);
     images[0].transient = false;
+    auto typedCode = load("654ee96fe022");
+    auto typed = native::compile(typedCode, {});
+    assert(typed.r32Output && typed.single && !typed.accepts(1, 0, 44));
+    assert(typed.accepts(1, 0, 44, 0, true) && !typed.accepts(1, 0, 43, 0, true));
+    std::array<uint32_t, 12> sparse;
+    sparse.fill(7);
+    assert(native::interpretSingle(typedCode, {}, {}, {}, sparse));
+    assert((sparse == std::array<uint32_t, 12>{0, 1, 1, 7, 7, 7, 7, 7, 0, 1, 1, 7}));
     auto checkInitializer = [&](const char *id, unsigned lanes, unsigned bytes, unsigned params) {
         auto code = load(id);
         native::Coverage flow;

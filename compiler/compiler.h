@@ -59,12 +59,15 @@ struct Kernel {
     // Exactly one original group. Only local lane zero writes; output.step
     // is the full fixed span, not a byte stride per dispatched thread.
     bool initializer = false;
+    // Typed XYZW stores require an identity R32Uint UAV. Only X is written.
+    bool r32Output = false;
     bool acceptsScatter(size_t lanes, std::span<const uint32_t> pairs, size_t outBytes,
                         size_t paramBytes) const;
     bool guarded = false;
     unsigned limitX = 0, limitY = 0;
     std::string source{};
-    bool accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t uniformBytes = 0) const;
+    bool accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t uniformBytes = 0,
+                 bool identityR32Output = false) const;
 };
 // Closed offline graph: one distinct allocation per nonzero ID. Only
 // whole, single-level RGBA16Uint textures. No views, external aliases or
