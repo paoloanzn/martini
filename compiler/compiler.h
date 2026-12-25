@@ -29,6 +29,7 @@ struct Binding {
     bool operator==(const Binding &) const = default;
 };
 enum class Reduction { Direct, SIMD, Group, Tiled, Tiled8, Packed };
+struct ClearPass;
 struct Kernel {
     Route route;
     unsigned colorWords = 0;
@@ -37,6 +38,7 @@ struct Kernel {
     unsigned threads = 0, rows = 1;
     // RGBA16Uint or center-sampled RGBA8Unorm: source components 0..3, or 4 for constant zero.
     bool image = false;
+    bool acceptsZeroClear(unsigned width, unsigned height, const ClearPass &pass) const;
     // One Xbox group, one output row. R32Uint views, width == threads.
     // Direct launches one group of that width. Parallel modes require
     // SIMD32. SIMD and Group use one group per column: exactly 32 threads
@@ -114,6 +116,8 @@ struct ClearPass {
     bool solidRasterization = false, unconditionalCoverage = false, onlyDraw = false;
     bool unobserved = false, exclusiveTarget = false, store = false;
     bool singleLayer = false, noAlphaToOne = false;
+    bool renderableRGBA16Uint = false;
+    bool fullOverwrite() const;
 };
 // On success widen each colorBits channel from binary32 to binary64 for
 // MTLClearColor. The IR only admits positive zero or finite normal values.

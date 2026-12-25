@@ -1060,9 +1060,20 @@ bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment, const Fulls
 }
 bool canClearFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw,
                         const ClearPass &pass) {
-    return canLinkFullscreen(vertex, fragment, draw) && pass.fullViewport && pass.fullScissor &&
-           pass.fullRenderArea && pass.solidRasterization && pass.unconditionalCoverage && pass.onlyDraw &&
-           pass.unobserved && pass.exclusiveTarget && pass.store && pass.singleLayer && pass.noAlphaToOne;
+    return canLinkFullscreen(vertex, fragment, draw) && pass.fullOverwrite();
+}
+bool ClearPass::fullOverwrite() const {
+    return fullViewport && fullScissor && fullRenderArea && solidRasterization && unconditionalCoverage &&
+           onlyDraw && unobserved && exclusiveTarget && store && singleLayer && noAlphaToOne;
+}
+bool Kernel::acceptsZeroClear(unsigned width, unsigned height, const ClearPass &pass) const {
+    // Only replace an exact grid over the entire texture. No source, extra
+    // output, or observable work outside this single unsigned zero store.
+    return route == Route::Metal && image && !single && !guarded && !sampled && !array && !columns &&
+           !input.step && !uniform.step && !imageOutput2.step && !halfSize.step && output.step == 8 &&
+           channels == std::array<unsigned, 4>{4, 4, 4, 4} && width && height && width <= 16384 &&
+           height <= 16384 && threads && rows && !(width % threads) && !(height % rows) &&
+           pass.renderableRGBA16Uint && pass.fullOverwrite();
 }
 Kernel fuseImagePasses(std::span<const ImageResource> resources, std::span<const ImagePass> passes,
                        size_t producer) {

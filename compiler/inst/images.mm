@@ -892,6 +892,7 @@ void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned sampl
             desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
             auto src = [device newTextureWithDescriptor:desc];
             auto tmp = [device newTextureWithDescriptor:desc];
+            desc.usage |= MTLTextureUsageRenderTarget;
             auto dst = [device newTextureWithDescriptor:desc];
             if (!src || !tmp || !dst)
                 throw std::runtime_error("missing texture");
@@ -915,17 +916,43 @@ void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned sampl
                 input[i][0] = uint16_t(i);
             input[0] = {0, 65535, 1, 32768};
             [src replaceRegion:region mipmapLevel:0 withBytes:input.data() bytesPerRow:width * 8];
-            auto submit = [&](const Pass *single) {
+            const native::ClearPass full{.fullViewport = true,
+                                         .fullScissor = true,
+                                         .fullRenderArea = true,
+                                         .solidRasterization = true,
+                                         .unconditionalCoverage = true,
+                                         .onlyDraw = true,
+                                         .unobserved = true,
+                                         .exclusiveTarget = true,
+                                         .store = true,
+                                         .singleLayer = dst.textureType == MTLTextureType2D,
+                                         .noAlphaToOne = true,
+                                         .renderableRGBA16Uint =
+                                             dst.pixelFormat == MTLPixelFormatRGBA16Uint &&
+                                             (dst.usage & MTLTextureUsageRenderTarget)};
+            auto submit = [&](const Pass *single, bool clear = false) {
                 @autoreleasepool {
                     auto cb = [queue commandBuffer];
-                    auto enc = [cb computeCommandEncoder];
-                    if (single)
-                        single->encode(enc, src, dst);
-                    else {
-                        passes[0].encode(enc, src, tmp);
-                        passes[1].encode(enc, tmp, dst);
+                    if (clear) {
+                        if (!single || !single->kernel.acceptsZeroClear(width, height, full))
+                            throw std::runtime_error("ineligible zero clear");
+                        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                        auto color = pass.colorAttachments[0];
+                        color.texture = dst;
+                        color.loadAction = MTLLoadActionClear;
+                        color.clearColor = MTLClearColorMake(0, 0, 0, 0);
+                        color.storeAction = MTLStoreActionStore;
+                        [[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
+                    } else {
+                        auto enc = [cb computeCommandEncoder];
+                        if (single)
+                            single->encode(enc, src, dst);
+                        else {
+                            passes[0].encode(enc, src, tmp);
+                            passes[1].encode(enc, tmp, dst);
+                        }
+                        [enc endEncoding];
                     }
-                    [enc endEncoding];
                     [cb commit];
                     [cb waitUntilCompleted];
                     if (cb.status != MTLCommandBufferStatusCompleted || cb.GPUEndTime <= cb.GPUStartTime)
@@ -933,10 +960,13 @@ void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned sampl
                     return 1e6 * (cb.GPUEndTime - cb.GPUStartTime);
                 }
             };
-            auto check = [&](const Pass *single, const Case &test) {
+            auto seed = [&] {
                 std::fill(result.begin(), result.end(), Pixel{17, 19, 23, 29});
                 [dst replaceRegion:region mipmapLevel:0 withBytes:result.data() bytesPerRow:width * 8];
-                submit(single);
+            };
+            auto check = [&](const Pass *single, const Case &test, bool clear = false) {
+                seed();
+                submit(single, clear);
                 [dst getBytes:result.data() bytesPerRow:width * 8 fromRegion:region mipmapLevel:0];
                 for (size_t i = 0; i < result.size(); ++i)
                     for (unsigned j = 0; j < 4; ++j) {
@@ -953,33 +983,63 @@ void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned sampl
             };
             // All cases run at the first resolution. Only launch full
             // original groups (1080 isn't a multiple of 16).
-            for (size_t i = 0; i < passes.size(); ++i)
-                if (height % passes[i].kernel.rows == 0)
-                    check(&passes[i], cases[i]);
-            check(nullptr, cases[1]);
-            check(&fused, cases[1]);
-            std::vector<double> separate, combined, gain;
-            for (unsigned i = 0; i < samples + 5; ++i) {
-                double a, b;
-                if (i % 2) {
-                    a = submit(nullptr);
-                    b = submit(&fused);
-                } else {
-                    b = submit(&fused);
-                    a = submit(nullptr);
-                }
-                if (i >= 5) {
-                    separate.push_back(a);
-                    combined.push_back(b);
-                    gain.push_back(100 * (1 - b / a));
+            const Pass *zero = nullptr;
+            unsigned verified = 0;
+            for (size_t i = 0; i < passes.size(); ++i) {
+                const auto &k = passes[i].kernel;
+                const auto &test = cases[i];
+                bool groups = width % k.threads == 0 && height % k.rows == 0;
+                bool expected = groups && !test.single && !test.limitX &&
+                                test.channels == std::array<unsigned, 4>{4, 4, 4, 4};
+                if (k.acceptsZeroClear(width, height, full) != expected)
+                    throw std::runtime_error(std::string("zero clear eligibility mismatch: ") + test.path);
+                if (groups)
+                    check(&passes[i], test);
+                if (expected) {
+                    check(&passes[i], test, true);
+                    ++verified;
+                    if (!zero && k.threads == 8 && k.rows == 8)
+                        zero = &passes[i];
                 }
             }
-            for (auto *v : {&separate, &combined, &gain})
-                std::sort(v->begin(), v->end());
+            if (!zero || verified != (height == 1080 ? 5u : 6u))
+                throw std::runtime_error("unexpected zero clear coverage");
+            check(nullptr, cases[1]);
+            check(&fused, cases[1]);
+            auto measure = [&](auto run) {
+                std::vector<double> baseline, candidate, gain;
+                for (unsigned i = 0; i < samples + 5; ++i) {
+                    double us[2];
+                    for (unsigned j = 0; j < 2; ++j) {
+                        bool alternate = (i + j) % 2;
+                        us[alternate] = run(alternate);
+                    }
+                    if (i >= 5) {
+                        baseline.push_back(us[0]);
+                        candidate.push_back(us[1]);
+                        gain.push_back(100 * (1 - us[1] / us[0]));
+                    }
+                }
+                for (auto *v : {&baseline, &candidate, &gain})
+                    std::sort(v->begin(), v->end());
+                return std::array{baseline[samples / 2], candidate[samples / 2], gain[samples / 2],
+                                  gain[(samples - 1) / 10], gain[(samples - 1) * 9 / 10]};
+            };
+            auto [separate, combined, gain, low, high] =
+                measure([&](bool combine) { return submit(combine ? &fused : nullptr); });
             printf("%ux%u separate %.2f us fused %.2f us paired %+.1f%% [%+.1f,%+.1f] avoided %.2f MiB "
                    "logical traffic\n",
-                   width, height, separate[samples / 2], combined[samples / 2], gain[samples / 2],
-                   gain[(samples - 1) / 10], gain[(samples - 1) * 9 / 10], width * height * 16. / 1048576);
+                   width, height, separate, combined, gain, low, high, width * height * 16. / 1048576);
+            if (height >= 1080) {
+                auto [compute, clear, savings, p10, p90] = measure([&](bool useClear) {
+                    seed();
+                    return submit(zero, useClear);
+                });
+                double kb = width * height * 8. / 1000;
+                printf("%ux%u zero 8x8 compute %.2f us clear %.2f us paired %+.1f%% [%+.1f,%+.1f] "
+                       "logical %.1f -> %.1f GB/s\n",
+                       width, height, compute, clear, savings, p10, p90, kb / compute, kb / clear);
+            }
         }
     }
 }

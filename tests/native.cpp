@@ -149,6 +149,12 @@ int main(int argc, char **argv) {
     auto masked = native::compile(load("1284e5cc41"), {});
     assert(masked.route == Route::Metal && !masked.sampled && masked.source == red.source);
     auto clear = native::compile(load("d101b70715"), {});
+    assert(!clear.acceptsZeroClear(64, 64, pass));
+    pass.renderableRGBA16Uint = true;
+    assert(clear.acceptsZeroClear(64, 64, pass) && !clear.acceptsZeroClear(63, 64, pass));
+    assert(!red.acceptsZeroClear(64, 64, pass));
+    pass.fullScissor = false;
+    assert(!clear.acceptsZeroClear(64, 64, pass));
     auto copy = native::compile(load("b6f96675c7"), {});
     for (auto prefix : {"14bebd164d6d", "b4a08f79669b"}) {
         auto grid = native::compile(load(prefix), {});
