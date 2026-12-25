@@ -173,7 +173,14 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
     // A terminal EXEC guard only skips the side-effecting tail. No joins
     // carrying values, mask restoration, wave operations or divergent barriers.
     let blocks = &p.blocks;
+    // Uniform zero-trip diamond around a single-block counted loop.
+    // Preserve incoming edges in entry/backedge and loop/empty order.
+    let counted = matches!(blocks.as_slice(),[a,b,c,d,e,f] if
+        a.exit==(Exit::Branch{taken:4,not_taken:1}) && b.exit==Exit::Jump(2) &&
+        c.exit==(Exit::Branch{taken:2,not_taken:3}) && d.exit==Exit::Jump(5) && e.exit==Exit::Jump(5) && f.exit==Exit::End &&
+        a.insts.last()?.name()=="s_cbranch_scc1" && c.insts.last()?.name()=="s_cbranch_scc0");
     let guarded = match blocks.as_slice() {
+        _ if counted => false,
         [b] if b.exit == Exit::End => false,
         [a, b, end]
             if a.exit
@@ -194,7 +201,10 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
         }
         _ => return None,
     };
-    if blocks.iter().any(|b| !b.phis.is_empty())
+    if blocks
+        .iter()
+        .enumerate()
+        .any(|(j, b)| !b.phis.is_empty() && !(counted && (j == 2 || j == 5)))
         || blocks.last()?.insts.last()?.name() != "s_endpgm"
     {
         return None;
@@ -233,6 +243,7 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
     let io = io::raise(&p, n).ok()?;
     let mut header = Record::new("compute")?;
     header.width = threads;
+    header.displacement = u32::from(counted);
     header.stride = rows;
     let mut out = vec![header];
     for (v, input) in io.inputs {
@@ -261,11 +272,49 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
         out.push(r);
     }
     for (block, b) in blocks.iter().enumerate() {
+        if counted {
+            let mut r = Record::new("block")?;
+            r.width = block as u32;
+            out.push(r);
+            for phi in &b.phis {
+                let mut r = Record::new("phi")?;
+                r.dst[0] = phi.value.0;
+                let order = if block == 2 { [1, 2] } else { [3, 4] };
+                for (j, pred) in order.iter().enumerate() {
+                    r.src[j] = phi
+                        .args
+                        .get(b.preds.iter().position(|k| k == pred)?)?
+                        .0
+                        .into();
+                }
+                out.push(r);
+            }
+        }
         for (index, i) in b.insts.iter().enumerate() {
             report.reason = i.name();
             let site = (block, index);
             let mut r = Record::new(i.name())?;
             match (&i.fields, i.name()) {
+                (Fields::Sopp { .. }, "s_branch") if counted && index + 1 == b.insts.len() => {
+                    continue;
+                }
+                (Fields::Sopp { .. }, "s_cbranch_scc1" | "s_cbranch_scc0")
+                    if counted && index + 1 == b.insts.len() =>
+                {
+                    r.src[0] = i.read(Reg::Scc)?.0.into();
+                }
+                (
+                    Fields::Sop {
+                        dst: None,
+                        src,
+                        imm: None,
+                    },
+                    "s_cmp_eq_u32",
+                ) if counted && src.len() == 2 => {
+                    r.dst[0] = i.write(Reg::Scc)?.0;
+                    r.src[0] = read(i, src[0])?;
+                    r.src[1] = read(i, src[1])?;
+                }
                 (Fields::Sopp { imm: 0 }, "s_endpgm")
                     if block + 1 == blocks.len() && index + 1 == b.insts.len() =>
                 {
@@ -410,18 +459,17 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                     },
                     name @ ("image_load" | "image_store" | "image_sample_l" | "image_sample_lz"),
                 ) if !cache.glc && !cache.slc && !cache.dlc => {
-                    let [
-                        Operand::Vector {
-                            reg: xy,
-                            dwords: count,
-                        },
-                    ] = addr.as_slice()
-                    else {
-                        return None;
+                    let (xy, row, count) = match addr.as_slice() {
+                        [Operand::Vector { reg, dwords }] => (*reg, reg.checked_add(1)?, *dwords),
+                        [
+                            Operand::Vector { reg: x, dwords: 1 },
+                            Operand::Vector { reg: y, dwords: 1 },
+                        ] => (*x, *y, 2),
+                        _ => return None,
                     };
                     let sample = name.starts_with("image_sample");
                     let array = *dim == 5;
-                    if *count != 2 + u8::from(array) + u8::from(name == "image_sample_l")
+                    if count != 2 + u8::from(array) + u8::from(name == "image_sample_l")
                         || *unorm == sample
                         || sampler.is_some() != sample
                     {
@@ -470,8 +518,8 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                     )?;
                     r.stride = u32::from(array);
                     r.width = (*dmask).into();
-                    r.src[0] = i.read(Reg::V(*xy))?.0.into();
-                    r.src[1] = i.read(Reg::V(xy.checked_add(1)?))?.0.into();
+                    r.src[0] = i.read(Reg::V(xy))?.0.into();
+                    r.src[1] = i.read(Reg::V(row))?.0.into();
                     for j in 0..*dwords {
                         let v = Reg::V(reg.checked_add(j)?);
                         if store {

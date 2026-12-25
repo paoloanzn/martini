@@ -21,6 +21,11 @@ struct Kernel {
     unsigned threads = 0, rows = 1;
     // RGBA16Uint or center-sampled RGBA8Unorm: source components 0..3, or 4 for constant zero.
     bool image = false;
+    // One Xbox group, one output row. R32Uint views with at least
+    // threads columns. SIMD maps each column to a full SIMD32 group.
+    bool columns = false;
+    unsigned countWord = 0;
+    bool acceptsColumns(unsigned width, unsigned height, std::span<const uint32_t> params) const;
     bool sampled = false, array = false;
     unsigned reciprocalX = 0, reciprocalY = 0, lod = UINT32_MAX;
     // Matched one-mip RGBA8Unorm views, no swizzle or aliasing. Check

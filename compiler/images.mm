@@ -222,10 +222,115 @@ void centers(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesys
         }
     puts("9 center sample programs passed filtered and CPU checks");
 }
+void columns(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root,
+             unsigned samples) {
+    auto bytes =
+        native::read(root / "d7/d7b041be3fa7152a6c285699e5a4e515d9ba1b73324657c0f529f703e60107dc.bin");
+    if (native::digest(bytes) != "29ea12399503983451c7583383a4ce9e76bbec45ee6891304f7107fd34d33be7")
+        throw std::runtime_error("unexpected column shader");
+    constexpr unsigned width = 256, height = 2048;
+    native::Compiled variants[2];
+    uint32_t params[23] = {};
+    params[22] = height + 1;
+    for (unsigned j = 0; j < 2; ++j) {
+        auto k = native::compile(bytes, {}, j ? native::Reduction::SIMD : native::Reduction::Direct);
+        if (!k.columns || k.countWord != 22 || k.acceptsColumns(width, height, params) ||
+            k.acceptsColumns(width, height, {}) || k.input != native::Binding{4, 0, 4} ||
+            k.output != native::Binding{4, 32, 4} || k.uniform != native::Binding{4, 64, 92})
+            throw std::runtime_error("invalid column contract");
+        variants[j] = native::compileMetal(device, k.source);
+        if (variants[j].state.maxTotalThreadsPerThreadgroup < (j ? 32 : width))
+            throw std::runtime_error("insufficient group capacity");
+    }
+    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+                                                                   width:width
+                                                                  height:height
+                                                               mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    auto src = [device newTextureWithDescriptor:desc];
+    desc.height = 2;
+    auto dst = [device newTextureWithDescriptor:desc];
+    if (!src || !dst)
+        throw std::runtime_error("missing column textures");
+    std::vector<uint32_t> input(width * height);
+    std::mt19937 rng(37);
+    for (auto &u : input)
+        u = rng();
+    [src replaceRegion:MTLRegionMake2D(0, 0, width, height)
+           mipmapLevel:0
+             withBytes:input.data()
+           bytesPerRow:width * 4];
+    auto launch = [&](unsigned j, unsigned repeats) {
+        @autoreleasepool {
+            auto cb = [queue commandBuffer];
+            auto e = [cb computeCommandEncoder];
+            [e setComputePipelineState:variants[j].state];
+            [e setTexture:src atIndex:0];
+            [e setTexture:dst atIndex:1];
+            [e setBytes:params length:sizeof(params) atIndex:2];
+            for (unsigned t = 0; t < repeats; ++t)
+                [e dispatchThreadgroups:MTLSizeMake(j ? width : 1, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(j ? 32 : width, 1, 1)];
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted || cb.GPUEndTime <= cb.GPUStartTime)
+                throw std::runtime_error("column dispatch failed");
+            return 1e6 * (cb.GPUEndTime - cb.GPUStartTime) / repeats;
+        }
+    };
+    auto k = native::compile(bytes, {});
+    for (unsigned rows : {0u, 1u, 31u, 32u, 33u, 135u, 511u, height}) {
+        params[22] = rows;
+        if (!k.acceptsColumns(width, height, params))
+            throw std::runtime_error("column contract rejected");
+        std::vector<uint32_t> expected(2 * width, 0xa5a5a5a5), result;
+        for (unsigned x = 0; x < width; ++x) {
+            expected[x] = 0;
+            for (unsigned y = 0; y < rows; ++y)
+                expected[x] += input[y * width + x];
+        }
+        bool parallel = variants[1].state.threadExecutionWidth == 32;
+        for (unsigned j = 0; j < (parallel ? 2u : 1u); ++j) {
+            result.assign(2 * width, 0xa5a5a5a5);
+            [dst replaceRegion:MTLRegionMake2D(0, 0, width, 2)
+                   mipmapLevel:0
+                     withBytes:result.data()
+                   bytesPerRow:width * 4];
+            launch(j, 1);
+            [dst getBytes:result.data()
+                bytesPerRow:width * 4
+                 fromRegion:MTLRegionMake2D(0, 0, width, 2)
+                mipmapLevel:0];
+            if (result != expected)
+                throw std::runtime_error("column sum mismatch");
+        }
+        if (!parallel || rows < 135)
+            continue;
+        std::vector<double> times[3];
+        for (unsigned i = 0; i < samples + 4; ++i) {
+            double t[2];
+            t[i % 2] = launch(i % 2, 4);
+            t[1 - i % 2] = launch(1 - i % 2, 4);
+            if (i >= 4) {
+                times[0].push_back(t[0]);
+                times[1].push_back(t[1]);
+                times[2].push_back(100 * (1 - t[1] / t[0]));
+            }
+        }
+        for (auto &v : times)
+            std::sort(v.begin(), v.end());
+        printf("256x%u columns %.2f us vs SIMD %.2f us %+.1f%% [%.1f,%.1f]\n", rows, times[0][samples / 2],
+               times[1][samples / 2], times[2][samples / 2], times[2][(samples - 1) / 10],
+               times[2][(samples - 1) * 9 / 10]);
+    }
+}
 void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned samples) {
     auto queue = [device newCommandQueue];
     if (!queue)
         throw std::runtime_error("no queue");
+    columns(device, queue, root, samples);
     centers(device, queue, root, samples);
     std::vector<Pass> passes;
     for (auto &test : cases) {

@@ -319,11 +319,99 @@ struct Lower {
                     put(r.dst[j], {Kind::Data, 0, "in[" + index(j) + "]"});
             }
     }
+    Kernel columns(std::span<const Record> records) {
+        // Match the actual recurrence, including the zero-trip path and
+        // backedge values. No EXEC changes or observable loop side effects.
+        require(kernel.rows == 1 && mode != Reduction::Group);
+        std::map<uint64_t, uint64_t> aliases;
+        auto resolve = [&](uint64_t id) {
+            while (aliases.contains(id))
+                id = aliases.at(id);
+            return id;
+        };
+        constexpr uint64_t zero = 1ull << 32;
+        std::map<uint64_t, const Record *> phis, joins;
+        unsigned block = UINT32_MAX;
+        const Record *load = nullptr, *store = nullptr, *step = nullptr, *sum = nullptr, *test[2] = {},
+                     *param = nullptr, *local = nullptr;
+        for (auto &r : records.subspan(1)) {
+            std::string_view op = r.name;
+            if (coverage)
+                coverage->rejection = "loop:" + std::string(op);
+            if (op == "block")
+                block = r.width;
+            else if (op == "table")
+                continue;
+            else if (op == "local" && !local)
+                local = &r;
+            else if (op == "s_mov_b32" || (op == "v_mov_b32" && r.width == 1))
+                aliases.emplace(r.dst[0], resolve(r.src[0]));
+            else if (op == "phi")
+                (block == 2 ? phis : joins).emplace(r.dst[0], &r);
+            else if (op == "s_buffer_load_dword" && block == 0 && !param)
+                param = &r;
+            else if (op == "image_load" && block == 2 && !load && r.width == 1 && !r.stride)
+                load = &r;
+            else if (op == "image_store" && block == 5 && !store && !r.stride)
+                store = &r;
+            else if (op == "s_add_i32" && block == 2 && !step)
+                step = &r;
+            else if (op == "v_add_nc_u32" && block == 2 && !sum && r.width == 2)
+                sum = &r;
+            else if (op == "s_cmp_eq_u32" && (block == 0 || block == 2) && !test[block / 2])
+                test[block / 2] = &r;
+            else if (op == "s_cbranch_scc1" || op == "s_cbranch_scc0")
+                require(test[block / 2] && test[block / 2]->dst[0] == r.src[0]);
+            else
+                throw Unsupported{};
+        }
+        if (coverage)
+            coverage->rejection = "loop:recurrence";
+        require(local && param && load && store && step && sum && test[0] && test[1]);
+        auto arg = [&](const Record *r, unsigned j) { return resolve(r->src[j]); };
+        require(arg(test[0], 0) == param->dst[0] && arg(test[0], 1) == zero &&
+                arg(test[1], 0) == step->dst[0] && arg(test[1], 1) == param->dst[0]);
+        auto y = arg(step, 0), acc = arg(sum, 1);
+        require(phis.contains(y) && phis.contains(acc) && arg(phis.at(y), 0) == zero &&
+                arg(phis.at(y), 1) == step->dst[0] && arg(step, 1) == zero + 1);
+        require(arg(phis.at(acc), 0) == zero && arg(phis.at(acc), 1) == sum->dst[0] &&
+                arg(sum, 0) == load->dst[0]);
+        require(arg(load, 0) == local->dst[0] && arg(load, 1) == y && arg(store, 0) == local->dst[0] &&
+                arg(store, 1) == zero);
+        auto output = arg(store, 2);
+        require(joins.contains(output) && arg(joins.at(output), 0) == sum->dst[0] &&
+                arg(joins.at(output), 1) == zero);
+        require(param->displacement <= 65532 &&
+                (store->table != load->table || store->offset != load->offset) &&
+                (store->table != param->table || store->offset != param->offset));
+        kernel.image = kernel.columns = true;
+        kernel.countWord = param->displacement / 4;
+        kernel.input = {load->table, load->offset, 4};
+        kernel.output = {store->table, store->offset, 4};
+        kernel.uniform = {param->table, param->offset, param->displacement + 4};
+        kernel.source =
+            "#include <metal_stdlib>\nusing namespace metal;\nkernel void "
+            "specialized(texture2d<uint,access::read> src [[texture(0)]], "
+            "texture2d<uint,access::write> dst [[texture(1)]], constant uint* params "
+            "[[buffer(2)]], uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]], "
+            "uint group [[threadgroup_position_in_grid]]) {\n    uint count=params[" +
+            to_string(kernel.countWord) + "], total=0;\n";
+        if (mode == Reduction::SIMD)
+            kernel.source +=
+                "    uint x=group;\n    for(uint y=lane;y<count;y+=32) "
+                "total+=src.read(uint2(x,y)).x;\n    total=simd_sum(total);\n    if(lane!=0)return;\n";
+        else
+            kernel.source += "    uint x=i;\n    for(uint y=0;y<count;++y) total+=src.read(uint2(x,y)).x;\n";
+        kernel.source += "    dst.write(uint4(total),uint2(x,0));\n}\n";
+        return kernel;
+    }
     Kernel run(std::span<const Record> records, std::span<const uint32_t> constants) {
         kernel.threads = records.front().width;
         kernel.rows = records.front().stride;
         require(std::has_single_bit(kernel.threads) && std::has_single_bit(kernel.rows) &&
                 uint64_t(kernel.threads) * kernel.rows <= 1024);
+        if (records.front().displacement)
+            return columns(records);
         for (auto &r : records.subspan(1)) {
             std::string_view op = r.name;
             if (coverage)
@@ -379,8 +467,9 @@ struct Lower {
 };
 } // namespace
 Kernel fusePrivateImage(const Kernel &a, const Kernel &b) {
-    if (a.guarded || b.guarded || a.sampled || b.sampled || !a.image || !b.image || a.route != Route::Metal ||
-        b.route != Route::Metal || !b.input.step || a.threads != b.threads || a.rows != b.rows)
+    if (a.columns || b.columns || a.guarded || b.guarded || a.sampled || b.sampled || !a.image || !b.image ||
+        a.route != Route::Metal || b.route != Route::Metal || !b.input.step || a.threads != b.threads ||
+        a.rows != b.rows)
         return {Route::Fallback};
     Kernel out = b;
     out.input = a.input;
@@ -391,6 +480,10 @@ Kernel fusePrivateImage(const Kernel &a, const Kernel &b) {
             c = a.channels.at(c);
     out.source = imageSource(out);
     return out;
+}
+bool Kernel::acceptsColumns(unsigned width, unsigned height, std::span<const uint32_t> params) const {
+    return route == Route::Metal && columns && width == threads && height && height <= 16384 &&
+           params.size() > countWord && params[countWord] <= height;
 }
 bool Kernel::acceptsCenters(unsigned w, unsigned h, unsigned layers, std::span<const uint32_t> params) const {
     // For power-of-two dimensions <= 16384, x, x+0.5 and multiplication
