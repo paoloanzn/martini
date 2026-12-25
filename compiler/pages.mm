@@ -1,6 +1,7 @@
 #import <Metal/Metal.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -12,9 +13,19 @@ namespace {
 constexpr char source[] = R"(
 #include <metal_stdlib>
 using namespace metal;
+inline uint2 decode(uint code,device const uint2* exceptions){
+    uint index=code&65535u;
+    if(index==65535u)return exceptions[code>>16];
+    return index==0?uint2(NULL_ID,0):uint2(BIAS+2*(index-1),code&0xffff0000u);
+}
+kernel void expand(device const uint* codes [[buffer(0)]],device const uint2* exceptions [[buffer(1)]],device uint2* output [[buffer(2)]],uint i [[thread_position_in_grid]]){
+    output[i]=decode(codes[i],exceptions);
+}
 kernel void walk(device const uint* l1 [[buffer(0)]],device const uint2* blocks [[buffer(1)]],
                  device const uint2* linear [[buffer(2)]],device const uint2* addresses [[buffer(3)]],
-                 device uint4* out [[buffer(4)]], device const uint* compact [[buffer(5)]],uint i [[thread_position_in_grid]]) {
+                 device uint4* out [[buffer(4)]], device const uint* compact [[buffer(5)]],
+                 device const uint *codes [[buffer(6)]],device const uint2 *exceptions [[buffer(7)]],
+                 uint i [[thread_position_in_grid]]) {
     uint2 addr=addresses[i];
     uint sum=0,marks=0;
     for(uint step=0;step<12;++step){
@@ -31,14 +42,19 @@ kernel void walk(device const uint* l1 [[buffer(0)]],device const uint2* blocks 
 #endif
         }else{
             uint block=valid?l1[region]:0;
-#if PACKED == 2
+#if PACKED == 3
+            uint code=codes[(block<<12)|page];
+            // Low 16 bits = 1-based pair relative to the heap bias.
+            // Zero is the null entry; 65535 is an exact exception.
+            entry=decode(code,exceptions);
+#elif PACKED == 2
             uint pair=compact[(block<<12)|page];
             entry=uint2(pair&65535u,pair&0xffff0000u);
 #else
             entry=blocks[(block<<12)|page];
 #endif
         }
-        if(entry.x==0){
+        if(entry.x==NULL_ID){
             uint block=valid?l1[region]:0;
             marks+=block ? ((block<<12)|page) : region;
         }
@@ -64,7 +80,27 @@ bool pack(Pair entry, uint32_t &out) {
     out = entry.x | entry.y;
     return true;
 }
-void compare(id<MTLDevice> d, unsigned samples) {
+// Pairs allocated beyond the dynamic heap often occupy a dense range.
+// A dynamic slot, unaligned start or unrelated pair needs both full words.
+// Never truncate; exceeding the exception pool rejects the entire snapshot.
+constexpr unsigned bias = 0x180000, nullView = 0x170003;
+bool encode(Pair p, unsigned &code, Pair *exceptions, unsigned &used) {
+    if (p.x == nullView && p.y == 0) {
+        code = 0;
+        return true;
+    }
+    auto delta = p.x - bias;
+    if (delta < 2 * 65534 && !(delta & 1) && !(p.y & 65535)) {
+        code = p.y | (delta / 2 + 1);
+        return true;
+    }
+    if (used >= 65536)
+        return false;
+    code = 65535 | (used << 16);
+    exceptions[used++] = p;
+    return true;
+}
+void compare(id<MTLDevice> d, unsigned samples, bool wide = false) {
     auto queue = [d newCommandQueue];
     if (!queue)
         throw std::runtime_error("no queue");
@@ -74,8 +110,10 @@ void compare(id<MTLDevice> d, unsigned samples) {
             throw std::runtime_error("page allocation failed");
         return b;
     };
-    auto l1 = alloc(regions * 4), blocks = alloc(513 * pages * 8), linear = alloc(regions * pages * 8);
+    auto l1 = alloc(regions * 4), blocks = alloc(513 * pages * 8),
+         linear = alloc(wide ? blocks.length : regions * pages * 8);
     auto packed = alloc(window * pages * 4), nativePacked = alloc(513 * pages * 4);
+    auto codes = alloc(513 * pages * 4), exceptions = alloc(65536 * 8);
     auto addresses = alloc(lanes * 8), output = alloc(lanes * 16);
     auto *map = static_cast<uint32_t *>(l1.contents);
     auto *entries = static_cast<Pair *>(blocks.contents);
@@ -88,20 +126,68 @@ void compare(id<MTLDevice> d, unsigned samples) {
                          ? Pair{0, 0}
                          : Pair{unsigned(rng() & 0xffu) + 1, unsigned(rng() & 0xffff0000u)};
     }
-    // Build immutable snapshots once. Updating this mirror is not timed.
-    for (unsigned i = 0; i < regions; ++i)
-        memcpy(static_cast<Pair *>(linear.contents) + i * pages, entries + map[i] * pages, pages * 8);
-    unsigned sentinel = 0;
-    if (pack({65536, 0}, sentinel) || pack({0, 1}, sentinel))
-        throw std::runtime_error("lossy entry accepted");
-    for (unsigned i = 0; i < window * pages; ++i) {
-        if (!pack(static_cast<Pair *>(linear.contents)[i], static_cast<uint32_t *>(packed.contents)[i]))
-            throw std::runtime_error("unrepresentable window");
+    if (wide) {
+        for (unsigned i = 0; i < 513 * pages; ++i) {
+            auto &p = entries[i];
+            if (!p.x)
+                p = {nullView, 0};
+            else if (i % 101 == 0)
+                p = {unsigned(rng()), unsigned(rng() | 1)};
+            else
+                p.x = bias + 2 * p.x;
+        }
+        entries[pages] = {bias, 0};
+        entries[pages + 1] = {bias + 2 * 65533, 0xffff0000};
+        entries[pages + 2] = {bias + 2 * 65534, 0};
+        entries[pages + 3] = {UINT32_MAX, UINT32_MAX};
+        unsigned used = 0;
+        auto side = static_cast<Pair *>(exceptions.contents);
+        auto start = std::chrono::steady_clock::now();
+        for (unsigned i = 0; i < 513 * pages; ++i)
+            if (!encode(entries[i], static_cast<uint32_t *>(codes.contents)[i], side, used))
+                throw std::runtime_error("snapshot fallback");
+        double ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        printf("Wide views: %u exact escapes; full CPU rebuild %.2f ms; two-level vs biased+escapes (us)\n",
+               used, ms);
+        // A bounded batch of dirty blocks can be rewritten between GPU
+        // submissions. Append-only exceptions avoid stale aliases; exhaust
+        // the pool and the whole candidate must be rebuilt or discarded.
+        auto mirror = static_cast<uint32_t *>(codes.contents);
+        std::vector<double> cost;
+        for (unsigned batch = 0; batch < 31; ++batch) {
+            unsigned first = pages * (1 + (batch * 11) % 500);
+            entries[first + 7] = {0x170005, 0x10001 + batch};
+            auto begin = std::chrono::steady_clock::now();
+            for (unsigned i = first; i < first + 8 * pages; ++i)
+                if (!encode(entries[i], mirror[i], side, used))
+                    throw std::runtime_error("dirty snapshot fallback");
+            cost.push_back(
+                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count());
+        }
+        std::sort(cost.begin(), cost.end());
+        printf("8 changed blocks: %.2f us CPU median; %u/65536 escape slots consumed\n", cost[15], used);
+        unsigned full = 65536, unused = 0;
+        if (encode({1, 1}, unused, side, full))
+            throw std::runtime_error("escape overflow accepted");
+    } else {
+        // Build immutable snapshots once. Updating this mirror is not timed.
+        for (unsigned i = 0; i < regions; ++i)
+            memcpy(static_cast<Pair *>(linear.contents) + i * pages, entries + map[i] * pages, pages * 8);
+        unsigned sentinel = 0;
+        if (pack({65536, 0}, sentinel) || pack({0, 1}, sentinel))
+            throw std::runtime_error("lossy entry accepted");
+        for (unsigned i = 0; i < window * pages; ++i) {
+            if (!pack(static_cast<Pair *>(linear.contents)[i], static_cast<uint32_t *>(packed.contents)[i]))
+                throw std::runtime_error("unrepresentable window");
+        }
+        for (unsigned i = 0; i < 513 * pages; ++i) {
+            if (!pack(entries[i], static_cast<uint32_t *>(nativePacked.contents)[i]))
+                throw std::runtime_error("unrepresentable block");
+        }
     }
-    for (unsigned i = 0; i < 513 * pages; ++i) {
-        if (!pack(entries[i], static_cast<uint32_t *>(nativePacked.contents)[i]))
-            throw std::runtime_error("unrepresentable block");
-    }
+    unsigned nullID = wide ? nullView : 0;
+    unsigned variants = wide ? 2 : 5;
     std::vector<std::array<unsigned, 4>> expected(lanes);
     for (unsigned highMask : {0u, 3u, 15u, 31u, 255u}) {
         for (unsigned i = 0; i < lanes; ++i) {
@@ -115,7 +201,7 @@ void compare(id<MTLDevice> d, unsigned samples) {
                 auto block = addr.y < 256 ? map[region] : 0;
                 auto index = block * pages + (addr.x >> 16) % pages;
                 auto [view, start] = entries[index];
-                if (!view)
+                if (view == nullID)
                     marks += block ? index : region;
                 sum += addr.x - start;
                 addr.x += start;
@@ -125,14 +211,36 @@ void compare(id<MTLDevice> d, unsigned samples) {
         }
         std::array<Pipeline, 5> states;
         unsigned width[] = {0, window, regions, window, 0};
-        for (unsigned k = 0; k < 5; ++k) {
+        for (unsigned k = 0; k < variants; ++k) {
             NSError *err = nil;
-            NSString *src = [NSString
-                stringWithFormat:@"#define HIGH_MASK %uu\n#define WINDOW %uu\n#define PACKED %d\n%s",
-                                 highMask, width[k], k >= 3 ? k - 2 : 0, source];
+            NSString *src =
+                [NSString stringWithFormat:@"#define HIGH_MASK %uu\n#define WINDOW %uu\n#define PACKED "
+                                           @"%u\n#define BIAS %uu\n#define NULL_ID %uu\n%s",
+                                           highMask, wide ? 0 : width[k], wide ? k * 3 : (k >= 3 ? k - 2 : 0),
+                                           bias, nullID, source];
             auto lib = [d newLibraryWithSource:src options:nil error:&err];
             if (!lib)
                 throw std::runtime_error(err.localizedDescription.UTF8String);
+            if (wide && highMask == 0 && k == 1) {
+                auto expand = [d newComputePipelineStateWithFunction:[lib newFunctionWithName:@"expand"]
+                                                               error:&err];
+                if (!expand)
+                    throw std::runtime_error(err.localizedDescription.UTF8String);
+                auto cb = [queue commandBuffer];
+                auto e = [cb computeCommandEncoder];
+                [e setComputePipelineState:expand];
+                [e setBuffer:codes offset:0 atIndex:0];
+                [e setBuffer:exceptions offset:0 atIndex:1];
+                [e setBuffer:linear offset:0 atIndex:2];
+                [e dispatchThreads:MTLSizeMake(513 * pages, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [e endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted ||
+                    memcmp(linear.contents, blocks.contents, blocks.length))
+                    throw std::runtime_error("GPU snapshot roundtrip mismatch");
+            }
             states[k] = [d newComputePipelineStateWithFunction:[lib newFunctionWithName:@"walk"] error:&err];
             if (!states[k])
                 throw std::runtime_error(err.localizedDescription.UTF8String);
@@ -142,8 +250,9 @@ void compare(id<MTLDevice> d, unsigned samples) {
                 auto cb = [queue commandBuffer];
                 auto enc = [cb computeCommandEncoder];
                 [enc setComputePipelineState:states[k]];
-                Buffer bindings[] = {l1, blocks, linear, addresses, output, k == 4 ? nativePacked : packed};
-                for (unsigned i = 0; i < 6; ++i)
+                Buffer bindings[] = {
+                    l1, blocks, linear, addresses, output, k == 4 ? nativePacked : packed, codes, exceptions};
+                for (unsigned i = 0; i < 8; ++i)
                     [enc setBuffer:bindings[i] offset:0 atIndex:i];
                 [enc dispatchThreads:MTLSizeMake(lanes, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                 [enc endEncoding];
@@ -154,7 +263,7 @@ void compare(id<MTLDevice> d, unsigned samples) {
                 return 1e6 * (cb.GPUEndTime - cb.GPUStartTime);
             }
         };
-        for (unsigned k = 0; k < 5; ++k) {
+        for (unsigned k = 0; k < variants; ++k) {
             memset(output.contents, 0xa5, output.length);
             run(k);
             if (memcmp(expected.data(), output.contents, output.length))
@@ -162,16 +271,27 @@ void compare(id<MTLDevice> d, unsigned samples) {
         }
         std::array<std::vector<double>, 5> times;
         for (unsigned i = 0; i < samples + 3; ++i)
-            for (unsigned j = 0; j < 5; ++j) {
-                unsigned k = (i + (i % 2 ? 4 - j : j)) % 5;
+            for (unsigned j = 0; j < variants; ++j) {
+                unsigned k = (i + (i % 2 ? variants - 1 - j : j)) % variants;
                 double t = run(k);
                 if (i >= 3)
                     times[k].push_back(t);
             }
         printf("%4u GiB span", 4 * (highMask + 1));
+        std::vector<double> gains;
+        if (wide)
+            for (unsigned j = 0; j < samples; ++j)
+                gains.push_back(100 * (1 - times[1][j] / times[0][j]));
         for (auto &v : times) {
+            if (v.empty())
+                continue;
             std::sort(v.begin(), v.end());
             printf(" %8.1f", v[samples / 2]);
+        }
+        if (wide) {
+            std::sort(gains.begin(), gains.end());
+            printf(" paired %+.1f%% [%.1f,%.1f]", gains[samples / 2], gains[(samples - 1) / 10],
+                   gains[(samples - 1) * 9 / 10]);
         }
         puts("");
     }
@@ -185,5 +305,6 @@ void pagesBenchmark(unsigned samples) {
         puts("Synthetic dependent walks (us): two-level, 2 MiB window, 128 MiB flat, packed 1 MiB window, "
              "packed two-level");
         compare(d, samples);
+        compare(d, samples, true);
     }
 }
