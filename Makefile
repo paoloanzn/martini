@@ -80,3 +80,10 @@ images: .build/images
 .build/images: .build/images.o $(NATIVE)
 	$(OFFLINE_CXX) $^ -framework Foundation -framework Metal -o $@
 -include .build/images.d
+
+# Original Xbox container prefix, not a translated cache key. The offline
+# fixture specializes root constants to zero except user dword 5 = 16.
+XBOX ?= d03e92d301
+.PHONY: native
+native: .build/native-scan
+	@$< "$(CONTAINERS)" "$(XBOX)"

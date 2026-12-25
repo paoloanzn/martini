@@ -1,18 +1,66 @@
 #include "archive.h"
 #include "native.h"
+#include <fstream>
 #include <stdexcept>
 namespace fs = std::filesystem;
+extern "C" bool winmac_fallback(const uint8_t *, size_t, void *, bool (*)(void *, const uint8_t *, size_t));
+static bool writeDXIL(void *ctx, const uint8_t *bytes, size_t n) {
+    auto &file = *static_cast<std::ofstream *>(ctx);
+    file.write(reinterpret_cast<const char *>(bytes), n);
+    file.close();
+    return file.good();
+}
+static int one(id<MTLDevice> device, const fs::path &root, std::string_view prefix,
+               std::span<const uint32_t> constants) {
+    if (prefix.size() < 2 || prefix.find_first_not_of("0123456789abcdef") != prefix.npos)
+        throw std::runtime_error("expected a lowercase Xbox container prefix");
+    fs::path file;
+    for (auto &entry : fs::directory_iterator(root / prefix.substr(0, 2))) {
+        if (entry.path().extension() != ".bin" || !entry.path().stem().string().starts_with(prefix))
+            continue;
+        if (!file.empty())
+            throw std::runtime_error("ambiguous Xbox container prefix");
+        file = entry.path();
+    }
+    if (file.empty())
+        throw std::runtime_error("no matching Xbox container");
+    auto bytes = native::read(file);
+    auto k = native::compile(bytes, constants);
+    if (k.route == native::Route::Invalid)
+        throw std::runtime_error("invalid container");
+    if (k.route == native::Route::Metal && device) {
+        try {
+            auto m = native::compileMetal(device, k.source);
+            printf("native %s, %ux%u %s: %s.metal\n", k.image ? "RGBA16Uint" : "linear buffers", k.threads,
+                   k.rows, m.hit ? "archive hit" : "compiled", m.path.c_str());
+            for (auto [role, b] : {std::pair{"input", k.input}, std::pair{"output", k.output}})
+                if (b.step)
+                    printf("  %s: user[%u] + %u bytes, %u B/lane\n", role, b.table, b.offset, b.step);
+            return 0;
+        } catch (const std::exception &e) {
+            fprintf(stderr, "native compile: %s\n", e.what());
+        }
+    }
+    std::string path = ".build/native/" + native::digest(bytes) + ".dxbc";
+    std::ofstream out(path, std::ios::binary);
+    if (!out || !winmac_fallback(bytes.data(), bytes.size(), &out, writeDXIL))
+        throw std::runtime_error("WinMac fallback failed");
+    printf("WinMac default DXIL fallback: %s\n", path.c_str());
+    return 0;
+}
 int main(int argc, char **argv) try {
     @autoreleasepool {
-        if (argc != 2)
-            throw std::runtime_error("usage: native-scan CONTAINERS");
+        if (argc != 2 && argc != 3)
+            throw std::runtime_error("usage: native-scan CONTAINERS [PREFIX]");
         auto device = MTLCreateSystemDefaultDevice();
-        if (!device)
-            throw std::runtime_error("no Metal device");
         unsigned compiled = 0, fallback = 0, invalid = 0;
         fs::create_directories(".build/native");
-        // Controlled snapshot shared with replay; not title bindings.
+        // Fixed offline specialization. Only root constants, not table addresses.
         uint32_t roots[8] = {0, 0, 0, 0, 0, 16, 0, 0};
+        if (argc == 3)
+            return one(device, argv[1], argv[2], roots);
+        if (!device)
+            throw std::runtime_error("no Metal device");
         for (const auto &entry : fs::recursive_directory_iterator(argv[1])) {
             @autoreleasepool {
                 const auto &path = entry.path();

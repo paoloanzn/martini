@@ -299,3 +299,25 @@ pub unsafe extern "C" fn winmac_ssa(
     })
     .unwrap_or(-1)
 }
+
+// Only requested for an individual unsupported program. The bulk scan never
+// invokes WinMac's translator. Borrow DXIL just for the duration of the sink.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn winmac_fallback(
+    data: *const u8,
+    len: usize,
+    ctx: *mut std::ffi::c_void,
+    sink: extern "C" fn(*mut std::ffi::c_void, *const u8, usize) -> bool,
+) -> bool {
+    std::panic::catch_unwind(|| {
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        match winmac_shader::emit::translate(bytes) {
+            Ok(shader) => sink(ctx, shader.dxil.as_ptr(), shader.dxil.len()),
+            Err(e) => {
+                eprintln!("WinMac: {e}");
+                false
+            }
+        }
+    })
+    .unwrap_or(false)
+}
