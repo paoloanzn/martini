@@ -111,11 +111,12 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
             printf("native %s, %ux%u %s: %s.metal\n",
                    k.halfSize.step
                        ? (k.mipChannels == 1 ? "R32Float Q10 mip chain" : "RGBA32Float Q10 mip chain")
-                   : k.scatter ? "checked scatter"
-                   : k.columns ? "R32Uint column sum"
-                   : k.sampled ? (k.array ? "RGBA8Unorm array center" : "RGBA8Unorm center")
-                   : k.image   ? "RGBA16Uint"
-                               : "linear buffers",
+                   : k.tileFill ? "RGBA32Float tile fill"
+                   : k.scatter  ? "checked scatter"
+                   : k.columns  ? "R32Uint column sum"
+                   : k.sampled  ? (k.array ? "RGBA8Unorm array center" : "RGBA8Unorm center")
+                   : k.image    ? "RGBA16Uint"
+                                : "linear buffers",
                    k.threads, k.rows, m.hit ? "archive hit" : "compiled", m.path.c_str());
             for (auto [role, b] : {std::pair{"input", k.input}, std::pair{"output", k.output}})
                 if (b.step)
@@ -137,6 +138,8 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
                 puts("  requires identity R32Uint output view; check accepts with identityR32Output");
             if (k.scatter)
                 puts("  requires acceptsScatter on immutable pairs before dispatch");
+            if (k.tileFill)
+                puts("  check acceptsTiles on frozen R32Uint list; Metal groups 16x16x1");
             if (k.columns)
                 printf("  single group; check acceptsColumns with height in params[%u]\n", k.countWord);
             if (k.sourceMip)

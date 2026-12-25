@@ -643,6 +643,22 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
     let [threads, rows, 1] = cs.threads else {
         return None;
     };
+    if cs.threads == [4, 16, 1]
+        && cs.rsrc2 == 2444
+        && n.wave64
+        && let Ok(structured) = &st
+        && let Some(out) = tile_fill::export(
+            n,
+            &p,
+            structured,
+            tracked.as_ref().and_then(|r| r.as_ref().ok()),
+        )
+    {
+        if report.emit.is_none() {
+            report.send_graph(&p, Some(structured))?;
+        }
+        return Some(out);
+    }
     report.reason = "control-flow";
     let blocks = &p.blocks;
     let counted = counted_candidate(blocks);
@@ -1286,7 +1302,7 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
     Some(out)
 }
 
-// Exact decoded forms and SSA checks for pixel specializations.
+// Exact decoded forms and SSA checks shared by tile fills and pixel specializations.
 mod pixel_ops {
     use super::{Fields, Inst, Operand, Reg, Valu};
     pub(super) type Definitions = std::collections::BTreeMap<Reg, winmac_shader::ir::Value>;
@@ -1341,6 +1357,484 @@ mod pixel_ops {
             soffset: s(125, 1),
             cache: Default::default(),
         }
+    }
+}
+
+// A Wave64 group covers one 16x16 tile. Linkage must validate an immutable
+// R32Uint list, nonwrapping base + group, unique tiles and disjoint views.
+// Unguarded tiles must fit entirely. For guarded tiles the supplied extent
+// must equal the original descriptor's shifted dimensions (no rounding up).
+mod tile_fill {
+    use super::*;
+    use Operand::{Const, Literal};
+    use pixel_ops::{check, load, s, sop, v, valu};
+    use winmac_shader::ir::Program;
+    use winmac_shader::structure::{Atom, Bool, LaneExit, Structured};
+
+    type Op = (&'static str, Fields);
+    fn scalar(name: &'static str, dst: u8, a: Operand, b: Operand) -> Op {
+        (name, sop(s(dst, 1), &[a, b]))
+    }
+    fn mov(dst: u8, src: Operand) -> Op {
+        ("s_mov_b32", sop(s(dst, 1), &[src]))
+    }
+    fn copy(dst: u8, src: Operand) -> Op {
+        ("v_mov_b32", valu(v(dst), &[src]))
+    }
+    fn list(base: u8) -> Op {
+        (
+            "buffer_load_format_x",
+            Fields::Buffer {
+                data: Some(v(2)),
+                addr: v(2),
+                rsrc: s(base, 4),
+                soffset: Const(128),
+                offset: 0,
+                offen: false,
+                idxen: true,
+                format: None,
+                lds: false,
+                tfe: false,
+                cache: Default::default(),
+            },
+        )
+    }
+    fn store(data: u8, x: u8, y: u8) -> Op {
+        (
+            "image_store",
+            Fields::Image {
+                data: Operand::Vector {
+                    reg: data,
+                    dwords: 4,
+                },
+                addr: if y == x + 1 {
+                    vec![Operand::Vector { reg: x, dwords: 2 }]
+                } else {
+                    vec![v(x), v(y)]
+                },
+                rsrc: s(8, 8),
+                sampler: None,
+                dmask: 15,
+                dim: 1,
+                unorm: true,
+                r128: false,
+                a16: false,
+                d16: false,
+                tfe: false,
+                lwe: false,
+                cache: Default::default(),
+            },
+        )
+    }
+
+    // Low and high 16 bits select tile X and Y respectively. Both shifts fit
+    // u32. The low two bits of X are zero, so OR adds the store number.
+    fn coordinates(word: u8, shifted: u8, low: u8, x: u8, y: u8) -> [Op; 6] {
+        [
+            ("v_readfirstlane_b32", valu(s(word, 1), &[v(2)])),
+            scalar("s_lshl_b32", shifted, s(word, 1), Const(132)),
+            scalar("s_bfe_u32", word, s(word, 1), Literal(0x10_0010)),
+            scalar("s_and_b32", low, s(shifted, 1), Literal(0xffff0)),
+            (
+                "v_lshl_add_u32",
+                valu(v(y), &[s(word, 1), Const(132), v(1)]),
+            ),
+            ("v_lshl_add_u32", valu(v(x), &[v(0), Const(130), s(low, 1)])),
+        ]
+    }
+    fn adjacent(x: u8, rest: [u8; 3]) -> [Op; 3] {
+        std::array::from_fn(|j| ("v_or_b32", valu(v(rest[j]), &[Const(129 + j as u8), v(x)])))
+    }
+    fn plain(based: bool, color: Operand) -> Vec<Op> {
+        let zero = Const(128);
+        let mut ops = if based {
+            vec![
+                mov(2, s(5, 1)),
+                mov(3, zero),
+                mov(0, color),
+                ("s_load_dwordx4", load(s(16, 4), s(2, 2), 0)),
+                ("s_load_dwordx8", load(s(8, 8), s(2, 2), 32)),
+                ("s_load_dwordx4", load(s(20, 4), s(2, 2), 64)),
+                mov(1, color),
+                mov(2, color),
+                ("s_buffer_load_dword", load(s(3, 1), s(20, 4), 24)),
+                scalar("s_add_i32", 3, s(3, 1), s(6, 1)),
+                copy(2, s(3, 1)),
+                list(16),
+            ]
+        } else {
+            vec![
+                mov(4, s(5, 1)),
+                mov(5, zero),
+                copy(2, s(6, 1)),
+                ("s_load_dwordx4", load(s(0, 4), s(4, 2), 0)),
+                ("s_load_dwordx8", load(s(8, 8), s(4, 2), 32)),
+                list(0),
+                mov(0, color),
+                mov(1, color),
+            ]
+        };
+        let [read, shift, high, low, y, x] = coordinates(4, if based { 3 } else { 2 }, 3, 0, 1);
+        ops.extend([read, shift, high, low]);
+        if based {
+            ops.extend([y, x, mov(3, color)]);
+        } else {
+            ops.extend([mov(2, color), x, mov(3, color), y]);
+        }
+        ops.extend((0..4).rev().map(|j| copy(2 + j, s(j, 1))));
+        ops.extend(adjacent(0, [6, 7, 8]));
+        ops.extend([0, 6, 7, 8].map(|x| store(2, x, 1)));
+        ops.push(("s_endpgm", Fields::Sopp { imm: 0 }));
+        ops
+    }
+
+    // Descriptor words 1:2 encode W-1 across the dword boundary, word 2
+    // also holds H-1. Shift both by the base mip from word 3, bits 12..15.
+    fn guarded_setup(based: bool) -> Vec<Op> {
+        let mut ops = vec![mov(4, s(5, 1)), mov(5, Const(128))];
+        if !based {
+            ops.push(copy(2, s(6, 1)));
+        }
+        ops.extend([
+            ("s_load_dwordx4", load(s(0, 4), s(4, 2), 0)),
+            ("s_load_dwordx8", load(s(8, 8), s(4, 2), 32)),
+        ]);
+        let low = |dst| scalar("s_lshr_b32", dst, s(9, 1), Const(158));
+        let high = |dst| scalar("s_lshl_b32", dst, s(10, 1), Const(130));
+        let height = |dst| scalar("s_bfe_u32", dst, s(10, 1), Literal(0x10_000e));
+        let combine = |a, b| scalar("s_or_b32", b, s(a, 1), s(b, 1));
+        let mask = |dst| scalar("s_and_b32", dst, s(dst, 1), Literal(65535));
+        let mip = |dst| scalar("s_bfe_u32", dst, s(11, 1), Literal(0x4_000c));
+        let inc = |dst, src| scalar("s_add_i32", dst, s(src, 1), Const(129));
+        let extent = |dst, src, level| scalar("s_lshr_b32", dst, s(src, 1), s(level, 1));
+        if based {
+            ops.extend([
+                ("s_load_dwordx4", load(s(16, 4), s(4, 2), 64)),
+                low(4),
+                ("s_buffer_load_dword", load(s(7, 1), s(16, 4), 24)),
+                high(5),
+                height(16),
+                combine(4, 5),
+                inc(4, 16),
+                mask(5),
+                mip(16),
+                inc(17, 5),
+                extent(5, 4, 16),
+                extent(4, 17, 16),
+                scalar("s_add_i32", 6, s(7, 1), s(6, 1)),
+                copy(2, s(6, 1)),
+                list(0),
+            ]);
+            ops.extend(coordinates(0, 1, 1, 4, 1));
+        } else {
+            ops.extend([
+                list(0),
+                low(1),
+                high(3),
+                height(0),
+                combine(1, 3),
+                mip(1),
+                mask(3),
+                inc(0, 0),
+                inc(3, 3),
+            ]);
+            ops.extend(coordinates(2, 4, 4, 9, 10));
+            ops.extend([extent(2, 3, 1), extent(3, 0, 1)]);
+        }
+        ops
+    }
+
+    fn guarded(p: &Program, st: &Structured, based: bool, color: Operand) -> Option<()> {
+        let mut ops = guarded_setup(based);
+        let (w, y, xs) = if based {
+            (4, 1, [4, 3, 2, 0])
+        } else {
+            (2, 10, [9, 3, 2, 1])
+        };
+        let vcc = s(106, 2);
+        let mask = s(0, 2);
+        let exec = s(126, 2);
+        let row_test = ops.len();
+        ops.push(("v_cmp_gt_u32", valu(vcc, &[s(w + 1, 1), v(y)])));
+        let row = Atom::Lane(p.blocks[0].insts.get(row_test)?.write(Reg::S(106))?);
+        let mut defs = p.inputs.iter().copied().collect();
+        for (j, x) in xs.into_iter().enumerate() {
+            let b = j * 2;
+            let test = &p.blocks[b];
+            let body = &p.blocks[b + 1];
+            let join = &p.blocks[b + 2];
+            let LaneExit::Branch {
+                when,
+                taken,
+                not_taken,
+            } = st.exits[b]
+            else {
+                return None;
+            };
+            if taken != b + 2
+                || not_taken != b + 1
+                || test.exit != (Exit::Branch { taken, not_taken })
+                || body.preds != [b]
+                || !body.phis.is_empty()
+                || body.exit != Exit::Jump(b + 2)
+                || st.exits[b + 1] != LaneExit::Jump(b + 2)
+                || join.preds != [b, b + 1]
+                || st.reach[b] != Bool::TRUE
+                || st.reach[b + 2] != Bool::TRUE
+            {
+                return None;
+            }
+            // Restore the saved pre-test EXEC, not the previous store mask.
+            if j != 0 {
+                ops.push(("s_mov_b64", sop(exec, &[mask])));
+            }
+            let col = Atom::Lane(test.insts.get(ops.len())?.write(Reg::S(0))?);
+            ops.push(("v_cmp_gt_u32", valu(mask, &[s(w, 1), v(x)])));
+            if j == 0 {
+                ops.extend(adjacent(x, [xs[1], xs[2], xs[3]]));
+            }
+            let args = if j == 0 { [mask, vcc] } else { [vcc, mask] };
+            let contiguous = x + 1 == y;
+            let skip = if color == Const(128) { 6 } else { 10 };
+            ops.extend([
+                ("s_and_b64", sop(mask, &args)),
+                ("s_and_saveexec_b64", sop(mask, &[mask])),
+                (
+                    "s_cbranch_execz",
+                    Fields::Sopp {
+                        imm: skip + u16::from(!contiguous),
+                    },
+                ),
+            ]);
+            defs = check(&test.insts, &ops, defs)?;
+            ops.clear();
+            // Independently verify the structured branch and the store's
+            // per-lane reach: (Y < H) && (X + j < W), not just any live lane.
+            for (condition, no, yes) in [
+                (when, Bool::TRUE, Bool::FALSE),
+                (st.reach[b + 1], Bool::FALSE, Bool::TRUE),
+            ] {
+                let (a, lo, next) = st.bools.node(condition)?;
+                if a != row || lo != no || st.bools.node(next)? != (col, no, yes) {
+                    return None;
+                }
+            }
+            let data = 5 - j as u8;
+            let stores = [
+                copy(data, color),
+                copy(data + 1, color),
+                copy(data + 2, color),
+                copy(data + 3, color),
+                store(data, x, y),
+            ];
+            let written = check(&body.insts, &stores, defs.clone())?;
+            // Only old values of masked color temporaries may cross a join.
+            for phi in &join.phis {
+                let Reg::V(reg) = phi.reg else {
+                    return None;
+                };
+                if !(data..data + 4).contains(&reg)
+                    || phi.args != [*defs.get(&phi.reg)?, *written.get(&phi.reg)?]
+                {
+                    return None;
+                }
+                defs.insert(phi.reg, phi.value);
+            }
+        }
+        let end = &p.blocks[8];
+        if end.exit != Exit::End || st.exits[8] != LaneExit::End || !end.phis.is_empty() {
+            return None;
+        }
+        check(&end.insts, &[("s_endpgm", Fields::Sopp { imm: 0 })], defs)?;
+        Some(())
+    }
+
+    fn bindings(
+        n: &winmac_shader::NativeProgram,
+        p: &Program,
+        res: &Resources,
+        mut header: Record,
+    ) -> Option<Vec<Record>> {
+        let e = &p.blocks[0].insts;
+        let based = n.used.len() == 3;
+        if res.scalar.len() != n.used.len() || res.descriptors.len() != 5 + usize::from(based) {
+            return None;
+        }
+        // Resolve every descriptor word back to its original static table load.
+        let mut cbv = None;
+        let mut tiles = None;
+        let mut stores = 0;
+        for d in &res.descriptors {
+            let Source::Loaded { load, first: 0 } = d.source else {
+                return None;
+            };
+            if load.0 != 0 || d.role != Role::Resource {
+                return None;
+            }
+            let i = &p.blocks[d.site.0].insts[d.site.1];
+            let mut r = Record::new(i.name())?;
+            let (kind, words, offset) = match i.name() {
+                "buffer_load_format_x" => (ResourceType::Uav, 4, 0),
+                "image_store" => (ResourceType::Uav, 8, 32),
+                "s_buffer_load_dword" if based => (ResourceType::Cbv, 4, 64),
+                _ => return None,
+            };
+            binding(&mut r, n, res, d.site, kind, words)?;
+            if (r.table, r.offset) != (5, offset)
+                || e[load.1].writes.len() != usize::from(words)
+                || e[load.1]
+                    .writes
+                    .iter()
+                    .any(|&(reg, id)| i.read(reg) != Some(id))
+            {
+                return None;
+            }
+            if offset == 32 {
+                if !i.writes.is_empty() {
+                    return None;
+                }
+                header.table = r.table;
+                header.offset = r.offset;
+                stores += 1;
+                continue;
+            }
+            let [(_, value)] = i.writes.as_slice() else {
+                return None;
+            };
+            r.block = 0;
+            r.index = d.site.1 as u32;
+            r.width = 1;
+            r.dst[0] = value.0;
+            if offset == 64 {
+                r.displacement = 24;
+                cbv = Some(r);
+            } else {
+                r.src[0] = i.read(Reg::V(2))?.0.into();
+                tiles = Some(r);
+            }
+        }
+        if stores != 4 || cbv.is_some() != based {
+            return None;
+        }
+        let mut out = vec![header];
+        out.extend(cbv);
+        out.push(tiles?);
+        Some(out)
+    }
+
+    pub(super) fn export(
+        n: &winmac_shader::NativeProgram,
+        p: &Program,
+        st: &Structured,
+        tracked: Option<&Resources>,
+    ) -> Option<Vec<Record>> {
+        let clipped = match p.blocks.len() {
+            1 => false,
+            9 => true,
+            _ => return None,
+        };
+        let based = match n.used.len() {
+            2 => false,
+            3 => true,
+            _ => return None,
+        };
+        let entry = &p.blocks[0];
+        if n.vgprs != if clipped && !based { 11 } else { 9 }
+            || !entry.preds.is_empty()
+            || !entry.phis.is_empty()
+            || st.reach[0] != Bool::TRUE
+            || !st.discards.is_empty()
+            || st.guards.iter().flatten().any(Option::is_some)
+        {
+            return None;
+        }
+        for (u, (kind, offset, register, stride, words)) in n.used.iter().zip([
+            (ResourceType::Uav, 0, 10, 4, 4),
+            (ResourceType::Uav, 8, 8, 4, 8),
+            (ResourceType::Cbv, 16, 16, 0, 4),
+        ]) {
+            if u.root != RootType::Table
+                || u.kind != kind
+                || (
+                    u.user_data,
+                    u.slot,
+                    u.table_offset_dwords,
+                    u.lower_bound,
+                    u.stride,
+                    u.dwords,
+                ) != (5, 1, offset, register, stride, words)
+            {
+                return None;
+            }
+            let mut slots = n.layout.iter().filter(|r| {
+                r.root == RootType::Table
+                    && r.user_data == 5
+                    && r.slot == 1
+                    && r.table_offset_dwords == offset
+            });
+            let slot = slots.next()?;
+            if slot.sgprs != 1 || slot.base_register != register || slots.next().is_some() {
+                return None;
+            }
+        }
+        let io = io::raise(p, n).ok()?;
+        let input = |reg| p.inputs.iter().find(|(r, _)| *r == reg).map(|(_, id)| *id);
+        if io.inputs
+            != [
+                (input(Reg::S(6))?, io::Input::GroupId(0)),
+                (input(Reg::V(0))?, io::Input::ThreadIdInGroup(0)),
+                (input(Reg::V(1))?, io::Input::ThreadIdInGroup(1)),
+            ]
+            || !io.exports.is_empty()
+            || !io.interps.is_empty()
+        {
+            return None;
+        }
+        let color = if clipped {
+            &p.blocks[1].insts.first()?.fields
+        } else {
+            &entry.insts.get(if based { 2 } else { 6 })?.fields
+        };
+        let src = match color {
+            Fields::Valu(op) => &op.src,
+            Fields::Sop { src, .. } => src,
+            _ => return None,
+        };
+        let [color] = src.as_slice() else {
+            return None;
+        };
+        let bits = match (based, *color) {
+            (false, Const(128)) => 0,
+            (false, Literal(bits @ 0x3f00_8081))
+            | (true, Literal(bits @ (0x3f01_8182 | 0x3b80_8081))) => bits,
+            _ => return None,
+        };
+        if clipped {
+            guarded(p, st, based, *color)?;
+        } else {
+            if entry.exit != Exit::End || st.exits != [LaneExit::End] {
+                return None;
+            }
+            check(
+                &entry.insts,
+                &plain(based, *color),
+                p.inputs.iter().copied().collect(),
+            )?;
+        }
+        let mut header = Record::new("tile_fill")?;
+        header.width = 4;
+        header.stride = 16;
+        header.src[0] = (1 << 32) | u64::from(bits);
+        header.src[1] = u64::from(clipped);
+        let resources;
+        let res = match tracked {
+            Some(r) => r,
+            None => {
+                resources = resource::track(p, &n.layout, n.stage, Some(st)).ok()?;
+                &resources
+            }
+        };
+        bindings(n, p, res, header)
     }
 }
 

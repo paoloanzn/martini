@@ -1351,6 +1351,29 @@ bool ClearPass::fullOverwrite() const {
     return fullViewport && fullScissor && fullRenderArea && solidRasterization && unconditionalCoverage &&
            onlyDraw && unobserved && exclusiveTarget && store && singleLayer && noAlphaToOne;
 }
+bool Kernel::acceptsTiles(unsigned width, unsigned height, unsigned baseMip, size_t groups,
+                          std::span<const uint32_t> indices, std::span<const uint32_t> params) const {
+    if (route != Route::Metal || !tileFill || baseMip || !groups || !width || !height || width > 16384 ||
+        height > 16384 || params.size_bytes() < uniform.step)
+        return false;
+    size_t base = uniform.step ? params[6] : 0;
+    size_t cols = (width + 15) / 16, tiles = cols * ((height + 15) / 16);
+    if (groups > tiles || base + groups > indices.size() || base + groups > UINT32_MAX / 4)
+        return false;
+    std::vector<uint64_t> seen((tiles + 63) / 64);
+    for (auto packed : indices.subspan(base, groups)) {
+        unsigned x = packed & 65535, y = packed >> 16;
+        if (x * 16 >= width || y * 16 >= height ||
+            (!guarded && ((x + 1) * 16 > width || (y + 1) * 16 > height)))
+            return false;
+        size_t id = y * cols + x;
+        auto bit = uint64_t{1} << (id % 64);
+        if (seen[id / 64] & bit)
+            return false;
+        seen[id / 64] |= bit;
+    }
+    return true;
+}
 bool Kernel::acceptsZeroClear(unsigned width, unsigned height, const ClearPass &pass) const {
     // Only replace an exact grid over the entire texture. No source, extra
     // output, or observable work outside this single unsigned zero store.
@@ -1384,9 +1407,9 @@ Kernel fuseImagePasses(std::span<const ImageResource> resources, std::span<const
         if (!kernel && !src && !dst)
             continue;
         if (!kernel || kernel->route != Route::Metal || !kernel->image || kernel->columns || kernel->single ||
-            kernel->imageOutput2.step || kernel->guarded || kernel->sampled || kernel->array ||
-            kernel->halfSize.step || !kernel->threads || !kernel->rows || !images.contains(dst) ||
-            src == dst || bool(src) != bool(kernel->input.step))
+            kernel->tileFill || kernel->imageOutput2.step || kernel->guarded || kernel->sampled ||
+            kernel->array || kernel->halfSize.step || !kernel->threads || !kernel->rows ||
+            !images.contains(dst) || src == dst || bool(src) != bool(kernel->input.step))
             return {Route::Fallback};
         auto &out = images.at(dst);
         if (out.resource.width % kernel->threads || out.resource.height % kernel->rows)
@@ -1568,9 +1591,9 @@ bool ShaderIR::validSites() const {
             std::string_view op = r.name;
             bool input = op == "constant" || op == "table" || op == "local" || op == "local_y" ||
                          op == "local_z" || op == "group" || op == "group_y" || op == "group_z";
-            if (&r == &operations.front()
-                    ? (op != "compute" && op != "vertex" && op != "attribute_vertex" && !pixelStage(op))
-                    : !input)
+            if (&r == &operations.front() ? (op != "compute" && op != "tile_fill" && op != "vertex" &&
+                                             op != "attribute_vertex" && !pixelStage(op))
+                                          : !input)
                 return false;
             continue;
         }
@@ -1705,6 +1728,46 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         return {Route::OtherStage};
     if (count == 1)
         return {Route::Fallback};
+    if (std::string_view(ir.operations.front().name) == "tile_fill") {
+        const auto &header = ir.operations.front(), &tiles = ir.operations.back();
+        if (mode != Reduction::Direct || (count != 2 && count != 3) || header.width != 4 ||
+            header.stride != 16 || header.table != 5 || header.offset != 32 || header.src[0] >> 32 != 1 ||
+            header.src[1] > 1 || ir.blocks.size() != (header.src[1] ? 9 : 1) ||
+            std::string_view(tiles.name) != "buffer_load_format_x" || tiles.width != 1 || tiles.table != 5 ||
+            tiles.offset || tiles.stride != 4) {
+            ir.rejection = "lower:tile-fill";
+            return {Route::Fallback};
+        }
+        Kernel k{Route::Metal};
+        k.image = k.tileFill = true;
+        k.tileBits = uint32_t(header.src[0]);
+        k.guarded = header.src[1];
+        k.threads = header.width;
+        k.rows = header.stride;
+        k.input = {tiles.table, tiles.offset, 4};
+        k.output = {header.table, header.offset, 16};
+        k.source = "#include <metal_stdlib>\nusing namespace metal;\nkernel void specialized(device const "
+                   "uint* tiles [[buffer(0)]], texture2d<float, access::write> dst [[texture(1)]], ";
+        if (count == 3) {
+            const auto &base = ir.operations[1];
+            if (std::string_view(base.name) != "s_buffer_load_dword" || base.width != 1 || base.table != 5 ||
+                base.offset != 64 || base.displacement != 24) {
+                ir.rejection = "lower:tile-base";
+                return {Route::Fallback};
+            }
+            k.uniform = {base.table, base.offset, 28};
+            k.source += "constant uint *params [[buffer(2)]], ";
+        }
+        k.source += "uint3 group [[threadgroup_position_in_grid]], uint3 local "
+                    "[[thread_position_in_threadgroup]]) {\n";
+        k.source +=
+            k.uniform.step ? "    uint tile=tiles[group.x+params[6]];\n" : "    uint tile=tiles[group.x];\n";
+        k.source += "    uint2 p=uint2(tile & 65535u,tile >> 16)*16u+local.xy;\n";
+        if (k.guarded)
+            k.source += "    if(p.x>=dst.get_width() || p.y>=dst.get_height()) return;\n";
+        k.source += "    dst.write(float4(as_type<float>(" + to_string(k.tileBits) + "u)),p);\n}\n";
+        return k;
+    }
     if (std::string_view(ir.operations.front().name) == "attribute_vertex") {
         const auto &header = ir.operations.front(), &position = ir.operations.back();
         if (count != 2 || mode != Reduction::Direct || ir.blocks.size() != 1 ||

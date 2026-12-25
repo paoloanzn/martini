@@ -424,6 +424,17 @@ int main(int argc, char **argv) {
         consumer.threads = consumer.rows = 1;
         assert(pair(texel, consumer).route == Route::Fallback);
     }
+    {
+        auto tiles = native::compile(load("7cd148448c6f"), {});
+        auto clipped = native::compile(load("d042b7d14bd1"), {});
+        uint32_t list[] = {0, 65537};
+        assert(tiles.acceptsTiles(32, 32, 0, 2, list, {}));
+        assert(!tiles.acceptsTiles(31, 32, 0, 2, list, {}));
+        assert(clipped.acceptsTiles(31, 32, 0, 2, list, {}));
+        assert(!clipped.acceptsTiles(1, 16, 1, 1, list, {}));
+        assert(!clipped.acceptsTiles(32, 32, 0, SIZE_MAX, list, {}));
+        assert(pair(tiles, red).route == Route::Fallback);
+    }
     auto twoImages = native::compile(load("19b170273f"), {});
     assert(twoImages.acceptsImagePair(64, 64, {1, 2, 3, 4}));
     assert(!twoImages.acceptsImagePair(63, 64, {1, 2, 3, 4}));

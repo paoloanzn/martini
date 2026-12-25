@@ -1649,6 +1649,114 @@ fragment void sampleAlpha(V v [[stage_in]], texture2d<float> tex [[texture(0)]],
     printf("%zu fullscreen pairs matched exact constants and untouched pixels\n",
            vertices.size() * std::size(fragmentPrograms));
 }
+void tileFills(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
+    // Literal words from the four original image stores, independent of the Metal lowering.
+    constexpr struct {
+        const char *path, *sha;
+        uint32_t bits;
+        bool guarded, based;
+    } programs[] = {
+        {"7c/7cd148448c6f5f5ef5c1334397f3b13eb032661dbb576c47d94e391779c41fb8.bin",
+         "a6acef28001f4fe40d2ae8afc6b3c1b847ed418052fcb5402666fb3ec454b988", 0u, false, false},
+        {"73/73bff42d583e64fd965abb3b0adfdb5dfd3e3396f3bddca960a479c08570f86b.bin",
+         "57c67bec537ce85e0edee7f57b21959155c00a196865c39e38839b6f0c1b4874", 0x3f008081u, false, false},
+        {"aa/aa1b3f9d32f16240a3001fd0d61c4d4e717afbff1cf333b81e4334579e5b7291.bin",
+         "8106fdb8e367fefcd26765447e924a0b97b0c4328e87fa560f8cf0e67803f9c1", 0x3b808081u, false, true},
+        {"75/75dc007a3ece4f08246eac1a2b3dddfae2d529844a5579a0ef60b83e0ab73271.bin",
+         "925c165f7406a560cb84d6f1eb56fa2893fad0c0d641e959a24e08c5a2e638b7", 0x3f018182u, false, true},
+        {"d6/d650520811a54b130a9a362b4018ce52603975af7692db5739927f7215b4e5c3.bin",
+         "0e96362d67fb3b4cc7eda1689e5bab41929f974289cef10365f00e2e1e684251", 0u, true, false},
+        {"d0/d042b7d14bd179f0d29938a7f8c4da3b341e1a47a8ba37e773be559e63d1307d.bin",
+         "e24cca4bf62daaa78347a9ccfd157773d9e503824e4541f79784749075180fe0", 0x3f008081u, true, false},
+        {"d6/d6328cc01ebc602684da35ff74d86844e598850c55b36aaa9147719f2667e63c.bin",
+         "0233b296e1b5fcefb568ecb4292eecfe879adc226a798df46b833299e18e4e70", 0x3b808081u, true, true},
+        {"7d/7d214b57f5f65a78efdf8be4c24e03519b4ff99d91394b64fca744842b715f29.bin",
+         "105122eced51926948d1f5eb0a6791aa2d59b1af10dee3ac15970a94eb6585ff", 0x3f018182u, true, true},
+    };
+    for (auto [path, sha, bits, guarded, based] : programs)
+        @autoreleasepool {
+            auto bytes = native::read(root / path);
+            if (native::digest(bytes) != sha)
+                throw std::runtime_error(std::string("unexpected tile program: ") + path);
+            auto k = native::compile(bytes, {});
+            auto uniform = based ? native::Binding{5, 64, 28} : native::Binding{};
+            if (k.route != native::Route::Metal || !k.tileFill || k.tileBits != bits ||
+                k.guarded != guarded || k.input != native::Binding{5, 0, 4} ||
+                k.output != native::Binding{5, 32, 16} || k.uniform != uniform)
+                throw std::runtime_error(std::string("unexpected tile contract: ") + path);
+            auto pipeline = native::compileMetal(device, k.source);
+            if (pipeline.state.maxTotalThreadsPerThreadgroup < 256)
+                throw std::runtime_error("insufficient tile group capacity");
+            // Low/high halves select tile X/Y. The based variants must skip a valid decoy at (1,1).
+            std::vector<uint32_t> indices{0x00020003, 0x00010000, 2, 3, 0x00020001};
+            const unsigned groups = indices.size();
+            std::vector<uint32_t> params;
+            if (based) {
+                indices.insert(indices.begin(), 0x00010001);
+                params.resize(7);
+                params[6] = 2;
+                if (k.acceptsTiles(64, 48, 0, groups, indices, params))
+                    throw std::runtime_error("accepted tile list overrun");
+                params[6] = 1;
+            }
+            auto tiles = [device newBufferWithBytes:indices.data()
+                                             length:indices.size() * sizeof(uint32_t)
+                                            options:MTLResourceStorageModeShared];
+            if (!tiles)
+                throw std::runtime_error("missing tile list");
+            auto invalid = indices;
+            invalid.back() = invalid[invalid.size() - 2];
+            if (k.acceptsTiles(64, 48, 0, groups, invalid, params))
+                throw std::runtime_error("accepted duplicate tile");
+            invalid.back() = 4;
+            if (k.acceptsTiles(64, 48, 0, groups, invalid, params))
+                throw std::runtime_error("accepted outside tile origin");
+            for (auto [w, h] : {std::pair{64u, 48u}, std::pair{53u, 37u}}) {
+                // Clip the last column, last row and corner independently.
+                bool allowed = guarded || w == 64;
+                if (k.acceptsTiles(w, h, 0, groups, indices, params) != allowed)
+                    throw std::runtime_error(std::string("unexpected tile eligibility: ") + path);
+                if (!allowed)
+                    continue;
+                auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+                                                                               width:w
+                                                                              height:h
+                                                                           mipmapped:NO];
+                desc.storageMode = MTLStorageModeShared;
+                desc.usage = MTLTextureUsageShaderWrite;
+                auto dst = [device newTextureWithDescriptor:desc];
+                if (!dst)
+                    throw std::runtime_error("missing tile target");
+                auto region = MTLRegionMake2D(0, 0, w, h);
+                std::vector<uint32_t> words(w * h * 4);
+                for (unsigned i = 0; i < words.size(); ++i)
+                    words[i] = 0x40000000u + i;
+                [dst replaceRegion:region mipmapLevel:0 withBytes:words.data() bytesPerRow:w * 16];
+                auto cb = [queue commandBuffer];
+                auto enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:pipeline.state];
+                [enc setBuffer:tiles offset:0 atIndex:0];
+                [enc setTexture:dst atIndex:1];
+                if (based)
+                    [enc setBytes:params.data() length:uniform.step atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted)
+                    throw std::runtime_error(std::string("tile dispatch failed: ") + path);
+                [dst getBytes:words.data() bytesPerRow:w * 16 fromRegion:region mipmapLevel:0];
+                for (unsigned i = 0; i < words.size(); ++i) {
+                    unsigned x = i / 4 % w / 16, y = i / 4 / w / 16;
+                    bool filled = (y == 0 && x >= 2) || (y == 1 && x == 0) || (y == 2 && (x == 1 || x == 3));
+                    if (words[i] != (filled ? bits : 0x40000000u + i))
+                        throw std::runtime_error("tile mismatch at word " + std::to_string(i) + ": " + path);
+                }
+            }
+        }
+    printf("%zu tile fills matched exact colors, clipped edges and untouched cells\n", std::size(programs));
+}
 void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned samples) {
     auto queue = [device newCommandQueue];
     if (!queue)
@@ -1657,6 +1765,7 @@ void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned sampl
     columns(device, queue, root, samples);
     centers(device, queue, root, samples);
     imagePairs(device, queue, root);
+    tileFills(device, queue, root);
     std::vector<Pass> passes;
     for (auto &test : cases) {
         auto bytes = native::read(root / test.path);

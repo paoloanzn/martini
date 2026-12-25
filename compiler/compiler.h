@@ -65,6 +65,13 @@ struct Kernel {
     unsigned threads = 0, rows = 1;
     // RGBA16Uint or center-sampled RGBA8Unorm: source components 0..3, or 4 for constant zero.
     bool image = false;
+    // Immutable identity R32Uint tile list at buffer(0), disjoint from
+    // RGBA32Float texture(1) and optional base in params[6] at buffer(2).
+    // Original grid (groups,1,1); dispatch 16x16 Metal threads per group.
+    bool tileFill = false;
+    uint32_t tileBits = 0;
+    bool acceptsTiles(unsigned width, unsigned height, unsigned baseMip, size_t groups,
+                      std::span<const uint32_t> indices, std::span<const uint32_t> params) const;
     bool acceptsZeroClear(unsigned width, unsigned height, const ClearPass &pass) const;
     // One Xbox group, one output row. R32Uint views, width == threads.
     // Direct launches one group of that width. Parallel modes require
