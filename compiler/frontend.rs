@@ -95,12 +95,81 @@ fn binding(
     r.stride = u.stride;
     Some(())
 }
-fn export(n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
+// Optional coverage scan. Never transfer machine code, register contents or
+// descriptor data into the report. Counts are static, not GPU profiles.
+struct Report {
+    ctx: *mut std::ffi::c_void,
+    emit: Option<extern "C" fn(*mut std::ffi::c_void, *const u8, usize, usize)>,
+    reason: &'static str,
+}
+impl Report {
+    fn add(&self, name: &str, count: usize) {
+        if let Some(f) = self.emit {
+            f(self.ctx, name.as_ptr(), name.len(), count)
+        }
+    }
+    fn analyze(&self, p: &winmac_shader::ir::Program, res: Option<&Resources>) {
+        use std::collections::BTreeMap;
+        let mut counts = BTreeMap::<&str, usize>::new();
+        self.add("wave", if p.wave64 { 64 } else { 32 });
+        self.add("blocks", p.blocks.len());
+        for (index, b) in p.blocks.iter().enumerate() {
+            *counts.entry("phis").or_default() += b.phis.len();
+            *counts.entry("backward_edges").or_default() += b
+                .exit
+                .successors()
+                .iter()
+                .filter(|&&next| next <= index)
+                .count();
+            *counts.entry("instructions").or_default() += b.insts.len();
+            for i in &b.insts {
+                *counts.entry(i.name()).or_default() += 1;
+            }
+        }
+        if let Some(res) = res {
+            for d in &res.descriptors {
+                let kind = match &d.source {
+                    Source::Loaded { load, .. } => {
+                        match res.scalar.iter().find(|(s, _)| s == load).map(|(_, a)| a) {
+                            Some(a) if a.param == resource::MEMORY => "desc.memory",
+                            Some(a) if a.dynamic.is_some() => "desc.dynamic",
+                            Some(_) => "desc.loaded",
+                            None => "desc.unknown",
+                        }
+                    }
+                    Source::Built { .. } => "desc.built",
+                    Source::Constant(_) => "desc.constant",
+                    Source::Phi { .. } => "desc.phi",
+                    Source::Select { .. } => "desc.select",
+                    Source::Fetched { .. } => "desc.fetched",
+                    Source::Lanes { .. } | Source::LanePhi { .. } => "desc.lane",
+                };
+                *counts.entry(kind).or_default() += 1;
+            }
+        } else {
+            self.add("untracked", 1);
+        }
+        for (k, n) in counts {
+            self.add(k, n);
+        }
+    }
+}
+fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
+    report.reason = "ssa";
+    let (p, st) = range::build(&n.code, n.wave64, n.vgprs).ok()?;
+    let tracked = if report.emit.is_some() {
+        let result = resource::track(&p, &n.layout, n.stage, st.as_ref().ok());
+        report.analyze(&p, result.as_ref().ok());
+        Some(result)
+    } else {
+        None
+    };
+    report.reason = "geometry";
     let StageIo::Cs(cs) = &n.io else { return None };
     let [threads, rows, 1] = cs.threads else {
         return None;
     };
-    let (p, st) = range::build(&n.code, n.wave64, n.vgprs).ok()?;
+    report.reason = "control-flow";
     // A terminal EXEC guard only skips the side-effecting tail. No joins
     // carrying values, mask restoration, wave operations or divergent barriers.
     let blocks = &p.blocks;
@@ -127,7 +196,13 @@ fn export(n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
     {
         return None;
     }
-    let res = resource::track(&p, &n.layout, n.stage, Some(&st.ok()?)).ok()?;
+    report.reason = "structure";
+    let st = st.ok()?;
+    report.reason = "resource";
+    let res = tracked
+        .unwrap_or_else(|| resource::track(&p, &n.layout, n.stage, Some(&st)))
+        .ok()?;
+    report.reason = "io";
     let io = io::raise(&p, n).ok()?;
     let mut header = Record::new("compute")?;
     header.width = threads;
@@ -146,6 +221,7 @@ fn export(n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
         r.dst[0] = v.0;
         out.push(r);
     }
+    report.reason = "root";
     for (v, param, word) in &res.params {
         let root = n.layout.get(*param)?;
         let mut r = Record::new(match root.root {
@@ -159,6 +235,7 @@ fn export(n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
     }
     for (block, b) in blocks.iter().enumerate() {
         for (index, i) in b.insts.iter().enumerate() {
+            report.reason = i.name();
             let site = (block, index);
             let mut r = Record::new(i.name())?;
             match (&i.fields, i.name()) {
@@ -426,6 +503,8 @@ pub unsafe extern "C" fn winmac_ssa(
     len: usize,
     records: *mut Record,
     cap: usize,
+    ctx: *mut std::ffi::c_void,
+    emit: Option<extern "C" fn(*mut std::ffi::c_void, *const u8, usize, usize)>,
 ) -> i32 {
     std::panic::catch_unwind(|| {
         let bytes = unsafe { std::slice::from_raw_parts(data, len) };
@@ -442,9 +521,17 @@ pub unsafe extern "C" fn winmac_ssa(
             return 0;
         }
         let [n] = programs.as_slice() else { return 1 };
-        let Some(out) = export(n) else { return 1 };
-        if out.len() > cap {
+        let mut report = Report {
+            ctx,
+            emit,
+            reason: "unsupported",
+        };
+        let Some(out) = export(n, &mut report) else {
+            report.add(report.reason, usize::MAX);
             return 1;
+        };
+        if out.len() > cap {
+            return i32::try_from(out.len()).unwrap_or(1);
         }
         unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), records, out.len()) };
         out.len() as i32

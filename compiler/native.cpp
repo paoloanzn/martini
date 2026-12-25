@@ -15,7 +15,20 @@ struct Record {
     uint32_t width, table, offset, stride, displacement;
 };
 static_assert(sizeof(Record) == 120 && offsetof(Record, src) == 48);
-extern "C" int32_t winmac_ssa(const uint8_t *, size_t, Record *, size_t);
+extern "C" int32_t winmac_ssa(const uint8_t *, size_t, Record *, size_t, void *,
+                              void (*)(void *, const char *, size_t, size_t));
+void recordStat(void *ctx, const char *label, size_t len, size_t n) noexcept {
+    auto &c = *static_cast<Coverage *>(ctx);
+    try {
+        std::string key(label, len);
+        if (n == SIZE_MAX)
+            c.rejection = "front:" + key;
+        else
+            c.counts[key] = n;
+    } catch (...) {
+        c.counts.clear();
+    }
+}
 struct Unsupported {};
 void require(bool ok) {
     if (!ok)
@@ -80,6 +93,7 @@ struct Lower {
     std::string body;
     bool bufferSeen = false;
     Reduction mode = Reduction::Direct;
+    Coverage *coverage = nullptr;
     std::string guard;
     void uniform(const Record &r) {
         require(!kernel.image && r.width <= 4 && r.displacement <= 65536);
@@ -303,6 +317,8 @@ struct Lower {
                 uint64_t(kernel.threads) * kernel.rows <= 1024);
         for (auto &r : records.subspan(1)) {
             std::string_view op = r.name;
+            if (coverage)
+                coverage->rejection = "lower:" + std::string(op);
             require(!kernel.atomicBytes);
             if (op == "v_cmpx_gt_u32")
                 predicate(r);
@@ -317,6 +333,8 @@ struct Lower {
             else
                 put(r.dst[0], alu(r, constants));
         }
+        if (coverage)
+            coverage->rejection = "contract";
         auto [t, o, s] = kernel.output;
         require(s && (!kernel.input.step || kernel.input.table != t || kernel.input.offset != o));
         require(mode == Reduction::Direct || kernel.atomicBytes);
@@ -389,11 +407,23 @@ std::vector<uint8_t> read(const std::filesystem::path &path) {
         throw std::runtime_error("cannot read " + path.string());
     return bytes;
 }
-Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> constants, Reduction mode) try {
+Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> constants, Reduction mode,
+               Coverage *coverage) try {
+    if (coverage)
+        *coverage = {};
     if (container.empty())
         return {Route::Invalid};
-    std::array<Record, 256> records;
-    int count = winmac_ssa(container.data(), container.size(), records.data(), records.size());
+    std::vector<Record> records(256);
+    auto exportRecords = [&] {
+        return winmac_ssa(container.data(), container.size(), records.data(), records.size(), coverage,
+                          coverage ? recordStat : nullptr);
+    };
+    int count = exportRecords();
+    if (count > 0 && size_t(count) > records.size()) {
+        records.resize(count);
+        if (exportRecords() != count)
+            return {Route::Invalid};
+    }
     if (count < 0)
         return {Route::Invalid};
     if (!count)
@@ -402,7 +432,11 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         return {Route::Fallback};
     Lower lower;
     lower.mode = mode;
-    return lower.run({records.data(), size_t(count)}, constants);
+    lower.coverage = coverage;
+    auto result = lower.run({records.data(), size_t(count)}, constants);
+    if (coverage)
+        coverage->rejection.clear();
+    return result;
 } catch (Unsupported &) {
     return {Route::Fallback};
 }

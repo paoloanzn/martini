@@ -2,6 +2,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <span>
 #include <string>
 #include <vector>
@@ -40,6 +41,10 @@ struct Kernel {
 // and no aliasing, intervening observers, clears or format conversions.
 Kernel fusePrivateImage(const Kernel &producer, const Kernel &consumer);
 std::vector<uint8_t> read(const std::filesystem::path &path);
+struct Coverage {
+    std::map<std::string, size_t> counts;
+    std::string rejection;
+};
 Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> constants,
-               Reduction mode = Reduction::Direct);
+               Reduction mode = Reduction::Direct, Coverage *coverage = nullptr);
 } // namespace native

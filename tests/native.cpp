@@ -62,7 +62,13 @@ int main(int argc, char **argv) {
     roots[6] = UINT32_MAX;
     assert(native::compile(sum, roots).route == Route::Fallback);
     assert(native::compile(quad, constants, native::Reduction::SIMD).route == Route::Fallback);
-    auto complex = native::compile(load("6d7fe7745a"), {});
+    native::Coverage stats;
+    auto complex = native::compile(load("6d7fe7745a"), {}, native::Reduction::Direct, &stats);
+    assert(stats.counts["blocks"] == 878 && stats.counts["instructions"] == 8339);
+    assert(stats.rejection == "front:control-flow" && stats.counts["wave"] == 32);
+    assert(stats.counts["phis"] > 0 && stats.counts["s_cbranch_execz"] > 0);
+    auto eligible = native::compile(quad, constants, native::Reduction::Direct, &stats);
+    assert(eligible.source == padded.source && stats.rejection.empty() && stats.counts["blocks"] == 1);
     assert(complex.route == Route::Fallback && complex.source.empty());
     puts("native launch, specialization and fallback checks passed");
 }

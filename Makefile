@@ -96,3 +96,7 @@ probe: .build/probe
 .build/probe: .build/probe.o $(NATIVE)
 	$(OFFLINE_CXX) $^ -framework Foundation -framework Metal -o $@
 -include .build/probe.d
+
+.PHONY: coverage
+coverage: .build/native-scan
+	@$< "$(CONTAINERS)" --coverage

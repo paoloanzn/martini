@@ -25,7 +25,11 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
     if (file.empty())
         throw std::runtime_error("no matching Xbox container");
     auto bytes = native::read(file);
-    auto k = native::compile(bytes, constants);
+    native::Coverage stats;
+    auto k = native::compile(bytes, constants, native::Reduction::Direct, &stats);
+    if (k.route == native::Route::Fallback)
+        printf("fallback: %s (%zu instructions, %zu blocks, %zu phis)\n", stats.rejection.c_str(),
+               stats.counts["instructions"], stats.counts["blocks"], stats.counts["phis"]);
     if (k.route == native::Route::Invalid)
         throw std::runtime_error("invalid container");
     if (k.route == native::Route::Metal && device) {
@@ -68,7 +72,15 @@ int main(int argc, char **argv) try {
         fs::create_directories(".build/native");
         // Fixed offline specialization. Only root constants, not table addresses.
         uint32_t roots[9] = {0, 0, 0, 0, 0, 16, 0, 0, 4};
-        if (argc == 3)
+        bool census = argc == 3 && std::string_view(argv[2]) == "--coverage";
+        std::ofstream report;
+        std::map<std::string, unsigned> reasons;
+        if (census) {
+            report.exceptions(std::ios::failbit | std::ios::badbit);
+            report.open(".build/native/coverage.tsv");
+            report << "container\troute\tfirst_blocker\tstatic_counts\n";
+        }
+        if (argc == 3 && !census)
             return one(device, argv[1], argv[2], roots);
         if (!device)
             throw std::runtime_error("no Metal device");
@@ -77,7 +89,19 @@ int main(int argc, char **argv) try {
                 const auto &path = entry.path();
                 if (path.extension() != ".bin" || !entry.is_regular_file())
                     continue;
-                auto k = native::compile(native::read(path), roots);
+                native::Coverage stats;
+                auto k = native::compile(native::read(path), roots, native::Reduction::Direct,
+                                         census ? &stats : nullptr);
+                if (census && (k.route == native::Route::Metal || k.route == native::Route::Fallback)) {
+                    report << path.stem().string() << '\t'
+                           << (k.route == native::Route::Metal ? "native" : "fallback") << '\t'
+                           << stats.rejection << '\t';
+                    for (auto &[key, n] : stats.counts)
+                        report << key << '=' << n << ' ';
+                    report << '\n';
+                    if (k.route == native::Route::Fallback)
+                        ++reasons[stats.rejection];
+                }
                 switch (k.route) {
                 case native::Route::OtherStage:
                     continue;
@@ -96,6 +120,11 @@ int main(int argc, char **argv) try {
                        k.output.step, pipeline.hit ? "archive hit" : "compiled");
                 ++compiled;
             }
+        }
+        if (census) {
+            report.close();
+            for (auto &[key, n] : reasons)
+                printf("%u blocked at %s\n", n, key.c_str());
         }
         printf("%u native compute pipelines, %u compute fallbacks, %u invalid containers\n", compiled,
                fallback, invalid);
