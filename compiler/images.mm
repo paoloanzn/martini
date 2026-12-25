@@ -320,6 +320,63 @@ void columns(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesys
         }
         if (available < 2 || rows < 135)
             continue;
+        auto confirmAgainstSerial = [&](unsigned candidate) {
+            std::vector<double> confirm;
+            for (unsigned n = 0; n < samples; ++n) {
+                double a, b;
+                if (n % 2) {
+                    b = launch(candidate, 4);
+                    a = launch(0, 4);
+                } else {
+                    a = launch(0, 4);
+                    b = launch(candidate, 4);
+                }
+                confirm.push_back(100 * (1 - b / a));
+            }
+            std::sort(confirm.begin(), confirm.end());
+            double p10 = confirm[(samples - 1) / 10], mid = confirm[samples / 2];
+            return std::pair{mid, p10};
+        };
+        std::string file = variants[0].path + "-columns-" + std::to_string(rows) + ".json";
+        NSDictionary *identity = @{
+            @"schema" : @1,
+            @"original" : @(native::digest(bytes).c_str()),
+            @"serial" : @(variants[0].path.c_str()),
+            @"width" : @(width),
+            @"height" : @(height),
+            @"rows" : @(rows),
+            @"format" : @"R32Uint"
+        };
+        // Offline only. Treat the record as a hint into the already validated
+        // set, never as a path, dispatch size or permission to skip validation.
+        if (samples >= 9 &&
+            [NSProcessInfo.processInfo.environment[@"MARTINI_REUSE_COLUMNS"] isEqualToString:@"1"]) {
+            NSData *data = [NSData dataWithContentsOfFile:@(file.c_str())];
+            NSDictionary *hint = data && data.length <= 4096
+                                     ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil]
+                                     : nil;
+            auto number = [&](NSString *key) {
+                id value = hint[key];
+                return [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 0.;
+            };
+            if ([hint isKindOfClass:NSDictionary.class] && [hint[@"identity"] isEqual:identity] &&
+                [hint[@"parallel"] isEqual:@YES] && number(@"groups") == width && number(@"samples") >= 9 &&
+                number(@"selection") > 3 && number(@"confirmation") > 3 && number(@"p10") > 0) {
+                bool accepted = false;
+                for (unsigned j = 1; j < available; ++j) {
+                    const auto &path = variants[std::min(j, 2u)].path;
+                    if (number(@"threads") != sizes[j] || ![hint[@"candidate"] isEqual:@(path.c_str())])
+                        continue;
+                    auto [mid, p10] = confirmAgainstSerial(j);
+                    accepted = mid > 3 && p10 > 0;
+                    printf("256x%u columns cached %u confirm %+.1f%% p10 %+.1f%% %s\n", rows, sizes[j], mid,
+                           p10, accepted ? "reused" : "retuning");
+                    break;
+                }
+                if (accepted)
+                    continue;
+            }
+        }
         std::vector<std::vector<double>> times(available);
         for (unsigned i = 0; i < samples + 4; ++i)
             for (unsigned j = 0; j < available; ++j) {
@@ -351,32 +408,14 @@ void columns(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesys
             puts(" no selection");
             continue;
         }
-        std::vector<double> confirm;
-        for (unsigned n = 0; n < samples; ++n) {
-            double a, b;
-            if (n % 2) {
-                b = launch(best, 4);
-                a = launch(0, 4);
-            } else {
-                a = launch(0, 4);
-                b = launch(best, 4);
-            }
-            confirm.push_back(100 * (1 - b / a));
-        }
-        std::sort(confirm.begin(), confirm.end());
-        double p10 = confirm[(samples - 1) / 10], mid = confirm[samples / 2];
+        auto [mid, p10] = confirmAgainstSerial(best);
         bool use = mid > 3 && p10 > 0;
         printf(" confirm %+.1f%% p10 %+.1f%% %s %u\n", mid, p10, use ? "parallel" : "serial",
                use ? sizes[best] : width);
         auto pipeline = variants[std::min(best, 2u)].path;
         NSDictionary *decision = @{
-            @"original" : @(native::digest(bytes).c_str()),
-            @"serial" : @(variants[0].path.c_str()),
+            @"identity" : identity,
             @"candidate" : @(pipeline.c_str()),
-            @"width" : @(width),
-            @"height" : @(height),
-            @"rows" : @(rows),
-            @"format" : @"R32Uint",
             @"samples" : @(samples),
             @"selection" : @(gain),
             @"confirmation" : @(mid),
@@ -388,7 +427,6 @@ void columns(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesys
         auto json = [NSJSONSerialization dataWithJSONObject:decision
                                                     options:NSJSONWritingSortedKeys
                                                       error:nil];
-        std::string file = variants[0].path + "-columns-" + std::to_string(rows) + ".json";
         if (![json writeToFile:@(file.c_str()) atomically:YES])
             throw std::runtime_error("column tuning write failed");
     }
