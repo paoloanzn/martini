@@ -175,6 +175,7 @@ struct MaterialDraw {
     bool nonIndexedTriangle = false, unitViewport = false, noCull = false, noCapture = false,
          singleSampleRGBA32 = false, fullWrites = false, noBlend = false, noDepthStencil = false,
          noAlphaToOne = false, verifiedPointViews = false, immutable = false;
+    bool blitCompatible = false; // All textures support exact full-surface copies.
 };
 struct MaterialSlot {
     uint32_t index;
@@ -182,6 +183,10 @@ struct MaterialSlot {
 }; // backing allocation IDs
 bool canLinkMaterial(const Kernel &vertex, const Kernel &fragment, const MaterialDraw &draw,
                      std::span<const uint32_t> params, std::span<const MaterialSlot> slots);
+// Only the measured three-attachment layouts without an alpha overwrite.
+bool canBlitMaterial(const Kernel &vertex, const Kernel &fragment, const MaterialDraw &draw,
+                     std::span<const uint32_t> params, std::span<const MaterialSlot> slots,
+                     const ClearPass &pass);
 // Two distinct RGBA32Float targets; raster XY must address the same pixels
 // as the original draw. No target may alias the immutable SRV snapshot.
 struct ParityDraw {

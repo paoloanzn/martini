@@ -1179,6 +1179,14 @@ bool canLinkMaterial(const Kernel &vertex, const Kernel &fragment, const Materia
     }
     return true;
 }
+bool canBlitMaterial(const Kernel &vertex, const Kernel &fragment, const MaterialDraw &draw,
+                     std::span<const uint32_t> params, std::span<const MaterialSlot> slots,
+                     const ClearPass &pass) {
+    return draw.blitCompatible && pass.fullOverwrite() && fragment.materialCount == 3 &&
+           !fragment.rasterMaterial && draw.height == 1024 && (draw.width == 1024 || draw.width == 2048) &&
+           !std::ranges::contains(fragment.materialOffsets, 48u) &&
+           canLinkMaterial(vertex, fragment, draw, params, slots);
+}
 std::optional<uint32_t> parityMask(const Kernel &vertex, const Kernel &fragment, const ParityDraw &draw,
                                    std::span<const uint32_t> params) {
     if (vertex.route != Route::Vertex || fragment.route != Route::Parity || !draw.width || !draw.height ||

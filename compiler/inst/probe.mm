@@ -606,6 +606,157 @@ void branchInitializers(Device device, id<MTLCommandQueue> queue, const std::fil
           });
     puts("3 branch initializers passed CPU and padding checks");
 }
+void materialBlit(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &root,
+                  unsigned samples) {
+    auto stage = [&](const char *path, const char *sha) {
+        auto bytes = native::read(root / path);
+        if (native::digest(bytes) != sha)
+            throw std::runtime_error(std::string("unexpected material blit fixture: ") + path);
+        return native::compile(bytes, {});
+    };
+    auto vertex = stage("61/61035531f438567cbd89955542c3a79b572db820fd1e2cf1fb8a233170283d6e.bin",
+                        "e76a11e1acc191f8f23be0b7d92dc8598a5d0454ed9bf55631cf9be2b50ab77c");
+    auto fragment = stage("9b/9b6da9769b446f0bb0afeac97fc714661c893420bc5318c3ece87755edd46627.bin",
+                          "276763d15f58b697b4a8a5ad9a4943932f8ff63acf3ce31354b59a21b5ffc0e8");
+    constexpr std::array<unsigned, 5> offsets{32, 64, 80}; // No byte-48 alpha replacement.
+    if (!vertex.fullscreenUV2 || fragment.materialCount != 3 || fragment.materialOffsets != offsets ||
+        fragment.materialHeap != 15 || fragment.uniform != native::Binding{9, 96, 128})
+        throw std::runtime_error("unexpected material blit layout");
+    constexpr unsigned side = 1024;
+    const native::MaterialDraw draw{.width = side,
+                                    .height = side,
+                                    .vertexCount = 3,
+                                    .textureHeapBytes = 8 * 32,
+                                    .nonIndexedTriangle = true,
+                                    .unitViewport = true,
+                                    .noCull = true,
+                                    .noCapture = true,
+                                    .singleSampleRGBA32 = true,
+                                    .fullWrites = true,
+                                    .noBlend = true,
+                                    .noDepthStencil = true,
+                                    .noAlphaToOne = true,
+                                    .verifiedPointViews = true,
+                                    .immutable = true};
+    const native::ClearPass coverage{.fullViewport = true,
+                                     .fullScissor = true,
+                                     .fullRenderArea = true,
+                                     .solidRasterization = true,
+                                     .unconditionalCoverage = true,
+                                     .onlyDraw = true,
+                                     .unobserved = true,
+                                     .exclusiveTarget = true,
+                                     .store = true,
+                                     .singleLayer = true,
+                                     .noAlphaToOne = true};
+    auto function = [&](const native::Kernel &k, NSString *name) {
+        NSError *error = nil;
+        auto lib = [device newLibraryWithSource:@(k.source.c_str()) options:nil error:&error];
+        if (!lib)
+            throw std::runtime_error(error.localizedDescription.UTF8String);
+        auto fn = [lib newFunctionWithName:name];
+        if (!fn)
+            throw std::runtime_error("missing material blit stage");
+        return fn;
+    };
+    auto pipeline = [MTLRenderPipelineDescriptor new];
+    pipeline.vertexFunction = function(vertex, @"fullscreen");
+    pipeline.fragmentFunction = function(fragment, @"specialized");
+    auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+                                                                   width:side
+                                                                  height:side
+                                                               mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    auto region = MTLRegionMake2D(0, 0, side, side);
+    id<MTLTexture> src[3], rendered[3], copied[3];
+    std::array<native::MaterialSlot, 3> slots{};
+    std::array<uint32_t, 32> params{}; // Equal range endpoints bypass the layer loop.
+    std::vector<uint32_t> words(side * side * 4);
+    auto seed = [](unsigned t, unsigned i) {
+        return (0x3e000000u + (t << 23)) | ((i * 2654435761u) & 0x807fffffu);
+    };
+    for (unsigned t = 0; t < 3; ++t) {
+        desc.usage = MTLTextureUsageShaderRead;
+        src[t] = [device newTextureWithDescriptor:desc];
+        desc.usage = MTLTextureUsageRenderTarget;
+        rendered[t] = [device newTextureWithDescriptor:desc];
+        copied[t] = [device newTextureWithDescriptor:desc];
+        if (!src[t] || !rendered[t] || !copied[t])
+            throw std::runtime_error("material blit allocation failed");
+        for (unsigned i = 0; i < words.size(); ++i)
+            words[i] = seed(t, i);
+        [src[t] replaceRegion:region mipmapLevel:0 withBytes:words.data() bytesPerRow:side * 16];
+        uint32_t index = 3 + 2 * t;
+        params[offsets[t] / 4] = index;
+        slots[t] = {index, src[t].gpuResourceID._impl, rendered[t].gpuResourceID._impl};
+        pipeline.colorAttachments[t].pixelFormat = desc.pixelFormat;
+        auto color = pass.colorAttachments[t];
+        color.texture = rendered[t];
+        color.loadAction = MTLLoadActionDontCare;
+        color.storeAction = MTLStoreActionStore;
+    }
+    if (!native::canLinkMaterial(vertex, fragment, draw, params, slots))
+        throw std::runtime_error("material reference draw rejected");
+    for (unsigned t = 0; t < 3; ++t)
+        slots[t].target = copied[t].gpuResourceID._impl;
+    auto copyDraw = draw;
+    copyDraw.blitCompatible = true;
+    if (!native::canBlitMaterial(vertex, fragment, copyDraw, params, slots, coverage) ||
+        native::canBlitMaterial(vertex, fragment, draw, params, slots, coverage))
+        throw std::runtime_error("unexpected material blit eligibility");
+    auto partial = coverage;
+    partial.fullScissor = false;
+    if (native::canBlitMaterial(vertex, fragment, copyDraw, params, slots, partial))
+        throw std::runtime_error("accepted partial material blit");
+    NSError *error = nil;
+    auto state = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
+    if (!state)
+        throw std::runtime_error(error.localizedDescription.UTF8String);
+    auto measure = [&](bool blit) {
+        @autoreleasepool {
+            auto cb = [queue commandBuffer];
+            if (blit) {
+                auto enc = [cb blitCommandEncoder];
+                for (unsigned t = 0; t < 3; ++t)
+                    [enc copyFromTexture:src[t] toTexture:copied[t]];
+                [enc endEncoding];
+            } else {
+                auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+                [enc setRenderPipelineState:state];
+                for (unsigned t = 0; t < 3; ++t)
+                    [enc setFragmentTexture:src[t] atIndex:t];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:draw.vertexCount];
+                [enc endEncoding];
+            }
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted || cb.GPUEndTime <= cb.GPUStartTime)
+                throw std::runtime_error("material blit probe failed");
+            return 1e6 * (cb.GPUEndTime - cb.GPUStartTime);
+        }
+    };
+    std::vector<double> times[2];
+    for (unsigned i = 0; i < samples + 3; ++i)
+        for (bool blit : {bool(i & 1), !bool(i & 1)}) {
+            double us = measure(blit);
+            if (i >= 3)
+                times[blit].push_back(us);
+        }
+    for (unsigned t = 0; t < 3; ++t)
+        for (auto texture : {rendered[t], copied[t]}) {
+            [texture getBytes:words.data() bytesPerRow:side * 16 fromRegion:region mipmapLevel:0];
+            for (unsigned i = 0; i < words.size(); ++i)
+                if (words[i] != seed(t, i))
+                    throw std::runtime_error(std::string(texture == rendered[t] ? "draw" : "blit") +
+                                             " mismatch at MRT " + std::to_string(t) + " word " +
+                                             std::to_string(i));
+        }
+    for (auto &v : times)
+        std::sort(v.begin(), v.end());
+    printf("1024x1024 material 3 MRT bit-exact: draw %.2f us, blit %.2f us (GPU medians)\n",
+           times[0][samples / 2], times[1][samples / 2]);
+}
 void pairedOutputs(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
     auto check = [&](const char *path, const char *sha, native::Binding first, native::Binding second,
                      auto reference) {
@@ -1089,6 +1240,9 @@ int main(int argc, char **argv) try {
         maskedShuffles(device, queue);
         mipAgreement(device, queue);
         branchInitializers(device, queue, argv[1]);
+        @autoreleasepool {
+            materialBlit(device, queue, argv[1], n);
+        }
         pairedOutputs(device, queue, argv[1]);
         r32Outputs(device, queue, argv[1]);
         singleLane(device, queue, argv[1]);
