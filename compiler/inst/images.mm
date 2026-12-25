@@ -750,13 +750,17 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                                            .store = true};
                 if (native::canClearFullscreen(vertex.kernel, fragment.kernel, draw, coverage))
                     throw std::runtime_error("accepted partial scissor clear: " + pair);
+                auto &bits = fragment.kernel.colorBits;
+                auto clearColor =
+                    MTLClearColorMake(std::bit_cast<float>(bits[0]), std::bit_cast<float>(bits[1]),
+                                      std::bit_cast<float>(bits[2]), std::bit_cast<float>(bits[3]));
                 auto render = [&](Texture dst, MTLScissorRect rect, bool clear) {
                     @autoreleasepool {
                         auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
                         auto attachment = pass.colorAttachments[0];
                         attachment.texture = dst;
                         attachment.loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
-                        attachment.clearColor = MTLClearColorMake(0, 0, 0, 0);
+                        attachment.clearColor = clearColor;
                         attachment.storeAction = MTLStoreActionStore;
                         auto cb = [queue commandBuffer];
                         auto enc = [cb renderCommandEncoderWithDescriptor:pass];
@@ -798,10 +802,15 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
 
                 coverage.fullScissor = true;
                 bool clearable = native::canClearFullscreen(vertex.kernel, fragment.kernel, draw, coverage);
-                if (clearable != (!rgba && expected[0] == 0.f))
-                    throw std::runtime_error("unexpected fullscreen clear contract: " + pair);
                 if (!clearable)
-                    continue;
+                    throw std::runtime_error("unexpected fullscreen clear contract: " + pair);
+                std::fill(pixels.begin(), pixels.end(), 0x40000000u);
+                [target replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:rowBytes];
+                render(target, {0, 0, width, height}, true);
+                [target getBytes:pixels.data() bytesPerRow:rowBytes fromRegion:region mipmapLevel:0];
+                for (size_t i = 0; i < pixels.size(); ++i)
+                    if (pixels[i] != std::bit_cast<uint32_t>(expected[i % words]))
+                        throw std::runtime_error("fullscreen clear mismatch: " + pair);
                 if (!firstPair)
                     continue;
                 firstPair = false;

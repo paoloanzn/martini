@@ -102,6 +102,8 @@ struct ClearPass {
     bool solidRasterization = false, unconditionalCoverage = false, onlyDraw = false;
     bool unobserved = false, exclusiveTarget = false, store = false;
 };
+// On success widen each colorBits channel from binary32 to binary64 for
+// MTLClearColor. The IR only admits positive zero or finite normal values.
 bool canClearFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw,
                         const ClearPass &pass);
 // Closed offline graph: one distinct allocation per nonzero ID. Only

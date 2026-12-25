@@ -1045,10 +1045,9 @@ bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment, const Fulls
 }
 bool canClearFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw,
                         const ClearPass &pass) {
-    return canLinkFullscreen(vertex, fragment, draw) && fragment.colorWords == 1 &&
-           fragment.colorBits[0] == 0 && pass.fullViewport && pass.fullScissor && pass.fullRenderArea &&
-           pass.solidRasterization && pass.unconditionalCoverage && pass.onlyDraw && pass.unobserved &&
-           pass.exclusiveTarget && pass.store;
+    return canLinkFullscreen(vertex, fragment, draw) && pass.fullViewport && pass.fullScissor &&
+           pass.fullRenderArea && pass.solidRasterization && pass.unconditionalCoverage && pass.onlyDraw &&
+           pass.unobserved && pass.exclusiveTarget && pass.store;
 }
 Kernel fuseImagePasses(std::span<const ImageResource> resources, std::span<const ImagePass> passes,
                        size_t producer) {

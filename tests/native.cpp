@@ -87,7 +87,7 @@ int main(int argc, char **argv) {
     }
     native::ClearPass pass{true, true, true, true, true, true, true, true, true};
     assert(native::canClearFullscreen(near, fragment, draw, pass));
-    assert(!native::canClearFullscreen(near, native::compile(load("82ba4eb845"), {}), draw, pass));
+    assert(native::canClearFullscreen(near, native::compile(load("82ba4eb845"), {}), draw, pass));
     for (auto field :
          {&native::ClearPass::fullViewport, &native::ClearPass::fullScissor,
           &native::ClearPass::fullRenderArea, &native::ClearPass::solidRasterization,
@@ -103,7 +103,7 @@ int main(int argc, char **argv) {
     rgba.onlyR32Float = rgba.redOnly = false;
     rgba.onlyRGBA32Float = rgba.rgbaWrites = true;
     assert(native::canLinkFullscreen(near, green, rgba) && !native::canLinkFullscreen(near, fragment, rgba));
-    assert(!native::canClearFullscreen(near, green, rgba, pass));
+    assert(native::canClearFullscreen(near, green, rgba, pass));
     auto quad = load("9146291b38");
     assert(native::compile({}, {}).route == Route::Invalid);
     assert(native::compile(std::span(quad).first(31), {}).route == Route::Invalid);
