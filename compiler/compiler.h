@@ -44,10 +44,12 @@ struct Kernel {
     std::array<unsigned, 4> channels{};
     Binding input{}, output{};
     // Two independent same-pixel transforms: texture slots 0->1 and 2->3.
-    // All bound textures must be distinct, equal-sized RGBA16Uint views.
+    // Equal-sized RGBA16Uint views backed by disjoint allocations. Pass the
+    // backing allocation IDs in texture slot order (zero for unbound inputs),
+    // never IDs of views that might alias the same underlying allocation.
     Binding imageInput2{}, imageOutput2{};
     std::array<unsigned, 4> channels2{};
-    bool acceptsImagePair(unsigned width, unsigned height) const;
+    bool acceptsImagePair(unsigned width, unsigned height, std::array<uint64_t, 4> allocations) const;
     // Fixed stores in a single thread, no inputs. Separate, non-aliasing
     // raw buffers at indices 1 and 3, in order of first use.
     Binding secondOutput{};

@@ -91,9 +91,10 @@ struct Pass {
             throw std::runtime_error("group too large");
     }
     void encode(id<MTLComputeCommandEncoder> enc, Texture src, Texture dst) const {
-        if (!src || !dst || src == dst || src.pixelFormat != MTLPixelFormatRGBA16Uint ||
-            dst.pixelFormat != src.pixelFormat || src.width != dst.width || src.height != dst.height ||
-            src.width % kernel.threads || src.height % kernel.rows)
+        if (kernel.imageOutput2.step || !src || !dst || src == dst ||
+            src.pixelFormat != MTLPixelFormatRGBA16Uint || dst.pixelFormat != src.pixelFormat ||
+            src.width != dst.width || src.height != dst.height || src.width % kernel.threads ||
+            src.height % kernel.rows)
             throw std::runtime_error("unsupported image binding or geometry");
         [enc setComputePipelineState:pipeline.state];
         [enc setTexture:src atIndex:0];
@@ -156,10 +157,10 @@ void imagePairs(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::file
         Pass pass(device, native::compile(bytes, {}));
         const auto &k = pass.kernel;
         if (k.input != test.src || k.output != test.dst || k.imageInput2 != test.src2 ||
-            k.imageOutput2 != test.dst2 || !k.acceptsImagePair(size, size) ||
-            k.acceptsImagePair(size - 1, size))
+            k.imageOutput2 != test.dst2)
             throw std::runtime_error(std::string("paired image contract mismatch: ") + test.path);
         Texture textures[4] = {};
+        std::array<uint64_t, 4> allocations{};
         std::vector<Pixel> inputs[2], result(size * size, Pixel{17, 19, 23, 29});
         auto cb = [queue commandBuffer];
         auto enc = [cb computeCommandEncoder];
@@ -171,6 +172,8 @@ void imagePairs(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::file
             auto tex = textures[slot] = [device newTextureWithDescriptor:desc];
             if (!tex)
                 throw std::runtime_error("missing paired image texture");
+            // Each texture is a fresh allocation, not a view or heap alias.
+            allocations[slot] = tex.gpuResourceID._impl;
             auto &pixels = input ? inputs[slot / 2] : result;
             if (input) {
                 pixels.resize(size * size);
@@ -181,6 +184,8 @@ void imagePairs(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::file
             [tex replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:size * sizeof(Pixel)];
             [enc setTexture:tex atIndex:slot];
         }
+        if (!k.acceptsImagePair(size, size, allocations) || k.acceptsImagePair(size - 1, size, allocations))
+            throw std::runtime_error("invalid paired image launch");
         [enc dispatchThreads:MTLSizeMake(size, size, 1)
             threadsPerThreadgroup:MTLSizeMake(k.threads, k.rows, 1)];
         [enc endEncoding];

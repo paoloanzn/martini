@@ -1142,7 +1142,13 @@ bool Kernel::acceptsScatter(size_t lanes, std::span<const uint32_t> pairs, size_
     }
     return true;
 }
-bool Kernel::acceptsImagePair(unsigned width, unsigned height) const {
+bool Kernel::acceptsImagePair(unsigned width, unsigned height, std::array<uint64_t, 4> allocations) const {
+    if (!allocations[1] || !allocations[3] || bool(allocations[0]) != bool(input.step) ||
+        bool(allocations[2]) != bool(imageInput2.step))
+        return false;
+    for (auto id : allocations)
+        if (id && std::ranges::count(allocations, id) != 1)
+            return false;
     return route == Route::Metal && image && imageOutput2.step && width && height && width <= 16384 &&
            height <= 16384 && threads && rows && !(width % threads) && !(height % rows);
 }

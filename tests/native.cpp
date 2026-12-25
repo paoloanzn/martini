@@ -99,7 +99,10 @@ int main(int argc, char **argv) {
         assert(pair(texel, consumer).route == Route::Fallback);
     }
     auto twoImages = native::compile(load("19b170273f"), {});
-    assert(twoImages.acceptsImagePair(64, 64) && !twoImages.acceptsImagePair(63, 64));
+    assert(twoImages.acceptsImagePair(64, 64, {1, 2, 3, 4}));
+    assert(!twoImages.acceptsImagePair(63, 64, {1, 2, 3, 4}));
+    assert(!twoImages.acceptsImagePair(64, 64, {1, 2, 2, 4}));
+    assert(!twoImages.acceptsImagePair(64, 64, {1, 2, 0, 4}));
     assert(pair(twoImages, red).route == Route::Fallback);
     assert(pair(args, red).route == Route::Fallback);
     assert(pair(copy, red).route == Route::Fallback);
