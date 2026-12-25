@@ -74,6 +74,8 @@ int main(int argc, char **argv) {
     assert(!args.source.contains("uint3"));
     auto rg = native::compile(load("dff23b06e1"), {});
     auto red = native::compile(load("cd17bdaf45"), {});
+    auto masked = native::compile(load("1284e5cc41"), {});
+    assert(masked.route == Route::Metal && !masked.sampled && masked.source == red.source);
     auto clear = native::compile(load("d101b70715"), {});
     auto copy = native::compile(load("b6f96675c7"), {});
     for (auto prefix : {"14bebd164d6d", "b4a08f79669b"}) {

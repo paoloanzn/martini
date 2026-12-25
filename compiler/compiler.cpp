@@ -199,6 +199,7 @@ enum class Kind {
     Data,
     Row,
     Channel,
+    TrueMask,
     Layer,
     FloatAxis,
     Center,
@@ -754,7 +755,22 @@ struct Lower {
                 kernel.guarded = true;
             } else if (op == "v_cmpx_gt_u32")
                 predicate(r);
-            else if (op == "buffer_atomic_add")
+            else if (op == "v_cmp_gt_f32") {
+                // Unsampled RGBA16Uint channel bits denote +0 or a positive
+                // subnormal as f32. A positive normal beats both, even with FTZ.
+                auto threshold = get(r.src[0]);
+                require(kernel.image && !kernel.sampled && !kernel.guarded &&
+                        threshold.kind == Kind::Literal && threshold.number >= 0x00800000u &&
+                        threshold.number < 0x7f800000u && get(r.src[1]).kind == Kind::Channel);
+                put(r.dst[0], {Kind::TrueMask, r.dst[0]});
+                put(r.dst[1], {Kind::TrueMask, r.dst[0]});
+            } else if (op == "v_cndmask_b32") {
+                require(r.width == 4);
+                auto lo = get(r.src[2]), hi = get(r.src[3]), selected = get(r.src[1]);
+                require(lo.kind == Kind::TrueMask && hi.kind == Kind::TrueMask && lo.number == hi.number &&
+                        selected.kind == Kind::Channel);
+                put(r.dst[0], selected);
+            } else if (op == "buffer_atomic_add")
                 atomicAdd(r);
             else if (op.starts_with("s_buffer_load"))
                 uniform(r);

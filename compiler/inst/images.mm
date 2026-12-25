@@ -76,6 +76,9 @@ constexpr Case cases[] = {
      "99848c2b4e66af7ee370f6ecf63fac5f6703c81c28ac5ad2e3dd78bcb9bded32",
      {4, 4, 4, 4},
      true},
+    {"12/1284e5cc4106687fcce37b37979acd3a848de54833f323ce95a70bec5967fcf3.bin",
+     "6a775c3882fd9d9117dd0b9d9c010f1a24fa1b6f77922f6f7299d0362e70391b",
+     {0, 0, 0, 0}},
 };
 struct Pass {
     native::Kernel kernel;
@@ -542,6 +545,9 @@ void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned sampl
             for (auto &p : input)
                 for (auto &v : p)
                     v = rng();
+            // Exercise every possible bit pattern folded by v_cmp_gt_f32.
+            for (unsigned i = 0; i <= UINT16_MAX; ++i)
+                input[i][0] = uint16_t(i);
             input[0] = {0, 65535, 1, 32768};
             [src replaceRegion:region mipmapLevel:0 withBytes:input.data() bytesPerRow:width * 8];
             auto submit = [&](const Pass *single) {

@@ -564,7 +564,31 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                         })
                         && v.src.len() <= 3 =>
                 {
-                    if i.name() == "v_readfirstlane_b32"
+                    // Preserve both SSA halves of VCC; whether the comparison
+                    // folds depends on the backend's texture format contract.
+                    let vcc = Operand::Scalar {
+                        code: 106,
+                        dwords: 2,
+                    };
+                    if i.name() == "v_cmp_gt_f32"
+                        && n.wave64
+                        && v.dst == Some(vcc)
+                        && v.src.len() == 2
+                    {
+                        r.dst[0] = i.write(Reg::S(106))?.0;
+                        r.dst[1] = i.write(Reg::S(107))?.0;
+                    } else if i.name() == "v_cndmask_b32" && n.wave64 && v.src.get(2) == Some(&vcc)
+                    {
+                        let Reg::V(d) = reg(v.dst?)? else { return None };
+                        r.dst[0] = i.write(Reg::V(d))?.0;
+                        r.src[0] = read(i, v.src[0])?;
+                        r.src[1] = read(i, v.src[1])?;
+                        r.src[2] = i.read(Reg::S(106))?.0.into();
+                        r.src[3] = i.read(Reg::S(107))?.0.into();
+                        r.width = 4;
+                        out.push(r);
+                        continue;
+                    } else if i.name() == "v_readfirstlane_b32"
                         && threads == 1
                         && rows == 1
                         && !guarded
