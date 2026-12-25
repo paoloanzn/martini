@@ -222,7 +222,7 @@ std::string msl(Value *v, Value *input) {
     }
     throw std::runtime_error("unsupported instruction in bitmap slice");
 }
-std::string compile(Module &mod, bool mergeWord, Kernel &kernel) {
+std::string compile(Module &mod, bool mergeWord, Kernel &kernel, bool emit = false) {
     auto marks = sites(mod);
     if (marks.empty())
         throw std::runtime_error("no eligible bitmap marks");
@@ -236,7 +236,8 @@ std::string compile(Module &mod, bool mergeWord, Kernel &kernel) {
     raw_string_ostream out(text);
     if (verifyModule(mod, &out))
         throw std::runtime_error(text.substr(0, 320));
-    mod.print(out, nullptr);
+    if (emit)
+        mod.print(out, nullptr);
     return text;
 }
 
@@ -459,14 +460,16 @@ void run(fs::path dir, Bytes prefix, unsigned samples) {
             ++changed;
             total += n;
             ranked.emplace_back(n, key(path).substr(0, 16));
-            if (!prefix.empty()) {
+            {
                 auto *original = sites(*m).front();
                 Variants variants;
                 variants[0] = {"true", msl(original->getArgOperand(6), page(*original))};
                 for (bool words : {false, true}) {
                     LLVMContext c;
                     auto variant = decode(bc, c);
-                    auto ir = compile(*variant, words, variants[1 + words]);
+                    auto ir = compile(*variant, words, variants[1 + words], !prefix.empty());
+                    if (prefix.empty())
+                        continue;
                     auto name = ".build/" + key(path).substr(0, 16) + (words ? "-word.ll" : "-page.ll");
                     std::ofstream output(name);
                     output.exceptions(std::ios::badbit | std::ios::failbit);
@@ -474,6 +477,8 @@ void run(fs::path dir, Bytes prefix, unsigned samples) {
                     output.close();
                     std::cout << name << ": " << n << " bitmap sites; LLVM verified\n";
                 }
+                if (prefix.empty())
+                    continue;
                 benchmark(variants, samples);
                 return;
             }
@@ -489,8 +494,8 @@ void run(fs::path dir, Bytes prefix, unsigned samples) {
     std::cout << tables << " shaders with " << pairs
               << " packable two-word loads (conditional on snapshot)\n";
     std::sort(ranked.rbegin(), ranked.rend());
-    std::cout << shaders << " compute shaders, " << changed << " eligible, " << total << " bitmap sites, "
-              << failed << " failures\n";
+    std::cout << shaders << " compute shaders, " << changed << " bitmap shaders verified in both modes, "
+              << total << " sites, " << failed << " failures\n";
     for (size_t i = 0; i < std::min<size_t>(10, ranked.size()); ++i)
         std::cout << ranked[i].second << " " << ranked[i].first << '\n';
     if (failed || !shaders)
