@@ -16,16 +16,16 @@ OFFLINE_FLAGS := -std=c++23 -O2 -Wall -Wextra -Werror -MMD -MP
 
 .build:
 	@mkdir -p $@
-.build/%.o: compiler/%.mm | .build
-	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -fobjc-arc -c $< -o $@
+.build/inst-%.o: compiler/inst/%.mm | .build
+	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -fobjc-arc -iquote compiler -c $< -o $@
 
 # Standalone Metal memory benchmarks.
 .PHONY: pages
 pages: .build/pages
 	@$< "$(SAMPLES)"
-.build/pages: .build/pages.o
+.build/pages: .build/inst-pages.o
 	$(OFFLINE_CXX) $^ -framework Metal -framework Foundation -o $@
--include .build/pages.d
+-include .build/inst-pages.d
 
 # WinMac's Rust frontend only. Keep even Cargo's build products out of the submodule.
 CONTAINERS ?= $(HOME)/Library/Caches/Martini/shader-containers
@@ -42,20 +42,20 @@ $(WINMAC_LIB): vendor/WinMac/Cargo.lock vendor/WinMac/Cargo.toml $(WINMAC_SHADER
 	PATH="$(RUST_BIN):$$PATH" rustc --edition 2024 --crate-type staticlib -O -L dependency=.build/winmac/debug/deps --extern winmac_shader=$(WINMAC_LIB) $< -o $@
 .build/native-compiler.o: compiler/compiler.cpp | .build
 	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -c $< -o $@
-.build/native-scan: .build/native-scan.o $(NATIVE)
+.build/native-scan: .build/inst-native-scan.o $(NATIVE)
 	$(OFFLINE_CXX) $^ -framework Foundation -framework Metal -o $@
--include .build/native-scan.d .build/native-compiler.d
+-include .build/inst-native-scan.d .build/native-compiler.d
 
 # Whole-shader comparisons need Apple's Metal Shader Converter SDK.
 SHADERS ?= $(HOME)/Library/Caches/Martini/shaders
 .PHONY: replay
 replay: .build/replay
 	@.build/replay "$(SHADERS)" "$(SAMPLES)" "$(CONTAINERS)"
-.build/replay.o: compiler/replay.mm | .build
-	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -fobjc-arc -isystem /usr/local/include -c $< -o $@
-.build/replay: .build/replay.o $(NATIVE)
-	$(OFFLINE_CXX) .build/replay.o $(NATIVE) -o $@ -framework Metal -framework Foundation -L/usr/local/lib -Wl,-rpath,/usr/local/lib -lmetalirconverter
--include .build/replay.d
+.build/inst-replay.o: compiler/inst/replay.mm | .build
+	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -fobjc-arc -iquote compiler -isystem /usr/local/include -c $< -o $@
+.build/replay: .build/inst-replay.o $(NATIVE)
+	$(OFFLINE_CXX) .build/inst-replay.o $(NATIVE) -o $@ -framework Metal -framework Foundation -L/usr/local/lib -Wl,-rpath,/usr/local/lib -lmetalirconverter
+-include .build/inst-replay.d
 
 .PHONY: native-test
 native-test: .build/native-test
@@ -66,9 +66,9 @@ native-test: .build/native-test
 .PHONY: images
 images: .build/images
 	@$< "$(CONTAINERS)" "$(SAMPLES)"
-.build/images: .build/images.o $(NATIVE)
+.build/images: .build/inst-images.o $(NATIVE)
 	$(OFFLINE_CXX) $^ -framework Foundation -framework Metal -o $@
--include .build/images.d
+-include .build/inst-images.d
 
 # Original Xbox container prefix, not a translated cache key. The offline
 # fixture specializes root constants to zero except user dwords 5 = 16 and 8 = 4.
@@ -82,9 +82,9 @@ PRIVATE ?= 0
 .PHONY: probe
 probe: .build/probe
 	@$< "$(CONTAINERS)" "$(SAMPLES)" "$(PRIVATE)"
-.build/probe: .build/probe.o $(NATIVE)
+.build/probe: .build/inst-probe.o $(NATIVE)
 	$(OFFLINE_CXX) $^ -framework Foundation -framework Metal -o $@
--include .build/probe.d
+-include .build/inst-probe.d
 
 .PHONY: coverage
 coverage: .build/native-scan
@@ -95,9 +95,9 @@ coverage: .build/native-scan
 lint: $(WINMAC_LIB)
 	"$(RUST_BIN)/rustfmt" --edition 2024 --check compiler/frontend.rs
 	"$(RUST_BIN)/clippy-driver" --edition 2024 --crate-type staticlib --emit metadata -D warnings -L dependency=.build/winmac/debug/deps --extern winmac_shader=$(WINMAC_LIB) compiler/frontend.rs -o .build/clippy.rmeta
-	clang-format -style='{BasedOnStyle: LLVM, IndentWidth: 4, ColumnLimit: 110}' --dry-run --Werror compiler/*.cpp compiler/*.h compiler/*.mm tests/*.cpp
+	clang-format -style='{BasedOnStyle: LLVM, IndentWidth: 4, ColumnLimit: 110}' --dry-run --Werror compiler/*.cpp compiler/*.h compiler/inst/*.mm tests/*.cpp
 	@status=0; sdk=$$(xcrun --show-sdk-path) || exit 1; \
-	for src in compiler/*.cpp compiler/*.mm tests/*.cpp; do \
+	for src in compiler/*.cpp compiler/inst/*.mm tests/*.cpp; do \
 	    case "$$src" in *.mm) arc=-fobjc-arc;; *) arc=;; esac; \
-	    clang-tidy "$$src" -- -std=c++23 -isysroot "$$sdk" $$arc -isystem /usr/local/include || status=1; \
+	    clang-tidy "$$src" -- -std=c++23 -isysroot "$$sdk" -iquote compiler $$arc -isystem /usr/local/include || status=1; \
 	done; exit $$status
