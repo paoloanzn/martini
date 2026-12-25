@@ -48,6 +48,8 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
             if (k.uniform.step)
                 printf("  params: user[%u] + %u bytes, %u B minimum\n", k.uniform.table, k.uniform.offset,
                        k.uniform.step);
+            if (k.single)
+                printf("  one thread only%s\n", k.r32Input ? ", identity R32Uint input" : "");
             if (k.scatter)
                 puts("  requires acceptsScatter on immutable pairs before dispatch");
             if (k.columns)

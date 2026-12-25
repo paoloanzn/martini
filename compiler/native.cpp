@@ -183,6 +183,10 @@ struct Lower {
             return {Kind::Literal, constants[r.table]};
         }
         auto a = get(r.src[0]);
+        if (op == "v_readfirstlane_b32") {
+            require(kernel.single);
+            return a;
+        }
         if (op == "s_movk_i32" || op == "s_mov_b32" || (op == "v_mov_b32" && r.width == 1))
             return a;
         if (op == "v_cvt_f32_u32" && r.width == 1) {
@@ -284,6 +288,31 @@ struct Lower {
         require(!kernel.image && kernel.rows == 1);
         bufferSeen = true;
         auto addr = get(r.src[0]);
+        if (kernel.single) {
+            // Fixed byte intervals in a single active lane. No intervening
+            // observers or other groups can race these writes.
+            require(addr.kind == Kind::Literal && r.width >= 1 && r.width <= 4 && r.displacement % 4 == 0 &&
+                    r.stride);
+            if (std::string_view(r.name) == "buffer_load_format_x") {
+                require(r.stride == 4 && !r.displacement);
+                kernel.r32Input = true;
+            }
+            uint64_t start = uint64_t(r.stride) * addr.number + r.displacement;
+            uint64_t end = start + r.width * 4;
+            require(start % 4 == 0 && end <= UINT32_MAX &&
+                    (r.stride == 1 || r.displacement + 4 * r.width <= r.stride));
+            auto &b = store ? kernel.output : kernel.input;
+            require(!b.step || (b.table == r.table && b.offset == r.offset));
+            b = {r.table, r.offset, std::max(b.step, unsigned(end))};
+            for (unsigned j = 0; j < r.width; ++j) {
+                auto idx = to_string(start / 4 + j);
+                if (store)
+                    body += "    out[" + idx + "] = " + get(r.src[j + 1]).msl() + ";\n";
+                else
+                    put(r.dst[j], {Kind::Data, 0, "in[" + idx + "]"});
+            }
+            return;
+        }
         if (addr.kind == Kind::Index && store) {
             require(!kernel.output.step && kernel.input.step == 8 && r.stride == 4 && !r.displacement &&
                     r.width == 1 && std::string_view(r.name) == "buffer_store_dword");
@@ -433,6 +462,7 @@ struct Lower {
         kernel.rows = records.front().stride;
         require(std::has_single_bit(kernel.threads) && std::has_single_bit(kernel.rows) &&
                 uint64_t(kernel.threads) * kernel.rows <= 1024);
+        kernel.single = kernel.threads == 1 && kernel.rows == 1;
         if (records.front().displacement)
             return columns(records);
         for (auto &r : records.subspan(1)) {
@@ -548,8 +578,8 @@ bool Kernel::accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t unifo
     auto fits = [&](unsigned step, size_t length) {
         return !step || (lanes <= UINT32_MAX / step && lanes <= length / step);
     };
-    return !image && !scatter && route == Route::Metal && threads && lanes && lanes % threads == 0 &&
-           fits(input.step, inBytes) &&
+    return (!single || lanes == 1) && !image && !scatter && route == Route::Metal && threads && lanes &&
+           lanes % threads == 0 && fits(input.step, inBytes) &&
            (atomicBytes ? outBytes >= atomicBytes : fits(output.step, outBytes)) &&
            uniformBytes >= uniform.step;
 }
@@ -562,13 +592,10 @@ std::vector<uint8_t> read(const std::filesystem::path &path) {
         throw std::runtime_error("cannot read " + path.string());
     return bytes;
 }
-Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> constants, Reduction mode,
-               Coverage *coverage) try {
-    if (coverage)
-        *coverage = {};
+static int recordsFor(std::span<const uint8_t> container, std::vector<Record> &records, Coverage *coverage) {
     if (container.empty())
-        return {Route::Invalid};
-    std::vector<Record> records(256);
+        return -1;
+    records.resize(256);
     auto exportRecords = [&] {
         return winmac_ssa(container.data(), container.size(), records.data(), records.size(), coverage,
                           coverage ? recordStat : nullptr);
@@ -577,8 +604,78 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
     if (count > 0 && size_t(count) > records.size()) {
         records.resize(count);
         if (exportRecords() != count)
-            return {Route::Invalid};
+            return -1;
     }
+    return count;
+}
+bool interpretSingle(std::span<const uint8_t> container, std::span<const uint32_t> constants,
+                     std::span<const uint32_t> input, std::span<const uint32_t> params,
+                     std::span<uint32_t> output) try {
+    std::vector<Record> code;
+    int count = recordsFor(container, code, nullptr);
+    require(count > 1 && code[0].width == 1 && code[0].stride == 1 && !code[0].displacement);
+    std::map<uint32_t, uint32_t> values;
+    std::map<uint32_t, bool> pointers;
+    for (int pc = 1; pc < count; ++pc) {
+        auto &r = code[pc];
+        std::string_view op = r.name;
+        auto src = [&](unsigned j) -> uint32_t {
+            uint64_t arg = r.src[j];
+            if (arg >> 32)
+                return uint32_t(arg);
+            require(values.contains(arg));
+            return values.at(arg);
+        };
+        auto set = [&](uint32_t word) { require(values.emplace(r.dst[0], word).second); };
+        if (op == "local" || op == "group")
+            set(0);
+        else if (op == "table")
+            pointers[r.dst[0]] = true;
+        else if (op == "constant") {
+            require(r.table < constants.size());
+            set(constants[r.table]);
+        } else if (op == "s_mov_b32" && !(r.src[0] >> 32) && pointers.contains(r.src[0]))
+            pointers[r.dst[0]] = true;
+        else if (op == "s_mov_b32" || op == "v_mov_b32" || op == "v_readfirstlane_b32")
+            set(src(0));
+        else if (op == "s_add_i32")
+            set(src(0) + src(1));
+        else if (op == "s_mul_i32")
+            set(uint32_t(uint64_t(src(0)) * src(1)));
+        else if (op == "s_lshr_b32")
+            set(src(0) >> (src(1) % 32));
+        else if (op == "s_lshl_b32")
+            set(src(0) << (src(1) % 32));
+        else if (op == "s_buffer_load_dword") {
+            require(r.displacement % 4 == 0 && r.displacement / 4 < params.size());
+            set(params[r.displacement / 4]);
+        } else if (op == "buffer_load_format_x" || op.starts_with("buffer_store_dword")) {
+            uint64_t address = uint64_t(src(0)) * r.stride + r.displacement;
+            require(address % 4 == 0);
+            size_t index = address / 4;
+            if (op == "buffer_load_format_x") {
+                require(index < input.size());
+                set(input[index]);
+            } else {
+                require(index + r.width <= output.size());
+                for (unsigned j = 0; j < r.width; ++j)
+                    output[index + j] = src(1 + j);
+            }
+        } else
+            return false;
+    }
+    return true;
+} catch (Unsupported &) {
+    return false;
+}
+Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> constants, Reduction mode,
+               Coverage *coverage) try {
+    if (coverage)
+        *coverage = {};
+    if (container.empty())
+        return {Route::Invalid};
+    std::vector<Record> records;
+    int count = recordsFor(container, records, coverage);
     if (count < 0)
         return {Route::Invalid};
     if (!count)

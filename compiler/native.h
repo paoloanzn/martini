@@ -43,6 +43,9 @@ struct Kernel {
     // Frozen non-aliasing index/value pairs. Caller must keep this exact
     // snapshot immutable until GPU completion. Ordinary accepts rejects it.
     bool scatter = false;
+    // One active lane only. Formatted reads require an identity R32Uint
+    // view of the same bytes; all other accesses are raw dwords.
+    bool single = false, r32Input = false;
     bool acceptsScatter(size_t lanes, std::span<const uint32_t> pairs, size_t outBytes,
                         size_t paramBytes) const;
     bool guarded = false;
@@ -54,6 +57,10 @@ struct Kernel {
 // and no aliasing, intervening observers, clears or format conversions.
 Kernel fusePrivateImage(const Kernel &producer, const Kernel &consumer);
 std::vector<uint8_t> read(const std::filesystem::path &path);
+// Independent scalar execution over exported SSA, only for one-lane fixtures.
+bool interpretSingle(std::span<const uint8_t> container, std::span<const uint32_t> constants,
+                     std::span<const uint32_t> input, std::span<const uint32_t> params,
+                     std::span<uint32_t> output);
 struct Coverage {
     std::map<std::string, size_t> counts;
     std::string rejection;

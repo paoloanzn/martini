@@ -414,7 +414,15 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                         })
                         && v.src.len() <= 3 =>
                 {
-                    if i.name() == "v_cmp_gt_u32"
+                    if i.name() == "v_readfirstlane_b32"
+                        && threads == 1
+                        && rows == 1
+                        && !guarded
+                        && !counted
+                        && v.src.len() == 1
+                    {
+                        r.dst[0] = i.write(reg(v.dst?)?)?.0;
+                    } else if i.name() == "v_cmp_gt_u32"
                         && bounds.is_some()
                         && block == 0
                         && v.src.len() == 2
@@ -544,7 +552,7 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                         ..
                     },
                     name,
-                ) if *offen != *idxen
+                ) if (*offen != *idxen || (!*offen && !*idxen && threads == 1 && rows == 1))
                     && !cache.glc
                     && !cache.slc
                     && !cache.dlc
@@ -552,7 +560,13 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                 {
                     let store = name.starts_with("buffer_store_dword")
                         || (name == "buffer_atomic_add" && *dwords == 1 && i.writes.is_empty());
-                    if !store && !name.starts_with("buffer_load_dword") {
+                    if !store
+                        && !name.starts_with("buffer_load_dword")
+                        && !(name == "buffer_load_format_x"
+                            && *dwords == 1
+                            && threads == 1
+                            && rows == 1)
+                    {
                         return None;
                     }
                     binding(
@@ -571,7 +585,11 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                         return None;
                     }
                     r.width = (*dwords).into();
-                    r.src[0] = read(i, *addr)?;
+                    r.src[0] = if *offen || *idxen {
+                        read(i, *addr)?
+                    } else {
+                        1u64 << 32
+                    };
                     r.displacement = (*offset).into();
                     for j in 0..*dwords {
                         let v = Reg::V(reg.checked_add(j)?);

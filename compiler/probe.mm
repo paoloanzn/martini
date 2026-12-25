@@ -104,6 +104,107 @@ void reference(unsigned test, unsigned i, unsigned limit, const uint32_t *src, c
         throw std::runtime_error("unknown case");
     }
 }
+void singleLane(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
+    struct Program {
+        const char *path, *sha;
+    };
+    constexpr Program programs[] = {
+        {"59/59728d809ca6f4fd5f0c3c2a52a7f2a689730ad92d40d541c65bd4ee4c1db3c8.bin",
+         "c03a8535cbd50ab81adccec3466fca6b0b1ab152f99775bc64383c2239c78f58"},
+        {"3e/3ead96ab96fd64119ebb7975f734927c88fd64eb8b24742d1e6515502b1de371.bin",
+         "22a80d85c46f2364dbf8b95a8ccc676272311a2bf402aeeef22f8bd6a34f6e35"},
+        {"9b/9bbdbf2eacc821d06cbf3e9348126bee555bcc94b598b7da213f73ed472da2b4.bin",
+         "558a02972f49a3bfe3957ea68f8e5e423dca5785e9b8a50eba6f032864418668"},
+        {"ac/ac0a990d1e4100f97e33f9d5fb297c0cd931ec911ae730df71fb247060e3ce16.bin",
+         "4a6c2eee59e7644ea71edb844e6d7f979a7dd6d6b44a7959a69571fa1a76fbcf"},
+        {"ee/ee829cccf8062061786d07e4ff28bd10916a037144726f026154f415dd1c4815.bin",
+         "b9e54b4503810b68ec14af53ea0e523129f24951eb26055c660209ca21ad601c"},
+        {"ca/ca7946cd9fb13845ccb3b8da3e0692362684874d30cc644da05d5c1d4e523931.bin",
+         "840ce9227fe586133346dc8de20bc31e1451162743ec0ffc659e4e9c0e57942f"},
+        {"6b/6b48bef1005f4f2fea215cd16159a052887d0af2da2f097843baab3d90d56d5d.bin",
+         "ab26f30fad5e43d7c863bd8059f2251c27ddc964622d607f2480ef68ded2166d"},
+        {"00/00e6aef268b1ef81cfe821f158d7a6b978234ee2685335917d697e7aba8a03c7.bin",
+         "60167f5d51654bfc27e4280ea2ec41699b9b218900b98a6bf9891ed59839f602"},
+        {"9a/9ad0d85d14319fb9d5d08140df114ce9848dadc38987dd54bfcdf6d1dae38a48.bin",
+         "506c799efe97eec08f26fea83904fa8e82768dc0e612699e2b70834298ea0f9d"},
+        {"3a/3ae51cc2b30eae9f0519bbddc929c5b12a049493307563f7e77ee9996916aad0.bin",
+         "3190e44b5f26918cd019b14a0fba6d03556ee877d00d08fe8424323f4d1cb4b0"},
+        {"5b/5b659025dbf3781d2e2658f663b353b115269fcfba7faf0144fda3569f910783.bin",
+         "dc8577abd03f37ea13c5d9253478c44bcd76f5032bcb822b560054adbd273cbf"},
+        {"dd/dd300c5b7ad5fad27dcca6d0bbe6670eee8a28b39cb63e693951ad4dd6e69f7e.bin",
+         "460774b9c81729c3b5a149e1b3af7bfe6f4fa1a7c5c9de8d26e0df35f4b1ea8d"},
+        {"a9/a911dd8e66cfd838518b2f28aaef99255b386ac360b0b87b7f3713d939c16fd1.bin",
+         "f5e65c068570e1e961786221f37d966c4e9c26a8f601deb4fbe0deff603ba4e5"},
+        {"a1/a119712dc08b0171e16541f0e25011a4de3773643d596e16b224f9860e1407ed.bin",
+         "956e0e2d4d00fd848a706807c28d737e17eb4d64fecb191bdc5c6ae0f1e61b9f"},
+        {"c3/c331a83aa58c3d3326164d1a711985bca37aa9ffc1f942bff18b36d61b032a0c.bin",
+         "21a0d0e8327d6377d6d6455b0689dcd342f9e640548d1c9dc86cffb4726d58ae"},
+        {"e1/e127e3469993ae803a4147bb772e51b84c21ead96afde9c58c22b6c524bea49d.bin",
+         "e9c1b8b382a2ac6df578f4dcb2ef42f8c7b2b2ffa9c70325b21e93dcc8adcba3"},
+        {"f6/f65c5d533661c96e9e1bdce1973f26fa5ad19cf9f8b61a609b39e5bed385d7fe.bin",
+         "86698402d67c82ff8c61dcb9486ab17d5c855b1374d6c1b8faf6c2f8b16ca3b7"},
+        {"e9/e947e7be26d05c577b496be210c1d8cbd5757d4bafe9a0d7dffeee7a1c1a1ca5.bin",
+         "4bb607a9183891389b0625d6c067634804644d0bc34f795b1f50fe743473e238"},
+        {"1b/1b6fe0fd2e81c2dc43aa0a406b0496af4487e2e9c749e8cce705ef582cf0ad40.bin",
+         "20756688c26201483327372f99f6f7a9c082aa5713d87b9243d7ae3ba68c8d8f"},
+        {"48/4848dd3d7139514c6aba0e1f7191911ee8a42ffe09fe9bed4481f9eb18bc315e.bin",
+         "b9cf231d16bf73fcc8524d2954a536bf3f2ec679515cd23420086b9e75b3c27a"},
+        {"84/8463df89f38deca110407b9c045ad441096e7a37986b32efc24c5cf1d1d8c516.bin",
+         "b2cd490860211244454a65d4debe2f7253d28cc95d17049a2b2ab8dd4d342add"},
+        {"24/24317e785c8688e327506ac82e13d091facf8cf20cd20ab858a039d4b37b8a8f.bin",
+         "cbcac8d4e1c0e11b7542c66a3d51e4b3287f09aea031bfe6db9360d2c6ecacb4"},
+        {"7a/7aa76c3da3af43d6be582e1d4ccc1ccdb69de0994e687049632fece202f43938.bin",
+         "b19d2ab0219337ec9c938ff98c1fe15e6e006d3b0d13553b603a2d2bf3eefda4"},
+    };
+    uint32_t roots[9] = {0, 0, 0, 0, 0, 16, 0, 0, 4};
+    std::mt19937 rng(44);
+    for (auto &program : programs)
+        @autoreleasepool {
+            auto bytes = native::read(root / program.path);
+            if (native::digest(bytes) != program.sha)
+                throw std::runtime_error("unexpected single lane program");
+            auto k = native::compile(bytes, roots);
+            if (!k.single || k.accepts(2, 4096, 4096, 4096) || !k.accepts(1, 4096, 4096, 4096) ||
+                k.accepts(1, 4096, k.output.step - 1, 4096))
+                throw std::runtime_error("unexpected single lane contract");
+            auto p = native::compileMetal(device, k.source);
+            auto make = [&]() {
+                auto b = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+                if (!b)
+                    throw std::runtime_error("buffer allocation failed");
+                return b;
+            };
+            auto in = make(), out = make(), params = make();
+            for (unsigned round = 0; round < 6; ++round) {
+                auto inputs = std::span(static_cast<uint32_t *>(in.contents), 1024);
+                auto uniforms = std::span(static_cast<uint32_t *>(params.contents), 1024);
+                std::vector<uint32_t> expected(1024);
+                for (auto &x : inputs)
+                    x = round == 0 ? 0 : round == 1 ? UINT32_MAX : rng();
+                for (auto &x : uniforms)
+                    x = rng();
+                for (auto &x : expected)
+                    x = rng();
+                memcpy(out.contents, expected.data(), out.length);
+                if (!native::interpretSingle(bytes, roots, inputs, uniforms, expected))
+                    throw std::runtime_error(std::string("unsupported reference: ") + program.path);
+                auto cb = [queue commandBuffer];
+                auto e = [cb computeCommandEncoder];
+                [e setComputePipelineState:p.state];
+                [e setBuffer:in offset:0 atIndex:0];
+                [e setBuffer:out offset:0 atIndex:1];
+                [e setBuffer:params offset:0 atIndex:2];
+                [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                [e endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted ||
+                    memcmp(out.contents, expected.data(), out.length))
+                    throw std::runtime_error(std::string("single lane mismatch: ") + program.path);
+            }
+        }
+    printf("%zu one-lane programs matched SSA interpreter\n", std::size(programs));
+}
 void run(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &root, unsigned test,
          unsigned count, unsigned limit, unsigned samples) {
     auto f = fixtures[test];
@@ -265,6 +366,7 @@ int main(int argc, char **argv) try {
                               "supportsSetThreadgroupPackingDisabled", "supportsMXUNarrowTileSizes"})
                 query<BOOL>(device, name);
         }
+        singleLane(device, queue, argv[1]);
         for (unsigned test = 0; test < std::size(fixtures); ++test)
             for (unsigned limit : {0u, 1u, 31u, 32u, 33u, 65u, 2048u})
                 @autoreleasepool {
