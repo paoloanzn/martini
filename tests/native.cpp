@@ -120,6 +120,34 @@ int main(int argc, char **argv) {
     rgba.onlyRGBA32Float = rgba.rgbaWrites = true;
     assert(native::canLinkFullscreen(near, green, rgba) && !native::canLinkFullscreen(near, fragment, rgba));
     assert(native::canClearFullscreen(near, green, rgba, pass));
+    auto depth = native::compile(load("614f1d30ab9f"), {});
+    native::DepthDraw raster{.width = 64,
+                             .height = 64,
+                             .firstVertex = 0,
+                             .vertexCount = 3,
+                             .nonIndexedFullscreen = true,
+                             .noCull = true,
+                             .noCapture = true,
+                             .singleSampleDepth32Only = true,
+                             .noBias = true,
+                             .lateTests = true,
+                             .immutableInputs = true};
+    std::array<uint32_t, 381> frame{};
+    uint32_t threshold[] = {std::bit_cast<uint32_t>(1.f)};
+    assert(native::canLinkDepth(near, depth, raster, frame, threshold));
+    assert(!native::canLinkDepth(near, depth, raster, std::span(frame).first(380), threshold));
+    assert(!native::canLinkDepth(near, depth, raster, frame, {}));
+    auto shifted = raster;
+    shifted.firstVertex = 4;
+    assert(!native::canLinkDepth(near, depth, shifted, frame, threshold));
+    shifted = raster;
+    shifted.vertexCount = 6;
+    assert(!native::canLinkDepth(near, depth, shifted, frame, threshold));
+    assert(!native::canLinkFullscreen(near, depth, draw));
+    for (auto bits : {0u, 0x3f7fffffu, 0x7f800000u, 0x7fc00000u, 0xff800000u}) {
+        threshold[0] = bits;
+        assert(!native::canLinkDepth(near, depth, raster, frame, threshold));
+    }
     auto quad = load("9146291b38");
     assert(native::compile({}, {}).route == Route::Invalid);
     assert(native::compile(std::span(quad).first(31), {}).route == Route::Invalid);

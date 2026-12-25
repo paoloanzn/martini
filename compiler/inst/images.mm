@@ -696,6 +696,101 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
             throw std::runtime_error(std::string("unexpected fullscreen depth: ") + path);
         vertices.push_back(std::move(vertex));
     }
+    auto inScissor = [&](unsigned x, unsigned y) {
+        return x >= scissor.x && x < scissor.x + scissor.width && y >= scissor.y &&
+               y < scissor.y + scissor.height;
+    };
+    constexpr struct {
+        const char *path, *sha;
+        unsigned offset;
+    } depthPrograms[] = {
+        {"61/614f1d30ab9f88c05f75999e1999d5c0dcf7a606cf05b52b7f3a8e923f1c250d.bin",
+         "2777d88d0fd8ddffd00dc966689c202970bf59c534fdf3faaeb60b0f39338939", 0},
+        {"0b/0b9cc83d7ced6dbdff74258dcff818707975abb31873394fe32f84a97c4bfbb4.bin",
+         "ae635931e94381bcd1a10aca26d8e7bbf1315c199bd3618071a007ca69706df5", 32},
+    };
+    MTLTextureDescriptor *depthDesc = [desc copy];
+    depthDesc.pixelFormat = MTLPixelFormatDepth32Float;
+    auto depth = [device newTextureWithDescriptor:depthDesc];
+    if (!depth)
+        throw std::runtime_error("missing depth target");
+    const native::DepthDraw depthDraw{.width = width,
+                                      .height = height,
+                                      .firstVertex = 0,
+                                      .vertexCount = 3,
+                                      .nonIndexedFullscreen = true,
+                                      .noCull = true,
+                                      .noCapture = true,
+                                      .singleSampleDepth32Only = true,
+                                      .noBias = true,
+                                      .lateTests = true,
+                                      .immutableInputs = true};
+    for (auto [path, sha, offset] : depthPrograms) {
+        auto fragment = compile(path, sha, native::Route::Depth, @"specialized");
+        const auto &k = fragment.kernel;
+        if (k.depthThreshold != native::Binding{9, offset, 4} ||
+            k.depthFrame != native::Binding{8, 1152, 1524})
+            throw std::runtime_error(std::string("unexpected depth bindings: ") + path);
+        std::array<uint32_t, 1524 / 4> frame{};
+        frame.back() = 54;
+        const uint32_t threshold[] = {std::bit_cast<uint32_t>(offset ? 1.25f : 1.f)};
+        for (const auto &vertex : vertices) {
+            auto pair = std::string(vertex.path) + " + " + path;
+            if (!native::canLinkDepth(vertex.kernel, k, depthDraw, frame, threshold))
+                throw std::runtime_error("unsupported depth pair: " + pair);
+            auto pipeline = [MTLRenderPipelineDescriptor new];
+            pipeline.vertexFunction = vertex.function;
+            pipeline.fragmentFunction = fragment.function;
+            pipeline.depthAttachmentPixelFormat = depth.pixelFormat;
+            NSError *error = nil;
+            auto state = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
+            if (!state)
+                throw std::runtime_error(error.localizedDescription.UTF8String);
+            bool far = vertex.kernel.fullscreenFar;
+            auto check = [&](MTLCompareFunction compare, bool write, bool changed) {
+                auto test = [MTLDepthStencilDescriptor new];
+                test.depthCompareFunction = compare;
+                test.depthWriteEnabled = write;
+                auto ds = [device newDepthStencilStateWithDescriptor:test];
+                if (!ds)
+                    throw std::runtime_error("missing depth state: " + pair);
+                // Distinct depths strictly between the near and far planes.
+                std::vector<uint32_t> pixels(width * height);
+                for (unsigned i = 0; i < pixels.size(); ++i)
+                    pixels[i] = 0x3f000000u + i;
+                [depth replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:width * 4];
+                auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                pass.depthAttachment.texture = depth;
+                pass.depthAttachment.loadAction = MTLLoadActionLoad;
+                pass.depthAttachment.storeAction = MTLStoreActionStore;
+                auto cb = [queue commandBuffer];
+                auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+                [enc setRenderPipelineState:state];
+                [enc setDepthStencilState:ds];
+                [enc setCullMode:MTLCullModeNone];
+                [enc setScissorRect:scissor];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted)
+                    throw std::runtime_error("depth pass failed: " + pair);
+                [depth getBytes:pixels.data() bytesPerRow:width * 4 fromRegion:region mipmapLevel:0];
+                for (unsigned i = 0; i < pixels.size(); ++i) {
+                    bool inside = inScissor(i % width, i / width);
+                    uint32_t expected = changed && inside ? (far ? 0x3f800000u : 0u) : 0x3f000000u + i;
+                    if (pixels[i] != expected)
+                        throw std::runtime_error("depth mismatch at pixel " + std::to_string(i) + ": " +
+                                                 pair);
+                }
+            };
+            check(MTLCompareFunctionLess, true, !far);
+            check(MTLCompareFunctionGreater, true, far);
+            check(MTLCompareFunctionAlways, false, false);
+        }
+    }
+    printf("%zu depth pairs matched scissor, compare and write checks\n",
+           vertices.size() * std::size(depthPrograms));
     bool firstPair = true;
     for (auto [path, sha, expected, words] : fragmentPrograms) {
         auto fragment = compile(path, sha, native::Route::Fragment, @"specialized");
@@ -792,8 +887,7 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                 [target getBytes:pixels.data() bytesPerRow:rowBytes fromRegion:region mipmapLevel:0];
                 for (unsigned y = 0; y < height; ++y)
                     for (unsigned x = 0; x < width; ++x) {
-                        bool inside = x >= scissor.x && x < scissor.x + scissor.width && y >= scissor.y &&
-                                      y < scissor.y + scissor.height;
+                        bool inside = inScissor(x, y);
                         for (unsigned c = 0; c < words; ++c) {
                             unsigned i = (y * width + x) * words + c;
                             uint32_t bits = inside ? std::bit_cast<uint32_t>(expected[c]) : 0x40000000u + i;

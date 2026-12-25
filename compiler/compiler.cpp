@@ -1049,6 +1049,21 @@ bool ShaderIR::validSSA() const {
     }
     return true;
 }
+bool canLinkDepth(const Kernel &vertex, const Kernel &depth, const DepthDraw &draw,
+                  std::span<const uint32_t> frame, std::span<const uint32_t> threshold) {
+    if (vertex.route != Route::Vertex || depth.route != Route::Depth || !draw.width || !draw.height ||
+        draw.width > 16384 || draw.height > 16384 || draw.firstVertex != 0 || draw.vertexCount != 3 ||
+        !draw.nonIndexedFullscreen || !draw.noCull || !draw.noCapture || !draw.singleSampleDepth32Only ||
+        !draw.noBias || !draw.lateTests || !draw.immutableInputs ||
+        frame.size_bytes() < depth.depthFrame.step || threshold.empty() ||
+        threshold.size_bytes() < depth.depthThreshold.step)
+        return false;
+    // (frame + 9) & 63 and bounded position XY keep every intermediate
+    // finite. The last fract is at most 1, even allowing rounding. EXEC
+    // discards only when threshold < noise, so equality also survives.
+    auto t = std::bit_cast<float>(threshold.front());
+    return std::isfinite(t) && t >= 1.f;
+}
 bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw) {
     bool scalar = fragment.colorWords == 1 && draw.onlyR32Float && draw.redOnly && !draw.onlyRGBA32Float &&
                   !draw.rgbaWrites;
@@ -1238,7 +1253,9 @@ bool ShaderIR::validSites() const {
             std::string_view op = r.name;
             bool input = op == "constant" || op == "table" || op == "local" || op == "local_y" ||
                          op == "local_z" || op == "group" || op == "group_y" || op == "group_z";
-            if (&r == &operations.front() ? (op != "compute" && op != "pixel" && op != "vertex") : !input)
+            if (&r == &operations.front()
+                    ? (op != "compute" && op != "pixel" && op != "vertex" && op != "depth")
+                    : !input)
                 return false;
             continue;
         }
@@ -1272,7 +1289,7 @@ static int recordsFor(std::span<const uint8_t> container, Coverage &ir, bool dia
     if (count > 1 && !ir.validSites()) {
         ir.rejection = "lower:sites";
         std::string_view stage = ir.operations.front().name;
-        return stage == "vertex" ? -3 : stage == "pixel" ? -2 : 1;
+        return stage == "vertex" ? -3 : (stage == "pixel" || stage == "depth") ? -2 : 1;
     }
     return count;
 }
@@ -1389,6 +1406,31 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         vertex.source += z ? "1.0f" : "0.0f";
         vertex.source += ", 1.0f);\n}\n";
         return vertex;
+    }
+    if (std::string_view(ir.operations.front().name) == "depth") {
+        if (count != 4 || mode != Reduction::Direct || ir.blocks.size() != 3) {
+            ir.rejection = "lower:depth";
+            return {Route::PixelFallback};
+        }
+        auto &frame = ir.operations[1], &limit = ir.operations[2], &out = ir.operations[3];
+        auto scalar = [](const Record &r) {
+            return std::string_view(r.name) == "s_buffer_load_dword" && r.width == 1;
+        };
+        if (!scalar(frame) || !scalar(limit) || frame.displacement != 1520 || limit.displacement ||
+            frame.stride != 2048 || limit.stride != 128 || std::string_view(out.name) != "exp" ||
+            out.width != 1) {
+            ir.rejection = "lower:depth-bindings";
+            return {Route::PixelFallback};
+        }
+        Kernel depth{Route::Depth};
+        depth.depthFrame = {frame.table, frame.offset, frame.displacement + 4};
+        depth.depthThreshold = {limit.table, limit.offset, 4};
+        depth.source = R"(#include <metal_stdlib>
+using namespace metal;
+struct Result { float depth [[depth(any)]]; };
+fragment Result specialized(float4 position [[position]]) { return Result{position.z}; }
+)";
+        return depth;
     }
     if (std::string_view(ir.operations.front().name) == "pixel") {
         auto &color = ir.operations.back();

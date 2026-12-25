@@ -1014,6 +1014,261 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
     Some(out)
 }
 
+// The only allowed variation is the second descriptor's table offset. Compare
+// decoded operands (including modifiers), not encodings or assigned SSA IDs.
+fn depth_code(p: &winmac_shader::ir::Program, threshold_offset: u32) -> Option<()> {
+    use Operand::{Const, Literal};
+    let [entry, live, empty] = p.blocks.as_slice() else {
+        return None;
+    };
+    let s = |code, dwords| Operand::Scalar { code, dwords };
+    let v = |reg| Operand::Vector { reg, dwords: 1 };
+    let sop = |dst, src: &[Operand]| Fields::Sop {
+        dst: Some(dst),
+        src: src.to_vec(),
+        imm: None,
+    };
+    let valu = |dst, src: &[Operand]| {
+        Fields::Valu(Valu {
+            dst: Some(dst),
+            src: src.to_vec(),
+            ..Valu::default()
+        })
+    };
+    let load = |data, base, offset| Fields::Smem {
+        data: Some(data),
+        base,
+        offset,
+        soffset: s(125, 1),
+        cache: Default::default(),
+    };
+    let exp = |target, x| Fields::Exp {
+        target,
+        src: [x, None, None, None],
+        compr: false,
+        done: true,
+        vm: true,
+    };
+    let exec = s(126, 2);
+    let saved = s(0, 2);
+    let mask = s(10, 2);
+    let frame = s(0, 1);
+    let threshold = s(2, 1);
+    let shift = Literal(0x40b2_d2d8);
+    let expected = [
+        ("s_mov_b32", sop(s(4, 1), &[s(9, 1)])),
+        ("s_mov_b32", sop(s(9, 1), &[Const(128)])),
+        ("s_mov_b32", sop(s(5, 1), &[Const(128)])),
+        ("s_load_dwordx4", load(s(0, 4), s(8, 2), 1152)),
+        (
+            "s_load_dwordx4",
+            load(s(4, 4), s(4, 2), threshold_offset as i32),
+        ),
+        ("s_mov_b64", sop(mask, &[exec])),
+        ("s_buffer_load_dword", load(frame, s(0, 4), 1520)),
+        ("s_buffer_load_dword", load(threshold, s(4, 4), 0)),
+        // Convert only the low six bits of frame + 9. Both FMACs accumulate
+        // into the original position, not into perspective barycentrics.
+        ("s_add_i32", sop(frame, &[frame, Const(137)])),
+        ("s_and_b32", sop(frame, &[frame, Const(191)])),
+        ("v_cvt_f32_ubyte0", valu(v(0), &[frame])),
+        ("s_mov_b64", sop(saved, &[exec])),
+        ("v_fmac_f32", valu(v(3), &[shift, v(0)])),
+        ("v_fmac_f32", valu(v(2), &[shift, v(0)])),
+        (
+            "v_mul_legacy_f32",
+            valu(v(0), &[Literal(0x3bbf_4590), v(3)]),
+        ),
+        ("v_fmac_f32", valu(v(0), &[Literal(0x3d89_7143), v(2)])),
+        ("v_fract_f32", valu(v(0), &[v(0)])),
+        (
+            "v_mul_legacy_f32",
+            valu(v(0), &[Literal(0x4253_ee82), v(0)]),
+        ),
+        ("v_fract_f32", valu(v(0), &[v(0)])),
+        // CMPX selects killed lanes. ANDN2 removes them from the original
+        // mask; SCC is zero only when the entire live mask is empty.
+        ("v_cmpx_lt_f32", valu(exec, &[threshold, v(0)])),
+        ("s_andn2_b64", sop(mask, &[mask, exec])),
+        ("s_cbranch_scc0", Fields::Sopp { imm: 4 }),
+    ];
+    let depth = [
+        ("s_and_b64", sop(exec, &[saved, mask])),
+        ("exp", exp(8, Some(v(4)))),
+        ("s_endpgm", Fields::Sopp { imm: 0 }),
+    ];
+    let null = [
+        ("s_mov_b64", sop(exec, &[mask])),
+        ("exp", exp(9, None)),
+        ("s_endpgm", Fields::Sopp { imm: 0 }),
+    ];
+    // Verify every reaching definition, including both halves of EXEC, SCC
+    // and implicit FMAC accumulators. Each exit starts at the same fork.
+    let check =
+        |insts: &[Inst], ops: &[(&str, Fields)], mut defs: std::collections::BTreeMap<_, _>| {
+            if insts.len() != ops.len() {
+                return None;
+            }
+            for (i, (name, fields)) in insts.iter().zip(ops) {
+                if i.name() != *name
+                    || &i.fields != fields
+                    || i.reads.iter().any(|(r, id)| defs.get(r) != Some(id))
+                {
+                    return None;
+                }
+                defs.extend(i.writes.iter().copied());
+            }
+            Some(defs)
+        };
+    let fork = check(&entry.insts, &expected, p.inputs.iter().copied().collect())?;
+    check(&live.insts, &depth, fork.clone())?;
+    check(&empty.insts, &null, fork)?;
+    Some(())
+}
+
+// Candidate only: the backend must prove a frozen finite threshold >= 1
+// and bounded raster positions before dropping the dither and its discard.
+fn export_depth(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
+    use winmac_shader::structure::{Atom, Bool, LaneExit};
+    let StageIo::Ps {
+        inputs,
+        input_addr: 0x702,
+        db_shader_control: 0x51,
+        patches,
+    } = &n.io
+    else {
+        return None;
+    };
+    if !n.wave64
+        || n.vgprs != 5
+        || !inputs.is_empty()
+        || !patches.is_empty()
+        || n.used.len() != 2
+        || n.used.iter().any(|u| u.kind != ResourceType::Srv)
+    {
+        return None;
+    }
+    let (p, st) = range::build(&n.patched_code(), n.wave64, n.vgprs).ok()?;
+    let st = st.ok()?;
+    let [entry, live, empty] = p.blocks.as_slice() else {
+        return None;
+    };
+    if entry.exit
+        != (Exit::Branch {
+            taken: 2,
+            not_taken: 1,
+        })
+        || live.exit != Exit::End
+        || empty.exit != Exit::End
+        || p.blocks.iter().any(|b| !b.phis.is_empty())
+        || st.guards.iter().flatten().any(Option::is_some)
+        || st.exits
+            != [
+                LaneExit::Branch {
+                    when: Bool::FALSE,
+                    taken: 2,
+                    not_taken: 1,
+                },
+                LaneExit::End,
+                LaneExit::End,
+            ]
+    {
+        return None;
+    }
+    let res = resource::track(&p, &n.layout, n.stage, Some(&st)).ok()?;
+    if res.scalar.len() != 2 || res.descriptors.len() != 2 {
+        return None;
+    }
+    let scalar = |index: usize, code, displacement| {
+        let site = (0, index);
+        let mut r = Record::new("s_buffer_load_dword")?;
+        binding(&mut r, n, &res, site, ResourceType::Srv, 4)?;
+        r.block = 0;
+        r.index = index as u32;
+        r.width = 1;
+        r.dst[0] = entry.insts.get(index)?.write(Reg::S(code))?.0;
+        r.displacement = displacement;
+        Some(r)
+    };
+    let frame = scalar(6, 0, 1520)?;
+    let threshold = scalar(7, 2, 0)?;
+    if (frame.table, frame.offset, frame.stride) != (8, 1152, 2048)
+        || !matches!(
+            (threshold.table, threshold.offset, threshold.stride),
+            (9, 0 | 32, 128)
+        )
+        || n.used
+            .iter()
+            .any(|u| !matches!((u.user_data, u.slot), (8, 0) | (9, 1)))
+    {
+        return None;
+    }
+    depth_code(&p, threshold.offset)?;
+    // WinMac folds the empty-wave branch into a per-lane discard, so the
+    // false structured branch alone does not establish which lanes survive.
+    let cmp = &entry.insts[19];
+    let killed = cmp.write(Reg::S(126))?;
+    if st.discards.len() != 1
+        || st.bools.node(*st.discards.get(&(0, 20))?)?
+            != (Atom::Lane(killed), Bool::FALSE, Bool::TRUE)
+        || cmp.read(Reg::S(2))?.0 != threshold.dst[0]
+        || cmp.read(Reg::V(0))? != entry.insts[18].write(Reg::V(0))?
+        || entry.insts[21].read(Reg::Scc)? != entry.insts[20].write(Reg::Scc)?
+    {
+        return None;
+    }
+    let io = io::raise(&p, n).ok()?;
+    let x = entry.insts[13].read(Reg::V(2))?;
+    let y = entry.insts[12].read(Reg::V(3))?;
+    let z = live.insts[1].read(Reg::V(4))?;
+    // v0's old value is an implicit masked-write dependency, never an
+    // arithmetic operand. There are no interpolated attributes.
+    if !io.interps.is_empty()
+        || io.inputs
+            != [
+                (
+                    entry.insts[10].read(Reg::V(0))?,
+                    io::Input::Barycentric {
+                        kind: io::Barycentric::PerspectiveCenter,
+                        index: 0,
+                    },
+                ),
+                (x, io::Input::Position(0)),
+                (y, io::Input::Position(1)),
+                (z, io::Input::Position(2)),
+            ]
+        || io.exports
+            != [
+                io::Export {
+                    site: (1, 1),
+                    target: io::Target::Depth,
+                    values: [Some(z), None, None, None],
+                    compressed: false,
+                    done: true,
+                },
+                io::Export {
+                    site: (2, 1),
+                    target: io::Target::Null,
+                    values: [None; 4],
+                    compressed: false,
+                    done: true,
+                },
+            ]
+    {
+        return None;
+    }
+    let mut depth = Record::new("exp")?;
+    depth.block = 1;
+    depth.index = 1;
+    depth.width = 1;
+    depth.src[0] = z.0.into();
+    if report.emit.is_some() {
+        report.analyze(&p, Some(&res));
+    }
+    report.send_graph(&p, Some(&st))?;
+    Some(vec![Record::new("depth")?, frame, threshold, depth])
+}
+
 // Only unguarded constants reach MRT0.X or MRT0.RGBA. Pixel programs may
 // pack its exports; raise and report the same full-width replacement code.
 fn export_pixel(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
@@ -1353,7 +1608,9 @@ pub unsafe extern "C" fn winmac_ssa(
                 out
             }
             [n] if n.stage == HwStage::Ps => {
-                let Some(out) = export_pixel(n, &mut report) else {
+                let Some(out) =
+                    export_pixel(n, &mut report).or_else(|| export_depth(n, &mut report))
+                else {
                     return -2;
                 };
                 out

@@ -46,6 +46,13 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
         puts(k.source.c_str());
         return 0;
     }
+    if (k.route == native::Route::Depth && device) {
+        verifyGraphics(device, k);
+        printf("depth candidate: require canLinkDepth; frame user[%u]+%u, threshold user[%u]+%u >= 1\n",
+               k.depthFrame.table, k.depthFrame.offset, k.depthThreshold.table, k.depthThreshold.offset);
+        puts(k.source.c_str());
+        return 0;
+    }
     if (k.route == native::Route::Fragment && device) {
         verifyGraphics(device, k);
         printf("native fragment: one %s attachment, single sample, no blending or depth/stencil\n",
@@ -113,7 +120,7 @@ int main(int argc, char **argv) try {
             throw std::runtime_error("usage: native-scan CONTAINERS [PREFIX]");
         auto device = MTLCreateSystemDefaultDevice();
         unsigned compiled = 0, fallback = 0, invalid = 0;
-        unsigned pixels = 0, pixelFallback = 0;
+        unsigned pixels = 0, pixelFallback = 0, depths = 0;
         std::string verifiedFragment, verifiedVertices[2];
         unsigned vertices = 0, vertexFallback = 0, meshes = 0;
         fs::create_directories(".build/native");
@@ -148,6 +155,9 @@ int main(int argc, char **argv) try {
                     switch (k.route) {
                     case native::Route::Metal:
                         label = "native";
+                        break;
+                    case native::Route::Depth:
+                        label = "depth";
                         break;
                     case native::Route::Fragment:
                         label = "fragment";
@@ -193,6 +203,11 @@ int main(int argc, char **argv) try {
                 case native::Route::PixelFallback:
                     ++pixelFallback;
                     continue;
+                case native::Route::Depth:
+                    if (!depths)
+                        verifyGraphics(device, k);
+                    ++depths;
+                    continue;
                 case native::Route::Fragment:
                     if (verifiedFragment != k.source) {
                         verifyGraphics(device, k);
@@ -225,10 +240,11 @@ int main(int argc, char **argv) try {
         }
         printf("%u mesh fallbacks\n", meshes);
         printf("%u native vertex candidates, %u vertex fallbacks\n", vertices, vertexFallback);
-        printf("%u native fragment candidates, %u pixel fallbacks\n", pixels, pixelFallback);
+        printf("%u color and %u conditional depth candidates, %u pixel fallbacks\n", pixels, depths,
+               pixelFallback);
         printf("%u native compute pipelines, %u compute fallbacks, %u invalid containers\n", compiled,
                fallback, invalid);
-        return invalid || !(compiled || pixels || vertices);
+        return invalid || !(compiled || pixels || vertices || depths);
     }
 } catch (const std::exception &e) {
     fprintf(stderr, "%s\n", e.what());

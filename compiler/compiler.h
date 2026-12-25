@@ -20,7 +20,8 @@ enum class Route {
     Fragment,
     VertexFallback,
     Vertex,
-    MeshFallback
+    MeshFallback,
+    Depth
 };
 // One non-aliasing linear buffer per role, bound at offset zero. Table
 // offsets are in bytes; step is the number of bytes reserved per grid lane.
@@ -32,6 +33,9 @@ enum class Reduction { Direct, SIMD, Group, Tiled, Tiled8, Packed };
 struct ClearPass;
 struct Kernel {
     Route route;
+    // Depth is a candidate only. Bindings describe the original immutable
+    // SRV spans required by canLinkDepth, not Metal arguments.
+    Binding depthFrame{}, depthThreshold{};
     unsigned colorWords = 0;
     std::array<uint32_t, 4> colorBits{}; // Exact R32Float or RGBA32Float bits.
     bool fullscreenFar = false;          // Position.Z is 1 instead of 0 for fullscreen vertices.
@@ -109,6 +113,15 @@ struct FullscreenDraw {
     bool onlyRGBA32Float = false, rgbaWrites = false;
 };
 bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw);
+// Finite viewport-bounded position XY, matching rasterization, no stencil,
+// no early tests. Keep the original depth comparison and write state.
+struct DepthDraw {
+    unsigned width = 0, height = 0, firstVertex = 0, vertexCount = 0;
+    bool nonIndexedFullscreen = false, noCull = false, noCapture = false, singleSampleDepth32Only = false;
+    bool noBias = false, lateTests = false, immutableInputs = false;
+};
+bool canLinkDepth(const Kernel &vertex, const Kernel &depth, const DepthDraw &draw,
+                  std::span<const uint32_t> frame, std::span<const uint32_t> threshold);
 // A standalone stored pass over a single exclusive target. No visibility
 // queries, counters, side effects or other observers of the draw itself.
 struct ClearPass {
