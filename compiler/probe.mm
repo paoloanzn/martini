@@ -440,6 +440,8 @@ void run(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &
     };
     auto in = make(count * 8), out = make(count * f.stride * 4 + 256), params = make(256);
     auto src = static_cast<uint32_t *>(in.contents), u = static_cast<uint32_t *>(params.contents);
+    if (!src || !u)
+        throw std::runtime_error("missing CPU mapping for probe inputs");
     std::mt19937 rng(count);
     for (unsigned j = 0; j < count * 2; ++j)
         src[j] = rng();

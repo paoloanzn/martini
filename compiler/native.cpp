@@ -557,8 +557,8 @@ struct Lower {
         constexpr uint64_t zero = 1ull << 32;
         std::map<uint64_t, const Record *> phis, joins;
         unsigned block = UINT32_MAX;
-        const Record *load = nullptr, *store = nullptr, *step = nullptr, *sum = nullptr, *test[2] = {},
-                     *param = nullptr, *local = nullptr;
+        const Record *load = nullptr, *store = nullptr, *step = nullptr, *sum = nullptr, *entryTest = nullptr,
+                     *loopTest = nullptr, *param = nullptr, *local = nullptr;
         for (auto &r : records.subspan(1)) {
             std::string_view op = r.name;
             if (coverage)
@@ -583,19 +583,23 @@ struct Lower {
                 step = &r;
             else if (op == "v_add_nc_u32" && block == 2 && !sum && r.width == 2)
                 sum = &r;
-            else if (op == "s_cmp_eq_u32" && (block == 0 || block == 2) && !test[block / 2])
-                test[block / 2] = &r;
-            else if (op == "s_cbranch_scc1" || op == "s_cbranch_scc0")
-                require(test[block / 2] && test[block / 2]->dst[0] == r.src[0]);
+            else if (op == "s_cmp_eq_u32" && block == 0 && !entryTest)
+                entryTest = &r;
+            else if (op == "s_cmp_eq_u32" && block == 2 && !loopTest)
+                loopTest = &r;
+            else if (op == "s_cbranch_scc1" && block == 0)
+                require(entryTest && entryTest->dst[0] == r.src[0]);
+            else if (op == "s_cbranch_scc0" && block == 2)
+                require(loopTest && loopTest->dst[0] == r.src[0]);
             else
                 throw Unsupported{};
         }
         if (coverage)
             coverage->rejection = "loop:recurrence";
-        require(local && param && load && store && step && sum && test[0] && test[1]);
+        require(local && param && load && store && step && sum && entryTest && loopTest);
         auto arg = [&](const Record *r, unsigned j) { return resolve(r->src[j]); };
-        require(arg(test[0], 0) == param->dst[0] && arg(test[0], 1) == zero &&
-                arg(test[1], 0) == step->dst[0] && arg(test[1], 1) == param->dst[0]);
+        require(arg(entryTest, 0) == param->dst[0] && arg(entryTest, 1) == zero &&
+                arg(loopTest, 0) == step->dst[0] && arg(loopTest, 1) == param->dst[0]);
         auto y = arg(step, 0), acc = arg(sum, 1);
         require(phis.contains(y) && phis.contains(acc) && arg(phis.at(y), 0) == zero &&
                 arg(phis.at(y), 1) == step->dst[0] && arg(step, 1) == zero + 1);
@@ -964,14 +968,12 @@ bool interpretSingle(std::span<const uint8_t> container, std::span<const uint32_
         auto set = [&](uint32_t word) { require(values.emplace(r.dst[0], word).second); };
         if (op == "local" || op == "group")
             set(0);
-        else if (op == "table")
+        else if (op == "table" || (op == "s_mov_b32" && !(r.src[0] >> 32u) && pointers.contains(r.src[0])))
             pointers[r.dst[0]] = true;
         else if (op == "constant") {
             require(r.table < constants.size());
             set(constants[r.table]);
-        } else if (op == "s_mov_b32" && !(r.src[0] >> 32) && pointers.contains(r.src[0]))
-            pointers[r.dst[0]] = true;
-        else if (op == "s_mov_b32" || op == "v_mov_b32" || op == "v_readfirstlane_b32")
+        } else if (op == "s_mov_b32" || op == "v_mov_b32" || op == "v_readfirstlane_b32")
             set(src(0));
         else if (op == "s_add_i32")
             set(src(0) + src(1));

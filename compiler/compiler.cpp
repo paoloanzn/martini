@@ -219,6 +219,8 @@ std::string msl(Value *v, Value *input) {
         break;
     case Instruction::Select:
         return "select(" + arg(2) + ", " + arg(1) + ", " + arg(0) + ")";
+    default:
+        break;
     }
     throw std::runtime_error("unsupported instruction in bitmap slice");
 }
@@ -388,8 +390,10 @@ void test() {
         throw std::runtime_error("missing table fixture");
     auto pageIR = (*table)->getBuffer().str();
     auto packed = parse(pageIR);
-    if (compactTable(*packed) != 1 || compactTable(*packed) != 0)
+    if (compactTable(*packed) != 1)
         throw std::runtime_error("bad packed transformation");
+    if (compactTable(*packed) != 0)
+        throw std::runtime_error("packed transformation is not idempotent");
     for (auto [from, to] :
          std::initializer_list<std::pair<Bytes, Bytes>>{{"i32 2,i8 0", "i32 2,i8 1"},
                                                         {"i8 3,i32 4", "i8 7,i32 4"},
@@ -413,7 +417,7 @@ void test() {
 std::string key(const fs::path &file) {
     return file.parent_path().filename().string() + file.filename().string();
 }
-void run(fs::path dir, Bytes prefix, unsigned samples) {
+void run(const fs::path &dir, Bytes prefix, unsigned samples) {
     std::vector<fs::path> paths;
     for (auto &entry : fs::recursive_directory_iterator(dir)) {
         if (entry.is_regular_file() && key(entry.path()).starts_with(prefix))

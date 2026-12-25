@@ -74,9 +74,10 @@ Pipeline convert(id<MTLDevice> device, const Bytes &dxbc, IRGPUFamily family) {
     IRRootParameter1 constants{};
     constants.ParameterType = IRRootParameterType32BitConstants;
     constants.Constants = {0, 0, 8};
-    IRVersionedRootSignatureDescriptor desc{};
-    desc.version = IRRootSignatureVersion_1_1;
-    desc.desc_1_1 = {1, &constants, 0, nullptr, static_cast<IRRootSignatureFlags>(0xc00)};
+    IRVersionedRootSignatureDescriptor desc{.version = IRRootSignatureVersion_1_1};
+    constexpr auto heaps =
+        IRRootSignatureFlagCBVSRVUAVHeapDirectlyIndexed | IRRootSignatureFlagSamplerHeapDirectlyIndexed;
+    desc.desc_1_1 = {1, &constants, 0, nullptr, static_cast<IRRootSignatureFlags>(heaps)};
     auto root = own<IRRootSignatureDestroy>(IRRootSignatureCreateFromDescriptor(&desc, nullptr));
     IRCompilerSetGlobalRootSignature(compiler.get(), root.get());
     IRCompilerSetMinimumGPUFamily(compiler.get(), family);

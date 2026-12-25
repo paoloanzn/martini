@@ -749,8 +749,12 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
     Some(out)
 }
 
-// Negative: malformed, zero: other stage, one: fallback, >1: record count.
-// SAFETY: data and records are disjoint, valid for len bytes and cap records.
+/// Negative: malformed, zero: other stage, one: fallback, >1: record count.
+///
+/// # Safety
+/// `data` must be readable for `len` bytes and disjoint from `records`,
+/// which must be aligned and writable for `cap` records. Callbacks must
+/// accept `ctx` and borrow their input slices only for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn winmac_ssa(
     data: *const u8,
@@ -801,8 +805,11 @@ pub unsafe extern "C" fn winmac_ssa(
     .unwrap_or(-1)
 }
 
-// Only requested for an individual unsupported program. The bulk scan never
-// invokes WinMac's translator. Borrow DXIL just for the duration of the sink.
+/// Translate one unsupported program. The bulk scan never calls this.
+///
+/// # Safety
+/// `data` must be readable for `len` bytes. `sink` must accept `ctx` and
+/// borrow the translated DXIL only for the duration of the callback.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn winmac_fallback(
     data: *const u8,

@@ -27,7 +27,10 @@ Pipeline pipeline(id<MTLDevice> device, const Kernel &k) {
     auto lib = [device newLibraryWithSource:@(source(k).c_str()) options:nil error:&error];
     if (!lib)
         throw std::runtime_error(error.localizedDescription.UTF8String);
-    auto state = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mark"] error:&error];
+    auto function = [lib newFunctionWithName:@"mark"];
+    if (!function)
+        throw std::runtime_error("missing bitmap entry");
+    auto state = [device newComputePipelineStateWithFunction:function error:&error];
     if (!state)
         throw std::runtime_error(error.localizedDescription.UTF8String);
     return state;
@@ -106,6 +109,8 @@ void benchmark(const Variants &variants, unsigned samples) {
                     if (lane % 4)
                         page = group;
                     break;
+                case 4:
+                    break; // Keep the random page.
                 case 5:
                     if (r % 8)
                         page = UINT32_MAX;
@@ -120,6 +125,8 @@ void benchmark(const Variants &variants, unsigned samples) {
                 case 8:
                     page = UINT32_MAX;
                     break;
+                default:
+                    throw std::runtime_error("unknown bitmap pattern");
                 }
                 pages[i] = page;
                 if (page != UINT32_MAX)

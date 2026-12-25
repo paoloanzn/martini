@@ -177,6 +177,8 @@ void compare(id<MTLDevice> d, unsigned samples, bool wide = false) {
     auto *map = static_cast<uint32_t *>(l1.contents);
     auto *entries = static_cast<Pair *>(blocks.contents);
     auto *inputs = static_cast<Pair *>(addresses.contents);
+    if (!map || !entries || !inputs)
+        throw std::runtime_error("missing CPU mapping for page buffers");
     std::mt19937 rng(173);
     for (unsigned i = 0; i < regions; ++i)
         map[i] = i < 512 && i % 101 ? (i * 37 % 512) + 1 : 0;
