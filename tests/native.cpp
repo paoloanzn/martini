@@ -72,6 +72,8 @@ int main(int argc, char **argv) {
     assert(!column.acceptsColumns(512, 256, params));
     assert(native::fusePrivateImage(column, red).route == Route::Fallback);
     native::Coverage stats;
+    auto empty = native::compile(load("60105ff94c"), {}, native::Reduction::Direct, &stats);
+    assert(empty.route == Route::Fallback && stats.rejection == "front:no-body");
     auto complex = native::compile(load("6d7fe7745a"), {}, native::Reduction::Direct, &stats);
     assert(stats.counts["blocks"] == 878 && stats.counts["instructions"] == 8339);
     assert(stats.rejection == "front:control-flow" && stats.counts["wave"] == 32);

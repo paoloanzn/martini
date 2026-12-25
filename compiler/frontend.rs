@@ -625,6 +625,12 @@ pub unsafe extern "C" fn winmac_ssa(
             report.add(report.reason, usize::MAX);
             return 1;
         };
+        // The header-only case collides with the fallback sentinel. Do not
+        // claim native execution for empty programs in the coverage report.
+        if out.len() == 1 {
+            report.add("no-body", usize::MAX);
+            return 1;
+        }
         if out.len() > cap {
             return i32::try_from(out.len()).unwrap_or(1);
         }
