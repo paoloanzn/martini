@@ -8,6 +8,8 @@ use winmac_shader::{
     Container, FourCC, HwStage, ResourceType, RootType, io, native_programs, range, resource,
 };
 
+mod mesh;
+
 // Mirror of Record in compiler.h. Source operands are SSA numbers or
 // (1<<32 | literal). Dword ranges need not have contiguous SSA numbers.
 #[repr(C)]
@@ -228,9 +230,12 @@ impl Report {
         self.add(self.reason, 1);
         None
     }
-    // Diagnostics only: counts refer to static sites, not emitted geometry.
-    fn mesh(&mut self, n: &winmac_shader::NativeProgram) {
+    // Mesh diagnostics: counts refer to static sites, not emitted geometry.
+    fn mesh(&mut self, n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
         use winmac_shader::structure::Bool;
+        if self.emit.is_none() && (n.vgprs != 16 || n.used.len() != 5) {
+            return None;
+        }
         self.add("vgprs", usize::from(n.vgprs));
         self.add("resources", n.used.len());
         for (name, kind) in [
@@ -252,13 +257,18 @@ impl Report {
         let Ok((p, st)) = range::build(&n.code, n.wave64, n.vgprs) else {
             self.add("wave", if n.wave64 { 64 } else { 32 });
             self.add("mesh.ssa_error", 1);
-            return;
+            return None;
         };
         let st = st.as_ref().ok();
+        if self.emit.is_none() {
+            let records = mesh::export(n, &p, st?)?;
+            self.send_graph(&p, st)?;
+            return Some(records);
+        }
         let res = resource::track(&p, &n.layout, n.stage, st);
         self.analyze(&p, res.as_ref().ok());
         if self.graph.is_some() {
-            let _ = self.send_graph(&p, st);
+            self.send_graph(&p, st)?;
         }
         self.add("mesh.structured", usize::from(st.is_some()));
         // GS_ALLOC_REQ carries the runtime counts in M0. Other messages
@@ -269,7 +279,7 @@ impl Report {
         self.add("mesh.alloc_requests", requests.count());
         let Ok(io) = io::raise(&p, n) else {
             self.add("mesh.io_error", 1);
-            return;
+            return None;
         };
         self.add("mesh.inputs", io.inputs.len());
         self.add("mesh.exports", io.exports.len());
@@ -307,6 +317,7 @@ impl Report {
                 self.add(&format!("mesh.guarded_{label}"), guarded[i]);
             }
         }
+        mesh::export(n, &p, st?)
     }
     fn analyze(&self, p: &winmac_shader::ir::Program, res: Option<&Resources>) {
         use std::collections::BTreeMap;
@@ -5479,10 +5490,10 @@ pub unsafe extern "C" fn winmac_ssa(
         };
         let out = match programs.as_slice() {
             [n] if n.stage == HwStage::Ms => {
-                if report.emit.is_some() {
-                    report.mesh(n);
-                }
-                return -4;
+                let Some(records) = report.mesh(n) else {
+                    return -4;
+                };
+                records
             }
             [n] if n.stage == HwStage::Vs => {
                 let Some(out) =

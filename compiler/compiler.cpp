@@ -1355,6 +1355,83 @@ bool ClearPass::fullOverwrite() const {
     return fullViewport && fullScissor && fullRenderArea && solidRasterization && unconditionalCoverage &&
            onlyDraw && unobserved && exclusiveTarget && store && singleLayer && noAlphaToOne;
 }
+bool Kernel::acceptsMesh(const MeshDraw &draw, std::span<const uint32_t> geometry,
+                         std::span<const uint32_t> vertices, std::span<const float> object,
+                         std::span<const float> view) const {
+    if (route != Route::Mesh || !draw.groups || draw.groups > 65535 || (draw.root & (1u << 28)) ||
+        !draw.directGrid || !draw.verifiedBindings || !draw.immutable || !draw.depthOnly ||
+        !draw.noFragment || !draw.matchingRaster || !draw.preciseMath || geometry.size() < 3 ||
+        vertices.size() < 32 || object.size() < 16 || view.size() < 104)
+        return false;
+    size_t records = geometry[0] & 0x1ffffu, base = 3 + 4 * records;
+    if (draw.groups > records || geometry.size() < base)
+        return false;
+    // Reject denormals and nonfinite values at each rounding point. The legacy
+    // multiply returns positive zero for a zero operand. Keep translation separate.
+    auto safe = [](float x) { return std::bit_cast<uint32_t>(x) == 0 || std::isnormal(x); };
+    view = view.subspan(88, 16);
+    if (!std::ranges::all_of(object.first(16), safe) || !std::ranges::all_of(view, safe))
+        return false;
+    std::array<float, 3> scale, bias;
+    for (unsigned j = 0; j < 3; ++j) {
+        scale[j] = std::bit_cast<float>(vertices[28 + j]);
+        bias[j] = std::bit_cast<float>(vertices[24 + j]);
+        if (!safe(scale[j]) || !safe(bias[j]))
+            return false;
+    }
+    auto transform = [&](std::span<const float> m, std::array<float, 4> &v, bool translate) {
+        auto input = v;
+        for (unsigned j = 0; j < 4; ++j) {
+            float x = m[j] == 0 || input[0] == 0 ? 0.f : m[j] * input[0];
+            if (!safe(x))
+                return false;
+            x = std::fma(m[j + 4], input[1], x);
+            if (!safe(x))
+                return false;
+            x = std::fma(m[j + 8], input[2], x);
+            if (!safe(x))
+                return false;
+            v[j] = translate ? x + m[j + 12] : std::fma(m[j + 12], input[3], x);
+            if (!safe(v[j]))
+                return false;
+        }
+        return true;
+    };
+    for (unsigned group = 0; group < draw.groups; ++group) {
+        uint32_t a = geometry[3 + 4 * group], b = geometry[4 + 4 * group];
+        unsigned nv = 1 + (a & 127), np = 1 + ((a >> 7) & 127);
+        size_t first = base + (b >> 16) + ((a & 0x8000) << 1);
+        if (first + np > geometry.size())
+            return false;
+        for (uint32_t t : geometry.subspan(first, np))
+            if ((t & 127) >= nv || ((t >> 7) & 127) >= nv || ((t >> 14) & 127) >= nv)
+                return false; // The original culls this primitive, never wrap the index.
+        size_t remap = 2 * (base + geometry[1]) + (b & 65535) + ((a & 0x4000) << 2);
+        if (remap + nv > (1u << 30) || (remap + nv - 1) / 2 >= geometry.size())
+            return false;
+        for (size_t i = remap; i < remap + nv; ++i) {
+            uint32_t id = (geometry[i / 2] >> (16 * (i & 1))) & 65535;
+            size_t pos = ((vertices[0] >> 9) & 0x7fffff) + id * ((vertices[0] >> 5) & 15);
+            if (pos + 2 > vertices.size())
+                return false;
+            uint32_t lo = vertices[pos], hi = vertices[pos + 1];
+            uint32_t q[] = {lo >> 8, (lo & 255) | ((hi & 65535) << 8), hi >> 16};
+            std::array<float, 4> v{};
+            for (unsigned j = 0; j < 3; ++j) {
+                v[j] = std::fma(float(q[j]), scale[j], bias[j]);
+                if (!safe(v[j]))
+                    return false;
+            }
+            if (vertices[27] == 0)
+                std::swap(v[0], v[2]);
+            else if (vertices[27] == 1)
+                std::rotate(v.begin(), v.begin() + 1, v.begin() + 3);
+            if (!transform(object, v, true) || !transform(view, v, false))
+                return false;
+        }
+    }
+    return true;
+}
 bool Kernel::acceptsCopy(unsigned groupsX, unsigned groupsY, CopyView src, CopyView dst,
                          std::span<const uint32_t> p) const {
     auto valid = [](CopyView view) {
@@ -1640,9 +1717,10 @@ bool ShaderIR::validSites() const {
             std::string_view op = r.name;
             bool input = op == "constant" || op == "table" || op == "local" || op == "local_y" ||
                          op == "local_z" || op == "group" || op == "group_y" || op == "group_z";
-            if (&r == &operations.front() ? (op != "compute" && op != "tile_fill" && op != "d16_copy" &&
-                                             op != "vertex" && op != "attribute_vertex" && !pixelStage(op))
-                                          : !input)
+            if (&r == &operations.front()
+                    ? (op != "compute" && op != "tile_fill" && op != "d16_copy" && op != "mesh_position" &&
+                       op != "vertex" && op != "attribute_vertex" && !pixelStage(op))
+                    : !input)
                 return false;
             continue;
         }
@@ -1676,6 +1754,8 @@ static int recordsFor(std::span<const uint8_t> container, Coverage &ir, bool dia
     if (count > 1 && !ir.validSites()) {
         ir.rejection = "lower:sites";
         std::string_view stage = ir.operations.front().name;
+        if (stage == "mesh_position")
+            return -4;
         return (stage == "vertex" || stage == "attribute_vertex") ? -3 : pixelStage(stage) ? -2 : 1;
     }
     return count;
@@ -1758,7 +1838,8 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
     auto &ir = coverage ? *coverage : scratch;
     int count = recordsFor(container, ir, coverage != nullptr);
     if (count == -4) {
-        ir.rejection = "front:mesh";
+        if (ir.rejection.empty())
+            ir.rejection = "front:mesh";
         return {Route::MeshFallback};
     }
     if (count == -3) {
@@ -1777,6 +1858,67 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         return {Route::OtherStage};
     if (count == 1)
         return {Route::Fallback};
+    if (std::string_view(ir.operations.front().name) == "mesh_position") {
+        auto &h = ir.operations.front();
+        auto descriptor = [&](unsigned i, unsigned block, unsigned index, unsigned stride,
+                              unsigned displacement) {
+            auto &r = ir.operations[i];
+            return std::string_view(r.name) == "s_load_dwordx4" && r.width == 4 && r.table == 9 &&
+                   !(r.offset % 32) && r.stride == stride && r.displacement == displacement &&
+                   r.block == block && r.index == index;
+        };
+        if (mode != Reduction::Direct || count != 4 || ir.blocks.size() != 17 || h.width != 128 ||
+            h.table != 11 || h.offset != 13 || !descriptor(1, 0, 7, 1, 0) || !descriptor(2, 6, 0, 64, 0) ||
+            !descriptor(3, 6, 1, 0, 352)) {
+            ir.rejection = "lower:mesh-position";
+            return {Route::MeshFallback};
+        }
+        Kernel k{Route::Mesh};
+        k.threads = h.width;
+        k.meshlets = {9, ir.operations[1].offset, 1};
+        k.meshObject = {9, ir.operations[2].offset, 64};
+        k.meshView = {9, ir.operations[3].offset, 416};
+        k.source = R"MSL(#include <metal_stdlib>
+using namespace metal;
+struct Vertex { float4 position [[position]]; };
+using Triangles = metal::mesh<Vertex, void, 128, 128, metal::topology::triangle>;
+float4 legacy(float4 a, float b) {
+    return b == 0 ? float4(0) : select(a*b, float4(0), a == 0);
+}
+[[mesh]] void specialized(Triangles out, device const uint *m [[buffer(0)]],
+    device const uint *v [[buffer(1)]], constant float4 *object [[buffer(2)]],
+    constant float4 *view [[buffer(3)]], uint i [[thread_index_in_threadgroup]],
+    uint3 group [[threadgroup_position_in_grid]]) {
+    uint base = 3 + 4*(m[0] & 0x1ffffu);
+    uint a = m[3+4*group.x], b = m[4+4*group.x];
+    uint count = 1+((a>>7)&127);
+    if (!i) out.set_primitive_count(count);
+    if (i <= (a&127)) {
+        uint h = 2*(base+m[1]) + (b&65535) + ((a&0x4000)<<2) + i;
+        uint id = (m[h>>1] >> ((h&1)*16)) & 65535;
+        uint p = ((v[0]>>9)&0x7fffff) + id*((v[0]>>5)&15);
+        uint lo = v[p], hi = v[p+1];
+        float3 q = float3(lo>>8, (lo&255)|((hi&65535)<<8), hi>>16);
+        float3 scale = as_type<float3>(uint3(v[28], v[29], v[30]));
+        float3 bias = as_type<float3>(uint3(v[24], v[25], v[26]));
+        float3 xyz = fma(q,scale,bias);
+        float3 t = v[27]==0 ? xyz.zyx : v[27]==1 ? xyz.yzx : xyz;
+        float4 r = fma(object[1],t.y,legacy(object[0],t.x));
+        r = fma(object[2],t.z,r) + object[3];
+        float4 pos = fma(view[23],r.y,legacy(view[22],r.x));
+        pos = fma(view[24],r.z,pos);
+        out.set_vertex(i,Vertex{fma(view[25],r.w,pos)});
+    }
+    if (i < count) {
+        uint t = m[base+(b>>16)+((a&0x8000)<<1)+i];
+        out.set_index(3*i,t&127);
+        out.set_index(3*i+1,(t>>7)&127);
+        out.set_index(3*i+2,(t>>14)&127);
+    }
+}
+)MSL";
+        return k;
+    }
     if (std::string_view(ir.operations.front().name) == "d16_copy") {
         const auto &h = ir.operations.front();
         auto cbv = [&](unsigned index, unsigned displacement) {

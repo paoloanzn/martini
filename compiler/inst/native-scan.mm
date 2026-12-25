@@ -12,13 +12,21 @@ static bool writeDXIL(void *ctx, const uint8_t *bytes, size_t n) {
 }
 static void verifyGraphics(id<MTLDevice> device, const native::Kernel &k) {
     NSError *error = nil;
-    auto library = [device newLibraryWithSource:@(k.source.c_str()) options:nil error:&error];
+    MTLCompileOptions *options = nil;
+    if (k.route == native::Route::Mesh) {
+        options = [MTLCompileOptions new];
+        options.mathMode = MTLMathModeSafe;
+    }
+    auto library = [device newLibraryWithSource:@(k.source.c_str()) options:options error:&error];
     bool attribute = k.route == native::Route::AttributeVertex;
     bool vertex = attribute || k.route == native::Route::Vertex;
     auto function = [library newFunctionWithName:attribute ? @"attributes"
                                                  : vertex  ? @"fullscreen"
                                                            : @"specialized"];
-    if (!function || function.functionType != (vertex ? MTLFunctionTypeVertex : MTLFunctionTypeFragment))
+    auto type = k.route == native::Route::Mesh ? MTLFunctionTypeMesh
+                : vertex                       ? MTLFunctionTypeVertex
+                                               : MTLFunctionTypeFragment;
+    if (!function || function.functionType != type)
         throw std::runtime_error(error ? error.localizedDescription.UTF8String : "missing graphics function");
 }
 static int one(id<MTLDevice> device, const fs::path &root, std::string_view prefix,
@@ -43,6 +51,14 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
                stats.counts["instructions"], stats.counts["blocks"], stats.counts["phis"]);
     if (k.route == native::Route::Invalid)
         throw std::runtime_error("invalid container");
+    if (k.route == native::Route::Mesh && device) {
+        verifyGraphics(device, k);
+        printf("position-only mesh: require acceptsMesh; 128 threads, table 9 + %u/%u/%u, root SRV 11, root "
+               "word 13\n",
+               k.meshlets.offset, k.meshObject.offset, k.meshView.offset);
+        puts(k.source.c_str());
+        return 0;
+    }
     if (k.route == native::Route::AttributeVertex && device) {
         verifyGraphics(device, k);
         printf("attribute vertex: %u position components; require attributeLayout for external fetch\n",
@@ -188,7 +204,7 @@ int main(int argc, char **argv) try {
         unsigned pixels = 0, pixelFallback = 0, uniforms = 0, parity = 0, radial = 0, alpha = 0,
                  materials = 0, depths = 0;
         std::string verifiedFragment, verifiedVertices[2];
-        unsigned vertices = 0, attributes = 0, vertexFallback = 0, meshes = 0;
+        unsigned vertices = 0, attributes = 0, vertexFallback = 0, meshes = 0, meshCandidates = 0;
         fs::create_directories(".build/native");
         // Fixed offline specialization. Only root constants, not table addresses.
         uint32_t roots[9] = {0, 0, 0, 0, 0, 16, 0, 0, 4};
@@ -252,6 +268,9 @@ int main(int argc, char **argv) try {
                     case native::Route::Vertex:
                         label = "vertex";
                         break;
+                    case native::Route::Mesh:
+                        label = "mesh-position";
+                        break;
                     case native::Route::MeshFallback:
                         label = "mesh-fallback";
                         break;
@@ -271,6 +290,11 @@ int main(int argc, char **argv) try {
                         ++reasons[stats.rejection];
                 }
                 switch (k.route) {
+                case native::Route::Mesh:
+                    if (!meshCandidates)
+                        verifyGraphics(device, k);
+                    ++meshCandidates;
+                    continue;
                 case native::Route::MeshFallback:
                     ++meshes;
                     continue;
@@ -350,7 +374,7 @@ int main(int argc, char **argv) try {
             for (auto &[key, n] : reasons)
                 printf("%u blocked at %s\n", n, key.c_str());
         }
-        printf("%u mesh fallbacks\n", meshes);
+        printf("%u position-only mesh candidates, %u mesh fallbacks\n", meshCandidates, meshes);
         printf("%u fullscreen and %u attribute vertex candidates, %u vertex fallbacks\n", vertices,
                attributes, vertexFallback);
         printf("%u literal, %u material, %u uniform color, %u parity, %u conditional alpha, %u conditional "
@@ -362,7 +386,7 @@ int main(int argc, char **argv) try {
         printf("%u native compute candidates, %u compute fallbacks, %u invalid containers\n", compiled,
                fallback, invalid);
         return invalid || !(compiled || pixels || uniforms || parity || materials || alpha || radial ||
-                            vertices || attributes || depths);
+                            vertices || attributes || depths || meshCandidates);
     }
 } catch (const std::exception &e) {
     fprintf(stderr, "%s\n", e.what());

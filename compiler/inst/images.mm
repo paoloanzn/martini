@@ -1697,6 +1697,209 @@ fragment void sampleAlpha(V v [[stage_in]], texture2d<float> tex [[texture(0)]],
     printf("%zu fullscreen pairs matched exact constants and untouched pixels\n",
            vertices.size() * std::size(fragmentPrograms));
 }
+void meshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
+    auto bytes =
+        native::read(root / "0d/0d437e1790b1959ed921d29e0ee2677920c0038d5c63163fe0025a44b30b8fce.bin");
+    if (native::digest(bytes) != "b1935b3570dd4d0b9aceb3d341687e7750df32ea20568089d23c7614cec91844")
+        throw std::runtime_error("unexpected mesh fixture");
+    auto k = native::compile(bytes, {});
+    if (k.route != native::Route::Mesh)
+        throw std::runtime_error("missing mesh specialization");
+    auto options = [MTLCompileOptions new];
+    options.languageVersion = MTLLanguageVersion3_0;
+    options.mathMode = MTLMathModeSafe;
+    auto function = [&](NSString *source, NSString *name) {
+        NSError *error = nil;
+        auto lib = [device newLibraryWithSource:source options:options error:&error];
+        if (!lib)
+            throw std::runtime_error(error.localizedDescription.UTF8String);
+        auto fn = [lib newFunctionWithName:name];
+        if (!fn)
+            throw std::runtime_error("missing mesh test function");
+        return fn;
+    };
+    NSError *error = nil;
+    auto md = [MTLMeshRenderPipelineDescriptor new];
+    md.meshFunction = function(@(k.source.c_str()), @"specialized");
+    md.maxTotalThreadsPerMeshThreadgroup = 128;
+    md.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    auto mesh = [device newRenderPipelineStateWithMeshDescriptor:md
+                                                         options:MTLPipelineOptionNone
+                                                      reflection:nil
+                                                           error:&error];
+    if (!mesh)
+        throw std::runtime_error(error.localizedDescription.UTF8String);
+    if (mesh.maxTotalThreadsPerMeshThreadgroup < 128)
+        throw std::runtime_error("unsupported mesh group size");
+    auto vd = [MTLRenderPipelineDescriptor new];
+    vd.vertexFunction = function(@R"(#include <metal_stdlib>
+using namespace metal;
+vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[vertex_id]]) {
+    return positions[i];
+})", @"indexed");
+    vd.depthAttachmentPixelFormat = md.depthAttachmentPixelFormat;
+    auto indexed = [device newRenderPipelineStateWithDescriptor:vd error:&error];
+    if (!indexed)
+        throw std::runtime_error(error.localizedDescription.UTF8String);
+    constexpr unsigned width = 256, height = 128;
+    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                   width:width
+                                                                  height:height
+                                                               mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageRenderTarget;
+    auto depth = [device newTextureWithDescriptor:desc];
+    auto ds = [MTLDepthStencilDescriptor new];
+    ds.depthCompareFunction = MTLCompareFunctionAlways;
+    ds.depthWriteEnabled = YES;
+    auto state = [device newDepthStencilStateWithDescriptor:ds];
+    if (!depth || !state)
+        throw std::runtime_error("missing mesh depth resources");
+    auto buffer = [&](const auto &data) {
+        auto b = [device newBufferWithBytes:data.data()
+                                     length:std::span(data).size_bytes()
+                                    options:MTLResourceStorageModeShared];
+        if (!b)
+            throw std::runtime_error("mesh buffer allocation failed");
+        return b;
+    };
+    const native::MeshDraw draw{.groups = 2,
+                                .directGrid = true,
+                                .verifiedBindings = true,
+                                .immutable = true,
+                                .depthOnly = true,
+                                .noFragment = true,
+                                .matchingRaster = true,
+                                .preciseMath = true};
+    // Two disjoint grids: 9 vertices/8 triangles, then 81/128 (both waves).
+    // Local triangle triplets precede the halfword vertex IDs, starting on an odd halfword.
+    constexpr unsigned base = 3 + 4 * 2, triangles = 8 + 128, count = 9 + 81;
+    std::vector<uint32_t> geometry(base + triangles + (count + 2) / 2);
+    geometry[0] = 2;
+    geometry[1] = triangles;
+    std::vector<uint16_t> indices;
+    std::vector<std::array<float, 4>> positions;
+    std::vector<std::array<unsigned, 3>> coords;
+    for (unsigned group = 0; group < draw.groups; ++group) {
+        unsigned edge = group ? 8 : 2;
+        unsigned first = positions.size(), primitive = indices.size() / 3;
+        geometry[3 + group * 4] = edge * (edge + 2) | ((2 * edge * edge - 1) << 7);
+        geometry[4 + group * 4] = (first + 1) | (primitive << 16);
+        for (unsigned y = 0; y <= edge; ++y) {
+            for (unsigned x = 0; x <= edge; ++x) {
+                unsigned i = positions.size();
+                unsigned id = count - 1 - i;
+                geometry[base + triangles + (i + 1) / 2] |= id << (16 * ((i + 1) & 1));
+                unsigned a = 32 + group * 128 + x * 64 / edge;
+                unsigned b = 32 + y * 192 / edge;
+                unsigned c = 32 + group * 64 + (x * 7 + y * 3) % 64;
+                coords.push_back({a, b, c});
+                // Independent clip coordinates, with varying W and rounding-sensitive depth.
+                float u = a / 128.f - 1, v = b / 128.f - 1, w = c / 128.f - 1;
+                float rx = u + v / 16 + 0.0625f, ry = v / 2 - 0.125f,
+                      rz = std::fma(w, 0.47351f, v * 0.03457f) + 0.5f;
+                float rw = 1.f + u / 16;
+                positions.push_back({rx - 0.03125f * rw, ry + rx / 8, std::fma(0.12713f, rw, rz), rw});
+            }
+        }
+        auto triangle = [&](unsigned a, unsigned b, unsigned c) {
+            geometry[base + indices.size() / 3] = a | (b << 7) | (c << 14);
+            for (auto corner : {a, b, c})
+                indices.push_back(uint16_t(first + corner));
+        };
+        for (unsigned y = 0; y < edge; ++y)
+            for (unsigned x = 0; x < edge; ++x) {
+                unsigned a = y * (edge + 1) + x, b = a + edge + 1;
+                triangle(a, a + 1, b);
+                triangle(b, a + 1, b + 1);
+            }
+    }
+    const std::array<float, 16> object{1, 0, 0,        0.0625f, 0.0625f, 0.5f,    0.03457f, 0,
+                                       0, 0, 0.47351f, 0,       0.0625f, -0.125f, 0.5f,     1};
+    const std::array<float, 16> transform{1, 0.125f, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -0.03125f, 0, 0.12713f, 1};
+    std::array<float, 104> view{};
+    std::copy(transform.begin(), transform.end(), view.begin() + 352 / 4);
+    auto badIndex = geometry;
+    badIndex[base + triangles - 1] = 81; // First invalid local ID in group 1's last triangle.
+    auto pos = buffer(positions), idx = buffer(indices);
+    auto m = buffer(geometry), a = buffer(object), b = buffer(view);
+    auto render = [&](id<MTLBuffer> vertices) {
+        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.depthAttachment.texture = depth;
+        pass.depthAttachment.loadAction = MTLLoadActionClear;
+        pass.depthAttachment.clearDepth = 1;
+        pass.depthAttachment.storeAction = MTLStoreActionStore;
+        auto cb = [queue commandBuffer];
+        auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+        [enc setRenderPipelineState:vertices ? mesh : indexed];
+        [enc setDepthStencilState:state];
+        [enc setCullMode:MTLCullModeNone];
+        if (vertices) {
+            [enc setMeshBuffer:m offset:0 atIndex:0];
+            [enc setMeshBuffer:vertices offset:0 atIndex:1];
+            [enc setMeshBuffer:a offset:0 atIndex:2];
+            [enc setMeshBuffer:b offset:0 atIndex:3];
+            [enc drawMeshThreadgroups:MTLSizeMake(draw.groups, 1, 1)
+                threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+                  threadsPerMeshThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [enc setVertexBuffer:pos offset:0 atIndex:0];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                            indexCount:indices.size()
+                             indexType:MTLIndexTypeUInt16
+                           indexBuffer:idx
+                     indexBufferOffset:0];
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted)
+            throw std::runtime_error("mesh depth draw failed");
+        std::vector<uint32_t> result(width * height);
+        [depth getBytes:result.data()
+            bytesPerRow:width * 4
+             fromRegion:MTLRegionMake2D(0, 0, width, height)
+            mipmapLevel:0];
+        return result;
+    };
+    auto expected = render(nil);
+    for (auto x : {width / 4, 3 * width / 4})
+        if (expected[height / 2 * width + x] >= 0x3f800000u)
+            throw std::runtime_error("empty indexed mesh reference");
+    for (uint32_t mode : {0u, 1u, 2u}) {
+        std::vector<uint32_t> vertices(32 + count * 3);
+        vertices[0] = (128u << 7) | (12u << 3);
+        for (unsigned j = 0; j < 3; ++j) {
+            float scale = j == 2 ? 0x1p-14f : 0x1p-22f;
+            vertices[24 + j] = std::bit_cast<uint32_t>(-1.f - float(17 + j) * scale);
+            vertices[28 + j] = std::bit_cast<uint32_t>(scale);
+        }
+        vertices[27] = mode;
+        for (unsigned i = 0; i < count; ++i) {
+            auto [u, v, w] = coords[i];
+            // Invert ZYX, YZX and XYZ so each mode must produce the same image.
+            uint32_t x = ((mode == 2 ? u : w) << 15) + 17;
+            uint32_t y = ((mode == 1 ? u : v) << 15) + 18;
+            uint32_t z = ((mode == 0 ? u : mode == 1 ? v : w) << 7) + 19;
+            unsigned off = 32 + (count - 1 - i) * 3;
+            vertices[off] = (x << 8) | (y & 255u);
+            vertices[off + 1] = (y >> 8) | (z << 16);
+        }
+        auto indirect = draw;
+        indirect.root = 0x10000000u;
+        if (!k.acceptsMesh(draw, geometry, vertices, object, view) ||
+            k.acceptsMesh(indirect, geometry, vertices, object, view) ||
+            k.acceptsMesh(draw, badIndex, vertices, object, view) ||
+            k.acceptsMesh(draw, geometry, vertices, std::span(object).first(15), view) ||
+            k.acceptsMesh(draw, std::span(geometry).first(geometry.size() - 1), vertices, object, view) ||
+            k.acceptsMesh(draw, geometry, std::span(vertices).first(vertices.size() - 2), object, view) ||
+            k.acceptsMesh(draw, geometry, vertices, object, std::span(view).first(103)))
+            throw std::runtime_error("unexpected mesh draw contract");
+        if (render(buffer(vertices)) != expected)
+            throw std::runtime_error("mesh depth mismatch for mode " + std::to_string(mode));
+    }
+    puts("two meshlets matched indexed depth for all three position permutations");
+}
 void tileFills(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
     // Literal words from the four original image stores, independent of the Metal lowering.
     constexpr struct {
@@ -1846,6 +2049,7 @@ void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned sampl
     auto queue = [device newCommandQueue];
     if (!queue)
         throw std::runtime_error("no queue");
+    meshDepth(device, queue, root);
     constantFragments(device, queue, root, samples);
     columns(device, queue, root, samples);
     centers(device, queue, root, samples);

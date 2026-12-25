@@ -22,6 +22,7 @@ enum class Route {
     VertexFallback,
     Vertex,
     MeshFallback,
+    Mesh,
     Depth,
     UniformFragment,
     Parity,
@@ -46,8 +47,20 @@ struct CopyView {
     size_t offset, bytes, allocationBytes;
     bool identityRGBA16Uint;
 };
+// Position-only triangle mesh draw. The spans are the frozen contents of the
+// original views, in Metal binding order; view includes the 352-byte prefix.
+struct MeshDraw {
+    unsigned groups = 0;
+    uint32_t root = 0;
+    bool directGrid = false, verifiedBindings = false, immutable = false;
+    bool depthOnly = false, noFragment = false, matchingRaster = false, preciseMath = false;
+};
 struct Kernel {
     Route route;
+    Binding meshlets{}, meshObject{}, meshView{};
+    bool acceptsMesh(const MeshDraw &draw, std::span<const uint32_t> geometry,
+                     std::span<const uint32_t> vertices, std::span<const float> object,
+                     std::span<const float> view) const;
     // Depth is a candidate only. Bindings describe the original immutable
     // SRV spans required by canLinkDepth, not Metal arguments.
     Binding depthFrame{}, depthThreshold{};

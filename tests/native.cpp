@@ -1,4 +1,5 @@
 #include "../compiler/compiler.h"
+#include <algorithm>
 #include <bit>
 #include <cassert>
 #include <cstdio>
@@ -36,6 +37,76 @@ static void checkSSA() {
     assert(!graph.validSSA());
 }
 
+static void checkMesh(const native::Kernel &k) {
+    assert(k.route == native::Route::Mesh && !k.source.empty());
+    native::MeshDraw draw{1, 0, true, true, true, true, true, true, true};
+    // One 16-byte meshlet after the 12-byte header. Triangle (0,1,2) precedes
+    // three packed u16 vertex IDs; the last ID still requires a full dword.
+    std::array<uint32_t, 10> geometry{1, 1, 0, 2, 0, 0, 0, (1u << 7) | (2u << 14), 1u << 16, 2};
+    std::array<uint32_t, 38> vertices{};
+    vertices[0] = (128u << 7) | (8u << 3); // Byte base 128, stride 8.
+    vertices[28] = vertices[29] = vertices[30] = std::bit_cast<uint32_t>(1.f);
+    vertices[35] = 2u << 16; // Z=2 becomes X in mode zero.
+    vertices[36] = 1;        // Y=1.
+    std::array<float, 16> object{};
+    std::array<float, 104> view{};
+    for (unsigned j = 0; j < 16; j += 5)
+        object[j] = view[88 + j] = 1.f;
+    auto accepts = [&] { return k.acceptsMesh(draw, geometry, vertices, object, view); };
+    assert(accepts());
+    assert(!k.acceptsMesh(draw, std::span(geometry).first(9), vertices, object, view));
+    assert(!k.acceptsMesh(draw, geometry, std::span(vertices).first(37), object, view));
+    assert(!k.acceptsMesh(draw, geometry, vertices, std::span(object).first(15), view));
+    assert(!k.acceptsMesh(draw, geometry, vertices, object, std::span(view).first(103)));
+    for (auto field :
+         {&native::MeshDraw::directGrid, &native::MeshDraw::verifiedBindings, &native::MeshDraw::immutable,
+          &native::MeshDraw::depthOnly, &native::MeshDraw::noFragment, &native::MeshDraw::matchingRaster,
+          &native::MeshDraw::preciseMath}) {
+        draw.*field = false;
+        assert(!accepts());
+        draw.*field = true;
+    }
+    draw.root = 1u << 28;
+    assert(!accepts());
+    draw.root = 0;
+    geometry[7] |= 1u << 14; // Index 3 equals the vertex count.
+    assert(!accepts());
+    geometry[7] ^= 1u << 14;
+    for (uint32_t offset : {0x20000001u, 0x40000001u}) {
+        geometry[1] = offset; // Masked address bit 31 or wrapping dword-to-byte conversion.
+        assert(!accepts());
+    }
+    geometry[1] = 1;
+    for (uint32_t bits : {0x80000000u, 1u, 0x7f800000u, 0x7fc00000u}) {
+        vertices[24] = bits;
+        assert(!accepts());
+    }
+    vertices[24] = 0;
+    object[5] = std::numeric_limits<float>::infinity();
+    assert(!accepts());
+    object[5] = 1.f;
+    view[88] = std::numeric_limits<float>::max(); // Finite inputs, overflowing clip X.
+    assert(!accepts());
+    view[88] = 1.f;
+    assert(accepts());
+    draw.groups = 0;
+    assert(!accepts());
+    draw.groups = 2;
+    assert(!accepts());
+    // Keep every record valid so the dispatch limit is independent of N.
+    constexpr unsigned n = 65536;
+    std::vector<uint32_t> many(3 + 4 * n + 3);
+    many[0] = n;
+    many[1] = 1;
+    for (unsigned i = 0; i < n; ++i)
+        many[3 + 4 * i] = 2;
+    std::copy_n(geometry.begin() + 7, 3, many.end() - 3);
+    draw.groups = n - 1;
+    assert(k.acceptsMesh(draw, many, vertices, object, view));
+    draw.groups = n;
+    assert(!k.acceptsMesh(draw, many, vertices, object, view));
+}
+
 // Read-only corpus checks. The GPU validation drivers separately pin their inputs.
 int main(int argc, char **argv) {
     assert(argc == 2);
@@ -60,6 +131,14 @@ int main(int argc, char **argv) {
     assert(meshIR.validSSA() && meshIR.blocks.size() == 15 && meshIR.counts.at("instructions") == 186);
     assert(meshIR.counts.at("mesh.guarded_position") == 2 && meshIR.counts.at("mesh.guarded_primitive") == 2);
     assert(meshIR.counts.at("mesh.max_vertices") == 128 && meshIR.counts.at("mesh.max_primitives") == 128);
+    auto packedMesh = load("0d437e1790b1");
+    checkMesh(native::compile(packedMesh, {}));
+    auto directMesh = native::compile(packedMesh, {}, native::Reduction::Direct, &meshIR);
+    assert(directMesh.route == Route::Mesh && directMesh.threads == 128 && meshIR.validSites() &&
+           meshIR.validSSA());
+    assert(directMesh.meshlets.offset == 64 && directMesh.meshObject.offset == 128 &&
+           directMesh.meshView.offset == 160);
+    assert(native::compile(packedMesh, {}, native::Reduction::SIMD).route == Route::MeshFallback);
     auto pixel = load("612ac8dd504c");
     native::Coverage fragmentIR;
     auto fragment = native::compile(pixel, {}, native::Reduction::Direct, &fragmentIR);

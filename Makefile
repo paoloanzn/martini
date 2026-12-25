@@ -44,7 +44,7 @@ native-scan: .build/native-scan
 WINMAC_SHADER := vendor/WinMac/crates/winmac-shader
 $(WINMAC_LIB): vendor/WinMac/Cargo.lock vendor/WinMac/Cargo.toml $(WINMAC_SHADER)/Cargo.toml $(WINMAC_SHADER)/build.rs $(shell find $(WINMAC_SHADER)/src -name '*.rs' 2>/dev/null) | .build
 	PATH="$(RUST_BIN):$$PATH" CARGO_PROFILE_DEV_OPT_LEVEL=2 cargo build --offline --locked --manifest-path vendor/WinMac/Cargo.toml -p winmac-shader --target-dir .build/winmac
-.build/frontend.a: compiler/frontend.rs $(WINMAC_LIB)
+.build/frontend.a: compiler/frontend.rs compiler/mesh.rs $(WINMAC_LIB)
 	PATH="$(RUST_BIN):$$PATH" rustc --edition 2024 --crate-type staticlib -O -L dependency=.build/winmac/debug/deps --extern winmac_shader=$(WINMAC_LIB) $< -o $@
 .build/native-compiler.o: compiler/compiler.cpp | .build
 	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -c $< -o $@
