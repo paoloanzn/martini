@@ -155,6 +155,57 @@ kernel void specialized(device const uint* input [[buffer(0)]],device uint* outp
             throw std::runtime_error("Wave64 swizzle error");
     puts("3 Wave64 swizzle sites matched 1024 full waves (isolated operations)");
 }
+// A single owner may replace overlapping stores only if every possible
+// writer produces the same bits. This is a restricted arithmetic experiment,
+// not authorization to rewrite arbitrary floating-point mip chains.
+void mipAgreement(Device device, id<MTLCommandQueue> queue) {
+    const auto average = [](const float *v, unsigned i) {
+        return ((v[i] + v[i ^ 1]) + v[i ^ 2] + v[i ^ 3]) * 0.25f;
+    };
+    float counterexample[] = {1.f, 0x1p-24f, 0x1p-24f, 0x1p-24f};
+    if (average(counterexample, 0) == average(counterexample, 2))
+        throw std::runtime_error("floating-point regression lost");
+    auto p = native::compileMetal(device, R"(
+#include <metal_stdlib>
+using namespace metal;
+kernel void specialized(device const float* src [[buffer(0)]],device float* out [[buffer(1)]],uint lane [[thread_index_in_simdgroup]],uint group [[threadgroup_position_in_grid]]) {
+    float x=src[32*group+lane];
+    float a=simd_shuffle_xor(x,1),b=simd_shuffle_xor(x,8),c=simd_shuffle_xor(x,9);
+    // All four inputs are nonnegative multiples of 2^-10 no larger
+    // than one. The numerator needs at most 13 bits, including 4096.
+    out[32*group+lane]=((a+x)+b+c)*0.25f;
+})");
+    if (p.state.threadExecutionWidth != 32)
+        return;
+    constexpr unsigned count = 65536;
+    auto in = [device newBufferWithLength:count * 4 options:MTLResourceStorageModeShared],
+         out = [device newBufferWithLength:count * 4 options:MTLResourceStorageModeShared];
+    if (!in || !out)
+        throw std::runtime_error("mip allocation failed");
+    auto src = static_cast<float *>(in.contents), dst = static_cast<float *>(out.contents);
+    std::mt19937 rng(249);
+    for (unsigned i = 0; i < count; ++i)
+        src[i] = float(rng() % 1025) * 0x1p-10f;
+    auto cb = [queue commandBuffer];
+    auto e = [cb computeCommandEncoder];
+    [e setComputePipelineState:p.state];
+    [e setBuffer:in offset:0 atIndex:0];
+    [e setBuffer:out offset:0 atIndex:1];
+    [e dispatchThreadgroups:MTLSizeMake(count / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted)
+        throw std::runtime_error("mip probe failed");
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned base = i & ~9u;
+        float texels[] = {src[base], src[base + 1], src[base + 8], src[base + 9]};
+        float expected = average(texels, 0);
+        if (memcmp(&expected, dst + i, sizeof(float)))
+            throw std::runtime_error("conflicting mip average");
+    }
+    puts("mip writers agree on exact Q10 fixtures; unrestricted float rejected");
+}
 void maskedShuffles(Device device, id<MTLCommandQueue> queue) {
     // Keep hardware lanes converged and carry both EXEC and old VGPR bits
     // explicitly. No shuffle ever crosses a 32-lane half, including Wave64.
@@ -483,6 +534,7 @@ int main(int argc, char **argv) try {
         }
         swizzles(device, queue, argv[1]);
         maskedShuffles(device, queue);
+        mipAgreement(device, queue);
         singleLane(device, queue, argv[1]);
         for (unsigned test = 0; test < std::size(fixtures); ++test)
             for (unsigned limit : {0u, 1u, 31u, 32u, 33u, 65u, 2048u})
