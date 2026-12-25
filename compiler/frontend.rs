@@ -1014,34 +1014,119 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
     Some(out)
 }
 
-// The only allowed variation is the second descriptor's table offset. Compare
-// decoded operands (including modifiers), not encodings or assigned SSA IDs.
-fn depth_code(p: &winmac_shader::ir::Program, threshold_offset: u32) -> Option<()> {
-    use Operand::{Const, Literal};
-    let [entry, live, empty] = p.blocks.as_slice() else {
-        return None;
-    };
-    let s = |code, dwords| Operand::Scalar { code, dwords };
-    let v = |reg| Operand::Vector { reg, dwords: 1 };
-    let sop = |dst, src: &[Operand]| Fields::Sop {
-        dst: Some(dst),
-        src: src.to_vec(),
-        imm: None,
-    };
-    let valu = |dst, src: &[Operand]| {
+// Exact decoded forms shared by the two discard specializations.
+mod pixel_ops {
+    use super::{Fields, Operand, Valu};
+    pub(super) fn s(code: u8, dwords: u8) -> Operand {
+        Operand::Scalar { code, dwords }
+    }
+    pub(super) fn v(reg: u8) -> Operand {
+        Operand::Vector { reg, dwords: 1 }
+    }
+    pub(super) fn sop(dst: Operand, src: &[Operand]) -> Fields {
+        Fields::Sop {
+            dst: Some(dst),
+            src: src.to_vec(),
+            imm: None,
+        }
+    }
+    pub(super) fn valu(dst: Operand, src: &[Operand]) -> Fields {
         Fields::Valu(Valu {
             dst: Some(dst),
             src: src.to_vec(),
             ..Valu::default()
         })
+    }
+    pub(super) fn load(data: Operand, base: Operand, offset: i32) -> Fields {
+        Fields::Smem {
+            data: Some(data),
+            base,
+            offset,
+            soffset: s(125, 1),
+            cache: Default::default(),
+        }
+    }
+}
+
+fn discard_code(
+    p: &winmac_shader::ir::Program,
+    st: &winmac_shader::structure::Structured,
+    expected: &[(&str, Fields)],
+    survivors: &[(&str, Fields)],
+    null: &[(&str, Fields)],
+) -> Option<()> {
+    use winmac_shader::structure::{Atom, Bool, LaneExit};
+    let [entry, live, empty] = p.blocks.as_slice() else {
+        return None;
     };
-    let load = |data, base, offset| Fields::Smem {
-        data: Some(data),
-        base,
-        offset,
-        soffset: s(125, 1),
-        cache: Default::default(),
+    if entry.exit
+        != (Exit::Branch {
+            taken: 2,
+            not_taken: 1,
+        })
+        || live.exit != Exit::End
+        || empty.exit != Exit::End
+        || p.blocks.iter().any(|b| !b.phis.is_empty())
+        || st.guards.iter().flatten().any(Option::is_some)
+        || st.exits
+            != [
+                LaneExit::Branch {
+                    when: Bool::FALSE,
+                    taken: 2,
+                    not_taken: 1,
+                },
+                LaneExit::End,
+                LaneExit::End,
+            ]
+    {
+        return None;
+    }
+    // Verify every reaching definition, including both halves of EXEC, SCC
+    // and implicit FMAC accumulators. Each exit starts at the same fork.
+    let check =
+        |insts: &[Inst], ops: &[(&str, Fields)], mut defs: std::collections::BTreeMap<_, _>| {
+            if insts.len() != ops.len() {
+                return None;
+            }
+            for (i, (name, fields)) in insts.iter().zip(ops) {
+                if i.name() != *name
+                    || &i.fields != fields
+                    || i.reads.iter().any(|(r, id)| defs.get(r) != Some(id))
+                {
+                    return None;
+                }
+                defs.extend(i.writes.iter().copied());
+            }
+            Some(defs)
+        };
+    let fork = check(&entry.insts, expected, p.inputs.iter().copied().collect())?;
+    check(&live.insts, survivors, fork.clone())?;
+    check(&empty.insts, null, fork)?;
+    // WinMac folds the empty-wave branch into a per-lane discard, so the
+    // false structured branch alone does not establish which lanes survive.
+    let [.., cmp, remove, branch] = entry.insts.as_slice() else {
+        return None;
     };
+    let killed = cmp.write(Reg::S(126))?;
+    let discard = *st.discards.get(&(0, entry.insts.len() - 2))?;
+    if st.discards.len() != 1
+        || st.bools.node(discard)? != (Atom::Lane(killed), Bool::FALSE, Bool::TRUE)
+        || branch.read(Reg::Scc)? != remove.write(Reg::Scc)?
+    {
+        return None;
+    }
+    Some(())
+}
+
+// The only allowed variation is the second descriptor's table offset. Compare
+// decoded operands (including modifiers), not encodings or assigned SSA IDs.
+fn depth_code(
+    p: &winmac_shader::ir::Program,
+    st: &winmac_shader::structure::Structured,
+    threshold_offset: u32,
+) -> Option<()> {
+    use Operand::{Const, Literal};
+    use pixel_ops::{load, s, sop, v, valu};
     let exp = |target, x| Fields::Exp {
         target,
         src: [x, None, None, None],
@@ -1102,34 +1187,12 @@ fn depth_code(p: &winmac_shader::ir::Program, threshold_offset: u32) -> Option<(
         ("exp", exp(9, None)),
         ("s_endpgm", Fields::Sopp { imm: 0 }),
     ];
-    // Verify every reaching definition, including both halves of EXEC, SCC
-    // and implicit FMAC accumulators. Each exit starts at the same fork.
-    let check =
-        |insts: &[Inst], ops: &[(&str, Fields)], mut defs: std::collections::BTreeMap<_, _>| {
-            if insts.len() != ops.len() {
-                return None;
-            }
-            for (i, (name, fields)) in insts.iter().zip(ops) {
-                if i.name() != *name
-                    || &i.fields != fields
-                    || i.reads.iter().any(|(r, id)| defs.get(r) != Some(id))
-                {
-                    return None;
-                }
-                defs.extend(i.writes.iter().copied());
-            }
-            Some(defs)
-        };
-    let fork = check(&entry.insts, &expected, p.inputs.iter().copied().collect())?;
-    check(&live.insts, &depth, fork.clone())?;
-    check(&empty.insts, &null, fork)?;
-    Some(())
+    discard_code(p, st, &expected, &depth, &null)
 }
 
 // Candidate only: the backend must prove a frozen finite threshold >= 1
 // and bounded raster positions before dropping the dither and its discard.
 fn export_depth(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
-    use winmac_shader::structure::{Atom, Bool, LaneExit};
     let StageIo::Ps {
         inputs,
         input_addr: 0x702,
@@ -1150,31 +1213,9 @@ fn export_depth(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option
     }
     let (p, st) = range::build(&n.patched_code(), n.wave64, n.vgprs).ok()?;
     let st = st.ok()?;
-    let [entry, live, empty] = p.blocks.as_slice() else {
+    let [entry, live, _] = p.blocks.as_slice() else {
         return None;
     };
-    if entry.exit
-        != (Exit::Branch {
-            taken: 2,
-            not_taken: 1,
-        })
-        || live.exit != Exit::End
-        || empty.exit != Exit::End
-        || p.blocks.iter().any(|b| !b.phis.is_empty())
-        || st.guards.iter().flatten().any(Option::is_some)
-        || st.exits
-            != [
-                LaneExit::Branch {
-                    when: Bool::FALSE,
-                    taken: 2,
-                    not_taken: 1,
-                },
-                LaneExit::End,
-                LaneExit::End,
-            ]
-    {
-        return None;
-    }
     let res = resource::track(&p, &n.layout, n.stage, Some(&st)).ok()?;
     if res.scalar.len() != 2 || res.descriptors.len() != 2 {
         return None;
@@ -1203,17 +1244,10 @@ fn export_depth(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option
     {
         return None;
     }
-    depth_code(&p, threshold.offset)?;
-    // WinMac folds the empty-wave branch into a per-lane discard, so the
-    // false structured branch alone does not establish which lanes survive.
+    depth_code(&p, &st, threshold.offset)?;
     let cmp = &entry.insts[19];
-    let killed = cmp.write(Reg::S(126))?;
-    if st.discards.len() != 1
-        || st.bools.node(*st.discards.get(&(0, 20))?)?
-            != (Atom::Lane(killed), Bool::FALSE, Bool::TRUE)
-        || cmp.read(Reg::S(2))?.0 != threshold.dst[0]
+    if cmp.read(Reg::S(2))?.0 != threshold.dst[0]
         || cmp.read(Reg::V(0))? != entry.insts[18].write(Reg::V(0))?
-        || entry.insts[21].read(Reg::Scc)? != entry.insts[20].write(Reg::Scc)?
     {
         return None;
     }
@@ -1267,6 +1301,168 @@ fn export_depth(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option
     }
     report.send_graph(&p, Some(&st))?;
     Some(vec![Record::new("depth")?, frame, threshold, depth])
+}
+
+// Wave size changes both halves of the mask protocol, not the selector.
+fn parity_code(
+    p: &winmac_shader::ir::Program,
+    st: &winmac_shader::structure::Structured,
+) -> Option<()> {
+    use Operand::Const;
+    use pixel_ops::{load, s, sop, v, valu};
+    let (words, mov, remove, intersect) = if p.wave64 {
+        (2, "s_mov_b64", "s_andn2_b64", "s_and_b64")
+    } else {
+        (1, "s_mov_b32", "s_andn2_b32", "s_and_b32")
+    };
+    let exec = s(126, words);
+    let vcc = s(106, words);
+    let mask = s(4, words);
+    let saved = s(0, words);
+    let entry = [
+        ("s_mov_b32", sop(s(2, 1), &[s(9, 1)])),
+        ("s_mov_b32", sop(s(3, 1), &[Const(128)])),
+        ("v_cvt_u32_f32", valu(v(0), &[v(3)])),
+        ("s_load_dwordx4", load(s(0, 4), s(2, 2), 0)),
+        ("v_cvt_u32_f32", valu(v(1), &[v(2)])),
+        (mov, sop(mask, &[exec])),
+        // v0 = ((uint(y) << 1) & 2) | (uint(x) & 1).
+        ("v_lshlrev_b32", valu(v(0), &[Const(129), v(0)])),
+        ("v_and_b32", valu(v(1), &[Const(129), v(1)])),
+        ("v_and_or_b32", valu(v(0), &[v(0), Const(130), v(1)])),
+        ("v_cmp_eq_u32", valu(vcc, &[Const(129), v(0)])),
+        ("s_buffer_load_dwordx4", load(s(0, 4), s(0, 4), 16)),
+        ("v_mov_b32", valu(v(1), &[s(1, 1)])),
+        ("v_cndmask_b32", valu(v(1), &[s(0, 1), v(1), vcc])),
+        ("v_cmp_eq_u32", valu(vcc, &[Const(130), v(0)])),
+        (mov, sop(saved, &[exec])),
+        ("v_cndmask_b32", valu(v(1), &[v(1), s(2, 1), vcc])),
+        ("v_cmp_eq_u32", valu(vcc, &[Const(131), v(0)])),
+        ("v_cndmask_b32", valu(v(0), &[v(1), s(3, 1), vcc])),
+        // Ordered 1.0 > selected kills the lane. Equality survives.
+        ("v_cmpx_gt_f32", valu(exec, &[Const(242), v(0)])),
+        (remove, sop(mask, &[mask, exec])),
+        ("s_cbranch_scc0", Fields::Sopp { imm: 16 }),
+    ];
+    let exp = |target, value, done| Fields::Exp {
+        target,
+        src: [value; 4],
+        compr: false,
+        done,
+        vm: done,
+    };
+    let live = [
+        (intersect, sop(exec, &[saved, mask])),
+        ("v_mov_b32", valu(v(4), &[Const(128)])),
+        ("v_mov_b32", valu(v(5), &[Const(242)])),
+        ("exp", exp(0, Some(v(4)), false)),
+        ("exp", exp(1, Some(v(5)), true)),
+        ("s_endpgm", Fields::Sopp { imm: 0 }),
+    ];
+    let empty = [
+        (mov, sop(exec, &[mask])),
+        ("exp", exp(9, None, true)),
+        ("s_endpgm", Fields::Sopp { imm: 0 }),
+    ];
+    discard_code(p, st, &entry, &live, &empty)
+}
+
+fn export_parity(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
+    let StageIo::Ps {
+        inputs,
+        input_addr: 0x302,
+        db_shader_control: 0x1050,
+        patches,
+    } = &n.io
+    else {
+        return None;
+    };
+    let [u] = n.used.as_slice() else { return None };
+    if n.vgprs != 6
+        || !inputs.is_empty()
+        || !matches!(patches.as_slice(), [a,b] if a.mrt == 0 && b.mrt == 1)
+        || u.kind != ResourceType::Srv
+        || u.slot != 1
+        || !matches!((n.wave64, u.lower_bound), (false, 10 | 12) | (true, 8 | 13))
+    {
+        return None;
+    }
+    let (p, st) = range::build(&n.patched_code(), n.wave64, n.vgprs).ok()?;
+    let st = st.ok()?;
+    parity_code(&p, &st)?;
+    let entry = &p.blocks[0].insts;
+    let live = &p.blocks[1].insts;
+    let io = io::raise(&p, n).ok()?;
+    // Barycentrics are only old VGPR values of masked conversion writes.
+    let bary = |index| io::Input::Barycentric {
+        kind: io::Barycentric::PerspectiveCenter,
+        index,
+    };
+    let export = |site, target, value, done| io::Export {
+        site,
+        target,
+        values: [value; 4],
+        compressed: false,
+        done,
+    };
+    if !io.interps.is_empty()
+        || io.inputs
+            != [
+                (entry[2].read(Reg::V(0))?, bary(0)),
+                (entry[4].read(Reg::V(1))?, bary(1)),
+                (entry[4].read(Reg::V(2))?, io::Input::Position(0)),
+                (entry[2].read(Reg::V(3))?, io::Input::Position(1)),
+            ]
+        || io.exports
+            != [
+                export(
+                    (1, 3),
+                    io::Target::Color(0),
+                    Some(live[1].write(Reg::V(4))?),
+                    false,
+                ),
+                export(
+                    (1, 4),
+                    io::Target::Color(1),
+                    Some(live[2].write(Reg::V(5))?),
+                    true,
+                ),
+                export((2, 1), io::Target::Null, None, true),
+            ]
+    {
+        return None;
+    }
+    let res = resource::track(&p, &n.layout, n.stage, Some(&st)).ok()?;
+    let mut params = Record::new(entry[10].name())?;
+    binding(&mut params, n, &res, (0, 10), ResourceType::Srv, 4)?;
+    if res.scalar.len() != 1
+        || res.descriptors.len() != 1
+        || res.scalar[0].0 != (0, 3)
+        || (params.table, params.offset, params.stride) != (9, 0, 128)
+    {
+        return None;
+    }
+    params.block = 0;
+    params.index = 10;
+    params.width = 4;
+    params.displacement = 16;
+    for (j, dst) in params.dst.iter_mut().enumerate() {
+        let reg = Reg::S(j as u8);
+        let word = entry[10].write(reg)?;
+        if entry[10].read(reg)? != entry[3].write(reg)?
+            || entry[[12, 11, 15, 17][j]].read(reg)? != word
+        {
+            return None;
+        }
+        *dst = word.0;
+    }
+    if report.emit.is_some() {
+        report.analyze(&p, Some(&res));
+    }
+    // The MRT writes are conditional on surviving the discard. Keep them
+    // and the null exit in the graph, never as unconditional operations.
+    report.send_graph(&p, Some(&st))?;
+    Some(vec![Record::new("parity_pixel")?, params])
 }
 
 // The export already names the raised VGPR values. Fold only four identity
@@ -1709,8 +1905,9 @@ pub unsafe extern "C" fn winmac_ssa(
                 out
             }
             [n] if n.stage == HwStage::Ps => {
-                let Some(out) =
-                    export_pixel(n, &mut report).or_else(|| export_depth(n, &mut report))
+                let Some(out) = export_pixel(n, &mut report)
+                    .or_else(|| export_depth(n, &mut report))
+                    .or_else(|| export_parity(n, &mut report))
                 else {
                     return -2;
                 };

@@ -144,6 +144,25 @@ int main(int argc, char **argv) {
             assert(!native::uniformClear(near, cbv, rgba, pass, color));
         }
     }
+    for (auto prefix : {"61839024e1b3", "59a1c8de5ac9"}) {
+        native::Coverage graph;
+        auto checker = native::compile(load(prefix), {}, native::Reduction::Direct, &graph);
+        assert(checker.route == Route::Parity && graph.validSSA() && graph.validSites());
+        assert(!native::canLinkFullscreen(near, checker, rgba));
+        native::ParityDraw pair{64, 64, 0, 3, true, true, true, true, true, true, true, true, true};
+        std::array<uint32_t, 8> params{0, 0, 0, 0, 0x3f800000, 0x3f7fffff, 0x40000000, 0xbf800000};
+        assert(native::parityMask(near, checker, pair, params) == 5u);
+        assert(!native::parityMask(near, checker, pair, std::span(params).first(7)));
+        for (auto field : {&native::ParityDraw::matchingPixelCenters, &native::ParityDraw::fullWrites,
+                           &native::ParityDraw::noAlphaToOne, &native::ParityDraw::singleSampleRGBA32Pair,
+                           &native::ParityDraw::noBlend, &native::ParityDraw::noDepthStencil}) {
+            auto invalid = pair;
+            invalid.*field = false;
+            assert(!native::parityMask(near, checker, invalid, params));
+        }
+        params[7] = 0x7fc00000;
+        assert(!native::parityMask(near, checker, pair, params));
+    }
     auto depth = native::compile(load("614f1d30ab9f"), {});
     native::DepthDraw raster{.width = 64,
                              .height = 64,

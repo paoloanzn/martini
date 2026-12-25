@@ -1049,6 +1049,24 @@ bool ShaderIR::validSSA() const {
     }
     return true;
 }
+std::optional<uint32_t> parityMask(const Kernel &vertex, const Kernel &fragment, const ParityDraw &draw,
+                                   std::span<const uint32_t> params) {
+    if (vertex.route != Route::Vertex || fragment.route != Route::Parity || !draw.width || !draw.height ||
+        draw.width > 16384 || draw.height > 16384 || draw.firstVertex || draw.vertexCount != 3 ||
+        !draw.nonIndexedTriangle || !draw.noCull || !draw.noCapture || !draw.singleSampleRGBA32Pair ||
+        !draw.fullWrites || !draw.noBlend || !draw.noDepthStencil || !draw.noAlphaToOne ||
+        !draw.matchingPixelCenters || params.size() < 8)
+        return std::nullopt;
+    uint32_t mask = 0;
+    for (unsigned i = 0; i < 4; i++) {
+        float value = std::bit_cast<float>(params[4 + i]);
+        if (!std::isfinite(value))
+            return std::nullopt;
+        if (value >= 1.f)
+            mask |= 1u << i;
+    }
+    return mask;
+}
 bool canLinkDepth(const Kernel &vertex, const Kernel &depth, const DepthDraw &draw,
                   std::span<const uint32_t> frame, std::span<const uint32_t> threshold) {
     if (vertex.route != Route::Vertex || depth.route != Route::Depth || !draw.width || !draw.height ||
@@ -1262,6 +1280,9 @@ std::vector<uint8_t> read(const std::filesystem::path &path) {
         throw std::runtime_error("cannot read " + path.string());
     return bytes;
 }
+static bool pixelStage(std::string_view stage) {
+    return stage == "pixel" || stage == "uniform_pixel" || stage == "parity_pixel" || stage == "depth";
+}
 bool ShaderIR::validSites() const {
     if (blocks.empty() || operations.empty() || operations.front().block != UINT32_MAX)
         return false;
@@ -1276,9 +1297,7 @@ bool ShaderIR::validSites() const {
             std::string_view op = r.name;
             bool input = op == "constant" || op == "table" || op == "local" || op == "local_y" ||
                          op == "local_z" || op == "group" || op == "group_y" || op == "group_z";
-            if (&r == &operations.front() ? (op != "compute" && op != "pixel" && op != "uniform_pixel" &&
-                                             op != "vertex" && op != "depth")
-                                          : !input)
+            if (&r == &operations.front() ? (op != "compute" && op != "vertex" && !pixelStage(op)) : !input)
                 return false;
             continue;
         }
@@ -1312,9 +1331,7 @@ static int recordsFor(std::span<const uint8_t> container, Coverage &ir, bool dia
     if (count > 1 && !ir.validSites()) {
         ir.rejection = "lower:sites";
         std::string_view stage = ir.operations.front().name;
-        return stage == "vertex"                                                    ? -3
-               : (stage == "pixel" || stage == "uniform_pixel" || stage == "depth") ? -2
-                                                                                    : 1;
+        return stage == "vertex" ? -3 : pixelStage(stage) ? -2 : 1;
     }
     return count;
 }
@@ -1456,6 +1473,27 @@ struct Result { float depth [[depth(any)]]; };
 fragment Result specialized(float4 position [[position]]) { return Result{position.z}; }
 )";
         return depth;
+    }
+    if (std::string_view(ir.operations.front().name) == "parity_pixel") {
+        const auto &load = ir.operations[1];
+        if (count != 2 || mode != Reduction::Direct || ir.blocks.size() != 3 ||
+            std::string_view(load.name) != "s_buffer_load_dwordx4" || load.width != 4 || load.stride != 128 ||
+            load.displacement != 16) {
+            ir.rejection = "lower:parity-pixel";
+            return {Route::PixelFallback};
+        }
+        Kernel k{Route::Parity};
+        k.uniform = {load.table, load.offset, load.displacement + 16};
+        k.source = R"(#include <metal_stdlib>
+using namespace metal;
+struct Result { float4 zero [[color(0)]]; float4 one [[color(1)]]; };
+fragment Result specialized(float4 position [[position]], constant uint &mask [[buffer(0)]]) {
+    uint index = (uint(position.x) & 1u) | ((uint(position.y) & 1u) << 1u);
+    if ((mask & (1u << index)) == 0u) discard_fragment();
+    return Result{float4(0.0f), float4(1.0f)};
+}
+)";
+        return k;
     }
     if (std::string_view(ir.operations.front().name) == "uniform_pixel") {
         const auto &cbv = ir.operations[1], &color = ir.operations.back();

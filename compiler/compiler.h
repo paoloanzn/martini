@@ -23,7 +23,8 @@ enum class Route {
     Vertex,
     MeshFallback,
     Depth,
-    UniformFragment
+    UniformFragment,
+    Parity
 };
 // One non-aliasing linear buffer per role, bound at offset zero. Table
 // offsets are in bytes; step is the number of bytes reserved per grid lane.
@@ -120,6 +121,17 @@ bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment, const Fulls
 // unchanged at fragment buffer(0) until GPU completion.
 bool canLinkUniform(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw,
                     std::span<const uint32_t> params);
+// Two distinct RGBA32Float targets; raster XY must address the same pixels
+// as the original draw. No target may alias the immutable SRV snapshot.
+struct ParityDraw {
+    unsigned width = 0, height = 0, firstVertex = 0, vertexCount = 0;
+    bool nonIndexedTriangle = false, noCull = false, noCapture = false, singleSampleRGBA32Pair = false;
+    bool fullWrites = false, noBlend = false, noDepthStencil = false, noAlphaToOne = false,
+         matchingPixelCenters = false;
+};
+// Bind only the returned word at fragment buffer(0). A zero mask is valid.
+std::optional<uint32_t> parityMask(const Kernel &vertex, const Kernel &fragment, const ParityDraw &draw,
+                                   std::span<const uint32_t> params);
 // Finite viewport-bounded position XY, matching rasterization, no stencil,
 // no early tests. Keep the original depth comparison and write state.
 struct DepthDraw {
