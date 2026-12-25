@@ -1,13 +1,19 @@
 export GAME ?= $(WINMAC_GAME_EXE)
 export WINMAC_WINE_ARM64 ?= 1
 
-.PHONY: run
-run:
-	@test -n "$$GAME" || { echo 'Usage: make run GAME="/path/to/game.exe"' >&2; exit 2; }
+.PHONY: run budget
+run budget:
+	@test -n "$$GAME" || { echo 'Usage: make $@ GAME="/path/to/game.exe"' >&2; exit 2; }
 	@test -f "$$GAME" || { echo "Game executable not found: $$GAME" >&2; exit 1; }
 	@test -x vendor/WinMac/tools/macos/repro-native.sh || { echo 'Run git submodule update --init --recursive first.' >&2; exit 1; }
 	@case "$$GAME" in /*) ;; *) GAME="$$PWD/$$GAME" ;; esac; \
 	    exec vendor/WinMac/tools/macos/repro-native.sh "$$GAME"
+
+budget: export WINMAC_FRAME_RATE := 30
+budget: export WINMAC_METALFX_FG := 0
+budget: export WINMAC_FRAME_BUDGET := observe
+budget: export WINMAC_METAL_STATS := 1
+budget: export WINMAC_LOG := info
 
 # Offline only. Keep the launcher independent of the local shader caches.
 SAMPLES ?= 15

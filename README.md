@@ -3,5 +3,5 @@
   <img src="assets/thumb.png" alt="Martini splash" width="60%" />
 </p>
 <br>
-Martini provides a fast CPU JIT compiler and a smart complexity-driven GPU graph compiler specialized for Apple Silicon architecture. 
+Martini is currently developing a custom Metal GPU compiler for Xbox shaders. 
 <br>
