@@ -40,6 +40,12 @@ constexpr Case cases[] = {
     {"e6/e6e2cc350fd853c8b9cc981e2f94facdf0a1b238f7fa51948b84f022e8543d16.bin",
      "ab75e11d26448672ad5eb5e0cb7e671627992c08fcba523e245024f6711978d0",
      {4, 4, 4, 4}},
+    {"1d/1d449fb6a212a0440ebcd639a355046416dbe7fd22035e535ef0d6be9aee689f.bin",
+     "de171479d54e306a14fcccd944357dcc28ab69e220c7b77eb410f9f0fe27e337",
+     {4, 4, 4, 4}},
+    {"40/407e2119439e40e1291b65d48a07141f529f562185f6913df28a1cdc1678cd17.bin",
+     "33b672f818b04beef7dbc58ad2daa5a41f76efaf579ee236c187f43e17e95c81",
+     {4, 4, 4, 4}},
 };
 struct Pass {
     native::Kernel kernel;
@@ -226,7 +232,11 @@ void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned sampl
         auto bytes = native::read(root / test.path);
         if (native::digest(bytes) != test.sha)
             throw std::runtime_error("unexpected Xbox image program");
-        auto k = native::compile(bytes, {});
+        uint32_t roots[7] = {0, 0, 0, 0, 0, 137, 93};
+        auto k = native::compile(bytes, roots);
+        if (passes.size() >= 9 && (!k.guarded || k.limitX != (passes.size() == 9 ? 240 : 137) ||
+                                   k.limitY != (passes.size() == 9 ? 135 : 93)))
+            throw std::runtime_error("unexpected mask bounds");
         if (k.channels != test.channels)
             throw std::runtime_error("unexpected channel mapping");
         passes.emplace_back(device, k);
@@ -281,12 +291,18 @@ void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned sampl
                 [dst getBytes:result.data() bytesPerRow:width * 8 fromRegion:region mipmapLevel:0];
                 for (size_t i = 0; i < result.size(); ++i)
                     for (unsigned j = 0; j < 4; ++j) {
+                        if (single && single->kernel.guarded &&
+                            (i % width >= single->kernel.limitX || i / width >= single->kernel.limitY)) {
+                            if (result[i] != Pixel{17, 19, 23, 29})
+                                throw std::runtime_error("inactive pixel overwritten");
+                            continue;
+                        }
                         auto c = test.channels[j];
                         if (result[i][j] != (c == 4 ? 0 : input[i][c]))
                             throw std::runtime_error("image output mismatch");
                     }
             };
-            // All nine are checked at the first resolution. Only launch full
+            // All eleven are checked at the first resolution. Only launch full
             // original groups (1080 isn't a multiple of 16).
             for (size_t i = 0; i < passes.size(); ++i)
                 if (height % passes[i].kernel.rows == 0)

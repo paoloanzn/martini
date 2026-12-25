@@ -50,7 +50,9 @@ enum class Kind {
     FloatAxis,
     Center,
     Normalized,
-    Param
+    Param,
+    BoundX,
+    BoundY
 };
 struct Value {
     Kind kind;
@@ -77,6 +79,9 @@ std::string imageSource(const Kernel &k) {
                          "<" + type + ",access::read> src [[texture(0)]], " + tex + "<" + type +
                          ",access::write> dst [[texture(1)]], " + (k.array ? "uint3" : "uint2") +
                          " p [[thread_position_in_grid]]) {\n";
+    if (k.guarded)
+        source +=
+            "    if (p.x >= " + to_string(k.limitX) + "u || p.y >= " + to_string(k.limitY) + "u) return;\n";
     if (k.input.step)
         source += "    " + type + "4 v = src.read(" + coords + ");\n";
     source += "    dst.write(" + type + "4(";
@@ -184,6 +189,10 @@ struct Lower {
             return {Kind::FloatAxis, a.kind == Kind::Linear ? 0u : a.kind == Kind::Row ? 1u : 2u};
         }
         auto b = get(r.src[1]);
+        if (op == "v_cmp_gt_u32" && a.kind == Kind::Literal) {
+            require((b.kind == Kind::Linear && b.number == 1) || b.kind == Kind::Row);
+            return {b.kind == Kind::Row ? Kind::BoundY : Kind::BoundX, a.number};
+        }
         if (op == "v_add_f32" && r.width == 2 && a.kind == Kind::Literal && a.number == 0x3f000000 &&
             b.kind == Kind::FloatAxis && b.number < 2)
             return {Kind::Center, b.number};
@@ -320,7 +329,15 @@ struct Lower {
             if (coverage)
                 coverage->rejection = "lower:" + std::string(op);
             require(!kernel.atomicBytes);
-            if (op == "v_cmpx_gt_u32")
+            if (op == "s_cbranch_execz") {
+                auto x = get(r.src[0]), y = get(r.src[1]);
+                if (x.kind == Kind::BoundY)
+                    std::swap(x, y);
+                require(x.kind == Kind::BoundX && y.kind == Kind::BoundY && !kernel.image && !bufferSeen);
+                kernel.limitX = x.number;
+                kernel.limitY = y.number;
+                kernel.guarded = true;
+            } else if (op == "v_cmpx_gt_u32")
                 predicate(r);
             else if (op == "buffer_atomic_add")
                 atomicAdd(r);
@@ -345,7 +362,7 @@ struct Lower {
             kernel.source = imageSource(kernel);
             return kernel;
         }
-        require(kernel.rows == 1);
+        require(kernel.rows == 1 && (!kernel.guarded || !guard.empty()));
         kernel.source = "#include <metal_stdlib>\nusing namespace metal;\nkernel void specialized(device "
                         "const uint* in [[buffer(0)]], device ";
         kernel.source += kernel.atomicBytes ? "atomic_uint" : "uint";
@@ -362,7 +379,7 @@ struct Lower {
 };
 } // namespace
 Kernel fusePrivateImage(const Kernel &a, const Kernel &b) {
-    if (a.sampled || b.sampled || !a.image || !b.image || a.route != Route::Metal ||
+    if (a.guarded || b.guarded || a.sampled || b.sampled || !a.image || !b.image || a.route != Route::Metal ||
         b.route != Route::Metal || !b.input.step || a.threads != b.threads || a.rows != b.rows)
         return {Route::Fallback};
     Kernel out = b;

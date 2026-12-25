@@ -34,6 +34,7 @@ struct Kernel {
     // A nonzero size denotes a single atomic target, not a lane array.
     unsigned atomicBytes = 0;
     bool guarded = false;
+    unsigned limitX = 0, limitY = 0;
     std::string source{};
     bool accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t uniformBytes = 0) const;
 };

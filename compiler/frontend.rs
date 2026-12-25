@@ -185,7 +185,10 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                 && end.exit == Exit::End
                 && end.insts.len() == 1
                 && a.insts.last()?.name() == "s_cbranch_execz"
-                && a.insts.iter().rev().nth(1)?.name() == "v_cmpx_gt_u32" =>
+                && matches!(
+                    a.insts.iter().rev().nth(1)?.name(),
+                    "v_cmpx_gt_u32" | "s_and_saveexec_b64"
+                ) =>
         {
             true
         }
@@ -198,6 +201,30 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
     }
     report.reason = "structure";
     let st = st.ok()?;
+    // Use WinMac's structured per-lane condition, including both halves
+    // of Wave64. The terminal branch must skip iff either comparison fails.
+    let mut bounds = None;
+    if guarded && blocks[0].insts.iter().rev().nth(1)?.name() == "s_and_saveexec_b64" {
+        use winmac_shader::structure::{Atom, Bool, LaneExit};
+        let LaneExit::Branch {
+            when,
+            taken: 2,
+            not_taken: 1,
+        } = st.exits[0]
+        else {
+            return None;
+        };
+        let (Atom::Lane(x), Bool::TRUE, next) = st.bools.node(when)? else {
+            return None;
+        };
+        let (Atom::Lane(y), Bool::TRUE, Bool::FALSE) = st.bools.node(next)? else {
+            return None;
+        };
+        if st.guards[1].iter().any(Option::is_some) {
+            return None;
+        }
+        bounds = Some((x, y));
+    }
     report.reason = "resource";
     let res = tracked
         .unwrap_or_else(|| resource::track(&p, &n.layout, n.stage, Some(&st)))
@@ -246,6 +273,17 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                 }
                 (Fields::Sopp { .. }, "s_cbranch_execz")
                     if guarded && block == 0 && index + 1 == b.insts.len() =>
+                {
+                    if let Some((x, y)) = bounds {
+                        r.src[0] = x.0.into();
+                        r.src[1] = y.0.into();
+                    } else {
+                        continue;
+                    }
+                }
+                (Fields::Sop { .. }, "s_and_b64") if bounds.is_some() && block == 0 => continue,
+                (Fields::Sop { .. }, "s_and_saveexec_b64")
+                    if bounds.is_some() && block == 0 && index + 2 == b.insts.len() =>
                 {
                     continue;
                 }
@@ -327,7 +365,16 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                         })
                         && v.src.len() <= 3 =>
                 {
-                    if i.name() == "v_cmpx_gt_u32" {
+                    if i.name() == "v_cmp_gt_u32"
+                        && bounds.is_some()
+                        && block == 0
+                        && v.src.len() == 2
+                    {
+                        let Operand::Scalar { code, dwords: 2 } = v.dst? else {
+                            return None;
+                        };
+                        r.dst[0] = i.write(Reg::S(code))?.0;
+                    } else if i.name() == "v_cmpx_gt_u32" {
                         if !guarded
                             || block != 0
                             || index + 2 != b.insts.len()
