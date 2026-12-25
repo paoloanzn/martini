@@ -3,20 +3,22 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
 #include <fstream>
 #include <map>
+#include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace native {
 namespace {
-// compiler/frontend.rs: only POD crosses the ABI; all storage is caller-owned.
-struct Record {
-    char name[32];
-    uint32_t dst[4];
-    uint64_t src[6];
-    uint32_t width, table, offset, stride, displacement;
-};
-static_assert(sizeof(Record) == 120 && offsetof(Record, src) == 48);
+static_assert(sizeof(Record) == 128 && offsetof(Record, src) == 48 && offsetof(Record, block) == 116 &&
+              offsetof(Record, packedXY) == 124);
 extern "C" int32_t winmac_ssa(const uint8_t *, size_t, Record *, size_t, void *,
                               void (*)(void *, const char *, size_t, size_t),
                               bool (*)(void *, const uint32_t *, size_t));
@@ -180,7 +182,7 @@ void recordStat(void *ctx, const char *label, size_t len, size_t n) noexcept {
         c.counts.clear();
     }
 }
-struct Unsupported {};
+struct Unsupported : std::exception {};
 void require(bool ok) {
     if (!ok)
         throw Unsupported{};
@@ -249,6 +251,49 @@ std::string imageSource(const Kernel &k) {
     }
     return source + "), " + coords + ");\n}\n";
 }
+std::string columnSource(unsigned countWord, Reduction mode) {
+    std::string source =
+        "#include <metal_stdlib>\nusing namespace metal;\nkernel void "
+        "specialized(texture2d<uint,access::read> src [[texture(0)]], "
+        "texture2d<uint,access::write> dst [[texture(1)]], constant uint* params "
+        "[[buffer(2)]], uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]], "
+        "uint sg [[simdgroup_index_in_threadgroup]], uint groups [[simdgroups_per_threadgroup]], uint "
+        "group [[threadgroup_position_in_grid]]) {\n    uint count=params[" +
+        std::to_string(countWord) + "], total=0;\n";
+    if (mode == Reduction::Tiled)
+        // A SIMD32 group covers four adjacent columns and eight rows. XOR
+        // exchanges keep the two column bits fixed. All lanes hit the barrier.
+        source += R"(    uint col=lane%4, x=group*4+col;
+    bool valid=x<src.get_width();
+    if(valid)
+        for(uint y=sg*8+lane/4;y<count;y+=groups*8) total+=src.read(uint2(x,y)).x;
+    total+=simd_shuffle_xor(total,4);
+    total+=simd_shuffle_xor(total,8);
+    total+=simd_shuffle_xor(total,16);
+    threadgroup uint partial[32][4];
+    if(lane<4) partial[sg][col]=total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(sg!=0 || lane>=4 || !valid) return;
+    for(uint row=1;row<groups;++row) total+=partial[row][col];
+)";
+    else if (mode == Reduction::Group)
+        source += R"(    uint x=group;
+    for(uint y=sg*32+lane;y<count;y+=groups*32) total+=src.read(uint2(x,y)).x;
+    total=simd_sum(total);
+    threadgroup uint partial[32];
+    if(lane==0) partial[sg]=total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(sg!=0) return;
+    total=simd_sum(lane<groups ? partial[lane] : 0u);
+    if(lane!=0)return;
+)";
+    else if (mode == Reduction::SIMD)
+        source += "    uint x=group;\n    for(uint y=lane;y<count;y+=32) "
+                  "total+=src.read(uint2(x,y)).x;\n    total=simd_sum(total);\n    if(lane!=0)return;\n";
+    else
+        source += "    uint x=i;\n    for(uint y=0;y<count;++y) total+=src.read(uint2(x,y)).x;\n";
+    return source + "    dst.write(uint4(total),uint2(x,0));\n}\n";
+}
 struct Lower {
     Kernel kernel{Route::Metal};
     std::map<uint32_t, Value> values;
@@ -281,8 +326,9 @@ struct Lower {
         // result. Unsigned addition is associative modulo 2^32, including
         // zero contributions from inactive lanes on either side of a barrier.
         auto address = get(r.src[0]);
-        require(kernel.guarded && !kernel.output.step && address.kind == Kind::Literal && r.stride == 4 &&
-                !r.displacement && address.number < UINT32_MAX / 4);
+        require(kernel.guarded || (kernel.single && mode == Reduction::Direct));
+        require(!kernel.output.step && address.kind == Kind::Literal && r.stride == 4 && !r.displacement &&
+                address.number < UINT32_MAX / 4);
         kernel.atomicBytes = 4 * (address.number + 1);
         kernel.output = {r.table, r.offset, 4};
         auto sum = get(r.src[1]).msl();
@@ -444,8 +490,17 @@ struct Lower {
             }
             kernel.sampled = true;
             kernel.array = r.stride;
-        } else
-            require(x.kind == Kind::Linear && x.number == 1 && y.kind == Kind::Row);
+        } else if (r.packedXY) {
+            require(store && kernel.single && !kernel.image && !r.stride && !kernel.guarded &&
+                    x.kind == Kind::Literal && !x.number);
+        } else {
+            kernel.single = false;
+            // Along a unit group axis, group * size + local == group.
+            bool groupX = kernel.threads == 1 && x.kind == Kind::Group && x.number == 0;
+            bool groupY = kernel.rows == 1 && y.kind == Kind::Group && y.number == 1;
+            require(groupX || (x.kind == Kind::Linear && x.number == 1));
+            require(groupY || y.kind == Kind::Row);
+        }
         require(!bufferSeen && kernel.array == bool(r.stride));
         if (kernel.array) {
             auto z = get(r.displacement);
@@ -544,53 +599,77 @@ struct Lower {
                                    "in[" + index(j) + "]"});
             }
     }
-    Kernel columns(std::span<const Record> records) {
+    Kernel columns(const ShaderIR &ir) {
         // Match the actual recurrence, including the zero-trip path and
         // backedge values. No EXEC changes or observable loop side effects.
-        require(kernel.rows == 1);
+        // Discover the zero-trip diamond by successor role, not block order.
+        // entry -> empty | init -> loop -> loop | done; empty and done join.
+        if (coverage)
+            coverage->rejection = "loop:shape";
+        auto &blocks = ir.blocks;
+        require(kernel.rows == 1 && blocks.size() == 6 && blocks[0].successors.size() == 2);
+        auto jump = [&](unsigned from) {
+            require(blocks[from].successors.size() == 1);
+            return blocks[from].successors[0];
+        };
+        auto empty = blocks[0].successors[0], init = blocks[0].successors[1];
+        auto loop = jump(init), exit = jump(empty);
+        require(blocks[loop].successors.size() == 2 && blocks[loop].successors[0] == loop);
+        auto done = blocks[loop].successors[1];
+        require(jump(done) == exit && blocks[exit].successors.empty());
+        std::array roles{0u, init, loop, done, empty, exit};
+        std::ranges::sort(roles);
+        require(std::ranges::adjacent_find(roles) == roles.end());
+        for (auto id : roles) {
+            require(!blocks[id].indirect && (id == loop || id == exit || blocks[id].joins.empty()));
+            for (auto &inst : blocks[id].instructions)
+                require(inst.guard == 1);
+        }
+        auto branch = [&](const Record &r, const Record *test, bool positive) {
+            auto &block = blocks[r.block];
+            require(test && r.index + 1 == block.instructions.size() && block.branch < ir.conditions.size());
+            auto &node = ir.conditions[block.branch];
+            require(node.atom == Condition::Atom::Uniform && node.argument == test->dst[0] &&
+                    node.argument == r.src[0] && node.low == !positive && node.high == positive);
+        };
         std::map<uint64_t, uint64_t> aliases;
         auto resolve = [&](uint64_t id) {
             while (aliases.contains(id))
                 id = aliases.at(id);
             return id;
         };
-        constexpr uint64_t zero = 1ull << 32;
-        std::map<uint64_t, const Record *> phis, joins;
-        unsigned block = UINT32_MAX;
+        constexpr uint64_t zero = 1ull << 32u;
         const Record *load = nullptr, *store = nullptr, *step = nullptr, *sum = nullptr, *entryTest = nullptr,
                      *loopTest = nullptr, *param = nullptr, *local = nullptr;
-        for (auto &r : records.subspan(1)) {
+        for (auto &r : std::span(ir.operations).subspan(1)) {
+            auto block = r.block;
             std::string_view op = r.name;
             if (coverage)
                 coverage->rejection = "loop:" + std::string(op);
-            if (op == "block")
-                block = r.width;
-            else if (op == "table")
+            if (op == "table")
                 continue;
             else if (op == "local" && !local)
                 local = &r;
             else if (op == "s_mov_b32" || (op == "v_mov_b32" && r.width == 1))
                 aliases.emplace(r.dst[0], resolve(r.src[0]));
-            else if (op == "phi")
-                (block == 2 ? phis : joins).emplace(r.dst[0], &r);
             else if (op == "s_buffer_load_dword" && block == 0 && !param)
                 param = &r;
-            else if (op == "image_load" && block == 2 && !load && r.width == 1 && !r.stride)
+            else if (op == "image_load" && block == loop && !load && r.width == 1 && !r.stride)
                 load = &r;
-            else if (op == "image_store" && block == 5 && !store && !r.stride)
+            else if (op == "image_store" && block == exit && !store && !r.stride)
                 store = &r;
-            else if (op == "s_add_i32" && block == 2 && !step)
+            else if (op == "s_add_i32" && block == loop && !step)
                 step = &r;
-            else if (op == "v_add_nc_u32" && block == 2 && !sum && r.width == 2)
+            else if (op == "v_add_nc_u32" && block == loop && !sum && r.width == 2)
                 sum = &r;
             else if (op == "s_cmp_eq_u32" && block == 0 && !entryTest)
                 entryTest = &r;
-            else if (op == "s_cmp_eq_u32" && block == 2 && !loopTest)
+            else if (op == "s_cmp_eq_u32" && block == loop && !loopTest)
                 loopTest = &r;
             else if (op == "s_cbranch_scc1" && block == 0)
-                require(entryTest && entryTest->dst[0] == r.src[0]);
-            else if (op == "s_cbranch_scc0" && block == 2)
-                require(loopTest && loopTest->dst[0] == r.src[0]);
+                branch(r, entryTest, true);
+            else if (op == "s_cbranch_scc0" && block == loop)
+                branch(r, loopTest, false);
             else
                 throw Unsupported{};
         }
@@ -600,16 +679,25 @@ struct Lower {
         auto arg = [&](const Record *r, unsigned j) { return resolve(r->src[j]); };
         require(arg(entryTest, 0) == param->dst[0] && arg(entryTest, 1) == zero &&
                 arg(loopTest, 0) == step->dst[0] && arg(loopTest, 1) == param->dst[0]);
+        // WinMac stores phi operands in predecessor order, not branch order.
+        auto incoming = [&](unsigned block, uint64_t result, unsigned from) {
+            auto &b = blocks[block];
+            auto pred = std::ranges::find(b.predecessors, from);
+            require(pred != b.predecessors.end());
+            for (auto &phi : b.joins)
+                if (phi.result.value == result)
+                    return resolve(phi.incoming[pred - b.predecessors.begin()]);
+            throw Unsupported{};
+        };
         auto y = arg(step, 0), acc = arg(sum, 1);
-        require(phis.contains(y) && phis.contains(acc) && arg(phis.at(y), 0) == zero &&
-                arg(phis.at(y), 1) == step->dst[0] && arg(step, 1) == zero + 1);
-        require(arg(phis.at(acc), 0) == zero && arg(phis.at(acc), 1) == sum->dst[0] &&
+        require(incoming(loop, y, init) == zero && incoming(loop, y, loop) == step->dst[0] &&
+                arg(step, 1) == zero + 1);
+        require(incoming(loop, acc, init) == zero && incoming(loop, acc, loop) == sum->dst[0] &&
                 arg(sum, 0) == load->dst[0]);
         require(arg(load, 0) == local->dst[0] && arg(load, 1) == y && arg(store, 0) == local->dst[0] &&
                 arg(store, 1) == zero);
         auto output = arg(store, 2);
-        require(joins.contains(output) && arg(joins.at(output), 0) == sum->dst[0] &&
-                arg(joins.at(output), 1) == zero);
+        require(incoming(exit, output, done) == sum->dst[0] && incoming(exit, output, empty) == zero);
         require(param->displacement <= 65532 &&
                 (store->table != load->table || store->offset != load->offset) &&
                 (store->table != param->table || store->offset != param->offset));
@@ -618,42 +706,21 @@ struct Lower {
         kernel.input = {load->table, load->offset, 4};
         kernel.output = {store->table, store->offset, 4};
         kernel.uniform = {param->table, param->offset, param->displacement + 4};
-        kernel.source =
-            "#include <metal_stdlib>\nusing namespace metal;\nkernel void "
-            "specialized(texture2d<uint,access::read> src [[texture(0)]], "
-            "texture2d<uint,access::write> dst [[texture(1)]], constant uint* params "
-            "[[buffer(2)]], uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]], "
-            "uint sg [[simdgroup_index_in_threadgroup]], uint groups [[simdgroups_per_threadgroup]], uint "
-            "group [[threadgroup_position_in_grid]]) {\n    uint count=params[" +
-            to_string(kernel.countWord) + "], total=0;\n";
-        if (mode == Reduction::Group)
-            kernel.source += R"(    uint x=group;
-    for(uint y=sg*32+lane;y<count;y+=groups*32) total+=src.read(uint2(x,y)).x;
-    total=simd_sum(total);
-    threadgroup uint partial[32];
-    if(lane==0) partial[sg]=total;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if(sg!=0) return;
-    total=simd_sum(lane<groups ? partial[lane] : 0u);
-    if(lane!=0)return;
-)";
-        else if (mode == Reduction::SIMD)
-            kernel.source +=
-                "    uint x=group;\n    for(uint y=lane;y<count;y+=32) "
-                "total+=src.read(uint2(x,y)).x;\n    total=simd_sum(total);\n    if(lane!=0)return;\n";
-        else
-            kernel.source += "    uint x=i;\n    for(uint y=0;y<count;++y) total+=src.read(uint2(x,y)).x;\n";
-        kernel.source += "    dst.write(uint4(total),uint2(x,0));\n}\n";
+        kernel.source = columnSource(kernel.countWord, mode);
         return kernel;
     }
-    Kernel run(std::span<const Record> records, std::span<const uint32_t> constants) {
+    Kernel run(const ShaderIR &ir, std::span<const uint32_t> constants) {
+        std::span records(ir.operations);
         kernel.threads = records.front().width;
         kernel.rows = records.front().stride;
         require(std::has_single_bit(kernel.threads) && std::has_single_bit(kernel.rows) &&
                 uint64_t(kernel.threads) * kernel.rows <= 1024);
         kernel.single = kernel.threads == 1 && kernel.rows == 1;
-        if (records.front().displacement)
-            return columns(records);
+        auto &entry = ir.blocks.front();
+        if (ir.blocks.size() != 1 && (ir.blocks.size() != 3 || entry.instructions.empty() ||
+                                      ir.opcodes[entry.instructions.back().opcode] != "s_cbranch_execz"))
+            return columns(ir);
+        require(mode != Reduction::Tiled);
         for (auto &r : records.subspan(1)) {
             std::string_view op = r.name;
             if (coverage)
@@ -729,7 +796,7 @@ kernel void specialized(texture2d<float,access::read> src [[texture(0)]],texture
 // A read before a local definition requires the same value at the end of
 // *each* predecessor. A phi instead requires its edge-specific value there.
 // Memoizing those obligations bounds the work even for cyclic graphs.
-bool Coverage::validSSA() const {
+bool ShaderIR::validSSA() const {
     if (blocks.empty() || !blocks.front().predecessors.empty())
         return false;
     using State = std::array<uint32_t, 513>;
@@ -825,7 +892,7 @@ Kernel fuseImagePasses(std::span<const ImageResource> resources, std::span<const
         auto [kernel, src, dst] = passes[i];
         if (!kernel && !src && !dst)
             continue;
-        if (!kernel || kernel->route != Route::Metal || !kernel->image || kernel->columns ||
+        if (!kernel || kernel->route != Route::Metal || !kernel->image || kernel->columns || kernel->single ||
             kernel->guarded || kernel->sampled || kernel->array || kernel->halfSize.step ||
             !kernel->threads || !kernel->rows || !images.contains(dst) || src == dst ||
             bool(src) != bool(kernel->input.step))
@@ -929,30 +996,64 @@ std::vector<uint8_t> read(const std::filesystem::path &path) {
         throw std::runtime_error("cannot read " + path.string());
     return bytes;
 }
-static int recordsFor(std::span<const uint8_t> container, std::vector<Record> &records, Coverage *coverage) {
+bool ShaderIR::validSites() const {
+    if (blocks.empty() || operations.empty() || operations.front().block != UINT32_MAX)
+        return false;
+    bool started = false;
+    std::pair<uint32_t, uint32_t> previous{};
+    for (auto &r : operations) {
+        if (r.name[sizeof(r.name) - 1] != '\0')
+            return false;
+        if (r.block == UINT32_MAX) {
+            if (started || r.index != UINT32_MAX)
+                return false;
+            std::string_view op = r.name;
+            bool input = op == "constant" || op == "table" || op == "local" || op == "local_y" ||
+                         op == "local_z" || op == "group" || op == "group_y" || op == "group_z";
+            if (&r == &operations.front() ? op != "compute" : !input)
+                return false;
+            continue;
+        }
+        auto site = std::pair{r.block, r.index};
+        if ((started && site <= previous) || r.block >= blocks.size() ||
+            r.index >= blocks[r.block].instructions.size())
+            return false;
+        auto &inst = blocks[r.block].instructions[r.index];
+        if (inst.opcode >= opcodes.size() || opcodes[inst.opcode] != r.name || inst.guard != 1)
+            return false;
+        started = true;
+        previous = site;
+    }
+    return started;
+}
+static int recordsFor(std::span<const uint8_t> container, Coverage &ir, bool diagnostics) {
     if (container.empty())
         return -1;
-    records.resize(256);
-    auto exportRecords = [&] {
-        return winmac_ssa(container.data(), container.size(), records.data(), records.size(), coverage,
-                          coverage ? recordStat : nullptr, coverage ? recordGraph : nullptr);
+    auto exportRecords = [&](size_t capacity) {
+        ir.operations.resize(capacity);
+        return winmac_ssa(container.data(), container.size(), ir.operations.data(), capacity, &ir,
+                          diagnostics ? recordStat : nullptr, recordGraph);
     };
-    int count = exportRecords();
-    if (count > 0 && size_t(count) > records.size()) {
-        records.resize(count);
-        if (coverage)
-            *coverage = {};
-        if (exportRecords() != count)
+    int count = exportRecords(256);
+    if (count > 0 && size_t(count) > ir.operations.size()) {
+        ir = {};
+        if (exportRecords(count) != count)
             return -1;
+    }
+    ir.operations.resize(count > 1 ? count : 0);
+    if (count > 1 && !ir.validSites()) {
+        ir.rejection = "lower:sites";
+        return 1;
     }
     return count;
 }
 bool interpretSingle(std::span<const uint8_t> container, std::span<const uint32_t> constants,
                      std::span<const uint32_t> input, std::span<const uint32_t> params,
                      std::span<uint32_t> output) try {
-    std::vector<Record> code;
-    int count = recordsFor(container, code, nullptr);
-    require(count > 1 && code[0].width == 1 && code[0].stride == 1 && !code[0].displacement);
+    Coverage ir;
+    int count = recordsFor(container, ir, false);
+    auto &code = ir.operations;
+    require(count > 1 && ir.blocks.size() == 1 && code[0].width == 1 && code[0].stride == 1);
     std::map<uint32_t, uint32_t> values;
     std::map<uint32_t, bool> pointers;
     for (int pc = 1; pc < count; ++pc) {
@@ -986,13 +1087,17 @@ bool interpretSingle(std::span<const uint8_t> container, std::span<const uint32_
         else if (op == "s_buffer_load_dword") {
             require(r.displacement % 4 == 0 && r.displacement / 4 < params.size());
             set(params[r.displacement / 4]);
-        } else if (op == "buffer_load_format_x" || op.starts_with("buffer_store_dword")) {
+        } else if (op == "buffer_load_format_x" || op == "buffer_atomic_add" ||
+                   op.starts_with("buffer_store_dword")) {
             uint64_t address = uint64_t(src(0)) * r.stride + r.displacement;
             require(address % 4 == 0);
             size_t index = address / 4;
             if (op == "buffer_load_format_x") {
                 require(index < input.size());
                 set(input[index]);
+            } else if (op == "buffer_atomic_add") {
+                require(index < output.size());
+                output[index] += src(1);
             } else {
                 require(index + r.width <= output.size());
                 for (unsigned j = 0; j < r.width; ++j)
@@ -1009,10 +1114,9 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
                Coverage *coverage) try {
     if (coverage)
         *coverage = {};
-    if (container.empty())
-        return {Route::Invalid};
-    std::vector<Record> records;
-    int count = recordsFor(container, records, coverage);
+    Coverage scratch;
+    auto &ir = coverage ? *coverage : scratch;
+    int count = recordsFor(container, ir, coverage != nullptr);
     if (count < 0)
         return {Route::Invalid};
     if (!count)
@@ -1022,7 +1126,7 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
     Lower lower;
     lower.mode = mode;
     lower.coverage = coverage;
-    auto result = lower.run({records.data(), size_t(count)}, constants);
+    auto result = lower.run(ir, constants);
     if (coverage)
         coverage->rejection.clear();
     return result;

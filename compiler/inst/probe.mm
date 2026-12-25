@@ -327,6 +327,7 @@ kernel void specialized(device const uint* input [[buffer(0)]],device const uint
 void singleLane(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
     struct Program {
         const char *path, *sha;
+        bool atomicAdd = false;
     };
     constexpr Program programs[] = {
         {"59/59728d809ca6f4fd5f0c3c2a52a7f2a689730ad92d40d541c65bd4ee4c1db3c8.bin",
@@ -375,6 +376,8 @@ void singleLane(Device device, id<MTLCommandQueue> queue, const std::filesystem:
          "cbcac8d4e1c0e11b7542c66a3d51e4b3287f09aea031bfe6db9360d2c6ecacb4"},
         {"7a/7aa76c3da3af43d6be582e1d4ccc1ccdb69de0994e687049632fece202f43938.bin",
          "b19d2ab0219337ec9c938ff98c1fe15e6e006d3b0d13553b603a2d2bf3eefda4"},
+        {"f6/f6678ddd3d0a6e2401688c864bfc5c3add5a323d2be9cddba91a63854c3657c0.bin",
+         "ca3abb5a8666d8ea948b46dd36a769b149ef57c755933582c753688053fb4142", true},
     };
     uint32_t roots[9] = {0, 0, 0, 0, 0, 16, 0, 0, 4};
     std::mt19937 rng(44);
@@ -384,6 +387,9 @@ void singleLane(Device device, id<MTLCommandQueue> queue, const std::filesystem:
             if (native::digest(bytes) != program.sha)
                 throw std::runtime_error("unexpected single lane program");
             auto k = native::compile(bytes, roots);
+            if (program.atomicAdd && (k.atomicBytes != 68 || !k.accepts(1, 0, 68, 4) ||
+                                      k.accepts(1, 0, 67, 4) || k.accepts(1, 0, 68, 3)))
+                throw std::runtime_error("unexpected single lane atomic bounds");
             if (!k.single || k.accepts(2, 4096, 4096, 4096) || !k.accepts(1, 4096, 4096, 4096) ||
                 k.accepts(1, 4096, k.output.step - 1, 4096))
                 throw std::runtime_error("unexpected single lane contract");
@@ -405,9 +411,22 @@ void singleLane(Device device, id<MTLCommandQueue> queue, const std::filesystem:
                     x = rng();
                 for (auto &x : expected)
                     x = rng();
+                bool wrap = program.atomicAdd && round == 0;
+                if (wrap) {
+                    uniforms[0] = 3;
+                    expected[16] = UINT32_MAX - 1;
+                }
+                uint32_t addend = uniforms[0];
                 memcpy(out.contents, expected.data(), out.length);
                 if (!native::interpretSingle(bytes, roots, inputs, uniforms, expected))
                     throw std::runtime_error(std::string("unsupported reference: ") + program.path);
+                if (program.atomicAdd) {
+                    auto before = static_cast<const uint32_t *>(out.contents);
+                    uint32_t sum = wrap ? 1u : before[16] + addend;
+                    for (size_t i = 0; i < expected.size(); ++i)
+                        if (expected[i] != (i == 16 ? sum : before[i]))
+                            throw std::runtime_error("single lane atomic reference mismatch");
+                }
                 auto cb = [queue commandBuffer];
                 auto e = [cb computeCommandEncoder];
                 [e setComputePipelineState:p.state];
@@ -419,6 +438,7 @@ void singleLane(Device device, id<MTLCommandQueue> queue, const std::filesystem:
                 [cb commit];
                 [cb waitUntilCompleted];
                 if (cb.status != MTLCommandBufferStatusCompleted ||
+                    (program.atomicAdd && uniforms[0] != addend) ||
                     memcmp(out.contents, expected.data(), out.length))
                     throw std::runtime_error(std::string("single lane mismatch: ") + program.path);
             }

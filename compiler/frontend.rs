@@ -8,7 +8,7 @@ use winmac_shader::{
     Container, FourCC, HwStage, ResourceType, RootType, io, native_programs, range, resource,
 };
 
-// Mirror of Record in compiler.cpp. Source operands are SSA numbers or
+// Mirror of Record in compiler.h. Source operands are SSA numbers or
 // (1<<32 | literal). Dword ranges need not have contiguous SSA numbers.
 #[repr(C)]
 #[derive(Default)]
@@ -21,12 +21,20 @@ pub struct Record {
     offset: u32,
     stride: u32,
     displacement: u32,
+    // Zero-based WinMac instruction site, absent on the header and inputs.
+    block: u32,
+    index: u32,
+    packed_xy: u32,
 }
-const _: () = assert!(size_of::<Record>() == 120);
+const _: () = assert!(size_of::<Record>() == 128);
 
 impl Record {
     fn new(name: &str) -> Option<Self> {
-        let mut r = Record::default();
+        let mut r = Self {
+            block: u32::MAX,
+            index: u32::MAX,
+            ..Self::default()
+        };
         if name.len() >= r.name.len() {
             return None;
         }
@@ -95,8 +103,8 @@ fn binding(
     r.stride = u.stride;
     Some(())
 }
-// Optional coverage scan. Never transfer machine code, register contents or
-// descriptor data into the report. Counts are static, not GPU profiles.
+// Shared graph for lowering and coverage. Never transfer machine code,
+// register contents or descriptor data into the report.
 // Match RegisterValue in compiler.h. Keep implicit reads (including EXEC and
 // old VGPRs), which are not interchangeable with decoded ALU operands.
 fn register(reg: Reg) -> u32 {
@@ -166,17 +174,12 @@ impl Report {
             f(self.ctx, name.as_ptr(), name.len(), count)
         }
     }
-    fn analyze(
-        &self,
+    fn send_graph(
+        &mut self,
         p: &winmac_shader::ir::Program,
-        res: Option<&Resources>,
         st: Option<&winmac_shader::structure::Structured>,
-    ) {
-        use std::collections::BTreeMap;
-        let mut counts = BTreeMap::<&str, usize>::new();
-        self.add("wave", if p.wave64 { 64 } else { 32 });
-        self.add("blocks", p.blocks.len());
-        // One contiguous transfer for analysis, including every incoming
+    ) -> Option<()> {
+        // One contiguous transfer, including every incoming
         // edge in WinMac's predecessor order. No borrowed pointers escape.
         if let Some(send) = self.graph {
             let mut words = vec![p.blocks.len() as u32];
@@ -217,10 +220,19 @@ impl Report {
             } else {
                 words.push(0);
             }
-            if !send(self.ctx, words.as_ptr(), words.len()) {
-                self.add("graph_error", 1);
+            if send(self.ctx, words.as_ptr(), words.len()) {
+                return Some(());
             }
         }
+        self.reason = "graph_error";
+        self.add(self.reason, 1);
+        None
+    }
+    fn analyze(&self, p: &winmac_shader::ir::Program, res: Option<&Resources>) {
+        use std::collections::BTreeMap;
+        let mut counts = BTreeMap::<&str, usize>::new();
+        self.add("wave", if p.wave64 { 64 } else { 32 });
+        self.add("blocks", p.blocks.len());
         for (index, b) in p.blocks.iter().enumerate() {
             *counts.entry("phis").or_default() += b.phis.len();
             *counts.entry("backward_edges").or_default() += b
@@ -275,12 +287,34 @@ impl Report {
         }
     }
 }
+// A loop must have a non-forward edge. Leave the actual loop shape, branch
+// roles and phi arguments to the backend's graph matcher.
+fn counted_candidate(blocks: &[winmac_shader::ir::Block]) -> bool {
+    let (mut scc1, mut scc0, mut backward) = (false, false, false);
+    for (index, b) in blocks.iter().enumerate() {
+        match b.exit {
+            Exit::Branch { taken, not_taken } => {
+                match b.insts.last().map(Inst::name) {
+                    Some("s_cbranch_scc1") => scc1 = true,
+                    Some("s_cbranch_scc0") => scc0 = true,
+                    _ => return false,
+                }
+                backward |= taken <= index || not_taken <= index;
+            }
+            Exit::Jump(next) => backward |= next <= index,
+            Exit::End if index + 1 == blocks.len() => {}
+            _ => return false,
+        }
+    }
+    scc1 && scc0 && backward
+}
 fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
     report.reason = "ssa";
     let (p, st) = range::build(&n.code, n.wave64, n.vgprs).ok()?;
     let tracked = if report.emit.is_some() {
         let result = resource::track(&p, &n.layout, n.stage, st.as_ref().ok());
-        report.analyze(&p, result.as_ref().ok(), st.as_ref().ok());
+        report.analyze(&p, result.as_ref().ok());
+        report.send_graph(&p, st.as_ref().ok())?;
         Some(result)
     } else {
         None
@@ -291,15 +325,10 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
         return None;
     };
     report.reason = "control-flow";
+    let blocks = &p.blocks;
+    let counted = counted_candidate(blocks);
     // A terminal EXEC guard only skips the side-effecting tail. No joins
     // carrying values, mask restoration, wave operations or divergent barriers.
-    let blocks = &p.blocks;
-    // Uniform zero-trip diamond around a single-block counted loop.
-    // Preserve incoming edges in entry/backedge and loop/empty order.
-    let counted = matches!(blocks.as_slice(),[a,b,c,d,e,f] if
-        a.exit==(Exit::Branch{taken:4,not_taken:1}) && b.exit==Exit::Jump(2) &&
-        c.exit==(Exit::Branch{taken:2,not_taken:3}) && d.exit==Exit::Jump(5) && e.exit==Exit::Jump(5) && f.exit==Exit::End &&
-        a.insts.last()?.name()=="s_cbranch_scc1" && c.insts.last()?.name()=="s_cbranch_scc0");
     let guarded = match blocks.as_slice() {
         _ if counted => false,
         [b] if b.exit == Exit::End => false,
@@ -322,10 +351,8 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
         }
         _ => return None,
     };
-    if blocks
-        .iter()
-        .enumerate()
-        .any(|(j, b)| !b.phis.is_empty() && !(counted && (j == 2 || j == 5)))
+    if (!counted && blocks.iter().any(|b| !b.phis.is_empty()))
+        || blocks.last()?.exit != Exit::End
         || blocks.last()?.insts.last()?.name() != "s_endpgm"
     {
         return None;
@@ -364,7 +391,6 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
     let io = io::raise(&p, n).ok()?;
     let mut header = Record::new("compute")?;
     header.width = threads;
-    header.displacement = u32::from(counted);
     header.stride = rows;
     let mut out = vec![header];
     for (v, input) in io.inputs {
@@ -393,34 +419,21 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
         out.push(r);
     }
     for (block, b) in blocks.iter().enumerate() {
-        if counted {
-            let mut r = Record::new("block")?;
-            r.width = block as u32;
-            out.push(r);
-            for phi in &b.phis {
-                let mut r = Record::new("phi")?;
-                r.dst[0] = phi.value.0;
-                let order = if block == 2 { [1, 2] } else { [3, 4] };
-                for (j, pred) in order.iter().enumerate() {
-                    r.src[j] = phi
-                        .args
-                        .get(b.preds.iter().position(|k| k == pred)?)?
-                        .0
-                        .into();
-                }
-                out.push(r);
-            }
-        }
         for (index, i) in b.insts.iter().enumerate() {
             report.reason = i.name();
             let site = (block, index);
             let mut r = Record::new(i.name())?;
+            r.block = block as u32;
+            r.index = index as u32;
+            let terminal = index + 1 == b.insts.len();
             match (&i.fields, i.name()) {
-                (Fields::Sopp { .. }, "s_branch") if counted && index + 1 == b.insts.len() => {
+                (Fields::Sopp { .. }, "s_branch")
+                    if counted && terminal && matches!(b.exit, Exit::Jump(_)) =>
+                {
                     continue;
                 }
                 (Fields::Sopp { .. }, "s_cbranch_scc1" | "s_cbranch_scc0")
-                    if counted && index + 1 == b.insts.len() =>
+                    if counted && terminal && matches!(b.exit, Exit::Branch { .. }) =>
                 {
                     r.src[0] = i.read(Reg::Scc)?.0.into();
                 }
@@ -436,14 +449,10 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                     r.src[0] = read(i, src[0])?;
                     r.src[1] = read(i, src[1])?;
                 }
-                (Fields::Sopp { imm: 0 }, "s_endpgm")
-                    if block + 1 == blocks.len() && index + 1 == b.insts.len() =>
-                {
+                (Fields::Sopp { imm: 0 }, "s_endpgm") if terminal && b.exit == Exit::End => {
                     break;
                 }
-                (Fields::Sopp { .. }, "s_cbranch_execz")
-                    if guarded && block == 0 && index + 1 == b.insts.len() =>
-                {
+                (Fields::Sopp { .. }, "s_cbranch_execz") if guarded && block == 0 && terminal => {
                     if let Some((x, y)) = bounds {
                         r.src[0] = x.0.into();
                         r.src[1] = y.0.into();
@@ -600,7 +609,7 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                         dim: dim @ (1 | 5),
                         unorm,
                         r128: false,
-                        a16: false,
+                        a16,
                         d16: false,
                         tfe: false,
                         lwe: false,
@@ -608,7 +617,21 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                     },
                     name @ ("image_load" | "image_store" | "image_sample_l" | "image_sample_lz"),
                 ) if !cache.glc && !cache.slc && !cache.dlc => {
+                    // An A16 2D store packs both coordinates in one VGPR.
+                    // Keep the operand intact; lowering must prove it is zero.
                     let (xy, row, count) = match addr.as_slice() {
+                        [Operand::Vector { reg, dwords: 1 }]
+                            if *a16
+                                && *dim == 1
+                                && name == "image_store"
+                                && threads == 1
+                                && rows == 1
+                                && blocks.len() == 1 =>
+                        {
+                            r.packed_xy = 1;
+                            (*reg, *reg, 2)
+                        }
+                        _ if *a16 => return None,
                         [Operand::Vector { reg, dwords }] => (*reg, reg.checked_add(1)?, *dwords),
                         [
                             Operand::Vector { reg: x, dwords: 1 },
@@ -746,10 +769,21 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
             out.push(r);
         }
     }
+    // A header alone collides with the fallback sentinel.
+    if out.len() == 1 {
+        report.reason = "no-body";
+        return None;
+    }
+    // Coverage already received the graph, including for rejected programs.
+    // Without diagnostics, only serialize it for a native candidate.
+    if report.emit.is_none() {
+        report.send_graph(&p, Some(&st))?;
+    }
     Some(out)
 }
 
 /// Negative: malformed, zero: other stage, one: fallback, >1: record count.
+/// Native records require an accepting graph callback, even without `emit`.
 ///
 /// # Safety
 /// `data` must be readable for `len` bytes and disjoint from `records`,
@@ -790,12 +824,6 @@ pub unsafe extern "C" fn winmac_ssa(
             report.add(report.reason, usize::MAX);
             return 1;
         };
-        // The header-only case collides with the fallback sentinel. Do not
-        // claim native execution for empty programs in the coverage report.
-        if out.len() == 1 {
-            report.add("no-body", usize::MAX);
-            return 1;
-        }
         if out.len() > cap {
             return i32::try_from(out.len()).unwrap_or(1);
         }

@@ -40,6 +40,8 @@ We’re working towards our goal on two fronts:
 
 To work on both fronts in parallel, the frontend and backend need to agree on a shared **intermediate representation (IR)**. The frontend uses it to describe **what** the Xbox shader does. The backend figures out **how** to do the same work as fast as possible on Apple Silicon.
 
-We already have a starting point in `frontend.rs`. It passes instructions to the backend for a subset of compute shaders. It also gives us a much more complete picture of how those shaders branch and loop, but today we use that information only for analysis.
+`frontend.rs` exports WinMac’s control-flow graph and the operations we know how to lower. `ShaderIR` connects each operation to its original block and instruction. The backend checks those sites even when we aren’t collecting coverage. The graph covers many more shaders than we can run natively.
 
-We want to bring both parts together in one IR. That way, while one of us works on getting more shaders to run correctly, another can experiment with faster ways to run the ones we already support. When we find a faster way to do something like sum a column of pixels, we can reuse it wherever the same operation shows up and the same guarantees hold.
+The first loop we lower from this graph sums a column of pixels. We check the branch conditions, how the row and sum change on each trip through the loop, and what gets written if the loop never runs. Once we know it’s an unsigned 32-bit sum, we can change the order of addition without changing a single bit, even on overflow. One Metal variant reads four adjacent columns together. We can reuse these variants wherever we can prove the same guarantees.
+
+Run `make coverage` to see which cached compute shaders compile with the offline constants and what blocks the rest. Run `make native-test` for the IR and launch checks, `make images` to check the image results and time the column variants, and `make probe` for buffer and lane checks. These are offline measurements, not frame times.

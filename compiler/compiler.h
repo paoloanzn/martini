@@ -15,7 +15,7 @@ struct Binding {
     unsigned table, offset, step;
     bool operator==(const Binding &) const = default;
 };
-enum class Reduction { Direct, SIMD, Group };
+enum class Reduction { Direct, SIMD, Group, Tiled };
 struct Kernel {
     Route route;
     unsigned threads = 0, rows = 1;
@@ -23,8 +23,9 @@ struct Kernel {
     bool image = false;
     // One Xbox group, one output row. R32Uint views, width == threads.
     // Direct launches one group of that width. Parallel modes require
-    // SIMD32 and one group per column: exactly 32 threads (SIMD) or
-    // a whole number of SIMD groups up to 1024 threads (Group).
+    // SIMD32. SIMD and Group use one group per column: exactly 32 threads
+    // (SIMD) or a multiple of 32 up to 1024 (Group). Tiled uses ceil(width/4)
+    // full groups, each a multiple of 32 threads up to 1024.
     bool columns = false;
     unsigned countWord = 0;
     bool acceptsColumns(unsigned width, unsigned height, std::span<const uint32_t> params) const;
@@ -48,8 +49,8 @@ struct Kernel {
     // Frozen non-aliasing index/value pairs. Caller must keep this exact
     // snapshot immutable until GPU completion. Ordinary accepts rejects it.
     bool scatter = false;
-    // One active lane only. Formatted reads require an identity R32Uint
-    // view of the same bytes; all other accesses are raw dwords.
+    // Dispatch exactly one thread. For images this only clears texel (0,0).
+    // Formatted buffer reads require an identity R32Uint view of the same bytes.
     bool single = false, r32Input = false;
     bool acceptsScatter(size_t lanes, std::span<const uint32_t> pairs, size_t outBytes,
                         size_t paramBytes) const;
@@ -108,12 +109,27 @@ struct Block {
     std::vector<uint32_t> successors, predecessors;
     std::vector<Join> joins;
 };
-struct Coverage {
+// compiler/frontend.rs: only POD crosses the ABI; all storage is caller-owned.
+struct Record {
+    char name[32];
+    uint32_t dst[4];
+    uint64_t src[6];
+    uint32_t width, table, offset, stride, displacement;
+    uint32_t block, index; // UINT32_MAX for the compute header and synthetic inputs
+    uint32_t packedXY;     // A16 image store: both coordinates in src[0]
+};
+// Lowerable operations refer to their original instruction sites. The graph
+// also retains instructions folded into bindings and unsupported programs.
+struct ShaderIR {
+    std::vector<Record> operations;
     std::vector<Condition> conditions;
     std::vector<RegisterValue> inputs;
     std::vector<std::string> opcodes;
     std::vector<Block> blocks;
     bool validSSA() const;
+    bool validSites() const;
+};
+struct Coverage : ShaderIR {
     std::map<std::string, size_t> counts;
     std::string rejection;
     std::vector<uint16_t> swizzles;

@@ -10,6 +10,8 @@ using Texture = id<MTLTexture>;
 struct Case {
     const char *path, *sha;
     std::array<unsigned, 4> channels;
+    bool single = false;
+    unsigned limitX = 0, limitY = 0; // Unguarded unless bounds are specified.
 };
 // CPU oracle from the original GFX10 source and destination registers.
 constexpr Case cases[] = {
@@ -42,10 +44,38 @@ constexpr Case cases[] = {
      {4, 4, 4, 4}},
     {"1d/1d449fb6a212a0440ebcd639a355046416dbe7fd22035e535ef0d6be9aee689f.bin",
      "de171479d54e306a14fcccd944357dcc28ab69e220c7b77eb410f9f0fe27e337",
-     {4, 4, 4, 4}},
+     {4, 4, 4, 4},
+     false,
+     240,
+     135},
     {"40/407e2119439e40e1291b65d48a07141f529f562185f6913df28a1cdc1678cd17.bin",
      "33b672f818b04beef7dbc58ad2daa5a41f76efaf579ee236c187f43e17e95c81",
+     {4, 4, 4, 4},
+     false,
+     137,
+     93},
+    {"14/14bebd164d6d99e3f04b0caeac393f362ba766c65f8c365b668ea425fefa3322.bin",
+     "7596cd922481903c2e01869a0f537d4a80205b3055dbec033c2fb8df6d376858",
      {4, 4, 4, 4}},
+    {"b4/b4a08f79669b9393e8e0923237bd09831d0d4c7cb85f46712360cd184b1ed58c.bin",
+     "f12a390546ff451ca0e1781fbeec5a766d5050e0ec78dabd2513395690fd827a",
+     {4, 4, 4, 4}},
+    {"16/1674f1c286402b92146a010099e1c3bed28a0b387d9887f620f5bd249fc33cf4.bin",
+     "da12277d9ac331c5d984be10ae60024b8d5c69afb8a050a0ec22a0ca31fbde49",
+     {4, 4, 4, 4},
+     true},
+    {"2c/2cab2d57fe43ec0a1faf3186cb6796c2a9ec6320c6c06d796264972c194d3ab7.bin",
+     "1f77e9d0485f84eea334eef5de4e8cad09f334ceecd4b7cb6e9ba4aabd625f7f",
+     {4, 4, 4, 4},
+     true},
+    {"61/61987b954d3ef789a305cf2d4861766be0585cf0cc68258e07d1f24654d48133.bin",
+     "bd0c76c3324c762afb0514f41bec44342189e05d22b1660c9eba6515075bdcb3",
+     {4, 4, 4, 4},
+     true},
+    {"91/91a2a69f10bd3d4bb94e9513f952e09e94037d42c330bcee27875293343e8b3c.bin",
+     "99848c2b4e66af7ee370f6ecf63fac5f6703c81c28ac5ad2e3dd78bcb9bded32",
+     {4, 4, 4, 4},
+     true},
 };
 struct Pass {
     native::Kernel kernel;
@@ -65,8 +95,8 @@ struct Pass {
         [enc setComputePipelineState:pipeline.state];
         [enc setTexture:src atIndex:0];
         [enc setTexture:dst atIndex:1];
-        [enc dispatchThreads:MTLSizeMake(dst.width, dst.height, 1)
-            threadsPerThreadgroup:MTLSizeMake(kernel.threads, kernel.rows, 1)];
+        auto grid = kernel.single ? MTLSizeMake(1, 1, 1) : MTLSizeMake(dst.width, dst.height, 1);
+        [enc dispatchThreads:grid threadsPerThreadgroup:MTLSizeMake(kernel.threads, kernel.rows, 1)];
     }
 };
 void centers(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root,
@@ -229,32 +259,41 @@ void columns(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesys
     if (native::digest(bytes) != "29ea12399503983451c7583383a4ce9e76bbec45ee6891304f7107fd34d33be7")
         throw std::runtime_error("unexpected column shader");
     constexpr unsigned width = 256, height = 2048;
-    native::Compiled variants[3];
-    constexpr unsigned sizes[] = {width, 32, 64, 128, 256, 512};
-    unsigned available = 1;
+    using native::Reduction;
     uint32_t params[23] = {};
     params[22] = height + 1;
-    for (unsigned j = 0; j < 3; ++j) {
-        auto k = native::compile(bytes, {},
-                                 j == 2 ? native::Reduction::Group
-                                 : j    ? native::Reduction::SIMD
-                                        : native::Reduction::Direct);
+    auto compileVariant = [&](Reduction mode) {
+        auto k = native::compile(bytes, {}, mode);
         if (!k.columns || k.countWord != 22 || k.acceptsColumns(width, height, params) ||
             k.acceptsColumns(width, height, {}) || k.input != native::Binding{4, 0, 4} ||
             k.output != native::Binding{4, 32, 4} || k.uniform != native::Binding{4, 64, 92})
             throw std::runtime_error("invalid column contract");
-        variants[j] = native::compileMetal(device, k.source);
-        if (j && variants[j].state.threadExecutionWidth != 32)
-            break;
-        if (j == 1 && variants[j].state.maxTotalThreadsPerThreadgroup >= 32)
-            available = 2;
-        if (j == 2 && available == 2)
-            while (available < std::size(sizes) &&
-                   variants[j].state.maxTotalThreadsPerThreadgroup >= sizes[available])
-                ++available;
-        if (!j && variants[j].state.maxTotalThreadsPerThreadgroup < width)
-            throw std::runtime_error("insufficient group capacity");
+        return native::compileMetal(device, k.source);
+    };
+    struct Launch {
+        native::Compiled pipeline;
+        unsigned groups, threads;
+    };
+    std::vector<Launch> variants{{compileVariant(Reduction::Direct), 1, width}};
+    if (variants[0].pipeline.state.maxTotalThreadsPerThreadgroup < width)
+        throw std::runtime_error("insufficient group capacity");
+    auto supported = [](const native::Compiled &pipeline, unsigned threads) {
+        return pipeline.state.threadExecutionWidth == 32 &&
+               pipeline.state.maxTotalThreadsPerThreadgroup >= threads;
+    };
+    auto simd = compileVariant(Reduction::SIMD);
+    if (supported(simd, 32)) {
+        variants.push_back({simd, width, 32});
+        auto group = compileVariant(Reduction::Group);
+        for (unsigned threads : {64u, 128u, 256u, 512u})
+            if (supported(group, threads))
+                variants.push_back({group, width, threads});
     }
+    auto tiled = compileVariant(Reduction::Tiled);
+    for (unsigned threads : {128u, 256u, 512u, 1024u})
+        if (supported(tiled, threads))
+            variants.push_back({tiled, (width + 3) / 4, threads});
+    const unsigned available = variants.size();
     auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
                                                                    width:width
                                                                   height:height
@@ -270,21 +309,24 @@ void columns(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesys
     std::mt19937 rng(37);
     for (auto &u : input)
         u = rng();
+    // Force wraparound when Tiled combines different rows.
+    input[0] = UINT32_MAX;
+    input[width] = 1;
     [src replaceRegion:MTLRegionMake2D(0, 0, width, height)
            mipmapLevel:0
              withBytes:input.data()
            bytesPerRow:width * 4];
-    auto launch = [&](unsigned j, unsigned repeats) {
+    auto launch = [&](const Launch &v, unsigned repeats) {
         @autoreleasepool {
             auto cb = [queue commandBuffer];
             auto e = [cb computeCommandEncoder];
-            [e setComputePipelineState:variants[std::min(j, 2u)].state];
+            [e setComputePipelineState:v.pipeline.state];
             [e setTexture:src atIndex:0];
             [e setTexture:dst atIndex:1];
             [e setBytes:params length:sizeof(params) atIndex:2];
             for (unsigned t = 0; t < repeats; ++t)
-                [e dispatchThreadgroups:MTLSizeMake(j ? width : 1, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(sizes[j], 1, 1)];
+                [e dispatchThreadgroups:MTLSizeMake(v.groups, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(v.threads, 1, 1)];
             [e endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
@@ -294,7 +336,7 @@ void columns(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesys
         }
     };
     auto k = native::compile(bytes, {});
-    for (unsigned rows : {0u, 1u, 31u, 32u, 33u, 135u, 511u, height}) {
+    for (unsigned rows : {0u, 1u, 2u, 7u, 8u, 9u, 31u, 32u, 33u, 135u, 511u, height}) {
         params[22] = rows;
         if (!k.acceptsColumns(width, height, params))
             throw std::runtime_error("column contract rejected");
@@ -304,44 +346,52 @@ void columns(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesys
             for (unsigned y = 0; y < rows; ++y)
                 expected[x] += input[y * width + x];
         }
-        for (unsigned j = 0; j < available; ++j) {
+        auto check = [&](const Launch &v) {
             result.assign(2 * width, 0xa5a5a5a5);
             [dst replaceRegion:MTLRegionMake2D(0, 0, width, 2)
                    mipmapLevel:0
                      withBytes:result.data()
                    bytesPerRow:width * 4];
-            launch(j, 1);
+            launch(v, 1);
             [dst getBytes:result.data()
                 bytesPerRow:width * 4
                  fromRegion:MTLRegionMake2D(0, 0, width, 2)
                 mipmapLevel:0];
             if (result != expected)
-                throw std::runtime_error("column sum mismatch");
-        }
-        if (available < 2 || rows < 135)
+                throw std::runtime_error("column sum mismatch at " + std::to_string(rows) + " rows, " +
+                                         std::to_string(v.groups) + " groups of " +
+                                         std::to_string(v.threads));
+        };
+        for (const auto &v : variants)
+            check(v);
+        if (rows < 135)
             continue;
-        auto confirmAgainstSerial = [&](unsigned candidate) {
-            std::vector<double> confirm;
+        auto confirmAgainstSerial = [&](const Launch &candidate) {
+            std::vector<double> confirm, times;
             for (unsigned n = 0; n < samples; ++n) {
                 double a, b;
                 if (n % 2) {
                     b = launch(candidate, 4);
-                    a = launch(0, 4);
+                    a = launch(variants[0], 4);
                 } else {
-                    a = launch(0, 4);
+                    a = launch(variants[0], 4);
                     b = launch(candidate, 4);
                 }
+                times.push_back(b);
                 confirm.push_back(100 * (1 - b / a));
             }
             std::sort(confirm.begin(), confirm.end());
             double p10 = confirm[(samples - 1) / 10], mid = confirm[samples / 2];
-            return std::pair{mid, p10};
+            std::sort(times.begin(), times.end());
+            return std::array{mid, p10, times[samples / 2]};
         };
-        std::string file = variants[0].path + "-columns-" + std::to_string(rows) + ".json";
+        if (available < 2)
+            continue;
+        std::string file = variants[0].pipeline.path + "-columns-" + std::to_string(rows) + ".json";
         NSDictionary *identity = @{
-            @"schema" : @1,
+            @"schema" : @2,
             @"original" : @(native::digest(bytes).c_str()),
-            @"serial" : @(variants[0].path.c_str()),
+            @"serial" : @(variants[0].pipeline.path.c_str()),
             @"width" : @(width),
             @"height" : @(height),
             @"rows" : @(rows),
@@ -360,17 +410,20 @@ void columns(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesys
                 return [value isKindOfClass:NSNumber.class] ? [value doubleValue] : 0.;
             };
             if ([hint isKindOfClass:NSDictionary.class] && [hint[@"identity"] isEqual:identity] &&
-                [hint[@"parallel"] isEqual:@YES] && number(@"groups") == width && number(@"samples") >= 9 &&
-                number(@"selection") > 3 && number(@"confirmation") > 3 && number(@"p10") > 0) {
+                [hint[@"parallel"] isEqual:@YES] && number(@"samples") >= 9 && number(@"selection") > 3 &&
+                number(@"confirmation") > 3 && number(@"p10") > 0) {
                 bool accepted = false;
                 for (unsigned j = 1; j < available; ++j) {
-                    const auto &path = variants[std::min(j, 2u)].path;
-                    if (number(@"threads") != sizes[j] || ![hint[@"candidate"] isEqual:@(path.c_str())])
+                    const auto &path = variants[j].pipeline.path;
+                    if (number(@"groups") != variants[j].groups ||
+                        number(@"threads") != variants[j].threads ||
+                        ![hint[@"candidate"] isEqual:@(path.c_str())])
                         continue;
-                    auto [mid, p10] = confirmAgainstSerial(j);
+                    auto [mid, p10, us] = confirmAgainstSerial(variants[j]);
                     accepted = mid > 3 && p10 > 0;
-                    printf("256x%u columns cached %u confirm %+.1f%% p10 %+.1f%% %s\n", rows, sizes[j], mid,
-                           p10, accepted ? "reused" : "retuning");
+                    printf("256x%u columns cached %ux%u confirm %.2f us %+.1f%% p10 %+.1f%% %s\n", rows,
+                           variants[j].groups, variants[j].threads, us, mid, p10,
+                           accepted ? "reused" : "retuning");
                     break;
                 }
                 if (accepted)
@@ -381,7 +434,7 @@ void columns(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesys
         for (unsigned i = 0; i < samples + 4; ++i)
             for (unsigned j = 0; j < available; ++j) {
                 unsigned v = (i + (i % 2 ? available - 1 - j : j)) % available;
-                double t = launch(v, 4);
+                double t = launch(variants[v], 4);
                 if (i >= 4)
                     times[v].push_back(t);
             }
@@ -401,18 +454,18 @@ void columns(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesys
                 gain = savings[samples / 2];
                 best = j;
             }
-            printf(" %u: %.2f us (%+.1f%% p10 %+.1f%%)", sizes[j], median(times[j]), savings[samples / 2],
-                   savings[(samples - 1) / 10]);
+            printf(" %ux%u: %.2f us (%+.1f%% p10 %+.1f%%)", variants[j].groups, variants[j].threads,
+                   median(times[j]), savings[samples / 2], savings[(samples - 1) / 10]);
         }
         if (!best || samples < 9) {
             puts(" no selection");
             continue;
         }
-        auto [mid, p10] = confirmAgainstSerial(best);
+        auto [mid, p10, us] = confirmAgainstSerial(variants[best]);
         bool use = mid > 3 && p10 > 0;
-        printf(" confirm %+.1f%% p10 %+.1f%% %s %u\n", mid, p10, use ? "parallel" : "serial",
-               use ? sizes[best] : width);
-        auto pipeline = variants[std::min(best, 2u)].path;
+        printf(" confirm %.2f us %+.1f%% p10 %+.1f%% %s %ux%u\n", us, mid, p10, use ? "parallel" : "serial",
+               use ? variants[best].groups : 1, use ? variants[best].threads : width);
+        const auto &pipeline = variants[best].pipeline.path;
         NSDictionary *decision = @{
             @"identity" : identity,
             @"candidate" : @(pipeline.c_str()),
@@ -421,8 +474,8 @@ void columns(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesys
             @"confirmation" : @(mid),
             @"p10" : @(p10),
             @"parallel" : @(use),
-            @"threads" : @(use ? sizes[best] : width),
-            @"groups" : @(use ? width : 1)
+            @"threads" : @(use ? variants[best].threads : width),
+            @"groups" : @(use ? variants[best].groups : 1)
         };
         auto json = [NSJSONSerialization dataWithJSONObject:decision
                                                     options:NSJSONWritingSortedKeys
@@ -444,8 +497,8 @@ void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned sampl
             throw std::runtime_error("unexpected Xbox image program");
         uint32_t roots[7] = {0, 0, 0, 0, 0, 137, 93};
         auto k = native::compile(bytes, roots);
-        if (passes.size() >= 9 && (!k.guarded || k.limitX != (passes.size() == 9 ? 240 : 137) ||
-                                   k.limitY != (passes.size() == 9 ? 135 : 93)))
+        if (k.single != test.single || k.guarded != (test.limitX != 0) || k.limitX != test.limitX ||
+            k.limitY != test.limitY)
             throw std::runtime_error("unexpected mask bounds");
         if (k.channels != test.channels)
             throw std::runtime_error("unexpected channel mapping");
@@ -508,8 +561,8 @@ void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned sampl
                 [dst getBytes:result.data() bytesPerRow:width * 8 fromRegion:region mipmapLevel:0];
                 for (size_t i = 0; i < result.size(); ++i)
                     for (unsigned j = 0; j < 4; ++j) {
-                        if (single && single->kernel.guarded &&
-                            (i % width >= single->kernel.limitX || i / width >= single->kernel.limitY)) {
+                        if ((test.single && i != 0) ||
+                            (test.limitX && (i % width >= test.limitX || i / width >= test.limitY))) {
                             if (result[i] != Pixel{17, 19, 23, 29})
                                 throw std::runtime_error("inactive pixel overwritten");
                             continue;
@@ -519,7 +572,7 @@ void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned sampl
                             throw std::runtime_error("image output mismatch");
                     }
             };
-            // All eleven are checked at the first resolution. Only launch full
+            // All cases run at the first resolution. Only launch full
             // original groups (1080 isn't a multiple of 16).
             for (size_t i = 0; i < passes.size(); ++i)
                 if (height % passes[i].kernel.rows == 0)

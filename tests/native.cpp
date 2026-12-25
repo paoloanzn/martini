@@ -76,12 +76,26 @@ int main(int argc, char **argv) {
     auto red = native::compile(load("cd17bdaf45"), {});
     auto clear = native::compile(load("d101b70715"), {});
     auto copy = native::compile(load("b6f96675c7"), {});
+    for (auto prefix : {"14bebd164d6d", "b4a08f79669b"}) {
+        auto grid = native::compile(load(prefix), {});
+        assert(grid.route == Route::Metal && grid.image && !grid.guarded && !grid.single);
+        assert(grid.rows == 1 && grid.source == clear.source);
+    }
     assert(!rg.accepts(64, 512, 512));
     native::ImageResource images[] = {{1, 256, 256}, {2, 256, 256, true}, {3, 256, 256}};
     auto pair = [&](const native::Kernel &a, const native::Kernel &b) {
         native::ImagePass passes[] = {{&a, a.input.step ? 1u : 0u, 2}, {&b, 2, 3}};
         return native::fuseImagePasses(images, passes, 0);
     };
+    for (auto prefix : {"1674f1c28640", "2cab2d57fe43", "61987b954d3e", "91a2a69f10bd"}) {
+        auto texel = native::compile(load(prefix), {});
+        assert(texel.route == Route::Metal && texel.single && texel.image &&
+               texel.channels == clear.channels);
+        assert(texel.threads == 1 && texel.rows == 1);
+        auto consumer = red;
+        consumer.threads = consumer.rows = 1;
+        assert(pair(texel, consumer).route == Route::Fallback);
+    }
     assert(pair(args, red).route == Route::Fallback);
     assert(pair(copy, red).route == Route::Fallback);
     assert(pair(red, clear).route == Route::Fallback);
@@ -119,6 +133,15 @@ int main(int argc, char **argv) {
         assert(!reduction.accepts(64, 255, 16));
         assert(reduction.source.contains("threadgroup_barrier") == (mode == native::Reduction::Group));
     }
+    assert(native::compile(sum, roots, native::Reduction::Tiled).route == Route::Fallback);
+    uint32_t atomicRoots[] = {0, 0, 0, 0, 0, 16};
+    auto increment = load("f6678ddd3d0a");
+    auto atomic = native::compile(increment, atomicRoots);
+    assert(atomic.single && !atomic.guarded && atomic.atomicBytes == 68);
+    assert(atomic.accepts(1, 0, 68, 4) && !atomic.accepts(2, 0, 68, 4));
+    assert(!atomic.accepts(1, 0, 67, 4) && !atomic.accepts(1, 0, 68, 3));
+    for (auto mode : {native::Reduction::SIMD, native::Reduction::Group, native::Reduction::Tiled})
+        assert(native::compile(increment, atomicRoots, mode).route == Route::Fallback);
     roots[6] = UINT32_MAX;
     assert(native::compile(sum, roots).route == Route::Fallback);
     assert(native::compile(quad, constants, native::Reduction::SIMD).route == Route::Fallback);
@@ -146,7 +169,21 @@ int main(int argc, char **argv) {
     assert(!column.acceptsColumns(512, 256, params));
     assert(pair(column, red).route == Route::Fallback);
     native::Coverage stats;
-    native::compile(loop, {}, native::Reduction::Direct, &stats);
+    auto tiled = native::compile(loop, {}, native::Reduction::Tiled, &stats);
+    assert(tiled.columns && tiled.acceptsColumns(256, 136, params) &&
+           tiled.source.contains("simd_shuffle_xor"));
+    assert(tiled.source == native::compile(loop, {}, native::Reduction::Tiled).source);
+    assert(stats.validSites() && stats.validSSA());
+    auto &store = stats.operations.back();
+    assert(store.block == 5 && std::string_view(store.name) == "image_store");
+    auto &guard = stats.blocks[store.block].instructions[store.index].guard;
+    guard = UINT32_MAX;
+    assert(!stats.validSites());
+    guard = 1;
+    ++store.index; // The following site is s_endpgm, not the store.
+    assert(!stats.validSites());
+    store.index = UINT32_MAX;
+    assert(!stats.validSites());
     assert(stats.counts.at("uniform_branches") == 2 && !stats.counts.at("lane_branches"));
     for (auto block : {0, 2}) {
         auto &node = stats.conditions.at(stats.blocks.at(block).branch);
