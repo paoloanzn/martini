@@ -1,6 +1,9 @@
 #include "compiler.h"
 #include <algorithm>
 #include <array>
+#if defined(__ARM_NEON) && !defined(__FAST_MATH__)
+#include <arm_neon.h>
+#endif
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -1307,6 +1310,27 @@ bool Kernel::acceptsMip(unsigned w, unsigned h, std::span<const uint32_t> params
     center.halfSize = {};
     if (!center.acceptsCenters(w, h, layers, params))
         return false;
+#if defined(__ARM_NEON) && !defined(__FAST_MATH__)
+    // The spacing at 2^13 is 2^-10. Adding then removing that bias
+    // preserves exactly the Q10 lattice in [0,1]. Clamp unsigned bits first
+    // so negatives, infinities and NaNs never enter the arithmetic. Compare
+    // the original bits, not float equality: even negative zero must fail.
+    auto matches = [](float32x4_t x) {
+        auto bits = vreinterpretq_u32_f32(x);
+        auto safe = vreinterpretq_f32_u32(vminq_u32(bits, vdupq_n_u32(0x3f800000)));
+        auto bias = vdupq_n_f32(8192.f);
+        auto rounded = vsubq_f32(vaddq_f32(safe, bias), bias);
+        return vceqq_u32(bits, vreinterpretq_u32_f32(rounded));
+    };
+    while (texels.size() >= 16) {
+        auto data = vld1q_f32_x4(texels.data());
+        auto lo = vandq_u32(matches(data.val[0]), matches(data.val[1]));
+        auto hi = vandq_u32(matches(data.val[2]), matches(data.val[3]));
+        if (!vminvq_u32(vandq_u32(lo, hi)))
+            return false;
+        texels = texels.subspan(16);
+    }
+#endif
     for (float x : texels)
         if (std::signbit(x) || !(x <= 1.f) || std::trunc(x * 1024.f) != x * 1024.f)
             return false;

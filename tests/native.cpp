@@ -350,9 +350,15 @@ int main(int argc, char **argv) {
     uint32_t scale[] = {std::bit_cast<uint32_t>(0.125f), std::bit_cast<uint32_t>(0.125f), 0, 0};
     std::array<float, 64> grid{};
     for (unsigned i = 0; i <= 1024; ++i) {
-        grid[0] = i / 1024.f;
+        grid.fill(i / 1024.f);
         assert(mip.acceptsMip(8, 8, scale, grid));
+        auto bits = std::bit_cast<uint32_t>(grid.front());
+        for (auto adjacent : {bits - 1, bits + 1}) {
+            grid[i % grid.size()] = std::bit_cast<float>(adjacent);
+            assert(!mip.acceptsMip(8, 8, scale, grid));
+        }
     }
+    grid.fill(0);
     assert(!mip.acceptsCenters(8, 8, 1, scale));
     assert(!mip.acceptsMip(8, 8, scale, std::span(grid).first(63)));
     for (auto invalid : {-0.f, -1.f, 0x1p-24f, 1.5f, std::numeric_limits<float>::quiet_NaN(),
