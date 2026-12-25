@@ -77,11 +77,37 @@ int main(int argc, char **argv) {
     auto clear = native::compile(load("d101b70715"), {});
     auto copy = native::compile(load("b6f96675c7"), {});
     assert(!rg.accepts(64, 512, 512));
-    assert(native::fusePrivateImage(args, red).route == Route::Fallback);
-    assert(native::fusePrivateImage(copy, red).route == Route::Fallback);
-    assert(native::fusePrivateImage(red, clear).route == Route::Fallback);
-    assert(native::fusePrivateImage(rg, red).source == red.source);
-    assert(native::fusePrivateImage(clear, red).source == clear.source);
+    native::ImageResource images[] = {{1, 256, 256}, {2, 256, 256, true}, {3, 256, 256}};
+    auto pair = [&](const native::Kernel &a, const native::Kernel &b) {
+        native::ImagePass passes[] = {{&a, a.input.step ? 1u : 0u, 2}, {&b, 2, 3}};
+        return native::fuseImagePasses(images, passes, 0);
+    };
+    assert(pair(args, red).route == Route::Fallback);
+    assert(pair(copy, red).route == Route::Fallback);
+    assert(pair(red, clear).route == Route::Fallback);
+    assert(pair(rg, red).source == red.source);
+    assert(pair(clear, red).source == clear.source);
+    native::ImagePass graph[] = {{&rg, 1, 2}, {&red, 2, 3}, {&clear, 0, 2}, {&red, 2, 3}};
+    auto plan = [&] { return native::fuseImagePasses(images, graph, 0).route; };
+    assert(plan() == Route::Metal);
+    graph[2] = {};
+    assert(plan() == Route::Fallback); // two readers
+    std::swap(graph[1], graph[2]);
+    graph[3] = {};
+    assert(plan() == Route::Fallback); // barrier
+    assert(native::fuseImagePasses(images, graph, SIZE_MAX).route == Route::Fallback);
+    images[1].transient = false;
+    assert(pair(rg, red).route == Route::Fallback);
+    images[1].transient = true;
+    images[1].width = 128;
+    assert(pair(rg, red).route == Route::Fallback);
+    images[1].width = 256;
+    images[2].id = 1;
+    assert(pair(rg, red).route == Route::Fallback);
+    images[2].id = 3;
+    images[0].transient = true;
+    assert(pair(rg, red).route == Route::Fallback);
+    images[0].transient = false;
     auto guarded = native::compile(load("05e074ad67"), {});
     assert(guarded.guarded && guarded.accepts(256, 0, 1024, 60));
     assert(!guarded.accepts(256, 0, 1024, 59));
@@ -118,7 +144,7 @@ int main(int argc, char **argv) {
     params[22] = 136;
     assert(!column.acceptsColumns(256, 135, params));
     assert(!column.acceptsColumns(512, 256, params));
-    assert(native::fusePrivateImage(column, red).route == Route::Fallback);
+    assert(pair(column, red).route == Route::Fallback);
     native::Coverage stats;
     auto empty = native::compile(load("60105ff94c"), {}, native::Reduction::Direct, &stats);
     assert(empty.route == Route::Fallback && stats.rejection == "front:no-body");

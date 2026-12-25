@@ -415,7 +415,6 @@ void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned sampl
     }
     // Two actual programs, synthetic dependency: RG -> RGRR, then R -> RRRR.
     // All resources are separate fresh allocations, never texture views.
-    Pass fused(device, native::fusePrivateImage(passes[0].kernel, passes[1].kernel));
     for (auto [width, height] : {std::pair{1120u, 624u}, std::pair{1920u, 1080u}, std::pair{2560u, 1440u}}) {
         @autoreleasepool {
             auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Uint
@@ -429,6 +428,14 @@ void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned sampl
             auto dst = [device newTextureWithDescriptor:desc];
             if (!src || !tmp || !dst)
                 throw std::runtime_error("missing texture");
+            auto resource = [](Texture t, bool transient = false) {
+                return native::ImageResource{t.gpuResourceID._impl, unsigned(t.width), unsigned(t.height),
+                                             transient};
+            };
+            const native::ImageResource resources[] = {resource(src), resource(tmp, true), resource(dst)};
+            const native::ImagePass graph[] = {{&passes[0].kernel, resources[0].id, resources[1].id},
+                                               {&passes[1].kernel, resources[1].id, resources[2].id}};
+            Pass fused(device, native::fuseImagePasses(resources, graph, 0));
             auto region = MTLRegionMake2D(0, 0, width, height);
             using Pixel = std::array<uint16_t, 4>;
             std::vector<Pixel> input(width * height), result(input.size());

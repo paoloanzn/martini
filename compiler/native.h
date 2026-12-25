@@ -58,9 +58,22 @@ struct Kernel {
     std::string source{};
     bool accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t uniformBytes = 0) const;
 };
-// Caller owns a private temporary with exactly one consumer, equal extents
-// and no aliasing, intervening observers, clears or format conversions.
-Kernel fusePrivateImage(const Kernel &producer, const Kernel &consumer);
+// Closed offline graph: one distinct allocation per nonzero ID. Only
+// whole, single-level RGBA16Uint textures. No views, external aliases or
+// unlisted commands. A transient has no external readers or initial state.
+struct ImageResource {
+    uint64_t id;
+    unsigned width, height;
+    bool transient = false;
+};
+struct ImagePass {
+    const Kernel *kernel;   // null with zero IDs denotes a barrier
+    uint64_t input, output; // input zero for a clear
+};
+// Replace adjacent producer and consumer with one dispatch using the
+// producer input and consumer output, or return Fallback without edits.
+Kernel fuseImagePasses(std::span<const ImageResource> resources, std::span<const ImagePass> passes,
+                       size_t producer);
 std::vector<uint8_t> read(const std::filesystem::path &path);
 // Independent scalar execution over exported SSA, only for one-lane fixtures.
 bool interpretSingle(std::span<const uint8_t> container, std::span<const uint32_t> constants,

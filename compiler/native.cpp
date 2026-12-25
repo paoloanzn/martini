@@ -759,10 +759,50 @@ bool Coverage::validSSA() const {
     }
     return true;
 }
-Kernel fusePrivateImage(const Kernel &a, const Kernel &b) {
-    if (a.columns || b.columns || a.guarded || b.guarded || a.sampled || b.sampled || !a.image || !b.image ||
-        a.route != Route::Metal || b.route != Route::Metal || !b.input.step || a.threads != b.threads ||
-        a.rows != b.rows)
+Kernel fuseImagePasses(std::span<const ImageResource> resources, std::span<const ImagePass> passes,
+                       size_t producer) {
+    if (producer >= passes.size() || passes.size() - producer < 2)
+        return {Route::Fallback};
+    const auto &first = passes[producer], &second = passes[producer + 1];
+    if (!first.kernel || !second.kernel || first.output != second.input || first.input == second.output)
+        return {Route::Fallback};
+    struct Version {
+        ImageResource resource;
+        size_t writer = SIZE_MAX;
+    };
+    std::map<uint64_t, Version> images;
+    for (auto r : resources)
+        if (!r.id || !r.width || !r.height || r.width > 16384 || r.height > 16384 ||
+            !images.emplace(r.id, Version{r}).second)
+            return {Route::Fallback};
+    if (!images.contains(first.output) || !images.at(first.output).resource.transient)
+        return {Route::Fallback};
+    for (size_t i = 0; i < passes.size(); ++i) {
+        auto [kernel, src, dst] = passes[i];
+        if (!kernel && !src && !dst)
+            continue;
+        if (!kernel || kernel->route != Route::Metal || !kernel->image || kernel->columns ||
+            kernel->guarded || kernel->sampled || kernel->array || kernel->halfSize.step ||
+            !kernel->threads || !kernel->rows || !images.contains(dst) || src == dst ||
+            bool(src) != bool(kernel->input.step))
+            return {Route::Fallback};
+        auto &out = images.at(dst);
+        if (out.resource.width % kernel->threads || out.resource.height % kernel->rows)
+            return {Route::Fallback};
+        if (src) {
+            if (!images.contains(src))
+                return {Route::Fallback};
+            auto &in = images.at(src);
+            if ((in.resource.transient && in.writer == SIZE_MAX) || in.resource.width != out.resource.width ||
+                in.resource.height != out.resource.height || (in.writer == producer && i != producer + 1))
+                return {Route::Fallback};
+        }
+        // Every accepted pass fully overwrites its output. Reads after
+        // that write observe the new version, not the eliminated one.
+        out.writer = i;
+    }
+    auto &a = *first.kernel, &b = *second.kernel;
+    if (a.threads != b.threads || a.rows != b.rows)
         return {Route::Fallback};
     Kernel out = b;
     out.input = a.input;
