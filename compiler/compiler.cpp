@@ -213,7 +213,11 @@ enum class Kind {
     Neighbors,
     Average,
     HalfX,
-    HalfY
+    HalfY,
+    QuarterX,
+    QuarterY,
+    QuadNeighbors,
+    QuadAverage
 };
 struct Value {
     Kind kind;
@@ -438,7 +442,12 @@ struct Lower {
         }
         auto a = get(r.src[0]);
         if (op == "ds_swizzle_b32") {
-            require(a.kind == Kind::Channel && kernel.sampled);
+            require(kernel.sampled);
+            if (a.kind == Kind::Average) {
+                require(r.width == 2 || r.width == 16 || r.width == 18);
+                return {Kind::QuadNeighbors, a.number, {}, 1u << r.width};
+            }
+            require(a.kind == Kind::Channel && (r.width == 1 || r.width == 8 || r.width == 9));
             return {Kind::Neighbors, a.number, {}, 1u << r.width};
         }
         if (op == "v_readfirstlane_b32") {
@@ -453,13 +462,28 @@ struct Lower {
             return {Kind::FloatAxis, a.kind == Kind::Linear ? 0u : a.kind == Kind::Row ? 1u : 2u};
         }
         auto b = get(r.src[1]);
-        if (op == "v_lshrrev_b32" && r.width == 2 && a.kind == Kind::Literal && a.number == 1 &&
-            kernel.rows == 8 && kernel.threads == 8) {
+        if (op == "v_lshrrev_b32" && r.width == 2 && a.kind == Kind::Literal &&
+            (a.number == 1 || a.number == 2) && kernel.rows == 8 && kernel.threads == 8) {
             if (b.kind == Kind::Linear && b.number == 1)
-                return {Kind::HalfX};
+                return {a.number == 1 ? Kind::HalfX : Kind::QuarterX};
             if (b.kind == Kind::Row)
-                return {Kind::HalfY};
+                return {a.number == 1 ? Kind::HalfY : Kind::QuarterY};
         }
+        // A fused quarter-scale multiply recreates the local 2x2 average
+        // from the unscaled sum. Its old destination holds another quad.
+        if (op == "v_fmac_f32" && r.width == 3 && a.kind == Kind::Literal && a.number == 0x3e800000 &&
+            b.kind == Kind::Neighbors && b.neighbors == 0x303) {
+            auto acc = get(r.src[2]);
+            require(acc.kind == Kind::QuadNeighbors && acc.number == b.number && !(acc.neighbors & 1));
+            return {Kind::QuadNeighbors, b.number, {}, acc.neighbors | 1};
+        }
+        if (op == "v_add_f32" && r.width == 2 && a.kind == Kind::QuadNeighbors) {
+            require(b.kind == a.kind && a.number == b.number && !(a.neighbors & b.neighbors));
+            return {a.kind, a.number, {}, a.neighbors | b.neighbors};
+        }
+        if (op == "v_mul_legacy_f32" && r.width == 2 && a.kind == Kind::Literal && a.number == 0x3e800000 &&
+            b.kind == Kind::QuadNeighbors && b.neighbors == 0x50005)
+            return {Kind::QuadAverage, b.number};
         if (op == "v_add_f32" && r.width == 2 && a.kind == Kind::Neighbors) {
             if (b.kind == Kind::Channel)
                 b = {Kind::Neighbors, b.number, {}, 1};
@@ -523,16 +547,19 @@ struct Lower {
         auto x = get(r.src[0]), y = get(r.src[1]);
 
         std::string_view op = r.name;
-        if (store && x.kind == Kind::HalfX && y.kind == Kind::HalfY) {
-            require(kernel.output.step && !kernel.halfSize.step && kernel.sampled && !kernel.guarded &&
-                    r.width == 15 && r.stride == unsigned(kernel.array));
+        bool quarter = x.kind == Kind::QuarterX && y.kind == Kind::QuarterY;
+        if (store && (quarter || (x.kind == Kind::HalfX && y.kind == Kind::HalfY))) {
+            require(kernel.output.step && (bool(kernel.halfSize.step) == quarter) &&
+                    !kernel.quarterSize.step && kernel.sampled && !kernel.guarded && r.width == 15 &&
+                    r.stride == unsigned(kernel.array));
             if (kernel.array)
                 require(get(r.displacement).kind == Kind::Layer);
             // The full and reduced outputs must use exactly the same channel
             // projection. Missing channels repeat red, never implicit alpha.
             for (unsigned j = 0; j < 4; ++j) {
                 auto v = get(r.src[2 + j]);
-                require(v.kind == Kind::Average && v.number == kernel.channels[j]);
+                require(v.kind == (quarter ? Kind::QuadAverage : Kind::Average) &&
+                        v.number == kernel.channels[j]);
                 require(v.number == j || v.number == 0);
                 kernel.mipChannels = std::max(kernel.mipChannels, v.number + 1);
             }
@@ -542,7 +569,9 @@ struct Lower {
                 require(b.table != r.table || b.offset != r.offset);
             auto step = kernel.mipChannels == 1 ? 4u : 16u;
             kernel.input.step = kernel.output.step = step;
-            kernel.halfSize = {r.table, r.offset, step};
+            if (quarter)
+                require(kernel.halfSize.table != r.table || kernel.halfSize.offset != r.offset);
+            (quarter ? kernel.quarterSize : kernel.halfSize) = {r.table, r.offset, step};
             return;
         }
         if (op == "image_sample_l" || op == "image_sample_lz") {
@@ -938,23 +967,33 @@ struct Lower {
                 std::string texture =
                     kernel.array ? "texture2d_array<float,access::" : "texture2d<float,access::";
                 std::string layer = kernel.array ? ",p.z" : "";
-                kernel.source = "#include <metal_stdlib>\nusing namespace metal;\nkernel void specialized(" +
-                                texture + "read> src [[texture(0)]]," + texture +
-                                "write> dst [[texture(1)]]," + texture +
-                                "write> mip [[texture(2)]],uint3 p [[thread_position_in_grid]]) {\n"
-                                "    float4 total=0;\n"
-                                "    for(uint i=0;i<4;i++) {\n"
-                                "        uint2 q=p.xy*2+uint2(i&1,i>>1);\n"
-                                "        float4 x=src.read(q" +
-                                layer + ")." + projection +
-                                ";\n"
-                                "        dst.write(x,q" +
-                                layer +
-                                ");\n"
-                                "        total+=x;\n"
-                                "    }\n"
-                                "    mip.write(total*0.25f,p.xy" +
-                                layer + ");\n}";
+                auto &src = kernel.source;
+                src = "#include <metal_stdlib>\nusing namespace metal;\nkernel void specialized(" + texture +
+                      "read> src [[texture(0)]]," + texture + "write> dst [[texture(1)]]," + texture +
+                      "write> mip [[texture(2)]],";
+                auto [gx, gy] = kernel.mipGroup();
+                if (kernel.quarterSize.step) {
+                    // Build coordinates from SIMD indices explicitly. Each SIMD
+                    // group owns complete pairs of rows; no cross-group reads.
+                    src += texture +
+                           "write> small [[texture(3)]],uint3 group [[threadgroup_position_in_grid]],"
+                           "uint lane [[thread_index_in_simdgroup]], uint sg "
+                           "[[simdgroup_index_in_threadgroup]]) {\n";
+                    src += "    constexpr uint W=" + to_string(gx) + ", H=" + to_string(gy) + ";\n";
+                    src += "    uint3 p=group*uint3(W,H,1)+uint3(lane%W,(sg*32+lane)/W,0);\n";
+                } else
+                    src += "uint3 p [[thread_position_in_grid]]) {\n";
+                src += "    float4 total=0;\n    for(uint i=0;i<4;i++) {\n        uint2 "
+                       "q=p.xy*2+uint2(i&1,i>>1);\n";
+                src += "        float4 x=src.read(q" + layer + ")." + projection + ";\n";
+                src += "        dst.write(x,q" + layer + ");\n        total+=x;\n    }\n";
+                src += "    mip.write(total*0.25f,p.xy" + layer + ");\n";
+                if (kernel.quarterSize.step) {
+                    src += "    total+=simd_shuffle_xor(total,1);\n    "
+                           "total+=simd_shuffle_xor(total,ushort(W));\n";
+                    src += "    if(((p.x|p.y)&1)==0) small.write(total*0.0625f,p.xy/2" + layer + ");\n";
+                }
+                src += "}\n";
             } else
                 kernel.source = imageSource(kernel);
             return kernel;
@@ -1207,8 +1246,16 @@ bool Kernel::acceptsColumns(unsigned width, unsigned height, std::span<const uin
     return route == Route::Metal && columns && width == threads && height && height <= 16384 &&
            params.size() > countWord && params[countWord] <= height;
 }
+std::array<unsigned, 2> Kernel::mipGroup() const {
+    if (!quarterSize.step)
+        return {8, 8};
+    return mipChannels == 1 ? std::array{8u, 4u} : std::array{16u, 8u};
+}
 bool Kernel::acceptsMip(unsigned w, unsigned h, std::span<const uint32_t> params,
-                        std::span<const float> texels, unsigned layers) const {
+                        std::span<const float> texels, unsigned layers, unsigned simdWidth) const {
+    auto [gx, gy] = mipGroup();
+    if (quarterSize.step && (simdWidth != 32 || w % (2 * gx) || h % (2 * gy)))
+        return false;
     if (!halfSize.step || !mipChannels || w > 16384 || h > 16384 || layers > 2048 ||
         texels.size() != size_t(w) * h * layers * (mipChannels == 1 ? 1 : 4))
         return false;

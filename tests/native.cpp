@@ -373,6 +373,14 @@ int main(int argc, char **argv) {
     assert(!arrayMip.acceptsMip(8, 8, scale, slices) && !rgbMip.acceptsMip(8, 8, scale, slices, 2));
     slices.back() = 0.1f;
     assert(!arrayMip.acceptsMip(8, 8, scale, slices, 2));
+    auto three = native::compile(load("567be080f575"), {});
+    uint32_t wideScale[] = {std::bit_cast<uint32_t>(1.f / 16), std::bit_cast<uint32_t>(1.f / 8), 0, 0};
+    std::array<float, 128> wide{};
+    assert(three.quarterSize.step == 4 && three.acceptsMip(16, 8, wideScale, wide, 1, 32));
+    assert(!three.acceptsMip(16, 8, wideScale, wide, 1, 64));
+    assert(!three.acceptsMip(16, 8, wideScale, wide));
+    grid.fill(1.f);
+    assert(!three.acceptsMip(8, 8, scale, grid, 1, 32));
     auto loop = load("d7b041be3f");
     auto column = native::compile(loop, {}, native::Reduction::Group);
     uint32_t params[23] = {};

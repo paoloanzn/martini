@@ -108,6 +108,11 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
                 puts("  requires acceptsScatter on immutable pairs before dispatch");
             if (k.columns)
                 printf("  single group; check acceptsColumns with height in params[%u]\n", k.countWord);
+            if (k.quarterSize.step) {
+                auto [gx, gy] = k.mipGroup();
+                printf("  quarter size: user[%u] + %u bytes at texture(3), SIMD32, exact %ux%ux1 groups\n",
+                       k.quarterSize.table, k.quarterSize.offset, gx, gy);
+            }
             if (k.halfSize.step)
                 printf("  half size: user[%u] + %u bytes; requires acceptsMip, dispatch at half extents%s\n",
                        k.halfSize.table, k.halfSize.offset, k.array ? " per array layer" : "");

@@ -59,10 +59,12 @@ struct Kernel {
     // Non-aliasing mip pair (textures 1 and 2), R32Float for one sampled
     // channel or RGBA32Float for 2..4 sampled channels. Immutable Q10
     // input snapshot; dispatch one thread per 2x2 quad, not per pixel.
-    Binding halfSize{};
+    Binding halfSize{}, quarterSize{};
+    // Third output at texture(3): SIMD32, full mipGroup() groups over the half grid.
+    std::array<unsigned, 2> mipGroup() const;
     unsigned mipChannels = 0;
     bool acceptsMip(unsigned w, unsigned h, std::span<const uint32_t> params, std::span<const float> texels,
-                    unsigned layers = 1) const;
+                    unsigned layers = 1, unsigned simdWidth = 0) const;
     unsigned reciprocalX = 0, reciprocalY = 0, lod = UINT32_MAX;
     // Matched one-mip RGBA8Unorm views, no swizzle or aliasing. Check
     // immutable parameter snapshot before using the center specialization.

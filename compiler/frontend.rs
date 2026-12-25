@@ -440,6 +440,42 @@ fn initializer(
     }
     Some(())
 }
+// A split array address or a second set of XORs is only supported for
+// a full, half and optionally quarter chain. Moves and shifts can occur
+// between stores. Check both axes against the original full-size SSA.
+fn mip_stores(out: &[Record], levels: usize) -> Option<()> {
+    let mut images = out.iter().filter(|r| r.name.starts_with(b"image_"));
+    let sample = images.next()?;
+    let full = images.next()?;
+    if !sample.name.starts_with(b"image_sample_l\0")
+        || !full.name.starts_with(b"image_store\0")
+        || sample.stride != full.stride
+        || !out.iter().any(|r| r.name.starts_with(b"ds_swizzle_b32\0"))
+    {
+        return None;
+    }
+    for level in 1..levels {
+        let store = images.next()?;
+        if !store.name.starts_with(b"image_store\0")
+            || store.stride != full.stride
+            || store.displacement != full.displacement
+        {
+            return None;
+        }
+        for axis in 0..2 {
+            if !out.iter().any(|r| {
+                r.name.starts_with(b"v_lshrrev_b32\0")
+                    && u64::from(r.dst[0]) == store.src[axis]
+                    && r.width == 2
+                    && r.src[0] == (1 << 32 | level as u64)
+                    && r.src[1] == full.src[axis]
+            }) {
+                return None;
+            }
+        }
+    }
+    images.next().is_none().then_some(())
+}
 fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
     report.reason = "ssa";
     let (p, st) = range::build(&n.code, n.wave64, n.vgprs).ok()?;
@@ -527,6 +563,7 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
     report.reason = "io";
     let io = io::raise(&p, n).ok()?;
     let mut output = None;
+    let mut mip_levels = 0;
     let local = if init {
         let [(id, io::Input::ThreadIdInGroup(0))] = io.inputs.as_slice() else {
             return None;
@@ -712,7 +749,7 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                         addr: Some(Operand::Vector { reg: a, dwords: 1 }),
                         data,
                         offset0: 31,
-                        offset1: mask @ (4 | 32 | 36),
+                        offset1: mask @ (4 | 32 | 36 | 8 | 64 | 72),
                         gds: false,
                     },
                     "ds_swizzle_b32",
@@ -725,6 +762,12 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                     r.dst[0] = i.write(Reg::V(*d))?.0;
                     r.src[0] = i.read(Reg::V(*a))?.0.into();
                     r.width = (*mask / 4).into();
+                    if matches!(r.width, 2 | 16 | 18) && mip_levels != 3 {
+                        if b.insts.iter().filter(|i| i.name() == "image_store").count() != 3 {
+                            return None;
+                        }
+                        mip_levels = 3;
+                    }
                 }
                 (Fields::Valu(v), _)
                     if *v
@@ -807,6 +850,16 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                     for (j, &o) in v.src.iter().enumerate() {
                         r.src[j] = read(i, o)?;
                     }
+                    if i.name() == "v_fmac_f32" {
+                        // The old destination is an arithmetic input, not
+                        // merely the dependency of a masked VGPR write.
+                        let dst = reg(v.dst?)?;
+                        if r.width != 2 || i.writes.len() != 1 {
+                            return None;
+                        }
+                        r.src[2] = i.read(dst)?.0.into();
+                        r.width = 3;
+                    }
                 }
                 (
                     Fields::Image {
@@ -848,7 +901,7 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                             Operand::Vector { reg: x, dwords: 1 },
                             Operand::Vector { reg: y, dwords: 1 },
                         ] => (*x, *y, None, 2),
-                        // Only the final half-size array store may split XYZ.
+                        // Only the reduced array stores may split XYZ.
                         // Its layer is a separate operand, not necessarily X+2.
                         [
                             Operand::Vector { reg: x, dwords: 1 },
@@ -859,35 +912,10 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                             && n.wave64
                             && cs.threads == [8, 8, 1]
                             && blocks.len() == 1
-                            && index + 2 == b.insts.len() =>
+                            && (index + 2 == b.insts.len()
+                                || (mip_levels == 3 && index + 3 == b.insts.len())) =>
                         {
-                            let (full, prior) = out.split_last()?;
-                            let mut images = prior.iter().filter(|r| r.name.starts_with(b"image_"));
-                            let sample = images.next()?;
-                            if !sample.name.starts_with(b"image_sample_l\0")
-                                || sample.stride != 1
-                                || images.next().is_some()
-                                || !full.name.starts_with(b"image_store\0")
-                                || full.stride != 1
-                                || full.displacement != i.read(Reg::V(*z))?.0
-                                || !prior
-                                    .iter()
-                                    .any(|r| r.name.starts_with(b"ds_swizzle_b32\0"))
-                            {
-                                return None;
-                            }
-                            for (axis, coord) in [*x, *y].into_iter().enumerate() {
-                                let half = i.read(Reg::V(coord))?.0;
-                                if !out.iter().any(|r| {
-                                    r.name.starts_with(b"v_lshrrev_b32\0")
-                                        && r.dst[0] == half
-                                        && r.width == 2
-                                        && r.src[0] == (1 << 32 | 1)
-                                        && r.src[1] == full.src[axis]
-                                }) {
-                                    return None;
-                                }
-                            }
+                            mip_levels = mip_levels.max(2);
                             (*x, *y, Some(*z), 3)
                         }
                         _ => return None,
@@ -1044,6 +1072,10 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
             }
             out.push(r);
         }
+    }
+    if mip_levels != 0 {
+        report.reason = "image_store";
+        mip_stores(&out, mip_levels)?;
     }
     // A header alone collides with the fallback sentinel.
     if out.len() == 1 {
