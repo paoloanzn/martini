@@ -1034,8 +1034,10 @@ bool ShaderIR::validSSA() const {
     }
     return true;
 }
-bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment) {
-    return vertex.route == Route::Vertex && fragment.route == Route::Fragment;
+bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw) {
+    return vertex.route == Route::Vertex && fragment.route == Route::Fragment && draw.firstVertex == 0 &&
+           draw.vertexCount == 3 && draw.samples == 1 && draw.nonIndexedTriangle && draw.noCull &&
+           draw.noCapture && draw.onlyR32Float && draw.redOnly && draw.noBlend && draw.noDepthStencil;
 }
 Kernel fuseImagePasses(std::span<const ImageResource> resources, std::span<const ImagePass> passes,
                        size_t producer) {

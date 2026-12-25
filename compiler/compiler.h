@@ -86,7 +86,12 @@ struct Kernel {
 };
 // Only position is retained. Link to the input-free fragment contract above,
 // no stream capture, no culling, one nonindexed triangle with vertex IDs 0..2.
-bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment);
+struct FullscreenDraw {
+    unsigned firstVertex = 0, vertexCount = 0, samples = 0;
+    bool nonIndexedTriangle = false, noCull = false, noCapture = false;
+    bool onlyR32Float = false, redOnly = false, noBlend = false, noDepthStencil = false;
+};
+bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw);
 // Closed offline graph: one distinct allocation per nonzero ID. Only
 // whole, single-level RGBA16Uint textures. No views, external aliases or
 // unlisted commands. A transient has no external readers or initial state.

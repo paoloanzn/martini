@@ -59,8 +59,32 @@ int main(int argc, char **argv) {
     auto near = native::compile(load("506b9f66f2"), {});
     auto far = native::compile(load("666e629240"), {});
     assert(!near.fullscreenFar && far.fullscreenFar && near.source != far.source);
-    assert(native::canLinkFullscreen(near, fragment) && native::canLinkFullscreen(far, fragment));
-    assert(!native::canLinkFullscreen(fragment, near) && !native::canLinkFullscreen(near, near));
+    native::FullscreenDraw draw{.vertexCount = 3,
+                                .samples = 1,
+                                .nonIndexedTriangle = true,
+                                .noCull = true,
+                                .noCapture = true,
+                                .onlyR32Float = true,
+                                .redOnly = true,
+                                .noBlend = true,
+                                .noDepthStencil = true};
+    assert(native::canLinkFullscreen(near, fragment, draw) && native::canLinkFullscreen(far, fragment, draw));
+    assert(!native::canLinkFullscreen(fragment, near, draw) && !native::canLinkFullscreen(near, near, draw));
+    assert(!native::canLinkFullscreen(near, fragment, {}));
+    for (auto field : {&native::FullscreenDraw::nonIndexedTriangle, &native::FullscreenDraw::noCull,
+                       &native::FullscreenDraw::noCapture, &native::FullscreenDraw::onlyR32Float,
+                       &native::FullscreenDraw::redOnly, &native::FullscreenDraw::noBlend,
+                       &native::FullscreenDraw::noDepthStencil}) {
+        auto invalid = draw;
+        invalid.*field = false;
+        assert(!native::canLinkFullscreen(near, fragment, invalid));
+    }
+    for (auto field : {&native::FullscreenDraw::firstVertex, &native::FullscreenDraw::vertexCount,
+                       &native::FullscreenDraw::samples}) {
+        auto invalid = draw;
+        ++(invalid.*field);
+        assert(!native::canLinkFullscreen(near, fragment, invalid));
+    }
     auto quad = load("9146291b38");
     assert(native::compile({}, {}).route == Route::Invalid);
     assert(native::compile(std::span(quad).first(31), {}).route == Route::Invalid);

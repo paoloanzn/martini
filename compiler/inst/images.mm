@@ -672,8 +672,6 @@ void zeroFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::f
         for (const auto &vertex : vertices)
             @autoreleasepool {
                 auto pair = std::string(vertex.path) + " + " + fragment.path;
-                if (!native::canLinkFullscreen(vertex.kernel, fragment.kernel))
-                    throw std::runtime_error("unsupported fullscreen pair: " + pair);
                 NSError *error = nil;
                 auto pipeline = [MTLRenderPipelineDescriptor new];
                 pipeline.vertexFunction = vertex.function;
@@ -682,6 +680,23 @@ void zeroFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::f
                 pipeline.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
                 pipeline.colorAttachments[0].writeMask = MTLColorWriteMaskRed;
                 pipeline.colorAttachments[0].blendingEnabled = NO;
+                auto color = pipeline.colorAttachments[0];
+                // Fresh pipeline and render pass, no other targets or capture.
+                native::FullscreenDraw draw{
+                    .firstVertex = 0,
+                    .vertexCount = 3,
+                    .samples = unsigned(pipeline.rasterSampleCount),
+                    .nonIndexedTriangle = true,
+                    .noCull = true,
+                    .noCapture = true,
+                    .onlyR32Float = target.pixelFormat == MTLPixelFormatR32Float &&
+                                    color.pixelFormat == target.pixelFormat,
+                    .redOnly = color.writeMask == MTLColorWriteMaskRed,
+                    .noBlend = !color.blendingEnabled,
+                    .noDepthStencil = pipeline.depthAttachmentPixelFormat == MTLPixelFormatInvalid &&
+                                      pipeline.stencilAttachmentPixelFormat == MTLPixelFormatInvalid};
+                if (!native::canLinkFullscreen(vertex.kernel, fragment.kernel, draw))
+                    throw std::runtime_error("unsupported fullscreen pair: " + pair);
                 auto state = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
                 if (!state)
                     throw std::runtime_error(error.localizedDescription.UTF8String);
@@ -700,7 +715,9 @@ void zeroFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::f
                 [enc setRenderPipelineState:state];
                 [enc setCullMode:MTLCullModeNone];
                 [enc setScissorRect:scissor];
-                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                        vertexStart:draw.firstVertex
+                        vertexCount:draw.vertexCount];
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
