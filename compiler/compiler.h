@@ -26,7 +26,8 @@ enum class Route {
     UniformFragment,
     Parity,
     Radial,
-    AttributeVertex
+    AttributeVertex,
+    AlphaDepth
 };
 // One non-aliasing linear buffer per role, bound at offset zero. Table
 // offsets are in bytes; step is the number of bytes reserved per grid lane.
@@ -48,6 +49,10 @@ struct Kernel {
     std::array<uint32_t, 4> colorBits{}; // Exact R32Float or RGBA32Float bits.
     std::array<unsigned, 4> attributeWidths{};
     unsigned positionWords = 0;
+    // Alpha depth is a conditional, fragment-free plan. The offset word
+    // addresses alphaIndices; the texture/sampler heaps follow it in order.
+    unsigned alphaIndexWord = 0;
+    Binding alphaIndices{}, alphaScale{}, alphaThreshold{}, alphaSampler{}, alphaTextures{};
     bool radialBypass = false;  // Require a uniform branch around all dynamic sampling.
     bool fullscreenUV = false;  // Original Generic row 1 is (U,V,0,1).
     bool fullscreenFar = false; // Position.Z is 1 instead of 0 for fullscreen vertices.
@@ -177,6 +182,18 @@ struct DepthDraw {
     bool unobservedFragment = false; // No queries or counters observing fragment execution.
     bool unitViewport = false;       // Origin (0,0), size width x height, ordinary pixel centers.
 };
+// All bindings describe the original frozen draw. verifiedDescriptors
+// certifies table/heap provenance and bounds, including the resolved texture
+// index. Require resident 2D RGBA8Unorm, identity alpha throughout all mips,
+// ordinary noncomparison filtering with nonnegative border, no feedback.
+struct AlphaBindings {
+    unsigned indexOffset = 0, textureIndex = 0;
+    size_t textureHeapBytes = 0, samplerHeapBytes = 0;
+    std::span<const uint32_t> indices{}, scale{}, threshold{};
+    bool residentRGBA8 = false, standardSampler = false, verifiedDescriptors = false, unaliased = false;
+};
+// Success: use the original vertex alone with unchanged depth state.
+bool canLinkAlpha(const Kernel &vertex, const Kernel &alpha, const DepthDraw &draw, const AlphaBindings &b);
 enum class RadialPlan { Fallback, Fragment, VertexOnly, Clear };
 // VertexOnly uses fullscreenSource(true) without a fragment function.
 // Clear always writes 1, including for near-plane vertices.

@@ -627,7 +627,7 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
         auto k = native::compile(bytes, {});
         if (k.route != route)
             throw std::runtime_error(std::string("unexpected fullscreen route: ") + path);
-        auto function = metalFunction(k.source, entry, path);
+        auto function = route == native::Route::AlphaDepth ? nil : metalFunction(k.source, entry, path);
         return Stage{path, std::move(k), function};
     };
     constexpr struct {
@@ -917,6 +917,7 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
         const char *path, *sha;
         unsigned offset;
         bool radial = false, bypass = false;
+        unsigned alphaIndexWord = 0;
     } depthPrograms[] = {
         {"61/614f1d30ab9f88c05f75999e1999d5c0dcf7a606cf05b52b7f3a8e923f1c250d.bin",
          "2777d88d0fd8ddffd00dc966689c202970bf59c534fdf3faaeb60b0f39338939", 0},
@@ -926,6 +927,10 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
          "f20b4faa360722c8243ab78cd2794150e7eaf756374adc3c043bc8b0b9b00f87", 160, true},
         {"61/61eb9a7f423e7ced6f8c63a6c555cc57e03b608a157d9b231d6a72eed60a6cc4.bin",
          "0696d74baae44cedf38f9d85a3beaa3eca32dc82a744f53193c86b7f73ba9b45", 96, true, true},
+        {"92/922686a34c7b220d027153230f6e6a3a21c3c2dd18d61062b5276e79a8f4054b.bin",
+         "82fd94a645365527715dd5362e6d6d4380a165fddf175cb61c2c5a3e0d96c7d2", 0, false, false, 13},
+        {"68/684955a4402c8b689310733392355343a44a7b03a93accf2f5bddafd3d222f3d.bin",
+         "c88858e9a3442d49ad872eb22a6be40f1cc061ee96413e57d06394e554762425", 0, false, false, 14},
     };
     MTLTextureDescriptor *depthDesc = [desc copy];
     depthDesc.pixelFormat = MTLPixelFormatDepth32Float;
@@ -963,23 +968,60 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
     params[416 / 4] = std::bit_cast<uint32_t>(1.f);
     params[420 / 4] = std::bit_cast<uint32_t>(-2.f);
     params[428 / 4] = std::bit_cast<uint32_t>(1.f);
+    // Frozen SRV snapshots. Both the index and threshold have decoy words at byte zero.
+    constexpr uint32_t indices[] = {99, 3};
+    constexpr uint32_t scale[] = {std::bit_cast<uint32_t>(1.f)};
+    constexpr uint32_t alphaThreshold[] = {0x3f800000u, 0};
+    constexpr uint32_t positiveThreshold[] = {0x3f800000u, std::bit_cast<uint32_t>(0.25f)};
+    const native::AlphaBindings bindings{.indexOffset = 4,
+                                         .textureIndex = indices[1],
+                                         .textureHeapBytes = (indices[1] + 1) * 32,
+                                         .samplerHeapBytes = 1072 + 16,
+                                         .indices = indices,
+                                         .scale = scale,
+                                         .threshold = alphaThreshold,
+                                         .residentRGBA8 = true,
+                                         .standardSampler = true,
+                                         .verifiedDescriptors = true,
+                                         .unaliased = true};
+    auto alphaDraw = depthDraw;
+    alphaDraw.noDepthBounds = alphaDraw.unitDepthRange = alphaDraw.unobservedFragment = true;
     size_t depthPairs = 0;
-    for (auto [path, sha, offset, radial, bypass] : depthPrograms) {
-        auto fragment =
-            compile(path, sha, radial ? native::Route::Radial : native::Route::Depth, @"specialized");
+    for (auto [path, sha, offset, radial, bypass, alphaIndexWord] : depthPrograms) {
+        bool alpha = alphaIndexWord != 0;
+        auto route = alpha    ? native::Route::AlphaDepth
+                     : radial ? native::Route::Radial
+                              : native::Route::Depth;
+        auto fragment = compile(path, sha, route, @"specialized");
         const auto &k = fragment.kernel;
         if (k.radialBypass != bypass)
             throw std::runtime_error(std::string("unexpected radial bypass flag: ") + path);
-        if (radial ? k.uniform != native::Binding{9, offset, 432}
-                   : k.depthThreshold != native::Binding{9, offset, 4} ||
-                         k.depthFrame != native::Binding{8, 1152, 1524})
+        if (alpha) {
+            if (k.alphaIndexWord != alphaIndexWord || !k.source.empty())
+                throw std::runtime_error(std::string("unexpected alpha depth kernel: ") + path);
+        } else if (radial ? k.uniform != native::Binding{9, offset, 432}
+                          : k.depthThreshold != native::Binding{9, offset, 4} ||
+                                k.depthFrame != native::Binding{8, 1152, 1524})
             throw std::runtime_error(std::string("unexpected depth bindings: ") + path);
         std::array<uint32_t, 1524 / 4> frame{};
         frame.back() = 54;
         const uint32_t threshold[] = {std::bit_cast<uint32_t>(offset ? 1.25f : 1.f)};
         for (const auto &vertex : vertices) {
             auto pair = std::string(vertex.path) + " + " + path;
-            if (radial) {
+            if (alpha) {
+                if (native::canLinkAlpha(vertex.kernel, k, alphaDraw, bindings) != vertex.kernel.fullscreenUV)
+                    throw std::runtime_error("unexpected alpha link: " + pair);
+                if (!vertex.kernel.fullscreenUV)
+                    continue;
+                auto invalid = bindings;
+                invalid.threshold = positiveThreshold;
+                if (native::canLinkAlpha(vertex.kernel, k, alphaDraw, invalid))
+                    throw std::runtime_error("accepted positive alpha threshold: " + pair);
+                invalid = bindings;
+                invalid.indexOffset = 0;
+                if (native::canLinkAlpha(vertex.kernel, k, alphaDraw, invalid))
+                    throw std::runtime_error("accepted wrong texture index: " + pair);
+            } else if (radial) {
                 if (native::canLinkRadial(vertex.kernel, k, depthDraw, params) != vertex.kernel.fullscreenUV)
                     throw std::runtime_error("unexpected radial link: " + pair);
                 if (!vertex.kernel.fullscreenUV)
@@ -1003,7 +1045,7 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                 [depth replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:width * 4];
                 auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 pass.depthAttachment.texture = depth;
-                auto draw = depthDraw;
+                auto draw = alpha ? alphaDraw : depthDraw;
                 draw.alwaysCompare = compare == MTLCompareFunctionAlways;
                 draw.depthWrites = write;
                 draw.noDepthBounds = draw.unitDepthRange = true;
@@ -1019,6 +1061,8 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                                            .store = true,
                                            .singleLayer = true,
                                            .noAlphaToOne = true};
+                if (alpha && !native::canLinkAlpha(vertex.kernel, k, draw, bindings))
+                    throw std::runtime_error("unsupported alpha draw: " + pair);
                 auto value = native::depthClear(vertex.kernel, k, draw, coverage, frame, threshold);
                 if (value.has_value() != (full && !radial))
                     throw std::runtime_error("unexpected depth clear eligibility: " + pair);
@@ -1049,7 +1093,8 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                 auto cb = [queue commandBuffer];
                 auto enc = [cb renderCommandEncoderWithDescriptor:pass];
                 if (!clear) {
-                    [enc setRenderPipelineState:plan == Plan::VertexOnly ? vertexOnly : state];
+                    // Only radial depth forces Z=1. Alpha keeps the original vertex and has no fragment.
+                    [enc setRenderPipelineState:radial && plan == Plan::VertexOnly ? vertexOnly : state];
                     [enc setDepthStencilState:ds];
                     [enc setViewport:MTLViewport{0, 0, width, height, 0, 1}];
                     [enc setCullMode:MTLCullModeNone];
@@ -1073,13 +1118,15 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
             };
             auto verifyDepth = [&](const auto &snapshot) {
                 for (auto plan : {Plan::Fragment, Plan::VertexOnly}) {
-                    if (!radial && plan == Plan::VertexOnly)
+                    if ((alpha && plan == Plan::Fragment) || (!alpha && !radial && plan == Plan::VertexOnly))
                         continue;
                     check(plan, snapshot, MTLCompareFunctionLess, true, !far);
                     check(plan, snapshot, MTLCompareFunctionGreater, true, far);
                     check(plan, snapshot, MTLCompareFunctionAlways, false, false);
                     check(plan, snapshot, MTLCompareFunctionAlways, true, true);
                 }
+                if (alpha)
+                    return;
                 check(Plan::Fragment, snapshot, MTLCompareFunctionAlways, true, true, true);
                 check(Plan::Clear, snapshot, MTLCompareFunctionAlways, true, true, true);
             };

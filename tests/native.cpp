@@ -228,6 +228,40 @@ int main(int argc, char **argv) {
             assert(!native::canLinkRadial(near, radial, raster, invalid));
         }
     }
+    native::Coverage alphaIR;
+    auto alpha = native::compile(load("922686a34c7b"), {}, native::Reduction::Direct, &alphaIR);
+    assert(alpha.route == Route::AlphaDepth && alpha.source.empty() && alphaIR.validSites() &&
+           alphaIR.validSSA());
+    assert(alpha.alphaIndexWord == 13 && alpha.alphaScale.offset == 0 && alpha.alphaThreshold.offset == 32);
+    auto alphaDraw = raster;
+    alphaDraw.noDepthBounds = alphaDraw.unobservedFragment = true;
+    uint32_t indices[] = {0, 4}, factor[] = {0x3f800000}, cutoff[] = {0, 0};
+    native::AlphaBindings bindings{4, 4, 160, 1088, indices, factor, cutoff, true, true, true, true};
+    auto alphaEligible = [&] { return native::canLinkAlpha(near, alpha, alphaDraw, bindings); };
+    assert(alphaEligible());
+    for (auto field : {&native::AlphaBindings::residentRGBA8, &native::AlphaBindings::verifiedDescriptors,
+                       &native::AlphaBindings::standardSampler, &native::AlphaBindings::unaliased}) {
+        bindings.*field = false;
+        assert(!alphaEligible());
+        bindings.*field = true;
+    }
+    bindings.textureHeapBytes--;
+    assert(!alphaEligible());
+    bindings.textureHeapBytes++;
+    bindings.samplerHeapBytes--;
+    assert(!alphaEligible());
+    bindings.samplerHeapBytes++;
+    indices[1] = bindings.textureIndex = UINT32_MAX;
+    bindings.textureHeapBytes = SIZE_MAX;
+    assert(!alphaEligible());
+    indices[1] = bindings.textureIndex = 4;
+    bindings.indexOffset = 8;
+    assert(!alphaEligible());
+    bindings.indexOffset = 4;
+    for (auto bits : {0x7fc00000u, 0xff800000u, 0x3f800000u}) {
+        cutoff[1] = bits;
+        assert(!alphaEligible());
+    }
     auto planState = raster;
     planState.unobservedFragment = planState.unitDepthRange = planState.noDepthBounds = true;
     planState.alwaysCompare = planState.depthWrites = true;

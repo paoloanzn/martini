@@ -1184,6 +1184,21 @@ static bool compatibleDepth(const Kernel &vertex, const DepthDraw &draw) {
            draw.noCull && draw.noCapture && draw.singleSampleDepth32Only && draw.noBias && draw.lateTests &&
            draw.immutableInputs;
 }
+bool canLinkAlpha(const Kernel &vertex, const Kernel &alpha, const DepthDraw &draw, const AlphaBindings &b) {
+    if (alpha.route != Route::AlphaDepth || !compatibleDepth(vertex, draw) || !vertex.fullscreenUV ||
+        !draw.unitViewport || !draw.noDepthBounds || !draw.unobservedFragment || !b.residentRGBA8 ||
+        !b.standardSampler || !b.verifiedDescriptors || !b.unaliased || b.indexOffset % 4 ||
+        b.indexOffset / 4 >= b.indices.size() || b.scale.empty() || b.threshold.size() < 2)
+        return false;
+    auto index = b.indices[b.indexOffset / 4];
+    if (index != b.textureIndex || index > UINT32_MAX / 32 || index >= b.textureHeapBytes / 32 ||
+        b.samplerHeapBytes < alpha.alphaSampler.offset + 16)
+        return false;
+    // With unit scale the legacy product is nonnegative. Strict greater
+    // discards no covered lane, even when both threshold and alpha are zero.
+    float cutoff = std::bit_cast<float>(b.threshold[1]);
+    return b.scale[0] == 0x3f800000u && std::isfinite(cutoff) && cutoff <= 0;
+}
 bool canLinkRadial(const Kernel &vertex, const Kernel &depth, const DepthDraw &draw,
                    std::span<const uint32_t> params) {
     if (depth.route != Route::Radial || !compatibleDepth(vertex, draw) || !vertex.fullscreenUV ||
@@ -1502,7 +1517,7 @@ std::vector<uint8_t> read(const std::filesystem::path &path) {
 }
 static bool pixelStage(std::string_view stage) {
     return stage == "pixel" || stage == "uniform_pixel" || stage == "parity_pixel" ||
-           stage == "radial_depth" || stage == "bypass_depth" || stage == "depth";
+           stage == "alpha_depth" || stage == "radial_depth" || stage == "bypass_depth" || stage == "depth";
 }
 bool ShaderIR::validSites() const {
     if (blocks.empty() || operations.empty() || operations.front().block != UINT32_MAX)
@@ -1689,6 +1704,35 @@ vertex float4 attributes(uint id [[vertex_id]],device const float *stream [[buff
         vertex.fullscreenUV = ir.operations.front().offset == 1;
         vertex.source = fullscreenSource(vertex.fullscreenFar);
         return vertex;
+    }
+    if (std::string_view(ir.operations.front().name) == "alpha_depth") {
+        if (count != 6 || mode != Reduction::Direct || ir.blocks.size() != 3) {
+            ir.rejection = "lower:alpha";
+            return {Route::PixelFallback};
+        }
+        auto &sampler = ir.operations[1], &index = ir.operations[2], &texture = ir.operations[3],
+             &scale = ir.operations[4], &threshold = ir.operations[5];
+        auto scalar = [](const Record &r) {
+            return std::string_view(r.name) == "s_buffer_load_dword" && r.width == 1;
+        };
+        if (!scalar(index) || !scalar(scale) || !scalar(threshold) || index.table != 8 ||
+            index.offset != 1856 || index.stride != 1 || scale.table != 9 || threshold.table != 9 ||
+            scale.stride != 128 || threshold.stride != 68 || scale.displacement ||
+            threshold.displacement != 4 || std::string_view(sampler.name) != "s_load_dwordx4" ||
+            sampler.width != 4 || sampler.offset != 1072 ||
+            std::string_view(texture.name) != "s_load_dwordx8" || texture.width != 8 || texture.offset ||
+            (texture.table != 14 && texture.table != 15) || sampler.table != texture.table + 1) {
+            ir.rejection = "lower:alpha-bindings";
+            return {Route::PixelFallback};
+        }
+        Kernel k{Route::AlphaDepth};
+        k.alphaIndexWord = texture.table - 1;
+        k.alphaIndices = {index.table, index.offset, 4};
+        k.alphaScale = {scale.table, scale.offset, 4};
+        k.alphaThreshold = {threshold.table, threshold.offset, 8};
+        k.alphaSampler = {sampler.table, sampler.offset, 16};
+        k.alphaTextures = {texture.table, texture.offset, 32};
+        return k;
     }
     bool bypass = std::string_view(ir.operations.front().name) == "bypass_depth";
     if (bypass || std::string_view(ir.operations.front().name) == "radial_depth") {

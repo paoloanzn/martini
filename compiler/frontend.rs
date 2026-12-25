@@ -1582,6 +1582,403 @@ fn export_depth(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option
     Some(vec![Record::new("depth")?, frame, threshold, depth])
 }
 
+// The relocated form saves the primitive mask before reusing s17 and moves
+// the resource heap pointer to s10. Nothing else may change the sample/test.
+fn alpha_code(
+    p: &winmac_shader::ir::Program,
+    st: &winmac_shader::structure::Structured,
+    relocated: bool,
+    scale: i32,
+    threshold: i32,
+) -> Option<()> {
+    use Operand::Const;
+    use pixel_ops::{load, s, sop, v, valu};
+    let exec = s(126, 2);
+    let mask = s(if relocated { 12 } else { 18 }, 2);
+    let (index, factor, sampler, texture) = if relocated {
+        (4, 20, 16, 4)
+    } else {
+        (0, 8, 28, 0)
+    };
+    let mov = |dst, src| ("s_mov_b32", sop(s(dst, 1), &[src]));
+    let zero = Const(128);
+    let mut ops = vec![
+        ("s_mov_b64", sop(mask, &[exec])),
+        ("s_wqm_b64", sop(exec, &[exec])),
+        mov(24, s(9, 1)),
+        mov(9, zero),
+        mov(25, zero),
+        ("s_load_dwordx4", load(s(index, 4), s(8, 2), 1856)),
+    ];
+    if relocated {
+        ops.extend([mov(2, s(17, 1)), mov(17, zero)]);
+    } else {
+        ops.extend([mov(4, s(15, 1)), mov(5, zero)]);
+    }
+    ops.extend([
+        ("s_load_dwordx4", load(s(factor, 4), s(24, 2), scale)),
+        (
+            "s_load_dwordx4",
+            load(s(sampler, 4), s(if relocated { 16 } else { 4 }, 2), 1072),
+        ),
+    ]);
+    if relocated {
+        ops.extend([mov(10, s(15, 1)), mov(11, zero), mov(124, s(2, 1))]);
+    } else {
+        ops.extend([mov(15, zero), mov(124, s(16, 1))]);
+    }
+    let interp = |src, chan| Fields::Vintrp {
+        dst: v(2 + chan),
+        src: v(src),
+        attr: Operand::Attr {
+            index: 0,
+            chan,
+            high: false,
+        },
+    };
+    let indexed = |data, base, offset| Fields::Smem {
+        data: Some(data),
+        base,
+        offset: 0,
+        soffset: s(offset, 1),
+        cache: Default::default(),
+    };
+    ops.extend([
+        ("v_interp_p1_f32", interp(0, 0)),
+        ("v_interp_p1_f32", interp(0, 1)),
+        ("v_interp_p2_f32", interp(1, 0)),
+        ("v_interp_p2_f32", interp(1, 1)),
+        (
+            "s_buffer_load_dword",
+            indexed(s(0, 1), s(index, 4), 13 + u8::from(relocated)),
+        ),
+        ("s_lshl_b32", sop(s(0, 1), &[s(0, 1), Const(133)])),
+        (
+            "s_load_dwordx8",
+            indexed(s(texture, 8), s(if relocated { 10 } else { 14 }, 2), 0),
+        ),
+        (
+            "image_sample",
+            Fields::Image {
+                data: v(0),
+                addr: vec![Operand::Vector { reg: 2, dwords: 2 }],
+                rsrc: s(texture, 8),
+                sampler: Some(s(sampler, 4)),
+                dmask: 8,
+                dim: 1,
+                unorm: false,
+                r128: false,
+                a16: false,
+                d16: false,
+                tfe: false,
+                lwe: false,
+                cache: Default::default(),
+            },
+        ),
+        ("s_load_dwordx4", load(s(0, 4), s(24, 2), threshold)),
+        ("s_buffer_load_dword", load(s(4, 1), s(factor, 4), 0)),
+        ("s_buffer_load_dword", load(s(2, 1), s(0, 4), 4)),
+        ("s_mov_b64", sop(s(0, 2), &[exec])),
+        ("v_mul_legacy_f32", valu(v(0), &[s(4, 1), v(0)])),
+        ("v_cmpx_gt_f32", valu(exec, &[s(2, 1), v(0)])),
+        ("s_andn2_b64", sop(mask, &[mask, exec])),
+        ("s_cbranch_scc0", Fields::Sopp { imm: 6 }),
+    ]);
+    let null = || {
+        (
+            "exp",
+            Fields::Exp {
+                target: 9,
+                src: [None; 4],
+                compr: false,
+                done: true,
+                vm: true,
+            },
+        )
+    };
+    let live = [
+        ("s_wqm_b64", sop(s(2, 2), &[mask])),
+        ("s_and_b64", sop(exec, &[s(0, 2), s(2, 2)])),
+        ("s_and_b64", sop(exec, &[exec, mask])),
+        null(),
+        ("s_endpgm", Fields::Sopp { imm: 0 }),
+    ];
+    let empty = [
+        ("s_and_b64", sop(exec, &[exec, mask])),
+        ("s_mov_b64", sop(exec, &[mask])),
+        null(),
+        ("s_endpgm", Fields::Sopp { imm: 0 }),
+    ];
+    discard_code(p, st, &ops, &live, &empty)
+}
+
+// The graph carries all descriptor words (not necessarily consecutive SSA
+// numbers). Each binding records its dynamic byte offset in src[0], if any,
+// followed by the descriptor or heap pointer in src[1..]. For x8 only the
+// first four results fit in dst; consult the original site for all eight.
+fn alpha_bindings(
+    n: &winmac_shader::NativeProgram,
+    entry: &[Inst],
+    res: &Resources,
+    relocated: bool,
+) -> Option<Vec<Record>> {
+    let delta = usize::from(relocated);
+    let index = 16 + delta;
+    let heap = index + 2;
+    let sample = index + 3;
+    let offset = entry[index].read(Reg::S(13 + delta as u8))?;
+    let shifted = entry[index + 1].write(Reg::S(0))?;
+    let (_, param, word) = res.params.iter().find(|(v, _, _)| *v == offset)?;
+    let root = n.layout.get(*param)?;
+    let constants = n.used.last()?;
+    if *word != 1
+        || root.root != RootType::Constants
+        || root.sgprs != 2
+        || root.user_data != constants.user_data
+        || root.slot != constants.slot
+        || root.base_register != constants.lower_bound
+        || root.table_offset_dwords != 0
+        || res.descriptors.len() != 5
+        || res.scalar.len() != 5
+        || entry[index + 1].read(Reg::S(0))? != entry[index].write(Reg::S(0))?
+    {
+        return None;
+    }
+    for (site, role, load, width) in [
+        (index, Role::Resource, 5, 4),
+        (sample, Role::Sampler, 9, 4),
+        (sample, Role::Resource, heap, 8),
+        (index + 5, Role::Resource, 8, 4),
+        (index + 6, Role::Resource, index + 4, 4),
+    ] {
+        if !res.descriptors.iter().any(|d| {
+            d.site == (0, site)
+                && d.role == role
+                && d.source
+                    == (Source::Loaded {
+                        load: (0, load),
+                        first: 0,
+                    })
+        }) || entry[load].writes.len() != width
+            || entry[load]
+                .writes
+                .iter()
+                .any(|&(reg, id)| entry[site].read(reg) != Some(id))
+        {
+            return None;
+        }
+    }
+    let record = |site: usize| {
+        let i = &entry[site];
+        let mut r = Record::new(i.name())?;
+        r.block = 0;
+        r.index = site as u32;
+        r.width = i.writes.len() as u32;
+        for (dst, (_, id)) in r.dst.iter_mut().zip(&i.writes) {
+            *dst = id.0;
+        }
+        Some(r)
+    };
+    let buffer = |site: usize, load: usize, displacement| {
+        let mut r = record(site)?;
+        binding(&mut r, n, res, (0, site), ResourceType::Srv, 4)?;
+        r.displacement = displacement;
+        for (src, (_, id)) in r.src[1..].iter_mut().zip(&entry[load].writes) {
+            *src = id.0.into();
+        }
+        Some(r)
+    };
+    let mut lookup = buffer(index, 5, 0)?;
+    lookup.src[0] = offset.0.into();
+    let scale = buffer(index + 5, 8, 0)?;
+    let threshold = buffer(index + 6, index + 4, 4)?;
+    let heap_load = |site: usize, kind, user, base, offset, dynamic| {
+        let (_, a) = res.scalar.iter().find(|(s, _)| *s == (0, site))?;
+        let root = n.layout.get(a.param)?;
+        if root.root != kind
+            || root.user_data != user
+            || root.sgprs != 1
+            || root.slot != 0
+            || root.table_offset_dwords != 0
+            || a.offset != offset
+            || a.dynamic != dynamic
+        {
+            return None;
+        }
+        let mut r = record(site)?;
+        r.table = user.into();
+        r.offset = offset;
+        r.stride = 4 * r.width;
+        if let Some(id) = dynamic {
+            r.src[0] = id.0.into();
+        }
+        for j in 0..2 {
+            r.src[1 + j] = entry[site].read(Reg::S(base + j as u8))?.0.into();
+        }
+        Some(r)
+    };
+    let sampler = heap_load(
+        9,
+        RootType::SamplerHeap,
+        15 + delta as u8,
+        if relocated { 16 } else { 4 },
+        1072,
+        None,
+    )?;
+    let texture = heap_load(
+        heap,
+        RootType::ResourceHeap,
+        14 + delta as u8,
+        if relocated { 10 } else { 14 },
+        0,
+        Some(shifted),
+    )?;
+    Some(vec![
+        Record::new("alpha_depth")?,
+        sampler,
+        lookup,
+        texture,
+        scale,
+        threshold,
+    ])
+}
+
+// Candidate only. Sampling is unconditional: even a proof that every lane
+// survives must validate the original immutable bindings and the UV producer.
+fn export_alpha(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
+    use winmac_shader::native::Usage;
+    let StageIo::Ps {
+        inputs,
+        input_addr: 2,
+        db_shader_control: 0x50,
+        patches,
+    } = &n.io
+    else {
+        return None;
+    };
+    let [uv] = inputs.as_slice() else {
+        return None;
+    };
+    let [index, scale, threshold, constants] = n.used.as_slice() else {
+        return None;
+    };
+    if !n.wave64
+        || n.vgprs != 4
+        || !patches.is_empty()
+        || uv.usage != Usage::Generic
+        || uv.row != 1
+        || uv.attr != 0
+        || uv.mask != 3
+        || uv.flat
+        || uv.fp16
+        || uv.pack2
+        || uv.row2 != 0
+        || n.used.iter().any(|u| u.dwords != 4)
+        || [index, scale, threshold]
+            .iter()
+            .any(|u| u.kind != ResourceType::Srv || u.root != RootType::Table)
+        || (
+            index.user_data,
+            index.slot,
+            index.table_offset_dwords,
+            index.stride,
+        ) != (8, 0, 464, 1)
+        || (scale.user_data, scale.slot, scale.stride) != (9, 1, 128)
+        || (threshold.user_data, threshold.slot, threshold.stride) != (9, 1, 68)
+        || constants.kind != ResourceType::Cbv
+        || constants.root != RootType::Constants
+        || constants.table_offset_dwords != 0
+        || constants.stride != 0
+    {
+        return None;
+    }
+    let relocated = match (
+        constants.user_data,
+        constants.slot,
+        scale.table_offset_dwords,
+        threshold.table_offset_dwords,
+    ) {
+        (12, 3, 0, 8) => false,
+        (13, 4, 0, 8 | 16) | (13, 4, 8, 16) => true,
+        _ => return None,
+    };
+    // Resource tracking identifies the table base, not its individual slots.
+    // Resolve each descriptor against the declared register at its byte offset.
+    for u in [index, scale, threshold] {
+        let mut slots = n.layout.iter().filter(|r| {
+            r.root == RootType::Table
+                && r.user_data == u.user_data
+                && r.slot == u.slot
+                && r.table_offset_dwords == u.table_offset_dwords
+        });
+        let slot = slots.next()?;
+        if slot.sgprs != 1 || slot.base_register != u.lower_bound || slots.next().is_some() {
+            return None;
+        }
+    }
+    let (p, st) = range::build(&n.patched_code(), n.wave64, n.vgprs).ok()?;
+    let st = st.ok()?;
+    alpha_code(
+        &p,
+        &st,
+        relocated,
+        (4 * scale.table_offset_dwords) as i32,
+        (4 * threshold.table_offset_dwords) as i32,
+    )?;
+    let io = io::raise(&p, n).ok()?;
+    let entry = &p.blocks[0].insts;
+    let first = 12 + usize::from(relocated);
+    let bary = |index| io::Input::Barycentric {
+        kind: io::Barycentric::PerspectiveCenter,
+        index,
+    };
+    let null = |site| io::Export {
+        site,
+        target: io::Target::Null,
+        values: [None; 4],
+        compressed: false,
+        done: true,
+    };
+    if io.initialized_sgprs != Some(18 + u8::from(relocated))
+        || io.interps.len() != 2
+        || io.inputs
+            != [
+                (entry[first].read(Reg::V(0))?, bary(0)),
+                (entry[first + 2].read(Reg::V(1))?, bary(1)),
+            ]
+        || io.exports != [null((1, 3)), null((2, 2))]
+    {
+        return None;
+    }
+    for (j, (site, interp)) in io.interps.iter().enumerate() {
+        let expected = io::Interp::Interpolated {
+            attribute: io::Attribute {
+                usage: Usage::Generic,
+                row: 1,
+                channel: j as u8,
+                high: false,
+            },
+            barycentric: io::Barycentric::PerspectiveCenter,
+            first: vec![(0, first + j)],
+            unless: vec![],
+        };
+        let reg = Reg::V(2 + j as u8);
+        if *site != (0, first + 2 + j)
+            || *interp != expected
+            || entry[first + 7].read(reg)? != entry[site.1].write(reg)?
+        {
+            return None;
+        }
+    }
+    let res = resource::track(&p, &n.layout, n.stage, Some(&st)).ok()?;
+    let out = alpha_bindings(n, entry, &res, relocated)?;
+    if report.emit.is_some() {
+        report.analyze(&p, Some(&res));
+    }
+    report.send_graph(&p, Some(&st))?;
+    Some(out)
+}
+
 // Wave size changes both halves of the mask protocol, not the selector.
 fn parity_code(
     p: &winmac_shader::ir::Program,
@@ -3045,6 +3442,7 @@ pub unsafe extern "C" fn winmac_ssa(
                     .or_else(|| export_depth(n, &mut report))
                     .or_else(|| export_parity(n, &mut report))
                     .or_else(|| export_radial(n, &mut report))
+                    .or_else(|| export_alpha(n, &mut report))
                 else {
                     return -2;
                 };

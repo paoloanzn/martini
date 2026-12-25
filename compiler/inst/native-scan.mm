@@ -63,6 +63,12 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
         puts(k.source.c_str());
         return 0;
     }
+    if (k.route == native::Route::AlphaDepth) {
+        printf("alpha depth: require canLinkAlpha; index offset user[%u], scale user[9]+%u, threshold "
+               "user[9]+%u; vertex only\n",
+               k.alphaIndexWord, k.alphaScale.offset, k.alphaThreshold.offset);
+        return 0;
+    }
     if (k.route == native::Route::Radial && device) {
         verifyGraphics(device, k);
         if (k.radialBypass)
@@ -167,7 +173,7 @@ int main(int argc, char **argv) try {
             throw std::runtime_error("usage: native-scan CONTAINERS [PREFIX]");
         auto device = MTLCreateSystemDefaultDevice();
         unsigned compiled = 0, fallback = 0, invalid = 0;
-        unsigned pixels = 0, pixelFallback = 0, uniforms = 0, parity = 0, radial = 0, depths = 0;
+        unsigned pixels = 0, pixelFallback = 0, uniforms = 0, parity = 0, radial = 0, alpha = 0, depths = 0;
         std::string verifiedFragment, verifiedVertices[2];
         unsigned vertices = 0, attributes = 0, vertexFallback = 0, meshes = 0;
         fs::create_directories(".build/native");
@@ -205,6 +211,9 @@ int main(int argc, char **argv) try {
                         break;
                     case native::Route::UniformFragment:
                         label = "uniform-fragment";
+                        break;
+                    case native::Route::AlphaDepth:
+                        label = "alpha-depth";
                         break;
                     case native::Route::Radial:
                         label = k.radialBypass ? "radial-bypass" : "radial-depth";
@@ -271,6 +280,9 @@ int main(int argc, char **argv) try {
                         verifyGraphics(device, k);
                     ++uniforms;
                     continue;
+                case native::Route::AlphaDepth:
+                    ++alpha;
+                    continue;
                 case native::Route::Radial:
                     if (!radial)
                         verifyGraphics(device, k);
@@ -321,14 +333,15 @@ int main(int argc, char **argv) try {
         printf("%u mesh fallbacks\n", meshes);
         printf("%u fullscreen and %u attribute vertex candidates, %u vertex fallbacks\n", vertices,
                attributes, vertexFallback);
-        printf("%u literal, %u uniform color, %u parity, %u conditional radial and %u conditional depth "
+        printf("%u literal, %u uniform color, %u parity, %u conditional alpha, %u conditional radial and %u "
+               "conditional depth "
                "candidates, %u pixel "
                "fallbacks\n",
-               pixels, uniforms, parity, radial, depths, pixelFallback);
+               pixels, uniforms, parity, alpha, radial, depths, pixelFallback);
         printf("%u native compute candidates, %u compute fallbacks, %u invalid containers\n", compiled,
                fallback, invalid);
-        return invalid ||
-               !(compiled || pixels || uniforms || parity || radial || vertices || attributes || depths);
+        return invalid || !(compiled || pixels || uniforms || parity || alpha || radial || vertices ||
+                            attributes || depths);
     }
 } catch (const std::exception &e) {
     fprintf(stderr, "%s\n", e.what());
