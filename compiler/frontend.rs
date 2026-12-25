@@ -57,14 +57,14 @@ fn binding(
     r: &mut Record,
     n: &winmac_shader::NativeProgram,
     res: &Resources,
-    site: usize,
-    store: bool,
+    site: resource::Site,
+    kind: ResourceType,
     words: u8,
 ) -> Option<()> {
     let desc = res
         .descriptors
         .iter()
-        .find(|d| d.site == (0, site) && d.role == Role::Resource)?;
+        .find(|d| d.site == site && d.role == Role::Resource)?;
     let Source::Loaded { load, first: 0 } = desc.source else {
         return None;
     };
@@ -82,12 +82,10 @@ fn binding(
     let u = matches.next()?;
     if matches.next().is_some()
         || u.dwords != words
-        || u.kind
-            != if store {
-                ResourceType::Uav
-            } else {
-                ResourceType::Srv
-            }
+        || !(u.kind == kind
+            || (kind == ResourceType::Srv
+                && (u.kind == ResourceType::Uav
+                    || (u.kind == ResourceType::Cbv && r.name.starts_with(b"s_buffer_load")))))
     {
         return None;
     }
@@ -102,10 +100,30 @@ fn export(n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
         return None;
     };
     let (p, st) = range::build(&n.code, n.wave64, n.vgprs).ok()?;
-    let [b] = p.blocks.as_slice() else {
-        return None;
+    // A terminal EXEC guard only skips the side-effecting tail. No joins
+    // carrying values, mask restoration, wave operations or divergent barriers.
+    let blocks = &p.blocks;
+    let guarded = match blocks.as_slice() {
+        [b] if b.exit == Exit::End => false,
+        [a, b, end]
+            if a.exit
+                == (Exit::Branch {
+                    taken: 2,
+                    not_taken: 1,
+                })
+                && b.exit == Exit::Jump(2)
+                && end.exit == Exit::End
+                && end.insts.len() == 1
+                && a.insts.last()?.name() == "s_cbranch_execz"
+                && a.insts.iter().rev().nth(1)?.name() == "v_cmpx_gt_u32" =>
+        {
+            true
+        }
+        _ => return None,
     };
-    if b.exit != Exit::End || !b.phis.is_empty() || b.insts.last()?.name() != "s_endpgm" {
+    if blocks.iter().any(|b| !b.phis.is_empty())
+        || blocks.last()?.insts.last()?.name() != "s_endpgm"
+    {
         return None;
     }
     let res = resource::track(&p, &n.layout, n.stage, Some(&st.ok()?)).ok()?;
@@ -136,132 +154,216 @@ fn export(n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
         r.table = u32::from(root.user_data).checked_add(*word)?;
         out.push(r);
     }
-    for (site, i) in b.insts.iter().enumerate() {
-        let mut r = Record::new(i.name())?;
-        match (&i.fields, i.name()) {
-            (Fields::Sopp { imm: 0 }, "s_endpgm") if site + 1 == b.insts.len() => break,
-            // Static descriptor loads are represented by their binding at use.
-            // Their bits are never made available as arithmetic operands.
-            (Fields::Smem { .. }, "s_load_dwordx4" | "s_load_dwordx8")
-                if res.descriptors.iter().any(
-                    |d| matches!(d.source, Source::Loaded{load,first:0} if load==(0,site)),
-                ) =>
-            {
-                continue;
-            }
-            (
-                Fields::Sop {
-                    dst: Some(dst),
-                    src,
-                    imm: None,
-                },
-                "s_mov_b32",
-            ) if src.len() == 1 => {
-                r.dst[0] = i.write(reg(*dst)?)?.0;
-                r.src[0] = read(i, src[0])?;
-            }
-            (Fields::Valu(v), _)
-                if *v
-                    == (Valu {
-                        dst: v.dst,
-                        src: v.src.clone(),
-                        ..Valu::default()
-                    })
-                    && v.src.len() <= 3 =>
-            {
-                let Reg::V(d) = reg(v.dst?)? else { return None };
-                r.dst[0] = i.write(Reg::V(d))?.0;
-                r.width = v.src.len() as u32;
-                for (j, &o) in v.src.iter().enumerate() {
-                    r.src[j] = read(i, o)?;
-                }
-            }
-            (
-                Fields::Image {
-                    data: Operand::Vector { reg, dwords },
-                    addr,
-                    rsrc: Operand::Scalar { dwords: 8, .. },
-                    sampler: None,
-                    dmask,
-                    dim: 1,
-                    unorm: true,
-                    r128: false,
-                    a16: false,
-                    d16: false,
-                    tfe: false,
-                    lwe: false,
-                    cache,
-                },
-                name @ ("image_load" | "image_store"),
-            ) if !cache.glc && !cache.slc && !cache.dlc => {
-                let [Operand::Vector { reg: xy, dwords: 2 }] = addr.as_slice() else {
-                    return None;
-                };
-                let store = name == "image_store";
-                if *dmask == 0
-                    || *dmask > 15
-                    || dmask.count_ones() != u32::from(*dwords)
-                    || (store && *dmask != 15)
+    for (block, b) in blocks.iter().enumerate() {
+        for (index, i) in b.insts.iter().enumerate() {
+            let site = (block, index);
+            let mut r = Record::new(i.name())?;
+            match (&i.fields, i.name()) {
+                (Fields::Sopp { imm: 0 }, "s_endpgm")
+                    if block + 1 == blocks.len() && index + 1 == b.insts.len() =>
                 {
-                    return None;
+                    break;
                 }
-                binding(&mut r, n, &res, site, store, 8)?;
-                r.width = (*dmask).into();
-                r.src[0] = i.read(Reg::V(*xy))?.0.into();
-                r.src[1] = i.read(Reg::V(xy.checked_add(1)?))?.0.into();
-                for j in 0..*dwords {
-                    let v = Reg::V(reg.checked_add(j)?);
-                    if store {
-                        r.src[2 + j as usize] = i.read(v)?.0.into();
-                    } else {
-                        r.dst[j as usize] = i.write(v)?.0;
+                (Fields::Sopp { .. }, "s_cbranch_execz")
+                    if guarded && block == 0 && index + 1 == b.insts.len() =>
+                {
+                    continue;
+                }
+                // Static descriptor loads are represented by their binding at use.
+                // Their bits are never made available as arithmetic operands.
+                (Fields::Smem { .. }, "s_load_dwordx4" | "s_load_dwordx8")
+                    if res.descriptors.iter().any(
+                        |d| matches!(d.source, Source::Loaded{load,first:0} if load==site),
+                    ) =>
+                {
+                    continue;
+                }
+                (
+                    Fields::Sop {
+                        dst: Some(dst),
+                        src,
+                        imm: None,
+                    },
+                    "s_mov_b32",
+                ) if src.len() == 1 => {
+                    r.dst[0] = i.write(reg(*dst)?)?.0;
+                    r.src[0] = read(i, src[0])?;
+                }
+                (
+                    Fields::Smem {
+                        data: Some(Operand::Scalar { code, dwords }),
+                        base: Operand::Scalar { dwords: 4, .. },
+                        offset,
+                        soffset: Operand::Scalar { code: 125, .. },
+                        cache,
+                    },
+                    "s_buffer_load_dword" | "s_buffer_load_dwordx2" | "s_buffer_load_dwordx4",
+                ) if *offset >= 0
+                    && offset % 4 == 0
+                    && (1..=4).contains(dwords)
+                    && !cache.glc
+                    && !cache.slc
+                    && !cache.dlc =>
+                {
+                    binding(&mut r, n, &res, site, ResourceType::Srv, 4)?;
+                    r.width = (*dwords).into();
+                    r.displacement = *offset as u32;
+                    for j in 0..*dwords {
+                        r.dst[j as usize] = i.write(Reg::S(code.checked_add(j)?))?.0;
                     }
                 }
-            }
-            (
-                Fields::Buffer {
-                    data: Some(Operand::Vector { reg, dwords }),
-                    addr,
-                    soffset: Operand::Const(128),
-                    offset,
-                    offen,
-                    idxen,
-                    format: None,
-                    lds: false,
-                    tfe: false,
-                    cache,
-                    ..
-                },
-                name,
-            ) if *offen != *idxen
-                && !cache.glc
-                && !cache.slc
-                && !cache.dlc
-                && (1..=4).contains(dwords) =>
-            {
-                let store = name.starts_with("buffer_store_dword");
-                if !store && !name.starts_with("buffer_load_dword") {
-                    return None;
-                }
-                binding(&mut r, n, &res, site, store, 4)?;
-                if (*offen && r.stride != 1) || (*idxen && r.stride % 4 != 0) {
-                    return None;
-                }
-                r.width = (*dwords).into();
-                r.src[0] = read(i, *addr)?;
-                r.displacement = (*offset).into();
-                for j in 0..*dwords {
-                    let v = Reg::V(reg.checked_add(j)?);
-                    if store {
-                        r.src[1 + j as usize] = i.read(v)?.0.into();
-                    } else {
-                        r.dst[j as usize] = i.write(v)?.0;
+                (
+                    Fields::Sop {
+                        dst: Some(dst),
+                        src,
+                        imm: None,
+                    },
+                    "s_mul_i32" | "s_add_i32" | "s_sub_i32" | "s_and_b32" | "s_or_b32"
+                    | "s_xor_b32" | "s_lshr_b32" | "s_lshl_b32" | "s_min_u32" | "s_max_u32",
+                ) if src.len() == 2 => {
+                    r.dst[0] = i.write(reg(*dst)?)?.0;
+                    r.width = 2;
+                    for (j, &o) in src.iter().enumerate() {
+                        r.src[j] = read(i, o)?;
                     }
                 }
+                (Fields::Valu(v), _)
+                    if *v
+                        == (Valu {
+                            dst: v.dst,
+                            src: v.src.clone(),
+                            ..Valu::default()
+                        })
+                        && v.src.len() <= 3 =>
+                {
+                    if i.name() == "v_cmpx_gt_u32" {
+                        if !guarded
+                            || block != 0
+                            || index + 2 != b.insts.len()
+                            || !matches!(v.dst, Some(Operand::Scalar { code: 126, .. }))
+                            || v.src.len() != 2
+                        {
+                            return None;
+                        }
+                    } else {
+                        let Reg::V(d) = reg(v.dst?)? else { return None };
+                        r.dst[0] = i.write(Reg::V(d))?.0;
+                    }
+                    r.width = v.src.len() as u32;
+                    for (j, &o) in v.src.iter().enumerate() {
+                        r.src[j] = read(i, o)?;
+                    }
+                }
+                (
+                    Fields::Image {
+                        data: Operand::Vector { reg, dwords },
+                        addr,
+                        rsrc: Operand::Scalar { dwords: 8, .. },
+                        sampler: None,
+                        dmask,
+                        dim: 1,
+                        unorm: true,
+                        r128: false,
+                        a16: false,
+                        d16: false,
+                        tfe: false,
+                        lwe: false,
+                        cache,
+                    },
+                    name @ ("image_load" | "image_store"),
+                ) if !cache.glc && !cache.slc && !cache.dlc => {
+                    let [Operand::Vector { reg: xy, dwords: 2 }] = addr.as_slice() else {
+                        return None;
+                    };
+                    let store = name == "image_store";
+                    if *dmask == 0
+                        || *dmask > 15
+                        || dmask.count_ones() != u32::from(*dwords)
+                        || (store && *dmask != 15)
+                    {
+                        return None;
+                    }
+                    binding(
+                        &mut r,
+                        n,
+                        &res,
+                        site,
+                        if store {
+                            ResourceType::Uav
+                        } else {
+                            ResourceType::Srv
+                        },
+                        8,
+                    )?;
+                    r.width = (*dmask).into();
+                    r.src[0] = i.read(Reg::V(*xy))?.0.into();
+                    r.src[1] = i.read(Reg::V(xy.checked_add(1)?))?.0.into();
+                    for j in 0..*dwords {
+                        let v = Reg::V(reg.checked_add(j)?);
+                        if store {
+                            r.src[2 + j as usize] = i.read(v)?.0.into();
+                        } else {
+                            r.dst[j as usize] = i.write(v)?.0;
+                        }
+                    }
+                }
+                (
+                    Fields::Buffer {
+                        data: Some(Operand::Vector { reg, dwords }),
+                        addr,
+                        soffset: Operand::Const(128),
+                        offset,
+                        offen,
+                        idxen,
+                        format: None,
+                        lds: false,
+                        tfe: false,
+                        cache,
+                        ..
+                    },
+                    name,
+                ) if *offen != *idxen
+                    && !cache.glc
+                    && !cache.slc
+                    && !cache.dlc
+                    && (1..=4).contains(dwords) =>
+                {
+                    let store = name.starts_with("buffer_store_dword")
+                        || (name == "buffer_atomic_add" && *dwords == 1 && i.writes.is_empty());
+                    if !store && !name.starts_with("buffer_load_dword") {
+                        return None;
+                    }
+                    binding(
+                        &mut r,
+                        n,
+                        &res,
+                        site,
+                        if store {
+                            ResourceType::Uav
+                        } else {
+                            ResourceType::Srv
+                        },
+                        4,
+                    )?;
+                    if (*offen && r.stride != 1) || (*idxen && r.stride % 4 != 0) {
+                        return None;
+                    }
+                    r.width = (*dwords).into();
+                    r.src[0] = read(i, *addr)?;
+                    r.displacement = (*offset).into();
+                    for j in 0..*dwords {
+                        let v = Reg::V(reg.checked_add(j)?);
+                        if store {
+                            r.src[1 + j as usize] = i.read(v)?.0.into();
+                        } else {
+                            r.dst[j as usize] = i.write(v)?.0;
+                        }
+                    }
+                }
+                _ => return None,
             }
-            _ => return None,
+            out.push(r);
         }
-        out.push(r);
     }
     Some(out)
 }

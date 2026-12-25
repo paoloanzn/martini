@@ -36,6 +36,11 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
             for (auto [role, b] : {std::pair{"input", k.input}, std::pair{"output", k.output}})
                 if (b.step)
                     printf("  %s: user[%u] + %u bytes, %u B/lane\n", role, b.table, b.offset, b.step);
+            if (k.uniform.step)
+                printf("  params: user[%u] + %u bytes, %u B minimum\n", k.uniform.table, k.uniform.offset,
+                       k.uniform.step);
+            if (k.atomicBytes)
+                printf("  atomic target: %u B minimum\n", k.atomicBytes);
             return 0;
         } catch (const std::exception &e) {
             fprintf(stderr, "native compile: %s\n", e.what());
@@ -56,7 +61,7 @@ int main(int argc, char **argv) try {
         unsigned compiled = 0, fallback = 0, invalid = 0;
         fs::create_directories(".build/native");
         // Fixed offline specialization. Only root constants, not table addresses.
-        uint32_t roots[8] = {0, 0, 0, 0, 0, 16, 0, 0};
+        uint32_t roots[9] = {0, 0, 0, 0, 0, 16, 0, 0, 4};
         if (argc == 3)
             return one(device, argv[1], argv[2], roots);
         if (!device)

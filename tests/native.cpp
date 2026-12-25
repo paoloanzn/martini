@@ -48,6 +48,20 @@ int main(int argc, char **argv) {
     assert(native::fusePrivateImage(red, clear).route == Route::Fallback);
     assert(native::fusePrivateImage(rg, red).source == red.source);
     assert(native::fusePrivateImage(clear, red).source == clear.source);
+    auto guarded = native::compile(load("05e074ad67"), {});
+    assert(guarded.guarded && guarded.accepts(256, 0, 1024, 60));
+    assert(!guarded.accepts(256, 0, 1024, 59));
+    auto sum = load("61d8a116e5");
+    uint32_t roots[9] = {0, 0, 0, 0, 0, 55, 3, 0, 4};
+    for (auto mode : {native::Reduction::Direct, native::Reduction::SIMD, native::Reduction::Group}) {
+        auto reduction = native::compile(sum, roots, mode);
+        assert(reduction.accepts(64, 256, 16) && !reduction.accepts(64, 256, 15));
+        assert(!reduction.accepts(64, 255, 16));
+        assert(reduction.source.contains("threadgroup_barrier") == (mode == native::Reduction::Group));
+    }
+    roots[6] = UINT32_MAX;
+    assert(native::compile(sum, roots).route == Route::Fallback);
+    assert(native::compile(quad, constants, native::Reduction::SIMD).route == Route::Fallback);
     auto complex = native::compile(load("6d7fe7745a"), {});
     assert(complex.route == Route::Fallback && complex.source.empty());
     puts("native launch, specialization and fallback checks passed");

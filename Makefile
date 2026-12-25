@@ -82,8 +82,17 @@ images: .build/images
 -include .build/images.d
 
 # Original Xbox container prefix, not a translated cache key. The offline
-# fixture specializes root constants to zero except user dword 5 = 16.
+# fixture specializes root constants to zero except user dwords 5 = 16 and 8 = 4.
 XBOX ?= d03e92d301
 .PHONY: native
 native: .build/native-scan
 	@$< "$(CONTAINERS)" "$(XBOX)"
+
+# Read-only private Metal properties are opt-in, never dispatch conditions.
+PRIVATE ?= 0
+.PHONY: probe
+probe: .build/probe
+	@$< "$(CONTAINERS)" "$(SAMPLES)" "$(PRIVATE)"
+.build/probe: .build/probe.o $(NATIVE)
+	$(OFFLINE_CXX) $^ -framework Foundation -framework Metal -o $@
+-include .build/probe.d

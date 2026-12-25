@@ -62,6 +62,53 @@ struct Lower {
     std::map<uint32_t, Value> values;
     std::string body;
     bool bufferSeen = false;
+    Reduction mode = Reduction::Direct;
+    std::string guard;
+    void uniform(const Record &r) {
+        require(!kernel.image && r.width <= 4 && r.displacement <= 65536 && kernel.rows == 1);
+        bufferSeen = true;
+        auto &b = kernel.uniform;
+        require(!b.step || (b.table == r.table && b.offset == r.offset));
+        b = {r.table, r.offset, std::max(b.step, r.displacement + 4 * r.width)};
+        for (unsigned j = 0; j < r.width; ++j)
+            put(r.dst[j], {Kind::Data, 0, "params[" + to_string(r.displacement / 4 + j) + "]"});
+    }
+    void predicate(const Record &r) {
+        require(!kernel.image && kernel.rows == 1);
+        bufferSeen = true;
+        kernel.guarded = true;
+        guard = get(r.src[0]).msl() + " > " + get(r.src[1]).msl();
+        if (mode == Reduction::Direct)
+            body += "    if (!(" + guard + ")) return;\n";
+        else
+            body += "    uint contribution=0;\n    if (" + guard + ") {\n";
+    }
+    void atomicAdd(const Record &r) {
+        // Exclusive, non-aliasing accumulator. No lane consumes an atomic
+        // result. Unsigned addition is associative modulo 2^32, including
+        // zero contributions from inactive lanes on either side of a barrier.
+        auto address = get(r.src[0]);
+        require(kernel.guarded && !kernel.output.step && address.kind == Kind::Literal && r.stride == 4 &&
+                !r.displacement && address.number < UINT32_MAX / 4);
+        kernel.atomicBytes = 4 * (address.number + 1);
+        kernel.output = {r.table, r.offset, 4};
+        auto sum = get(r.src[1]).msl();
+        auto dest = "out+" + address.msl();
+        if (mode != Reduction::Direct) {
+            body += "    contribution=" + sum + ";\n    }\n    uint total=simd_sum(contribution);\n";
+            if (mode == Reduction::Group) {
+                require(kernel.threads % 32 == 0);
+                body += "    threadgroup uint scratch[32];\n"
+                        "    if (lane==0) scratch[sg]=total;\n"
+                        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+                        "    if (sg!=0) return;\n"
+                        "    total=simd_sum(lane<groups ? scratch[lane] : 0u);\n";
+            }
+            body += "    if (lane!=0 || total==0) return;\n";
+            sum = "total";
+        }
+        body += "    atomic_fetch_add_explicit(" + dest + ", " + sum + ", memory_order_relaxed);\n";
+    }
     Value get(uint64_t arg) const {
         if (arg >> 32)
             return {Kind::Literal, uint32_t(arg)};
@@ -107,7 +154,21 @@ struct Lower {
             return {a.number ? Kind::Row : Kind::Linear, 1};
         }
         require(r.width == 2);
-        if (op == "v_add_nc_u32")
+        if (op == "s_mul_i32")
+            return {Kind::Data, 0, a.msl() + " * " + b.msl()};
+        if (op == "s_min_u32" || op == "s_max_u32")
+            return {Kind::Data, 0, std::string(op.substr(2, 3)) + "(" + a.msl() + ", " + b.msl() + ")"};
+        if (op == "s_lshl_b32" || op == "s_lshr_b32")
+            return {Kind::Data, 0, a.msl() + (op == "s_lshl_b32" ? " << (" : " >> (") + b.msl() + " & 31u)"};
+        if (op == "s_sub_i32" || op == "v_sub_nc_u32")
+            return {Kind::Data, 0, a.msl() + " - " + b.msl()};
+        if (op == "s_and_b32" || op == "v_and_b32")
+            return {Kind::Data, 0, a.msl() + " & " + b.msl()};
+        if (op == "s_or_b32" || op == "v_or_b32")
+            return {Kind::Data, 0, a.msl() + " | " + b.msl()};
+        if (op == "s_xor_b32" || op == "v_xor_b32")
+            return {Kind::Data, 0, a.msl() + " ^ " + b.msl()};
+        if (op == "v_add_nc_u32" || op == "s_add_i32")
             return {Kind::Data, 0, a.msl() + " + " + b.msl()};
         if (op == "v_lshrrev_b32" || op == "v_lshlrev_b32") {
             require(a.kind == Kind::Literal && a.number < 32);
@@ -162,7 +223,7 @@ struct Lower {
             require(r.displacement + 4 * r.width <= r.stride);
         Binding b{r.table, r.offset, uint32_t(step)};
         auto &binding = store ? kernel.output : kernel.input;
-        require(!binding.step || (!store && binding == b));
+        require(!binding.step || binding == b);
         binding = b;
         auto index = [&](unsigned j) {
             return "i*" + to_string(step / 4) + "u+" + to_string(r.displacement / 4 + j) + "u";
@@ -191,7 +252,14 @@ struct Lower {
                 uint64_t(kernel.threads) * kernel.rows <= 1024);
         for (auto &r : records.subspan(1)) {
             std::string_view op = r.name;
-            if (op.starts_with("buffer_"))
+            require(!kernel.atomicBytes);
+            if (op == "v_cmpx_gt_u32")
+                predicate(r);
+            else if (op == "buffer_atomic_add")
+                atomicAdd(r);
+            else if (op.starts_with("s_buffer_load"))
+                uniform(r);
+            else if (op.starts_with("buffer_"))
                 buffer(r, op.starts_with("buffer_store_"));
             else if (op == "image_load" || op == "image_store")
                 image(r, op == "image_store");
@@ -200,14 +268,24 @@ struct Lower {
         }
         auto [t, o, s] = kernel.output;
         require(s && (!kernel.input.step || kernel.input.table != t || kernel.input.offset != o));
+        require(mode == Reduction::Direct || kernel.atomicBytes);
+        auto u = kernel.uniform;
+        require(!u.step || (u.table != t || u.offset != o));
         if (kernel.image) {
             kernel.source = imageSource(kernel);
             return kernel;
         }
-        kernel.source =
-            "#include <metal_stdlib>\nusing namespace metal;\nkernel void specialized(device const uint* in "
-            "[[buffer(0)]], device uint* out [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n" +
-            body + "}\n";
+        kernel.source = "#include <metal_stdlib>\nusing namespace metal;\nkernel void specialized(device "
+                        "const uint* in [[buffer(0)]], device ";
+        kernel.source += kernel.atomicBytes ? "atomic_uint" : "uint";
+        kernel.source += "* out [[buffer(1)]], ";
+        if (u.step)
+            kernel.source += "device const uint* params [[buffer(2)]], ";
+        if (mode != Reduction::Direct)
+            kernel.source +=
+                "uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint "
+                "groups [[simdgroups_per_threadgroup]], ";
+        kernel.source += "uint i [[thread_position_in_grid]]) {\n" + body + "}\n";
         return kernel;
     }
 };
@@ -226,12 +304,14 @@ Kernel fusePrivateImage(const Kernel &a, const Kernel &b) {
     out.source = imageSource(out);
     return out;
 }
-bool Kernel::accepts(size_t lanes, size_t inBytes, size_t outBytes) const {
+bool Kernel::accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t uniformBytes) const {
     auto fits = [&](unsigned step, size_t length) {
         return !step || (lanes <= UINT32_MAX / step && lanes <= length / step);
     };
     return !image && route == Route::Metal && threads && lanes && lanes % threads == 0 &&
-           fits(input.step, inBytes) && fits(output.step, outBytes);
+           fits(input.step, inBytes) &&
+           (atomicBytes ? outBytes >= atomicBytes : fits(output.step, outBytes)) &&
+           uniformBytes >= uniform.step;
 }
 std::vector<uint8_t> read(const std::filesystem::path &path) {
     auto size = std::filesystem::file_size(path);
@@ -242,7 +322,7 @@ std::vector<uint8_t> read(const std::filesystem::path &path) {
         throw std::runtime_error("cannot read " + path.string());
     return bytes;
 }
-Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> constants) try {
+Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> constants, Reduction mode) try {
     if (container.empty())
         return {Route::Invalid};
     std::array<Record, 256> records;
@@ -253,7 +333,9 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         return {Route::OtherStage};
     if (count == 1)
         return {Route::Fallback};
-    return Lower{}.run({records.data(), size_t(count)}, constants);
+    Lower lower;
+    lower.mode = mode;
+    return lower.run({records.data(), size_t(count)}, constants);
 } catch (Unsupported &) {
     return {Route::Fallback};
 }
