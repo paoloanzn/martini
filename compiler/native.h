@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <span>
@@ -15,11 +16,17 @@ struct Binding {
 };
 struct Kernel {
     Route route;
-    unsigned threads = 0;
+    unsigned threads = 0, rows = 1;
+    // RGBA16Uint only: source components 0..3, or 4 for constant zero.
+    bool image = false;
+    std::array<unsigned, 4> channels{};
     Binding input{}, output{};
     std::string source{};
     bool accepts(size_t lanes, size_t inBytes, size_t outBytes) const;
 };
+// Caller owns a private temporary with exactly one consumer, equal extents
+// and no aliasing, intervening observers, clears or format conversions.
+Kernel fusePrivateImage(const Kernel &producer, const Kernel &consumer);
 std::vector<uint8_t> read(const std::filesystem::path &path);
 Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> constants);
 } // namespace native

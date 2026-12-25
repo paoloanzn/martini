@@ -15,14 +15,14 @@ use winmac_shader::{
 pub struct Record {
     name: [u8; 32],
     dst: [u32; 4],
-    src: [u64; 5],
+    src: [u64; 6],
     width: u32,
     table: u32,
     offset: u32,
     stride: u32,
     displacement: u32,
 }
-const _: () = assert!(size_of::<Record>() == 112);
+const _: () = assert!(size_of::<Record>() == 120);
 
 impl Record {
     fn new(name: &str) -> Option<Self> {
@@ -59,6 +59,7 @@ fn binding(
     res: &Resources,
     site: usize,
     store: bool,
+    words: u8,
 ) -> Option<()> {
     let desc = res
         .descriptors
@@ -80,7 +81,7 @@ fn binding(
     });
     let u = matches.next()?;
     if matches.next().is_some()
-        || u.dwords != 4
+        || u.dwords != words
         || u.kind
             != if store {
                 ResourceType::Uav
@@ -97,7 +98,7 @@ fn binding(
 }
 fn export(n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
     let StageIo::Cs(cs) = &n.io else { return None };
-    let [threads, 1, 1] = cs.threads else {
+    let [threads, rows, 1] = cs.threads else {
         return None;
     };
     let (p, st) = range::build(&n.code, n.wave64, n.vgprs).ok()?;
@@ -111,10 +112,13 @@ fn export(n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
     let io = io::raise(&p, n).ok()?;
     let mut header = Record::new("compute")?;
     header.width = threads;
+    header.stride = rows;
     let mut out = vec![header];
     for (v, input) in io.inputs {
         let mut r = Record::new(match input {
             io::Input::GroupId(0) => "group",
+            io::Input::GroupId(1) => "group_y",
+            io::Input::ThreadIdInGroup(1) => "local_y",
             io::Input::ThreadIdInGroup(0) => "local",
             _ => return None,
         })?;
@@ -138,7 +142,7 @@ fn export(n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
             (Fields::Sopp { imm: 0 }, "s_endpgm") if site + 1 == b.insts.len() => break,
             // Static descriptor loads are represented by their binding at use.
             // Their bits are never made available as arithmetic operands.
-            (Fields::Smem { .. }, "s_load_dwordx4")
+            (Fields::Smem { .. }, "s_load_dwordx4" | "s_load_dwordx8")
                 if res.descriptors.iter().any(
                     |d| matches!(d.source, Source::Loaded{load,first:0} if load==(0,site)),
                 ) =>
@@ -173,6 +177,48 @@ fn export(n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
                 }
             }
             (
+                Fields::Image {
+                    data: Operand::Vector { reg, dwords },
+                    addr,
+                    rsrc: Operand::Scalar { dwords: 8, .. },
+                    sampler: None,
+                    dmask,
+                    dim: 1,
+                    unorm: true,
+                    r128: false,
+                    a16: false,
+                    d16: false,
+                    tfe: false,
+                    lwe: false,
+                    cache,
+                },
+                name @ ("image_load" | "image_store"),
+            ) if !cache.glc && !cache.slc && !cache.dlc => {
+                let [Operand::Vector { reg: xy, dwords: 2 }] = addr.as_slice() else {
+                    return None;
+                };
+                let store = name == "image_store";
+                if *dmask == 0
+                    || *dmask > 15
+                    || dmask.count_ones() != u32::from(*dwords)
+                    || (store && *dmask != 15)
+                {
+                    return None;
+                }
+                binding(&mut r, n, &res, site, store, 8)?;
+                r.width = (*dmask).into();
+                r.src[0] = i.read(Reg::V(*xy))?.0.into();
+                r.src[1] = i.read(Reg::V(xy.checked_add(1)?))?.0.into();
+                for j in 0..*dwords {
+                    let v = Reg::V(reg.checked_add(j)?);
+                    if store {
+                        r.src[2 + j as usize] = i.read(v)?.0.into();
+                    } else {
+                        r.dst[j as usize] = i.write(v)?.0;
+                    }
+                }
+            }
+            (
                 Fields::Buffer {
                     data: Some(Operand::Vector { reg, dwords }),
                     addr,
@@ -197,7 +243,7 @@ fn export(n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
                 if !store && !name.starts_with("buffer_load_dword") {
                     return None;
                 }
-                binding(&mut r, n, &res, site, store)?;
+                binding(&mut r, n, &res, site, store, 4)?;
                 if (*offen && r.stride != 1) || (*idxen && r.stride % 4 != 0) {
                     return None;
                 }

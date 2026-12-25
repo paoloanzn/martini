@@ -73,3 +73,10 @@ native-test: .build/native-test
 	@$< "$(CONTAINERS)"
 .build/native-test: tests/native.cpp compiler/native.h $(NATIVE)
 	$(OFFLINE_CXX) $(OFFLINE_FLAGS) $< $(NATIVE) -o $@
+
+.PHONY: images
+images: .build/images
+	@$< "$(CONTAINERS)" "$(SAMPLES)"
+.build/images: .build/images.o $(NATIVE)
+	$(OFFLINE_CXX) $^ -framework Foundation -framework Metal -o $@
+-include .build/images.d

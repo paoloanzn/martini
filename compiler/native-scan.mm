@@ -32,9 +32,9 @@ int main(int argc, char **argv) try {
                     break;
                 }
                 auto pipeline = native::compileMetal(device, k.source);
-                printf("%.16s threads %u SIMD %zu in %u B out %u B per lane %s\n", path.stem().c_str(),
-                       k.threads, size_t(pipeline.state.threadExecutionWidth), k.input.step, k.output.step,
-                       pipeline.hit ? "archive hit" : "compiled");
+                printf("%.16s threads %ux%u SIMD %zu in %u B out %u B per lane %s\n", path.stem().c_str(),
+                       k.threads, k.rows, size_t(pipeline.state.threadExecutionWidth), k.input.step,
+                       k.output.step, pipeline.hit ? "archive hit" : "compiled");
                 ++compiled;
             }
         }

@@ -11,10 +11,10 @@ namespace {
 struct Record {
     char name[32];
     uint32_t dst[4];
-    uint64_t src[5];
+    uint64_t src[6];
     uint32_t width, table, offset, stride, displacement;
 };
-static_assert(sizeof(Record) == 112 && offsetof(Record, src) == 48);
+static_assert(sizeof(Record) == 120 && offsetof(Record, src) == 48);
 extern "C" int32_t winmac_ssa(const uint8_t *, size_t, Record *, size_t);
 struct Unsupported {};
 void require(bool ok) {
@@ -24,7 +24,7 @@ void require(bool ok) {
 using std::to_string;
 // Keep linear addresses separate from arbitrary lane data. No address may
 // depend on a loaded value, nor can a table pointer be used as arithmetic.
-enum class Kind { Group, Local, Table, Literal, Linear, Data };
+enum class Kind { Group, Local, Table, Literal, Linear, Data, Row, Channel };
 struct Value {
     Kind kind;
     uint32_t number = 0;
@@ -42,10 +42,26 @@ struct Value {
         }
     }
 };
+std::string imageSource(const Kernel &k) {
+    std::string source =
+        "#include <metal_stdlib>\nusing namespace metal;\nkernel void "
+        "specialized(texture2d<uint,access::read> src [[texture(0)]], texture2d<uint,access::write> dst "
+        "[[texture(1)]], uint2 p [[thread_position_in_grid]]) {\n";
+    if (k.input.step)
+        source += "    uint4 v = src.read(p);\n";
+    source += "    dst.write(uint4(";
+    for (unsigned j = 0; j < 4; ++j) {
+        if (j)
+            source += ", ";
+        source += k.channels[j] == 4 ? "0u" : "v[" + to_string(k.channels[j]) + "]";
+    }
+    return source + "), p);\n}\n";
+}
 struct Lower {
     Kernel kernel{Route::Metal};
     std::map<uint32_t, Value> values;
     std::string body;
+    bool bufferSeen = false;
     Value get(uint64_t arg) const {
         if (arg >> 32)
             return {Kind::Literal, uint32_t(arg)};
@@ -67,6 +83,10 @@ struct Lower {
             return {Kind::Local};
         if (op == "group")
             return {Kind::Group};
+        if (op == "local_y")
+            return {Kind::Local, 1};
+        if (op == "group_y")
+            return {Kind::Group, 1};
         if (op == "table")
             return {Kind::Table};
         if (op == "constant") {
@@ -77,12 +97,14 @@ struct Lower {
         if (op == "s_mov_b32" || (op == "v_mov_b32" && r.width == 1))
             return a;
         auto b = get(r.src[1]);
-        // Group*threads+local is grid X for a 1D full-group launch. With no
+        // Group*size+local is the grid coordinate on each axis. With no
         // EXEC writes, barriers, LDS or wave ops, the physical group is free.
         if (op == "v_lshl_add_u32" && r.width == 3) {
             require(a.kind == Kind::Group && b.kind == Kind::Literal && b.number < 32 &&
-                    (1u << b.number) == kernel.threads && get(r.src[2]).kind == Kind::Local);
-            return {Kind::Linear, 1};
+                    (1u << b.number) == (a.number ? kernel.rows : kernel.threads));
+            auto local = get(r.src[2]);
+            require(local.kind == Kind::Local && local.number == a.number);
+            return {a.number ? Kind::Row : Kind::Linear, 1};
         }
         require(r.width == 2);
         if (op == "v_add_nc_u32")
@@ -100,7 +122,30 @@ struct Lower {
         }
         return {Kind::Data, 0, a.msl() + " * " + b.msl()};
     }
+    void image(const Record &r, bool store) {
+        auto x = get(r.src[0]), y = get(r.src[1]);
+        require(!bufferSeen && x.kind == Kind::Linear && x.number == 1 && y.kind == Kind::Row);
+        kernel.image = true;
+        auto &binding = store ? kernel.output : kernel.input;
+        require(!binding.step);
+        binding = {r.table, r.offset, 8};
+        if (store) {
+            require(r.width == 15);
+            for (unsigned j = 0; j < 4; ++j) {
+                auto v = get(r.src[2 + j]);
+                require(v.kind == Kind::Channel || (v.kind == Kind::Literal && !v.number));
+                kernel.channels[j] = v.kind == Kind::Channel ? v.number : 4;
+            }
+        } else {
+            unsigned dst = 0;
+            for (unsigned j = 0; j < 4; ++j)
+                if (r.width & (1u << j))
+                    put(r.dst[dst++], {Kind::Channel, j});
+        }
+    }
     void buffer(const Record &r, bool store) {
+        require(!kernel.image && kernel.rows == 1);
+        bufferSeen = true;
         auto addr = get(r.src[0]);
         require(addr.kind == Kind::Linear && r.width >= 1 && r.width <= 4);
         std::string name = store ? "buffer_store_dword" : "buffer_load_dword";
@@ -141,16 +186,24 @@ struct Lower {
     }
     Kernel run(std::span<const Record> records, std::span<const uint32_t> constants) {
         kernel.threads = records.front().width;
-        require(std::has_single_bit(kernel.threads) && kernel.threads <= 1024);
+        kernel.rows = records.front().stride;
+        require(std::has_single_bit(kernel.threads) && std::has_single_bit(kernel.rows) &&
+                uint64_t(kernel.threads) * kernel.rows <= 1024);
         for (auto &r : records.subspan(1)) {
             std::string_view op = r.name;
             if (op.starts_with("buffer_"))
                 buffer(r, op.starts_with("buffer_store_"));
+            else if (op == "image_load" || op == "image_store")
+                image(r, op == "image_store");
             else
                 put(r.dst[0], alu(r, constants));
         }
         auto [t, o, s] = kernel.output;
         require(s && (!kernel.input.step || kernel.input.table != t || kernel.input.offset != o));
+        if (kernel.image) {
+            kernel.source = imageSource(kernel);
+            return kernel;
+        }
         kernel.source =
             "#include <metal_stdlib>\nusing namespace metal;\nkernel void specialized(device const uint* in "
             "[[buffer(0)]], device uint* out [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n" +
@@ -159,12 +212,26 @@ struct Lower {
     }
 };
 } // namespace
+Kernel fusePrivateImage(const Kernel &a, const Kernel &b) {
+    if (!a.image || !b.image || a.route != Route::Metal || b.route != Route::Metal || !b.input.step ||
+        a.threads != b.threads || a.rows != b.rows)
+        return {Route::Fallback};
+    Kernel out = b;
+    out.input = a.input;
+    // Composition over exact uint16 components. Nothing can sample a
+    // neighbor or observe the temporary; no arithmetic or quantization.
+    for (auto &c : out.channels)
+        if (c != 4)
+            c = a.channels.at(c);
+    out.source = imageSource(out);
+    return out;
+}
 bool Kernel::accepts(size_t lanes, size_t inBytes, size_t outBytes) const {
     auto fits = [&](unsigned step, size_t length) {
         return !step || (lanes <= UINT32_MAX / step && lanes <= length / step);
     };
-    return route == Route::Metal && threads && lanes && lanes % threads == 0 && fits(input.step, inBytes) &&
-           fits(output.step, outBytes);
+    return !image && route == Route::Metal && threads && lanes && lanes % threads == 0 &&
+           fits(input.step, inBytes) && fits(output.step, outBytes);
 }
 std::vector<uint8_t> read(const std::filesystem::path &path) {
     auto size = std::filesystem::file_size(path);

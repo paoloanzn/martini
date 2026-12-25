@@ -38,6 +38,16 @@ int main(int argc, char **argv) {
     assert(!args.accepts(0, 0, 0));
     assert(!args.accepts(1ull << 27, SIZE_MAX, SIZE_MAX));
     assert(!args.source.contains("uint3"));
+    auto rg = native::compile(load("dff23b06e1"), {});
+    auto red = native::compile(load("cd17bdaf45"), {});
+    auto clear = native::compile(load("d101b70715"), {});
+    auto copy = native::compile(load("b6f96675c7"), {});
+    assert(!rg.accepts(64, 512, 512));
+    assert(native::fusePrivateImage(args, red).route == Route::Fallback);
+    assert(native::fusePrivateImage(copy, red).route == Route::Fallback);
+    assert(native::fusePrivateImage(red, clear).route == Route::Fallback);
+    assert(native::fusePrivateImage(rg, red).source == red.source);
+    assert(native::fusePrivateImage(clear, red).source == clear.source);
     auto complex = native::compile(load("6d7fe7745a"), {});
     assert(complex.route == Route::Fallback && complex.source.empty());
     puts("native launch, specialization and fallback checks passed");
