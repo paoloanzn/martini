@@ -1,0 +1,25 @@
+#pragma once
+#include <cstdint>
+#include <filesystem>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace native {
+enum class Route { Invalid, OtherStage, Fallback, Metal };
+// One non-aliasing linear buffer per role, bound at offset zero. Table
+// offsets are in bytes; step is the number of bytes reserved per grid lane.
+struct Binding {
+    unsigned table, offset, step;
+    bool operator==(const Binding &) const = default;
+};
+struct Kernel {
+    Route route;
+    unsigned threads = 0;
+    Binding input{}, output{};
+    std::string source{};
+    bool accepts(size_t lanes, size_t inBytes, size_t outBytes) const;
+};
+std::vector<uint8_t> read(const std::filesystem::path &path);
+Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> constants);
+} // namespace native

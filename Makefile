@@ -45,3 +45,22 @@ replay: .build/replay
 	@.build/replay "$(SHADERS)" "$(SAMPLES)"
 .build/replay: compiler/replay.mm | .build
 	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -fobjc-arc -isystem /usr/local/include $< -o $@ -framework Metal -framework Foundation -L/usr/local/lib -Wl,-rpath,/usr/local/lib -lmetalirconverter
+
+# WinMac's Rust frontend only. Keep even Cargo's build products out of the submodule.
+CONTAINERS ?= $(HOME)/Library/Caches/Martini/shader-containers
+RUST_BIN ?= $(HOME)/.rustup/toolchains/1.98.1-aarch64-apple-darwin/bin
+WINMAC_LIB := .build/winmac/debug/libwinmac_shader.rlib
+NATIVE := .build/native.o .build/frontend.a
+.PHONY: native-scan
+native-scan: .build/native-scan
+	@$< "$(CONTAINERS)"
+WINMAC_SHADER := vendor/WinMac/crates/winmac-shader
+$(WINMAC_LIB): vendor/WinMac/Cargo.lock vendor/WinMac/Cargo.toml $(WINMAC_SHADER)/Cargo.toml $(WINMAC_SHADER)/build.rs $(shell find $(WINMAC_SHADER)/src -name '*.rs' 2>/dev/null) | .build
+	PATH="$(RUST_BIN):$$PATH" CARGO_PROFILE_DEV_OPT_LEVEL=2 cargo build --offline --locked --manifest-path vendor/WinMac/Cargo.toml -p winmac-shader --target-dir .build/winmac
+.build/frontend.a: compiler/frontend.rs $(WINMAC_LIB)
+	PATH="$(RUST_BIN):$$PATH" rustc --edition 2024 --crate-type staticlib -O -L dependency=.build/winmac/debug/deps --extern winmac_shader=$(WINMAC_LIB) $< -o $@
+.build/native.o: compiler/native.cpp | .build
+	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -c $< -o $@
+.build/native-scan: .build/native-scan.o $(NATIVE)
+	$(OFFLINE_CXX) $^ -framework Foundation -framework Metal -o $@
+-include .build/native-scan.d .build/native.d
