@@ -180,6 +180,16 @@ int main(int argc, char **argv) {
     assert(native::canLinkDepth(near, depth, raster, frame, threshold));
     assert(!native::canLinkDepth(near, depth, raster, std::span(frame).first(380), threshold));
     assert(!native::canLinkDepth(near, depth, raster, frame, {}));
+    assert(!native::depthClear(near, depth, raster, pass, frame, threshold));
+    raster.alwaysCompare = raster.depthWrites = raster.noDepthBounds = raster.unitDepthRange = true;
+    assert(native::depthClear(near, depth, raster, pass, frame, threshold) == 0.0);
+    assert(native::depthClear(far, depth, raster, pass, frame, threshold) == 1.0);
+    for (auto field : {&native::DepthDraw::alwaysCompare, &native::DepthDraw::depthWrites,
+                       &native::DepthDraw::noDepthBounds, &native::DepthDraw::unitDepthRange}) {
+        auto invalid = raster;
+        invalid.*field = false;
+        assert(!native::depthClear(near, depth, invalid, pass, frame, threshold));
+    }
     auto shifted = raster;
     shifted.firstVertex = 4;
     assert(!native::canLinkDepth(near, depth, shifted, frame, threshold));
@@ -190,6 +200,7 @@ int main(int argc, char **argv) {
     for (auto bits : {0u, 0x3f7fffffu, 0x7f800000u, 0x7fc00000u, 0xff800000u}) {
         threshold[0] = bits;
         assert(!native::canLinkDepth(near, depth, raster, frame, threshold));
+        assert(!native::depthClear(near, depth, raster, pass, frame, threshold));
     }
     auto quad = load("9146291b38");
     assert(native::compile({}, {}).route == Route::Invalid);

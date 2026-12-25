@@ -859,7 +859,8 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
             if (!state)
                 throw std::runtime_error(error.localizedDescription.UTF8String);
             bool far = vertex.kernel.fullscreenFar;
-            auto check = [&](MTLCompareFunction compare, bool write, bool changed) {
+            auto check = [&](MTLCompareFunction compare, bool write, bool changed, bool full = false,
+                             bool clear = false) {
                 auto test = [MTLDepthStencilDescriptor new];
                 test.depthCompareFunction = compare;
                 test.depthWriteEnabled = write;
@@ -873,15 +874,38 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                 [depth replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:width * 4];
                 auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 pass.depthAttachment.texture = depth;
-                pass.depthAttachment.loadAction = MTLLoadActionLoad;
+                auto draw = depthDraw;
+                draw.alwaysCompare = compare == MTLCompareFunctionAlways;
+                draw.depthWrites = write;
+                draw.noDepthBounds = draw.unitDepthRange = true;
+                native::ClearPass coverage{.fullViewport = true,
+                                           .fullScissor = full,
+                                           .fullRenderArea = true,
+                                           .solidRasterization = true,
+                                           .unconditionalCoverage = true,
+                                           .onlyDraw = true,
+                                           .unobserved = true,
+                                           .exclusiveTarget = true,
+                                           .store = true,
+                                           .singleLayer = true,
+                                           .noAlphaToOne = true};
+                auto value = native::depthClear(vertex.kernel, k, draw, coverage, frame, threshold);
+                if (value.has_value() != full)
+                    throw std::runtime_error("unexpected depth clear eligibility: " + pair);
+                pass.depthAttachment.loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
+                if (clear)
+                    pass.depthAttachment.clearDepth = value.value();
                 pass.depthAttachment.storeAction = MTLStoreActionStore;
                 auto cb = [queue commandBuffer];
                 auto enc = [cb renderCommandEncoderWithDescriptor:pass];
-                [enc setRenderPipelineState:state];
-                [enc setDepthStencilState:ds];
-                [enc setCullMode:MTLCullModeNone];
-                [enc setScissorRect:scissor];
-                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                if (!clear) {
+                    [enc setRenderPipelineState:state];
+                    [enc setDepthStencilState:ds];
+                    [enc setCullMode:MTLCullModeNone];
+                    if (!full)
+                        [enc setScissorRect:scissor];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                }
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
@@ -889,7 +913,7 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                     throw std::runtime_error("depth pass failed: " + pair);
                 [depth getBytes:pixels.data() bytesPerRow:width * 4 fromRegion:region mipmapLevel:0];
                 for (unsigned i = 0; i < pixels.size(); ++i) {
-                    bool inside = inScissor(i % width, i / width);
+                    bool inside = full || inScissor(i % width, i / width);
                     uint32_t expected = changed && inside ? (far ? 0x3f800000u : 0u) : 0x3f000000u + i;
                     if (pixels[i] != expected)
                         throw std::runtime_error("depth mismatch at pixel " + std::to_string(i) + ": " +
@@ -899,6 +923,8 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
             check(MTLCompareFunctionLess, true, !far);
             check(MTLCompareFunctionGreater, true, far);
             check(MTLCompareFunctionAlways, false, false);
+            check(MTLCompareFunctionAlways, true, true, true, false);
+            check(MTLCompareFunctionAlways, true, true, true, true);
         }
     }
     printf("%zu depth pairs matched scissor, compare and write checks\n",

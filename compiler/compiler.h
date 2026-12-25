@@ -138,9 +138,14 @@ struct DepthDraw {
     unsigned width = 0, height = 0, firstVertex = 0, vertexCount = 0;
     bool nonIndexedFullscreen = false, noCull = false, noCapture = false, singleSampleDepth32Only = false;
     bool noBias = false, lateTests = false, immutableInputs = false;
+    // Additional facts required to substitute an unconditional depth clear.
+    bool alwaysCompare = false, depthWrites = false, noDepthBounds = false, unitDepthRange = false;
 };
 bool canLinkDepth(const Kernel &vertex, const Kernel &depth, const DepthDraw &draw,
                   std::span<const uint32_t> frame, std::span<const uint32_t> threshold);
+std::optional<double> depthClear(const Kernel &vertex, const Kernel &depth, const DepthDraw &draw,
+                                 const ClearPass &pass, std::span<const uint32_t> frame,
+                                 std::span<const uint32_t> threshold);
 // A standalone stored pass over a single exclusive target. No visibility
 // queries, counters, side effects or other observers of the draw itself.
 struct ClearPass {

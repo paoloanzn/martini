@@ -1082,6 +1082,14 @@ bool canLinkDepth(const Kernel &vertex, const Kernel &depth, const DepthDraw &dr
     auto t = std::bit_cast<float>(threshold.front());
     return std::isfinite(t) && t >= 1.f;
 }
+std::optional<double> depthClear(const Kernel &vertex, const Kernel &depth, const DepthDraw &draw,
+                                 const ClearPass &pass, std::span<const uint32_t> frame,
+                                 std::span<const uint32_t> threshold) {
+    if (!draw.alwaysCompare || !draw.depthWrites || !draw.noDepthBounds || !draw.unitDepthRange ||
+        !pass.fullOverwrite() || !canLinkDepth(vertex, depth, draw, frame, threshold))
+        return std::nullopt;
+    return vertex.fullscreenFar ? 1.0 : 0.0;
+}
 static bool compatibleColor(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw) {
     bool scalar = fragment.colorWords == 1 && draw.onlyR32Float && draw.redOnly && !draw.onlyRGBA32Float &&
                   !draw.rgbaWrites;
