@@ -52,7 +52,14 @@ int main(int argc, char **argv) {
     auto mesh = native::compile(load("612afa899000"), {}, native::Reduction::Direct, &meshIR);
     assert(mesh.route == Route::MeshFallback && mesh.source.empty());
     assert(meshIR.counts.at("wave") == 64 && meshIR.counts.at("vgprs") == 190);
-    assert(meshIR.counts.at("resources") == 29 && !meshIR.counts.contains("blocks"));
+    assert(meshIR.counts.at("resources") == 29 && meshIR.blocks.size() == 81 && meshIR.validSSA());
+    assert(meshIR.counts.at("mesh.guarded_param") == 7 && meshIR.counts.at("mesh.alloc_requests") == 1);
+    auto shadow = load("b7d2c028a293");
+    assert(native::compile(shadow, {}).route == Route::MeshFallback);
+    assert(native::compile(shadow, {}, native::Reduction::Direct, &meshIR).route == Route::MeshFallback);
+    assert(meshIR.validSSA() && meshIR.blocks.size() == 15 && meshIR.counts.at("instructions") == 186);
+    assert(meshIR.counts.at("mesh.guarded_position") == 2 && meshIR.counts.at("mesh.guarded_primitive") == 2);
+    assert(meshIR.counts.at("mesh.max_vertices") == 128 && meshIR.counts.at("mesh.max_primitives") == 128);
     auto pixel = load("612ac8dd504c");
     native::Coverage fragmentIR;
     auto fragment = native::compile(pixel, {}, native::Reduction::Direct, &fragmentIR);

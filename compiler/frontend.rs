@@ -228,6 +228,86 @@ impl Report {
         self.add(self.reason, 1);
         None
     }
+    // Diagnostics only: counts refer to static sites, not emitted geometry.
+    fn mesh(&mut self, n: &winmac_shader::NativeProgram) {
+        use winmac_shader::structure::Bool;
+        self.add("vgprs", usize::from(n.vgprs));
+        self.add("resources", n.used.len());
+        for (name, kind) in [
+            ("mesh.srv", ResourceType::Srv),
+            ("mesh.uav", ResourceType::Uav),
+            ("mesh.cbv", ResourceType::Cbv),
+            ("mesh.sampler", ResourceType::Sampler),
+        ] {
+            self.add(name, n.used.iter().filter(|u| u.kind == kind).count());
+        }
+        if let StageIo::Ms(ms) = &n.io {
+            self.add("mesh.threads", ms.threads as usize);
+            self.add("mesh.max_vertices", ms.max_vertices as usize);
+            self.add("mesh.max_primitives", ms.max_primitives as usize);
+            self.add("mesh.topology", usize::from(ms.topology)); // 1 lines, 2 triangles
+            self.add("mesh.lds_bytes", ms.lds_bytes as usize);
+            self.add("mesh.outputs", ms.outputs.len());
+        }
+        let Ok((p, st)) = range::build(&n.code, n.wave64, n.vgprs) else {
+            self.add("wave", if n.wave64 { 64 } else { 32 });
+            self.add("mesh.ssa_error", 1);
+            return;
+        };
+        let st = st.as_ref().ok();
+        let res = resource::track(&p, &n.layout, n.stage, st);
+        self.analyze(&p, res.as_ref().ok());
+        if self.graph.is_some() {
+            let _ = self.send_graph(&p, st);
+        }
+        self.add("mesh.structured", usize::from(st.is_some()));
+        // GS_ALLOC_REQ carries the runtime counts in M0. Other messages
+        // must not be mistaken for allocations.
+        let requests = p.blocks.iter().flat_map(|b| &b.insts).filter(|i| {
+            i.name() == "s_sendmsg" && matches!(i.fields, Fields::Sopp { imm } if imm & 0xf == 9)
+        });
+        self.add("mesh.alloc_requests", requests.count());
+        let Ok(io) = io::raise(&p, n) else {
+            self.add("mesh.io_error", 1);
+            return;
+        };
+        self.add("mesh.inputs", io.inputs.len());
+        self.add("mesh.exports", io.exports.len());
+        let mut counts = [0; 4];
+        let mut guarded = [0; 4];
+        let mut empty_positions = 0;
+        for export in &io.exports {
+            let kind = match export.target {
+                io::Target::Position(_) => {
+                    empty_positions += usize::from(export.values == [None; 4]);
+                    0
+                }
+                io::Target::Primitive => 1,
+                io::Target::Param { .. } => 2,
+                io::Target::PrimitiveParam { .. } => 3,
+                _ => continue,
+            };
+            counts[kind] += 1;
+            // WinMac guards are additional to the block's lane reach condition.
+            // Leave guard counts absent when structurization failed.
+            let (block, index) = export.site;
+            if let Some(st) = st
+                && (st.reach[block] != Bool::TRUE || st.guards[block][index].is_some())
+            {
+                guarded[kind] += 1;
+            }
+        }
+        self.add("mesh.empty_positions", empty_positions);
+        for (i, label) in ["position", "primitive", "param", "primitive_param"]
+            .iter()
+            .enumerate()
+        {
+            self.add(&format!("mesh.{label}"), counts[i]);
+            if st.is_some() {
+                self.add(&format!("mesh.guarded_{label}"), guarded[i]);
+            }
+        }
+    }
     fn analyze(&self, p: &winmac_shader::ir::Program, res: Option<&Resources>) {
         use std::collections::BTreeMap;
         let mut counts = BTreeMap::<&str, usize>::new();
@@ -2765,9 +2845,9 @@ pub unsafe extern "C" fn winmac_ssa(
         };
         let out = match programs.as_slice() {
             [n] if n.stage == HwStage::Ms => {
-                report.add("wave", if n.wave64 { 64 } else { 32 });
-                report.add("vgprs", usize::from(n.vgprs));
-                report.add("resources", n.used.len());
+                if report.emit.is_some() {
+                    report.mesh(n);
+                }
                 return -4;
             }
             [n] if n.stage == HwStage::Vs => {
