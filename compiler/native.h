@@ -66,18 +66,30 @@ std::vector<uint8_t> read(const std::filesystem::path &path);
 bool interpretSingle(std::span<const uint8_t> container, std::span<const uint32_t> constants,
                      std::span<const uint32_t> input, std::span<const uint32_t> params,
                      std::span<uint32_t> output);
+// WinMac register effects, including implicit operands. Scalar dwords
+// 0..127, vector dwords 256..511, SCC 512. Value zero is a valid SSA ID.
+struct RegisterValue {
+    uint32_t reg, value;
+};
+struct Instruction {
+    uint32_t opcode;
+    std::vector<RegisterValue> reads, writes;
+};
 struct Join {
-    uint32_t value;
+    RegisterValue result;
     std::vector<uint32_t> incoming;
 };
 struct Block {
-    uint32_t instructions;
-    bool indirect;
+    std::vector<Instruction> instructions;
+    bool indirect = false;
     std::vector<uint32_t> successors, predecessors;
     std::vector<Join> joins;
 };
 struct Coverage {
+    std::vector<RegisterValue> inputs;
+    std::vector<std::string> opcodes;
     std::vector<Block> blocks;
+    bool validSSA() const;
     std::map<std::string, size_t> counts;
     std::string rejection;
     std::vector<uint16_t> swizzles;

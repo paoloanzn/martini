@@ -4,9 +4,42 @@
 #include <cstdio>
 #include <limits>
 
+// A diamond feeding a self-loop. The loop's old VGPR read must see the
+// header phi; the backedge must see the subsequent write, not the phi.
+static void checkSSA() {
+    native::Coverage graph;
+    graph.opcodes = {"v_mov_b32"};
+    graph.inputs = {{256, 0}};
+    graph.blocks.resize(4);
+    auto &entry = graph.blocks[0], &left = graph.blocks[1], &right = graph.blocks[2],
+         &header = graph.blocks[3];
+    entry.successors = {1, 2};
+    left.predecessors = right.predecessors = {0};
+    left.successors = right.successors = {3};
+    left.instructions = {{0, {{256, 0}}, {{256, 1}}}};
+    header.predecessors = {2, 1, 3};
+    header.successors = {3};
+    header.joins = {{{256, 2}, {0, 1, 3}}};
+    header.instructions = {{0, {{256, 2}}, {{256, 3}}}};
+    assert(graph.validSSA());
+    auto &incoming = header.joins[0].incoming;
+    std::swap(incoming[0], incoming[1]);
+    assert(!graph.validSSA());
+    std::swap(incoming[0], incoming[1]);
+    incoming[2] = 2;
+    assert(!graph.validSSA());
+    incoming[2] = 3;
+    header.instructions[0].reads[0].value = 0;
+    assert(!graph.validSSA());
+    header.instructions[0].reads[0].value = 2;
+    header.instructions[0].writes[0].value = incoming[2] = 1;
+    assert(!graph.validSSA());
+}
+
 // Read-only corpus checks. The GPU validation drivers separately pin their inputs.
 int main(int argc, char **argv) {
     assert(argc == 2);
+    checkSSA();
     using native::Route;
     auto load = [&](std::string prefix) {
         for (auto &entry :
@@ -93,7 +126,7 @@ int main(int argc, char **argv) {
     assert(stats.blocks.size() == 878 && !stats.counts.contains("graph_error"));
     size_t instructions = 0, joins = 0;
     for (auto &block : stats.blocks) {
-        instructions += block.instructions;
+        instructions += block.instructions.size();
         joins += block.joins.size();
         for (auto &phi : block.joins)
             assert(phi.incoming.size() == block.predecessors.size());

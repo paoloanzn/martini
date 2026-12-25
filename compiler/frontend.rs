@@ -97,6 +97,21 @@ fn binding(
 }
 // Optional coverage scan. Never transfer machine code, register contents or
 // descriptor data into the report. Counts are static, not GPU profiles.
+// Match RegisterValue in native.h. Keep implicit reads (including EXEC and
+// old VGPRs), which are not interchangeable with decoded ALU operands.
+fn register(reg: Reg) -> u32 {
+    match reg {
+        Reg::S(i) => i.into(),
+        Reg::V(i) => 256 + u32::from(i),
+        Reg::Scc => 512,
+    }
+}
+fn registers(words: &mut Vec<u32>, regs: &[(Reg, winmac_shader::ir::Value)]) {
+    words.push(regs.len() as u32);
+    for &(reg, v) in regs {
+        words.extend([register(reg), v.0]);
+    }
+}
 type FlowSink = extern "C" fn(*mut std::ffi::c_void, *const u32, usize) -> bool;
 struct Report {
     graph: Option<FlowSink>,
@@ -119,6 +134,8 @@ impl Report {
         // edge in WinMac's predecessor order. No borrowed pointers escape.
         if let Some(send) = self.graph {
             let mut words = vec![p.blocks.len() as u32];
+            registers(&mut words, &p.inputs);
+            let mut names = std::collections::HashMap::new();
             for b in &p.blocks {
                 let edges = b.exit.successors();
                 words.extend([
@@ -132,8 +149,21 @@ impl Report {
                 words.push(b.phis.len() as u32);
                 for phi in &b.phis {
                     assert_eq!(phi.args.len(), b.preds.len());
-                    words.push(phi.value.0);
+                    words.extend([register(phi.reg), phi.value.0]);
                     words.extend(phi.args.iter().map(|v| v.0));
+                }
+                for inst in &b.insts {
+                    // Intern once per program. An opcode index equal to the
+                    // current dictionary size introduces its UTF-8 bytes.
+                    let next = names.len() as u32;
+                    let id = *names.entry(inst.name()).or_insert(next);
+                    words.push(id);
+                    if id == next {
+                        words.push(inst.name().len() as u32);
+                        words.extend(inst.name().bytes().map(u32::from));
+                    }
+                    registers(&mut words, &inst.reads);
+                    registers(&mut words, &inst.writes);
                 }
             }
             if !send(self.ctx, words.as_ptr(), words.len()) {

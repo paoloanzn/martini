@@ -40,15 +40,41 @@ bool recordGraph(void *ctx, const uint32_t *words, size_t size) noexcept try {
     auto n = pop();
     if (!n || n > size / 5)
         return false;
+    auto registers = [&] {
+        auto count = pop();
+        if (count > data.size() / 2)
+            throw std::runtime_error("short register list");
+        std::vector<RegisterValue> values(count);
+        for (auto &v : values)
+            v = {pop(), pop()};
+        return values;
+    };
+    c.inputs = registers();
     std::vector<Block> blocks(n);
+    size_t reads = 0, writes = 0;
     for (auto &b : blocks) {
-        b.instructions = pop();
+        auto instructions = pop();
         b.indirect = pop();
         b.successors = list(pop());
         b.predecessors = list(pop());
         auto count = pop();
         for (unsigned i = 0; i < count; ++i)
-            b.joins.push_back({pop(), list(b.predecessors.size())});
+            b.joins.push_back({{pop(), pop()}, list(b.predecessors.size())});
+        if (instructions > data.size() / 3)
+            return false;
+        b.instructions.reserve(instructions);
+        for (unsigned i = 0; i < instructions; ++i) {
+            auto op = pop();
+            if (op > c.opcodes.size())
+                return false;
+            if (op == c.opcodes.size()) {
+                auto name = list(pop());
+                c.opcodes.emplace_back(name.begin(), name.end());
+            }
+            b.instructions.push_back({op, registers(), registers()});
+            reads += b.instructions.back().reads.size();
+            writes += b.instructions.back().writes.size();
+        }
     }
     if (!data.empty())
         return false;
@@ -93,8 +119,10 @@ bool recordGraph(void *ctx, const uint32_t *words, size_t size) noexcept try {
     c.counts["unreachable"] = n - visited;
     c.counts["dfs_back_edges"] = cycles;
     c.counts["diamonds"] = diamonds;
+    c.counts["ssa_reads"] = reads;
+    c.counts["ssa_writes"] = writes;
     c.blocks = std::move(blocks);
-    return true;
+    return c.validSSA();
 } catch (...) {
     return false;
 }
@@ -653,6 +681,84 @@ kernel void specialized(texture2d<float,access::read> src [[texture(0)]],texture
     }
 };
 } // namespace
+// Validate WinMac's register SSA independently of the frontend numbering.
+// A read before a local definition requires the same value at the end of
+// *each* predecessor. A phi instead requires its edge-specific value there.
+// Memoizing those obligations bounds the work even for cyclic graphs.
+bool Coverage::validSSA() const {
+    if (blocks.empty() || !blocks.front().predecessors.empty())
+        return false;
+    using State = std::array<uint32_t, 513>;
+    std::vector<State> exits(blocks.size());
+    std::vector<std::pair<uint32_t, RegisterValue>> pending;
+    std::vector<uint32_t> definitions;
+    auto valid = [](RegisterValue v) {
+        return (v.reg < 128 || (v.reg >= 256 && v.reg <= 512)) && v.value != UINT32_MAX;
+    };
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        auto &b = blocks[i];
+        auto &state = exits[i];
+        state.fill(UINT32_MAX);
+        auto define = [&](RegisterValue v) {
+            if (!valid(v))
+                return false;
+            definitions.push_back(v.value);
+            state[v.reg] = v.value;
+            return true;
+        };
+        if (!i) {
+            for (auto v : inputs)
+                if (!valid(v) || state[v.reg] != UINT32_MAX || !define(v))
+                    return false;
+        } else if (b.predecessors.empty())
+            return false;
+        for (auto &phi : b.joins) {
+            auto v = phi.result;
+            if (!i || !valid(v) || state[v.reg] != UINT32_MAX || !define(v) ||
+                phi.incoming.size() != b.predecessors.size())
+                return false;
+            for (size_t j = 0; j < b.predecessors.size(); ++j)
+                pending.emplace_back(b.predecessors[j], RegisterValue{v.reg, phi.incoming[j]});
+        }
+        for (auto &inst : b.instructions) {
+            if (inst.opcode >= opcodes.size())
+                return false;
+            for (auto v : inst.reads) {
+                if (!valid(v))
+                    return false;
+                if (state[v.reg] == UINT32_MAX) {
+                    if (!i)
+                        return false;
+                    for (auto prev : b.predecessors)
+                        pending.emplace_back(prev, v);
+                    state[v.reg] = v.value;
+                } else if (state[v.reg] != v.value)
+                    return false;
+            }
+            for (auto v : inst.writes)
+                if (!define(v))
+                    return false;
+        }
+    }
+    std::ranges::sort(definitions);
+    if (std::ranges::adjacent_find(definitions) != definitions.end())
+        return false;
+    while (!pending.empty()) {
+        auto [i, v] = pending.back();
+        pending.pop_back();
+        if (i >= blocks.size() || !valid(v))
+            return false;
+        auto &end = exits[i][v.reg];
+        if (end == v.value)
+            continue;
+        if (!i || end != UINT32_MAX)
+            return false;
+        end = v.value;
+        for (auto prev : blocks[i].predecessors)
+            pending.emplace_back(prev, v);
+    }
+    return true;
+}
 Kernel fusePrivateImage(const Kernel &a, const Kernel &b) {
     if (a.columns || b.columns || a.guarded || b.guarded || a.sampled || b.sampled || !a.image || !b.image ||
         a.route != Route::Metal || b.route != Route::Metal || !b.input.step || a.threads != b.threads ||
