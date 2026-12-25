@@ -8,3 +8,29 @@ run:
 	@test -x vendor/WinMac/tools/macos/repro-native.sh || { echo 'Run git submodule update --init --recursive first.' >&2; exit 1; }
 	@case "$$GAME" in /*) ;; *) GAME="$$PWD/$$GAME" ;; esac; \
 	    exec vendor/WinMac/tools/macos/repro-native.sh "$$GAME"
+
+# Offline only. Keep the launcher independent of LLVM and the local cache.
+LLVM_CONFIG ?= llvm-config
+SHADERS ?= $(HOME)/Library/Caches/Martini/shaders
+SHADER ?= 736bce4143
+SAMPLES ?= 15
+OFFLINE_CXX := /usr/bin/clang++
+OFFLINE_FLAGS := -std=c++23 -O2 -Wall -Wextra -Werror -MMD -MP
+LLVM_DIR = $(shell $(LLVM_CONFIG) --libdir)
+
+.PHONY: offline scan bench
+offline: .build/martini
+scan: offline
+	@.build/martini scan "$(SHADERS)"
+bench: offline
+	@.build/martini bench "$(SHADERS)" "$(SHADER)" "$(SAMPLES)"
+
+.build:
+	@mkdir -p $@
+.build/compiler.o: compiler/compiler.cpp | .build
+	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -isystem $(shell $(LLVM_CONFIG) --includedir) -c $< -o $@
+.build/metal.o: compiler/metal.mm | .build
+	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -fobjc-arc -c $< -o $@
+.build/martini: .build/compiler.o .build/metal.o
+	$(OFFLINE_CXX) $^ -L$(LLVM_DIR) -Wl,-rpath,$(LLVM_DIR) $(shell $(LLVM_CONFIG) --libs) -framework Metal -framework Foundation -o $@
+-include .build/compiler.d .build/metal.d
