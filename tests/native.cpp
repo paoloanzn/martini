@@ -271,6 +271,13 @@ int main(int argc, char **argv) {
         assert(!native::canLinkDepth(near, depth, raster, frame, threshold));
         assert(!native::depthClear(near, depth, raster, pass, frame, threshold));
     }
+    auto dispatch = native::compile(load("d03e92d301cc"), {});
+    constexpr size_t large = 1048576;
+    assert(dispatch.acceptsPreserved(large, large * 8, large * 32, 16, true));
+    assert(!dispatch.acceptsPreserved(large, large * 8, large * 32, 20, true));
+    assert(!dispatch.acceptsPreserved(large, large * 8, large * 32, 16, false));
+    assert(!dispatch.acceptsPreserved(large, large * 8, large * 32 - 1, 16, true));
+    assert(!dispatch.acceptsPreserved(large / 4, large * 8, large * 32, 16, true));
     auto quad = load("9146291b38");
     assert(native::compile({}, {}).route == Route::Invalid);
     assert(native::compile(std::span(quad).first(31), {}).route == Route::Invalid);

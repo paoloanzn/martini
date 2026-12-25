@@ -120,6 +120,11 @@ struct Kernel {
                         size_t paramBytes) const;
     bool guarded = false;
     unsigned limitX = 0, limitY = 0;
+    // Alternative for large 32-byte records. The widened store reads and
+    // rewrites the fourth word. It requires exclusive, initialized storage.
+    std::string preservedSource{};
+    bool acceptsPreserved(size_t lanes, size_t inBytes, size_t outBytes, uint64_t address,
+                          bool exclusiveReadWrite) const;
     std::string source{};
     bool accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t uniformBytes = 0,
                  bool identityR32Output = false) const;

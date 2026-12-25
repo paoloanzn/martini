@@ -340,6 +340,7 @@ struct Lower {
     Kernel kernel{Route::Metal};
     std::map<uint32_t, Value> values;
     std::string body;
+    std::string preservedBody;
     bool bufferSeen = false;
     Reduction mode = Reduction::Direct;
     Coverage *coverage = nullptr;
@@ -731,6 +732,13 @@ struct Lower {
         auto index = [&](unsigned j) {
             return "i*" + to_string(step / 4) + "u+" + to_string(r.displacement / 4 + j) + "u";
         };
+        // Keep the original three writes as the default. Only a single
+        // terminal store is eligible to extend its footprint by one word.
+        if (store && width == 3 && !r.displacement && step == 32 && !kernel.guarded &&
+            kernel.input.step == 8 && kernel.threads == 64 && !kernel.uniform.step) {
+            preservedBody = body + "    ((device uint4*)out)[2*i] = uint4(" + get(r.src[1]).msl() + ", " +
+                            get(r.src[2]).msl() + ", " + get(r.src[3]).msl() + ", out[8*i+3]);\n";
+        }
         // Vectorize only aligned full records. uint3 has 16-byte alignment
         // and must never overwrite the unobserved fourth word.
         bool wide = store && (width == 2 || width == 4) && step == 4 * width;
@@ -1056,7 +1064,13 @@ struct Lower {
             kernel.source +=
                 "uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint "
                 "groups [[simdgroups_per_threadgroup]], ";
-        kernel.source += "uint i [[thread_position_in_grid]]) {\n" + body + "}\n";
+        kernel.source += "uint i [[thread_position_in_grid]]) {\n";
+        if (!preservedBody.empty() && std::string_view(records.back().name) == "buffer_store_dwordx3" &&
+            std::ranges::count_if(records, [](const Record &r) {
+                return std::string_view(r.name).starts_with("buffer_store");
+            }) == 1)
+            kernel.preservedSource = kernel.source + preservedBody + "}\n";
+        kernel.source += body + "}\n";
         return kernel;
     }
 };
@@ -1454,6 +1468,11 @@ bool Kernel::acceptsImagePair(unsigned width, unsigned height, std::array<uint64
 bool Kernel::acceptsPair(size_t firstBytes, size_t secondBytes) const {
     return route == Route::Metal && single && secondOutput.step && firstBytes >= output.step &&
            secondBytes >= secondOutput.step;
+}
+bool Kernel::acceptsPreserved(size_t lanes, size_t inBytes, size_t outBytes, uint64_t address,
+                              bool exclusiveReadWrite) const {
+    return !preservedSource.empty() && lanes == 1048576 && address && !(address % 16) && exclusiveReadWrite &&
+           accepts(lanes, inBytes, outBytes);
 }
 bool Kernel::accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t uniformBytes,
                      bool identityR32Output) const {

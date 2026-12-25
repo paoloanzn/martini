@@ -128,11 +128,17 @@ void run(id<MTLDevice> device, const Recipe &r, const Bytes &bytes, const fs::pa
         kernel.output != output)
         throw std::runtime_error("unsupported native binding contract");
     auto compiled = native::compileMetal(device, kernel.source);
-    std::array<Pipeline, 3> states = {convert(device, bytes, IRGPUFamilyApple10),
-                                      convert(device, bytes, IRGPUFamilyApple11), compiled.state};
-    std::array<unsigned, 5> groups = {r.threads, r.threads, r.threads, 128, 256};
+    struct Variant {
+        Pipeline state;
+        unsigned threads;
+    };
+    const std::array<Variant, 5> base = {{{convert(device, bytes, IRGPUFamilyApple10), r.threads},
+                                          {convert(device, bytes, IRGPUFamilyApple11), r.threads},
+                                          {compiled.state, r.threads},
+                                          {compiled.state, 128},
+                                          {compiled.state, 256}}};
     if (compiled.state.threadExecutionWidth != 32 ||
-        compiled.state.maxTotalThreadsPerThreadgroup < groups.back())
+        compiled.state.maxTotalThreadsPerThreadgroup < base.back().threads)
         throw std::runtime_error("unsupported native group geometry");
     auto queue = [device newCommandQueue];
     if (!queue)
@@ -153,7 +159,12 @@ void run(id<MTLDevice> device, const Recipe &r, const Bytes &bytes, const fs::pa
             data[1] = 0;
             data[3] = UINT32_MAX;
             data[5] = 65;
-            std::vector<uint32_t> expected(out.length / 4, 0xa5a5a5a5);
+            // Randomize every untouched word, including the fourth word of
+            // each dispatch record and the trailing 256-byte canary.
+            std::vector<uint32_t> initial(out.length / 4);
+            for (auto &word : initial)
+                word = rng();
+            auto expected = initial;
             for (unsigned i = 0; i < count; ++i) {
                 auto *p = &expected[i * r.stride];
                 switch (r.op) {
@@ -184,11 +195,23 @@ void run(id<MTLDevice> device, const Recipe &r, const Bytes &bytes, const fs::pa
                 heap[0] = {in.gpuAddress, 0, in.length};
             if (in == out || !kernel.accepts(count, in.length, out.length - 256))
                 throw std::runtime_error("unsafe native launch");
+            std::vector<Variant> variants(base.begin(), base.end());
+            native::Compiled preserved{};
+            // Fresh shared allocation, fully initialized before any dispatch,
+            // with no aliases or observers until the command buffer completes.
+            memcpy(out.contents, initial.data(), out.length);
+            if (r.op == Op::Dispatch &&
+                kernel.acceptsPreserved(count, in.length, out.length - 256, out.gpuAddress, true)) {
+                preserved = native::compileMetal(device, kernel.preservedSource);
+                if (preserved.state && preserved.state.threadExecutionWidth == 32 &&
+                    preserved.state.maxTotalThreadsPerThreadgroup >= 64)
+                    variants.push_back({preserved.state, 64});
+            }
             auto measure = [&](unsigned variant, unsigned repeats) {
                 @autoreleasepool {
                     auto cb = [queue commandBuffer];
                     auto enc = [cb computeCommandEncoder];
-                    [enc setComputePipelineState:states[std::min(variant, 2u)]];
+                    [enc setComputePipelineState:variants[variant].state];
                     if (variant >= 2) {
                         [enc setBuffer:in offset:0 atIndex:0];
                         [enc setBuffer:out offset:0 atIndex:1];
@@ -201,7 +224,7 @@ void run(id<MTLDevice> device, const Recipe &r, const Bytes &bytes, const fs::pa
                     }
                     for (unsigned n = 0; n < repeats; ++n)
                         [enc dispatchThreads:MTLSizeMake(count, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(groups[variant], 1, 1)];
+                            threadsPerThreadgroup:MTLSizeMake(variants[variant].threads, 1, 1)];
                     [enc endEncoding];
                     [cb commit];
                     [cb waitUntilCompleted];
@@ -210,63 +233,101 @@ void run(id<MTLDevice> device, const Recipe &r, const Bytes &bytes, const fs::pa
                     return 1e6 * (cb.GPUEndTime - cb.GPUStartTime) / repeats;
                 }
             };
-            for (unsigned k = 0; k < groups.size(); ++k) {
-                memset(out.contents, 0xa5, out.length);
+            for (unsigned k = 0; k < variants.size(); ++k) {
+                if (k)
+                    memcpy(out.contents, initial.data(), out.length);
                 measure(k, 1);
                 if (memcmp(out.contents, expected.data(), out.length))
                     throw std::runtime_error(std::string(r.prefix) + " mismatch at variant " +
                                              std::to_string(k));
             }
             const unsigned repeats = count < 65536 ? 64 : 4;
-            std::array<Times, 5> times;
+            std::vector<Times> times(variants.size());
             for (unsigned i = 0; i < samples + 5; ++i) {
                 // Rotate both the first variant and direction each round.
-                for (unsigned j = 0; j < groups.size(); ++j) {
-                    unsigned k = (i + (i % 2 ? groups.size() - 1 - j : j)) % groups.size();
+                for (unsigned j = 0; j < variants.size(); ++j) {
+                    unsigned k = (i / 2 + (i % 2 ? variants.size() - 1 - j : j)) % variants.size();
                     double t = measure(k, repeats);
                     if (i >= 5)
                         times[k].push_back(t);
                 }
             }
-            unsigned best = 2;
-            for (unsigned k = 3; k < groups.size(); ++k)
-                if (paired(times[0], times[k]).median > paired(times[0], times[best]).median)
-                    best = k;
-            // Confirm the selected geometry on fresh AB/BA pairs; don't
-            // promote a winner based on samples used for candidate selection.
-            Times reference, trial;
-            for (unsigned i = 0; i < samples; ++i) {
-                if (i % 2)
-                    trial.push_back(measure(best, repeats));
-                reference.push_back(measure(0, repeats));
-                if (!(i % 2))
-                    trial.push_back(measure(best, repeats));
+            unsigned direct = 2;
+            for (unsigned k = 3; k < base.size(); ++k)
+                if (paired(times[0], times[k]).median > paired(times[0], times[direct]).median)
+                    direct = k;
+            // Use fresh AB/BA pairs for each comparison. A preserved store must
+            // independently beat the selected direct geometry and Apple10.
+            auto confirm = [&](unsigned baseline, unsigned candidate) {
+                Times reference, trial;
+                for (unsigned i = 0; i < samples; ++i) {
+                    if (i % 2)
+                        trial.push_back(measure(candidate, repeats));
+                    reference.push_back(measure(baseline, repeats));
+                    if (!(i % 2))
+                        trial.push_back(measure(candidate, repeats));
+                }
+                struct Result {
+                    Savings gain;
+                    double baselineUs, candidateUs;
+                };
+                return Result{paired(reference, trial), quantile(reference), quantile(trial)};
+            };
+            printf("%s %7u lanes Apple10 %.2f Apple11 %.2f native[%u,128,256] %.2f %.2f %.2f us; ", r.prefix,
+                   count, quantile(times[0]), quantile(times[1]), r.threads, quantile(times[2]),
+                   quantile(times[3]), quantile(times[4]));
+            unsigned best = direct;
+            Savings directGain{};
+            constexpr unsigned wide = base.size();
+            if (variants.size() > wide) {
+                auto vsDirect = confirm(direct, wide);
+                directGain = vsDirect.gain;
+                printf("preserved[64] %.2f us vs direct[%u] %.2f -> %.2f us %+.1f%% [%+.1f,%+.1f]; ",
+                       quantile(times[wide]), variants[direct].threads, vsDirect.baselineUs,
+                       vsDirect.candidateUs, vsDirect.gain.median, vsDirect.gain.low, vsDirect.gain.high);
+                if (paired(times[direct], times[wide]).reliable() && vsDirect.gain.reliable() &&
+                    paired(times[0], times[wide]).reliable())
+                    best = wide;
             }
-            auto confirm = paired(reference, trial);
-            bool promote = samples >= 9 && paired(times[0], times[best]).reliable() && confirm.reliable();
-            printf("%s %7u lanes Apple10 %.2f Apple11 %.2f native[%u,128,256] %.2f %.2f %.2f us; confirm %u: "
-                   "%+.1f%% [%+.1f,%+.1f] %s\n",
-                   r.prefix, count, quantile(times[0]), quantile(times[1]), r.threads, quantile(times[2]),
-                   quantile(times[3]), quantile(times[4]), groups[best], confirm.median, confirm.low,
-                   confirm.high, promote ? "native" : "fallback");
+            auto result = confirm(0, best);
+            if (best == wide && !result.gain.reliable()) {
+                best = direct;
+                result = confirm(0, direct);
+            }
+            const auto &gain = result.gain;
+            bool promote = samples >= 9 && paired(times[0], times[best]).reliable() && gain.reliable();
+            const char *kind = best == wide ? "preserved" : "direct";
+            printf("confirm %s[%u]: %+.1f%% [%+.1f,%+.1f] %s\n", kind, variants[best].threads, gain.median,
+                   gain.low, gain.high, promote ? "native" : "fallback");
             // Results are offline decisions, scoped to this source, hardware,
             // exact input pair and dispatch size. Never patch WinMac's cache.
             if (samples >= 9) {
-                auto path = compiled.path + "-" + r.originalDigest + "-" + r.digest + "-" +
+                const auto &sourcePath = best == wide ? preserved.path : compiled.path;
+                auto path = sourcePath + "-" + r.originalDigest + "-" + r.digest + "-" +
                             std::to_string(count) + ".json";
-                NSDictionary *result = @{
+                NSMutableDictionary *record = [@{
                     @"lanes" : @(count),
                     @"samples" : @(samples),
                     @"route" : promote ? @"native" : @"fallback",
-                    @"threads" : @(promote ? groups[best] : r.threads),
-                    @"candidate" : @(groups[best]),
-                    @"medianPercent" : @(confirm.median),
-                    @"p10" : @(confirm.low),
-                    @"p90" : @(confirm.high),
-                    @"apple10Us" : @(quantile(reference)),
-                    @"nativeUs" : @(quantile(trial))
-                };
-                NSData *json = [NSJSONSerialization dataWithJSONObject:result
+                    @"sourcePath" : @(sourcePath.c_str()),
+                    @"variant" : @(kind),
+                    @"guard" : best == wide ? @"acceptsPreserved:initialized-readable-exclusive" : @"accepts",
+                    @"threads" : @(promote ? variants[best].threads : r.threads),
+                    @"candidate" : @(variants[best].threads),
+                    @"medianPercent" : @(gain.median),
+                    @"p10" : @(gain.low),
+                    @"p90" : @(gain.high),
+                    @"apple10Us" : @(result.baselineUs),
+                    @"nativeUs" : @(result.candidateUs)
+                } mutableCopy];
+                if (best == wide) {
+                    record[@"directSourcePath"] = @(compiled.path.c_str());
+                    record[@"directThreads"] = @(variants[direct].threads);
+                    record[@"vsDirectMedianPercent"] = @(directGain.median);
+                    record[@"vsDirectP10"] = @(directGain.low);
+                    record[@"vsDirectP90"] = @(directGain.high);
+                }
+                NSData *json = [NSJSONSerialization dataWithJSONObject:record
                                                                options:NSJSONWritingPrettyPrinted
                                                                  error:nil];
                 if (![json writeToFile:@(path.c_str()) atomically:YES])
