@@ -828,7 +828,7 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                 ) if !cache.glc && !cache.slc && !cache.dlc => {
                     // An A16 2D store packs both coordinates in one VGPR.
                     // Keep the operand intact; lowering must prove it is zero.
-                    let (xy, row, count) = match addr.as_slice() {
+                    let (xy, row, layer, count) = match addr.as_slice() {
                         [Operand::Vector { reg, dwords: 1 }]
                             if *a16
                                 && *dim == 1
@@ -838,14 +838,58 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                                 && blocks.len() == 1 =>
                         {
                             r.packed_xy = 1;
-                            (*reg, *reg, 2)
+                            (*reg, *reg, None, 2)
                         }
                         _ if *a16 => return None,
-                        [Operand::Vector { reg, dwords }] => (*reg, reg.checked_add(1)?, *dwords),
+                        [Operand::Vector { reg, dwords }] => {
+                            (*reg, reg.checked_add(1)?, reg.checked_add(2), *dwords)
+                        }
                         [
                             Operand::Vector { reg: x, dwords: 1 },
                             Operand::Vector { reg: y, dwords: 1 },
-                        ] => (*x, *y, 2),
+                        ] => (*x, *y, None, 2),
+                        // Only the final half-size array store may split XYZ.
+                        // Its layer is a separate operand, not necessarily X+2.
+                        [
+                            Operand::Vector { reg: x, dwords: 1 },
+                            Operand::Vector { reg: y, dwords: 1 },
+                            Operand::Vector { reg: z, dwords: 1 },
+                        ] if name == "image_store"
+                            && *dim == 5
+                            && n.wave64
+                            && cs.threads == [8, 8, 1]
+                            && blocks.len() == 1
+                            && index + 2 == b.insts.len() =>
+                        {
+                            let (full, prior) = out.split_last()?;
+                            let mut images = prior.iter().filter(|r| r.name.starts_with(b"image_"));
+                            let sample = images.next()?;
+                            if !sample.name.starts_with(b"image_sample_l\0")
+                                || sample.stride != 1
+                                || images.next().is_some()
+                                || !full.name.starts_with(b"image_store\0")
+                                || full.stride != 1
+                                || full.displacement != i.read(Reg::V(*z))?.0
+                                || !prior
+                                    .iter()
+                                    .any(|r| r.name.starts_with(b"ds_swizzle_b32\0"))
+                            {
+                                return None;
+                            }
+                            for (axis, coord) in [*x, *y].into_iter().enumerate() {
+                                let half = i.read(Reg::V(coord))?.0;
+                                if !out.iter().any(|r| {
+                                    r.name.starts_with(b"v_lshrrev_b32\0")
+                                        && r.dst[0] == half
+                                        && r.width == 2
+                                        && r.src[0] == (1 << 32 | 1)
+                                        && r.src[1] == full.src[axis]
+                                }) {
+                                    return None;
+                                }
+                            }
+                            (*x, *y, Some(*z), 3)
+                        }
                         _ => return None,
                     };
                     let sample = name.starts_with("image_sample");
@@ -871,7 +915,7 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                         }
                     }
                     if array {
-                        r.displacement = i.read(Reg::V(xy.checked_add(2)?))?.0;
+                        r.displacement = i.read(Reg::V(layer?))?.0;
                         if !sample && name != "image_store" {
                             return None;
                         }

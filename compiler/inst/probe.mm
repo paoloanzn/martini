@@ -122,37 +122,51 @@ void check_mip_writers(unsigned w, unsigned channels, std::span<const float> inp
         }
     }
 }
-void check_mips(Device device, id<MTLCommandQueue> queue, const native::Kernel &k, unsigned channels) {
-    constexpr unsigned w = 512;
-    constexpr unsigned h = 256;
+void check_mip_input(const native::Kernel &k, unsigned w, unsigned h, unsigned layers,
+                     std::vector<float> &input) {
     uint32_t params[] = {std::bit_cast<uint32_t>(1.f / w), std::bit_cast<uint32_t>(1.f / h), 0, 0};
-    size_t row_bytes = size_t(w) * k.input.step;
-    auto format = channels == 1 ? MTLPixelFormatR32Float : MTLPixelFormatRGBA32Float;
-    std::vector<float> input(row_bytes * h / sizeof(float));
-    std::vector<float> full(input.size());
-    std::vector<float> half(input.size() / 4);
     input.back() = 0x1p-24f;
-    if (k.acceptsMip(w, h, params, input) || k.acceptsCenters(w, h, 1, params)) {
+    if (k.acceptsMip(w, h, params, input, layers) || k.acceptsCenters(w, h, layers, params)) {
         throw std::runtime_error("invalid mip contract");
     }
     std::mt19937 rng(373); // NOLINT(bugprone-random-generator-seed): reproducible Q10 fixture.
-    for (auto &x : input) {
-        x = float(rng() % 1025) / 1024.f;
+    // Disjoint Q10 ranges make even the averaged results distinguishable across slices.
+    for (size_t i = 0; i < input.size(); ++i) {
+        auto z = i / (input.size() / layers);
+        input[i] = float(342 * z + rng() % (layers == 1 ? 1025 : 341)) / 1024.f;
     }
-    if (!k.acceptsMip(w, h, params, input) ||
-        k.acceptsMip(w, h, params, std::span(input).first(input.size() - 1))) {
+    if (!k.acceptsMip(w, h, params, input, layers) ||
+        k.acceptsMip(w, h, params, std::span(input).first(input.size() - 1), layers) ||
+        k.acceptsMip(w, h, params, input, layers + 1) || k.acceptsMip(w, h, params, {}, 0)) {
         throw std::runtime_error("unexpected mip size contract");
     }
     input.push_back(0.f);
-    if (k.acceptsMip(w, h, params, input)) {
+    if (k.acceptsMip(w, h, params, input, layers)) {
         throw std::runtime_error("oversized mip input accepted");
     }
     input.pop_back();
+    params[2] = std::bit_cast<uint32_t>(1.f);
+    if (k.acceptsMip(w, h, params, input, layers)) {
+        throw std::runtime_error("nonzero mip LOD accepted");
+    }
+}
+void check_mips(Device device, id<MTLCommandQueue> queue, const native::Kernel &k, unsigned channels) {
+    constexpr unsigned w = 512;
+    constexpr unsigned h = 256;
+    unsigned layers = k.array ? 3 : 1;
+    size_t row_bytes = size_t(w) * k.input.step;
+    auto format = channels == 1 ? MTLPixelFormatR32Float : MTLPixelFormatRGBA32Float;
+    std::vector<float> full(row_bytes * h / sizeof(float));
+    std::vector<float> half(full.size() / 4);
+    std::vector<float> input(full.size() * layers);
+    check_mip_input(k, w, h, layers, input);
     auto texture = [&](unsigned width, unsigned height) {
         auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
                                                                        width:width
                                                                       height:height
                                                                    mipmapped:NO];
+        desc.textureType = k.array ? MTLTextureType2DArray : MTLTextureType2D;
+        desc.arrayLength = layers;
         desc.storageMode = MTLStorageModeShared;
         desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
         auto t = [device newTextureWithDescriptor:desc];
@@ -165,34 +179,48 @@ void check_mips(Device device, id<MTLCommandQueue> queue, const native::Kernel &
     auto dst = texture(w, h);
     auto mip = texture(w / 2, h / 2);
     auto p = native::compileMetal(device, k.source);
-    [src replaceRegion:MTLRegionMake2D(0, 0, w, h)
-           mipmapLevel:0
-             withBytes:input.data()
-           bytesPerRow:row_bytes];
+    auto slice = [&](unsigned z) { return std::span(input).subspan(z * full.size(), full.size()); };
+    for (unsigned z = 0; z < layers; ++z) {
+        [src replaceRegion:MTLRegionMake2D(0, 0, w, h)
+               mipmapLevel:0
+                     slice:z
+                 withBytes:slice(z).data()
+               bytesPerRow:row_bytes
+             bytesPerImage:row_bytes * h];
+    }
     auto cb = [queue commandBuffer];
     auto e = [cb computeCommandEncoder];
     [e setComputePipelineState:p.state];
     [e setTexture:src atIndex:0];
     [e setTexture:dst atIndex:1];
     [e setTexture:mip atIndex:2];
-    [e dispatchThreads:MTLSizeMake(w / 2, h / 2, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [e dispatchThreads:MTLSizeMake(w / 2, h / 2, layers) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     [e endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
     if (cb.status != MTLCommandBufferStatusCompleted) {
         throw std::runtime_error("mip shader failed");
     }
-    [dst getBytes:full.data() bytesPerRow:row_bytes fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
-    [mip getBytes:half.data()
-        bytesPerRow:row_bytes / 2
-         fromRegion:MTLRegionMake2D(0, 0, w / 2, h / 2)
-        mipmapLevel:0];
-    check_mip_writers(w, channels, input, full, half);
-    printf("%u-channel Xbox mip shader matched every original lane\n", channels);
+    for (unsigned z = 0; z < layers; ++z) {
+        [dst getBytes:full.data()
+              bytesPerRow:row_bytes
+            bytesPerImage:row_bytes * h
+               fromRegion:MTLRegionMake2D(0, 0, w, h)
+              mipmapLevel:0
+                    slice:z];
+        [mip getBytes:half.data()
+              bytesPerRow:row_bytes / 2
+            bytesPerImage:row_bytes * h / 4
+               fromRegion:MTLRegionMake2D(0, 0, w / 2, h / 2)
+              mipmapLevel:0
+                    slice:z];
+        check_mip_writers(w, channels, slice(z), full, half);
+    }
+    printf("%u-channel Xbox mip shader matched every original lane in %u layer(s)\n", channels, layers);
 }
 std::vector<uint16_t> check_mip_shader(Device device, id<MTLCommandQueue> queue,
                                        const std::filesystem::path &path, const char *sha, unsigned channels,
-                                       unsigned full, unsigned half) {
+                                       unsigned full, unsigned half, bool array = false) {
     auto bytes = native::read(path);
     if (native::digest(bytes) != sha) {
         throw std::runtime_error("unexpected swizzle shader");
@@ -207,7 +235,7 @@ std::vector<uint16_t> check_mip_shader(Device device, id<MTLCommandQueue> queue,
         throw std::runtime_error("unexpected swizzles");
     }
     unsigned step = channels == 1 ? 4 : 16;
-    if ((channels > 1 && k.mipChannels != channels) || k.input != native::Binding{4, 0, step} ||
+    if (k.array != array || k.mipChannels != channels || k.input != native::Binding{4, 0, step} ||
         k.output != native::Binding{4, full, step} || k.halfSize != native::Binding{4, half, step} ||
         k.uniform != native::Binding{4, 96, 16}) {
         throw std::runtime_error("unexpected mip bindings");
@@ -228,6 +256,18 @@ void swizzles(Device device, id<MTLCommandQueue> queue, const std::filesystem::p
     check_mip_shader(device, queue,
                      root / "b6/b68f0931f1f47e6166f669d46b742117f8622cba861252dbc9a044df06e1742d.bin",
                      "39a67ce2784bc75846f6767c57b7fd9e7f60664005305c36a4fc8e3855e35233", 4, 64, 32);
+    check_mip_shader(device, queue,
+                     root / "6e/6ef74cd68c18dc17c0110a388fb25b16ab81f0feeb368d792bd8c30bcd9faf1b.bin",
+                     "27ad68e6fee0795ee8c59495b1fb72642dfdbd26a53bf6077480fc04a2060417", 1, 32, 64, true);
+    check_mip_shader(device, queue,
+                     root / "73/739dabc239f1dfcaa111ab582d55760846ca60d34b98c6219fa4d0f209cc592e.bin",
+                     "83d89e67c809cd17e1a99afcf2e7cc0c06878c6215d87e1c161f6b414cf4841f", 2, 32, 64, true);
+    check_mip_shader(device, queue,
+                     root / "42/42dc3971291738cce8ccfe0551ca92b0622032bfea3a1a3f3cf308aa0a7f6ad1.bin",
+                     "fb8de8380302b4ce04c328ab8882ef74bd6caa1fa49aeedbeaa632d1aaa0541c", 3, 64, 32, true);
+    check_mip_shader(device, queue,
+                     root / "e7/e726596d7b069af9337b8c385f7b90f5e76210100c943ef371fa4eb08964cbd7.bin",
+                     "a9a4faca4c4d0921f626f9c52e848fbcafadffa744d35396bf5f0b11acd3ca28", 4, 64, 32, true);
     // A full Wave64 consists of two independent halves for ds_swizzle_b32.
     // This validates the operation, not the shader's overlapping mip stores.
     std::string source = R"(#include <metal_stdlib>

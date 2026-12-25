@@ -61,8 +61,8 @@ struct Kernel {
     // input snapshot; dispatch one thread per 2x2 quad, not per pixel.
     Binding halfSize{};
     unsigned mipChannels = 0;
-    bool acceptsMip(unsigned w, unsigned h, std::span<const uint32_t> params,
-                    std::span<const float> texels) const;
+    bool acceptsMip(unsigned w, unsigned h, std::span<const uint32_t> params, std::span<const float> texels,
+                    unsigned layers = 1) const;
     unsigned reciprocalX = 0, reciprocalY = 0, lod = UINT32_MAX;
     // Matched one-mip RGBA8Unorm views, no swizzle or aliasing. Check
     // immutable parameter snapshot before using the center specialization.

@@ -367,6 +367,12 @@ int main(int argc, char **argv) {
     assert((rgbMip.channels == std::array<unsigned, 4>{0, 1, 2, 0}));
     rgbaQ10.back() = -0.f;
     assert(!rgbMip.acceptsMip(8, 8, scale, rgbaQ10));
+    auto arrayMip = native::compile(load("42dc39712917"), {});
+    std::array<float, 512> slices{};
+    assert(arrayMip.array && arrayMip.mipChannels == 3 && arrayMip.acceptsMip(8, 8, scale, slices, 2));
+    assert(!arrayMip.acceptsMip(8, 8, scale, slices) && !rgbMip.acceptsMip(8, 8, scale, slices, 2));
+    slices.back() = 0.1f;
+    assert(!arrayMip.acceptsMip(8, 8, scale, slices, 2));
     auto loop = load("d7b041be3f");
     auto column = native::compile(loop, {}, native::Reduction::Group);
     uint32_t params[23] = {};

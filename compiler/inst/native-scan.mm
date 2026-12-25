@@ -109,8 +109,8 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
             if (k.columns)
                 printf("  single group; check acceptsColumns with height in params[%u]\n", k.countWord);
             if (k.halfSize.step)
-                printf("  half size: user[%u] + %u bytes; requires acceptsMip, dispatch at half extents\n",
-                       k.halfSize.table, k.halfSize.offset);
+                printf("  half size: user[%u] + %u bytes; requires acceptsMip, dispatch at half extents%s\n",
+                       k.halfSize.table, k.halfSize.offset, k.array ? " per array layer" : "");
             else if (k.sampled)
                 printf("  check acceptsCenters: reciprocal XY words %u,%u, level zero, single mip\n",
                        k.reciprocalX, k.reciprocalY);

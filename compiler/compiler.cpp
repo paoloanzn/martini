@@ -438,7 +438,7 @@ struct Lower {
         }
         auto a = get(r.src[0]);
         if (op == "ds_swizzle_b32") {
-            require(a.kind == Kind::Channel && kernel.sampled && !kernel.array);
+            require(a.kind == Kind::Channel && kernel.sampled);
             return {Kind::Neighbors, a.number, {}, 1u << r.width};
         }
         if (op == "v_readfirstlane_b32") {
@@ -524,8 +524,10 @@ struct Lower {
 
         std::string_view op = r.name;
         if (store && x.kind == Kind::HalfX && y.kind == Kind::HalfY) {
-            require(kernel.output.step && !kernel.halfSize.step && !r.stride && kernel.sampled &&
-                    !kernel.array && !kernel.guarded);
+            require(kernel.output.step && !kernel.halfSize.step && kernel.sampled && !kernel.guarded &&
+                    r.width == 15 && r.stride == unsigned(kernel.array));
+            if (kernel.array)
+                require(get(r.displacement).kind == Kind::Layer);
             // The full and reduced outputs must use exactly the same channel
             // projection. Missing channels repeat red, never implicit alpha.
             for (unsigned j = 0; j < 4; ++j) {
@@ -933,19 +935,26 @@ struct Lower {
                 std::string projection;
                 for (auto channel : kernel.channels)
                     projection += "rgba"[channel];
-                kernel.source = R"(#include <metal_stdlib>
-using namespace metal;
-kernel void specialized(texture2d<float,access::read> src [[texture(0)]],texture2d<float,access::write> dst [[texture(1)]],texture2d<float,access::write> mip [[texture(2)]],uint2 p [[thread_position_in_grid]]) {
-    float4 total=0;
-    for(uint i=0;i<4;i++) {
-        uint2 q=p*2+uint2(i&1,i>>1);
-        float4 x=src.read(q).)" +
-                                projection + R"(;
-        dst.write(x,q);
-        total+=x;
-    }
-    mip.write(total*0.25f,p);
-})";
+                std::string texture =
+                    kernel.array ? "texture2d_array<float,access::" : "texture2d<float,access::";
+                std::string layer = kernel.array ? ",p.z" : "";
+                kernel.source = "#include <metal_stdlib>\nusing namespace metal;\nkernel void specialized(" +
+                                texture + "read> src [[texture(0)]]," + texture +
+                                "write> dst [[texture(1)]]," + texture +
+                                "write> mip [[texture(2)]],uint3 p [[thread_position_in_grid]]) {\n"
+                                "    float4 total=0;\n"
+                                "    for(uint i=0;i<4;i++) {\n"
+                                "        uint2 q=p.xy*2+uint2(i&1,i>>1);\n"
+                                "        float4 x=src.read(q" +
+                                layer + ")." + projection +
+                                ";\n"
+                                "        dst.write(x,q" +
+                                layer +
+                                ");\n"
+                                "        total+=x;\n"
+                                "    }\n"
+                                "    mip.write(total*0.25f,p.xy" +
+                                layer + ");\n}";
             } else
                 kernel.source = imageSource(kernel);
             return kernel;
@@ -1199,13 +1208,13 @@ bool Kernel::acceptsColumns(unsigned width, unsigned height, std::span<const uin
            params.size() > countWord && params[countWord] <= height;
 }
 bool Kernel::acceptsMip(unsigned w, unsigned h, std::span<const uint32_t> params,
-                        std::span<const float> texels) const {
-    if (!halfSize.step || !mipChannels || w > 16384 || h > 16384 ||
-        texels.size() != size_t(w) * h * (mipChannels == 1 ? 1 : 4))
+                        std::span<const float> texels, unsigned layers) const {
+    if (!halfSize.step || !mipChannels || w > 16384 || h > 16384 || layers > 2048 ||
+        texels.size() != size_t(w) * h * layers * (mipChannels == 1 ? 1 : 4))
         return false;
     auto center = *this;
     center.halfSize = {};
-    if (!center.acceptsCenters(w, h, 1, params))
+    if (!center.acceptsCenters(w, h, layers, params))
         return false;
     for (float x : texels)
         if (std::signbit(x) || !(x <= 1.f) || std::trunc(x * 1024.f) != x * 1024.f)
