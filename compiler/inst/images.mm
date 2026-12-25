@@ -747,7 +747,9 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                                            .onlyDraw = true,
                                            .unobserved = true,
                                            .exclusiveTarget = true,
-                                           .store = true};
+                                           .store = true,
+                                           .singleLayer = target.textureType == MTLTextureType2D,
+                                           .noAlphaToOne = !pipeline.alphaToOneEnabled};
                 if (native::canClearFullscreen(vertex.kernel, fragment.kernel, draw, coverage))
                     throw std::runtime_error("accepted partial scissor clear: " + pair);
                 auto &bits = fragment.kernel.colorBits;
@@ -757,6 +759,7 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                 auto render = [&](Texture dst, MTLScissorRect rect, bool clear) {
                     @autoreleasepool {
                         auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                        pass.renderTargetArrayLength = 1;
                         auto attachment = pass.colorAttachments[0];
                         attachment.texture = dst;
                         attachment.loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;

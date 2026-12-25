@@ -85,14 +85,25 @@ int main(int argc, char **argv) {
         ++(invalid.*field);
         assert(!native::canLinkFullscreen(near, fragment, invalid));
     }
-    native::ClearPass pass{true, true, true, true, true, true, true, true, true};
+    native::ClearPass pass{.fullViewport = true,
+                           .fullScissor = true,
+                           .fullRenderArea = true,
+                           .solidRasterization = true,
+                           .unconditionalCoverage = true,
+                           .onlyDraw = true,
+                           .unobserved = true,
+                           .exclusiveTarget = true,
+                           .store = true,
+                           .singleLayer = true,
+                           .noAlphaToOne = true};
     assert(native::canClearFullscreen(near, fragment, draw, pass));
     assert(native::canClearFullscreen(near, native::compile(load("82ba4eb845"), {}), draw, pass));
     for (auto field :
          {&native::ClearPass::fullViewport, &native::ClearPass::fullScissor,
           &native::ClearPass::fullRenderArea, &native::ClearPass::solidRasterization,
           &native::ClearPass::unconditionalCoverage, &native::ClearPass::onlyDraw,
-          &native::ClearPass::unobserved, &native::ClearPass::exclusiveTarget, &native::ClearPass::store}) {
+          &native::ClearPass::unobserved, &native::ClearPass::exclusiveTarget, &native::ClearPass::store,
+          &native::ClearPass::singleLayer, &native::ClearPass::noAlphaToOne}) {
         auto invalid = pass;
         invalid.*field = false;
         assert(!native::canClearFullscreen(near, fragment, draw, invalid));

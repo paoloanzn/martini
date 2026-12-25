@@ -101,6 +101,7 @@ struct ClearPass {
     bool fullViewport = false, fullScissor = false, fullRenderArea = false;
     bool solidRasterization = false, unconditionalCoverage = false, onlyDraw = false;
     bool unobserved = false, exclusiveTarget = false, store = false;
+    bool singleLayer = false, noAlphaToOne = false;
 };
 // On success widen each colorBits channel from binary32 to binary64 for
 // MTLClearColor. The IR only admits positive zero or finite normal values.

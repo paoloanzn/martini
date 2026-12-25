@@ -1047,7 +1047,7 @@ bool canClearFullscreen(const Kernel &vertex, const Kernel &fragment, const Full
                         const ClearPass &pass) {
     return canLinkFullscreen(vertex, fragment, draw) && pass.fullViewport && pass.fullScissor &&
            pass.fullRenderArea && pass.solidRasterization && pass.unconditionalCoverage && pass.onlyDraw &&
-           pass.unobserved && pass.exclusiveTarget && pass.store;
+           pass.unobserved && pass.exclusiveTarget && pass.store && pass.singleLayer && pass.noAlphaToOne;
 }
 Kernel fuseImagePasses(std::span<const ImageResource> resources, std::span<const ImagePass> passes,
                        size_t producer) {
