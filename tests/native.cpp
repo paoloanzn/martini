@@ -62,6 +62,15 @@ int main(int argc, char **argv) {
     roots[6] = UINT32_MAX;
     assert(native::compile(sum, roots).route == Route::Fallback);
     assert(native::compile(quad, constants, native::Reduction::SIMD).route == Route::Fallback);
+    auto loop = load("d7b041be3f");
+    auto column = native::compile(loop, {}, native::Reduction::Group);
+    uint32_t params[23] = {};
+    assert(column.columns && column.source.contains("threadgroup_barrier"));
+    assert(column.acceptsColumns(256, 135, params));
+    params[22] = 136;
+    assert(!column.acceptsColumns(256, 135, params));
+    assert(!column.acceptsColumns(512, 256, params));
+    assert(native::fusePrivateImage(column, red).route == Route::Fallback);
     native::Coverage stats;
     auto complex = native::compile(load("6d7fe7745a"), {}, native::Reduction::Direct, &stats);
     assert(stats.counts["blocks"] == 878 && stats.counts["instructions"] == 8339);

@@ -21,8 +21,10 @@ struct Kernel {
     unsigned threads = 0, rows = 1;
     // RGBA16Uint or center-sampled RGBA8Unorm: source components 0..3, or 4 for constant zero.
     bool image = false;
-    // One Xbox group, one output row. R32Uint views with at least
-    // threads columns. SIMD maps each column to a full SIMD32 group.
+    // One Xbox group, one output row. R32Uint views, width == threads.
+    // Direct launches one group of that width. Parallel modes require
+    // SIMD32 and one group per column: exactly 32 threads (SIMD) or
+    // a whole number of SIMD groups up to 1024 threads (Group).
     bool columns = false;
     unsigned countWord = 0;
     bool acceptsColumns(unsigned width, unsigned height, std::span<const uint32_t> params) const;

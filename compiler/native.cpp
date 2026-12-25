@@ -322,7 +322,7 @@ struct Lower {
     Kernel columns(std::span<const Record> records) {
         // Match the actual recurrence, including the zero-trip path and
         // backedge values. No EXEC changes or observable loop side effects.
-        require(kernel.rows == 1 && mode != Reduction::Group);
+        require(kernel.rows == 1);
         std::map<uint64_t, uint64_t> aliases;
         auto resolve = [&](uint64_t id) {
             while (aliases.contains(id))
@@ -394,9 +394,21 @@ struct Lower {
             "specialized(texture2d<uint,access::read> src [[texture(0)]], "
             "texture2d<uint,access::write> dst [[texture(1)]], constant uint* params "
             "[[buffer(2)]], uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]], "
-            "uint group [[threadgroup_position_in_grid]]) {\n    uint count=params[" +
+            "uint sg [[simdgroup_index_in_threadgroup]], uint groups [[simdgroups_per_threadgroup]], uint "
+            "group [[threadgroup_position_in_grid]]) {\n    uint count=params[" +
             to_string(kernel.countWord) + "], total=0;\n";
-        if (mode == Reduction::SIMD)
+        if (mode == Reduction::Group)
+            kernel.source += R"(    uint x=group;
+    for(uint y=sg*32+lane;y<count;y+=groups*32) total+=src.read(uint2(x,y)).x;
+    total=simd_sum(total);
+    threadgroup uint partial[32];
+    if(lane==0) partial[sg]=total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(sg!=0) return;
+    total=simd_sum(lane<groups ? partial[lane] : 0u);
+    if(lane!=0)return;
+)";
+        else if (mode == Reduction::SIMD)
             kernel.source +=
                 "    uint x=group;\n    for(uint y=lane;y<count;y+=32) "
                 "total+=src.read(uint2(x,y)).x;\n    total=simd_sum(total);\n    if(lane!=0)return;\n";
