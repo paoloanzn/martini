@@ -39,13 +39,6 @@ bench: offline
 	$(OFFLINE_CXX) $^ -L$(LLVM_DIR) -Wl,-rpath,$(LLVM_DIR) $(shell $(LLVM_CONFIG) --libs) -framework Metal -framework Foundation -o $@
 -include .build/compiler.d .build/metal.d .build/pages.d
 
-# Whole-shader comparisons need Apple's Metal Shader Converter SDK.
-.PHONY: replay
-replay: .build/replay
-	@.build/replay "$(SHADERS)" "$(SAMPLES)"
-.build/replay: compiler/replay.mm | .build
-	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -fobjc-arc -isystem /usr/local/include $< -o $@ -framework Metal -framework Foundation -L/usr/local/lib -Wl,-rpath,/usr/local/lib -lmetalirconverter
-
 # WinMac's Rust frontend only. Keep even Cargo's build products out of the submodule.
 CONTAINERS ?= $(HOME)/Library/Caches/Martini/shader-containers
 RUST_BIN ?= $(HOME)/.rustup/toolchains/1.98.1-aarch64-apple-darwin/bin
@@ -64,3 +57,19 @@ $(WINMAC_LIB): vendor/WinMac/Cargo.lock vendor/WinMac/Cargo.toml $(WINMAC_SHADER
 .build/native-scan: .build/native-scan.o $(NATIVE)
 	$(OFFLINE_CXX) $^ -framework Foundation -framework Metal -o $@
 -include .build/native-scan.d .build/native.d
+
+# Whole-shader comparisons need Apple's Metal Shader Converter SDK.
+.PHONY: replay
+replay: .build/replay
+	@.build/replay "$(SHADERS)" "$(SAMPLES)" "$(CONTAINERS)"
+.build/replay.o: compiler/replay.mm | .build
+	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -fobjc-arc -isystem /usr/local/include -c $< -o $@
+.build/replay: .build/replay.o $(NATIVE)
+	$(OFFLINE_CXX) .build/replay.o $(NATIVE) -o $@ -framework Metal -framework Foundation -L/usr/local/lib -Wl,-rpath,/usr/local/lib -lmetalirconverter
+-include .build/replay.d
+
+.PHONY: native-test
+native-test: .build/native-test
+	@$< "$(CONTAINERS)"
+.build/native-test: tests/native.cpp compiler/native.h $(NATIVE)
+	$(OFFLINE_CXX) $(OFFLINE_FLAGS) $< $(NATIVE) -o $@

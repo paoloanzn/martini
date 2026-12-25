@@ -1,0 +1,44 @@
+#include "../compiler/native.h"
+#include <cassert>
+#include <cstdio>
+
+// Read-only corpus checks. Only the replay driver may dispatch, after
+// separately verifying the digests of both the Xbox and translated inputs.
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    using native::Route;
+    auto load = [&](std::string prefix) {
+        for (auto &entry :
+             std::filesystem::directory_iterator(std::filesystem::path(argv[1]) / prefix.substr(0, 2)))
+            if (entry.path().stem().string().starts_with(prefix))
+                return native::read(entry.path());
+        throw std::runtime_error("missing fixture " + prefix);
+    };
+    auto quad = load("9146291b38");
+    assert(native::compile({}, {}).route == Route::Invalid);
+    assert(native::compile(std::span(quad).first(31), {}).route == Route::Invalid);
+    assert(native::compile(quad, {}).route == Route::Fallback);
+    uint32_t constants[8] = {};
+    for (auto stride : {0u, 4u, 12u, 17u, UINT32_MAX}) {
+        constants[5] = stride;
+        assert(native::compile(quad, constants).route == Route::Fallback);
+    }
+    constants[5] = 16;
+    auto k = native::compile(quad, constants);
+    assert(k.source.contains("uint4(") && k.accepts(64, 0, 1024));
+    constants[5] = 20;
+    auto padded = native::compile(quad, constants);
+    assert(padded.accepts(64, 0, 1280) && !padded.source.contains("uint4"));
+    assert(!padded.accepts(64, 0, 1279));
+    auto args = native::compile(load("d03e92d301"), {});
+    assert(args.accepts(64, 512, 2048));
+    assert(!args.accepts(64, 511, 2048));
+    assert(!args.accepts(64, 512, 2047));
+    assert(!args.accepts(63, 512, 2048));
+    assert(!args.accepts(0, 0, 0));
+    assert(!args.accepts(1ull << 27, SIZE_MAX, SIZE_MAX));
+    assert(!args.source.contains("uint3"));
+    auto complex = native::compile(load("6d7fe7745a"), {});
+    assert(complex.route == Route::Fallback && complex.source.empty());
+    puts("native launch, specialization and fallback checks passed");
+}
