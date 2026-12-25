@@ -1,9 +1,10 @@
 #include "../compiler/native.h"
+#include <bit>
 #include <cassert>
 #include <cstdio>
+#include <limits>
 
-// Read-only corpus checks. Only the replay driver may dispatch, after
-// separately verifying the digests of both the Xbox and translated inputs.
+// Read-only corpus checks. The GPU validation drivers separately pin their inputs.
 int main(int argc, char **argv) {
     assert(argc == 2);
     using native::Route;
@@ -62,6 +63,20 @@ int main(int argc, char **argv) {
     roots[6] = UINT32_MAX;
     assert(native::compile(sum, roots).route == Route::Fallback);
     assert(native::compile(quad, constants, native::Reduction::SIMD).route == Route::Fallback);
+    auto mip = native::compile(load("1d877ce3d6"), {});
+    uint32_t scale[] = {std::bit_cast<uint32_t>(0.125f), std::bit_cast<uint32_t>(0.125f), 0, 0};
+    std::array<float, 64> grid{};
+    for (unsigned i = 0; i <= 1024; ++i) {
+        grid[0] = i / 1024.f;
+        assert(mip.acceptsMip(8, 8, scale, grid));
+    }
+    assert(!mip.acceptsCenters(8, 8, 1, scale));
+    assert(!mip.acceptsMip(8, 8, scale, std::span(grid).first(63)));
+    for (auto invalid : {-0.f, -1.f, 0x1p-24f, 1.5f, std::numeric_limits<float>::quiet_NaN(),
+                         std::numeric_limits<float>::infinity(), std::numeric_limits<float>::denorm_min()}) {
+        grid[0] = invalid;
+        assert(!mip.acceptsMip(8, 8, scale, grid));
+    }
     auto loop = load("d7b041be3f");
     auto column = native::compile(loop, {}, native::Reduction::Group);
     uint32_t params[23] = {};
