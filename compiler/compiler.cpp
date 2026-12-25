@@ -4,11 +4,13 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <llvm/AsmParser/Parser.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Support/SourceMgr.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <stdexcept>
 
@@ -123,21 +125,30 @@ std::vector<CallInst *> sites(Module &m) {
     auto *f = m.getFunction("main");
     if (!f || m.getTargetTriple().getArch() != Triple::dxil)
         return marks;
+    // Check the whole binding, not just one call's operands. A second
+    // annotation or a read through a different handle invalidates the proof.
+    CallInst *root = nullptr;
     for (auto &block : *f)
         for (auto &inst : block) {
-            auto *call = dyn_cast<CallInst>(&inst);
-            if (!call || !bitmap(*call))
+            auto *bind = op(&inst, "dx.op.createHandleFromBinding", 217, 4);
+            if (!bind || !record(bind->getArgOperand(1), {0, 0, 2, 1}))
                 continue;
-            // If this handle is read, escapes, or has anything but OR updates,
-            // the final-bitmap contract alone is not enough to transform it.
-            for (auto *u : call->getArgOperand(1)->users()) {
-                auto *other = dyn_cast<CallInst>(u);
-                if (!other || !bitmap(*other))
-                    return {};
-            }
-            if (page(*call))
-                marks.push_back(call);
+            if (root || !bind->hasOneUse())
+                return {};
+            root = bind;
         }
+    if (!root)
+        return {};
+    auto *handle = op(*root->user_begin(), "dx.op.annotateHandle", 216, 3);
+    if (!handle)
+        return {};
+    for (auto *user : handle->users()) {
+        auto *mark = dyn_cast<CallInst>(user);
+        if (!mark || !bitmap(*mark))
+            return {};
+        if (page(*mark))
+            marks.push_back(mark);
+    }
     return marks;
 }
 
@@ -226,6 +237,50 @@ std::string compile(Module &mod, bool mergeWord, Kernel &kernel) {
     return text;
 }
 
+void test() {
+    auto fixture = MemoryBuffer::getFile("tests/bitmap.ll");
+    if (!fixture)
+        throw std::runtime_error("missing bitmap fixture");
+    auto text = (*fixture)->getBuffer().str();
+    LLVMContext ctx;
+    auto parse = [&](const std::string &ir) {
+        SMDiagnostic error;
+        auto mod = parseAssemblyString(ir, error, ctx);
+        if (!mod || verifyModule(*mod, &errs()))
+            throw std::runtime_error("invalid fixture");
+        return mod;
+    };
+    for (auto [from, to] : std::initializer_list<std::pair<Bytes, Bytes>>{
+             {"i32 2,i8 1", "i32 1,i8 1"},
+             {"i32 4107", "i32 4108"},
+             {"%h,i32 2", "%h,i32 0"},
+             {"ret void", "call void @observe(i32 %old)\n ret void"},
+             {"ret void", "call void @escape(%Handle %h)\n ret void"},
+             {"%p, 31", "%p, 15"},
+             {"%p, 5", "%p, 6"}}) {
+        auto mutated = text;
+        mutated.replace(mutated.find(from), from.size(), to);
+        if (!sites(*parse(mutated)).empty())
+            throw std::runtime_error("unsafe bitmap match: " + std::string(to));
+    }
+    for (Bytes bytes : {Bytes("VSH2"), Bytes("VSH2\x07\0\0\0\xff\xff\xff\xff", 12)}) {
+        try {
+            program(bytes);
+        } catch (const std::runtime_error &) {
+            continue;
+        }
+        throw std::runtime_error("accepted truncated input");
+    }
+    auto baseline = parse(text);
+    auto marks = sites(*baseline);
+    if (marks.size() != 1)
+        throw std::runtime_error("missed valid mark");
+    Variants variants;
+    variants[0] = {"true", msl(marks[0]->getArgOperand(6), page(*marks[0]))};
+    for (bool word : {false, true})
+        compile(*parse(text), word, variants[1 + word]);
+    benchmark(variants, 0);
+}
 std::string key(const fs::path &file) {
     return file.parent_path().filename().string() + file.filename().string();
 }
@@ -302,8 +357,10 @@ int main(int argc, char **argv) try {
         if (ec != std::errc{} || p != arg.end() || n < 3 || n > 501 || !*argv[3])
             throw std::runtime_error("expected shader prefix and 3..501 samples");
         run(argv[2], argv[3], n);
-    } else
-        throw std::runtime_error("usage: martini scan DIR | bench DIR PREFIX SAMPLES");
+    } else if (argc == 2 && Bytes(argv[1]) == "test")
+        test();
+    else
+        throw std::runtime_error("usage: martini scan DIR | bench DIR PREFIX SAMPLES | test");
     return 0;
 } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

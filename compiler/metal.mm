@@ -32,8 +32,6 @@ Pipeline pipeline(id<MTLDevice> device, const Kernel &k) {
         throw std::runtime_error(error.localizedDescription.UTF8String);
     return state;
 }
-} // namespace
-namespace {
 struct Runner {
     id<MTLCommandQueue> queue;
     Buffer input, output;
@@ -68,6 +66,8 @@ void benchmark(const Variants &variants, unsigned samples) {
         for (size_t i = 0; i < states.size(); ++i)
             states[i] = pipeline(device, variants[i]);
         unsigned width = states[0].threadExecutionWidth;
+        if (width != 32)
+            throw std::runtime_error("benchmark requires SIMD32");
         constexpr unsigned words = 1 << 17;
         const unsigned size = samples ? 1 << 20 : 4101;
         Runner gpu{[device newCommandQueue],
@@ -78,11 +78,13 @@ void benchmark(const Variants &variants, unsigned samples) {
             throw std::runtime_error("Metal allocation failed");
         std::cout << device.name.UTF8String << " SIMD " << width << "; isolated marks on synthetic pages, "
                   << size << " lanes\n";
+        if (samples)
+            printf("%u rounds, median GPU time and paired savings [p10,p90] in %%\n", samples);
         std::vector<uint32_t> initial(words), expected;
         auto *pages = static_cast<uint32_t *>(gpu.input.contents);
         std::mt19937 rng(1701);
-        const char *names[] = {"same page", "same word", "two words", "mixed",
-                               "scattered", "sparse",    "empty"};
+        const char *names[] = {"same page", "same word", "two words", "mixed", "scattered",
+                               "sparse",    "1% groups", "1% lanes",  "empty"};
         for (unsigned pattern = 0; pattern < std::size(names); ++pattern) {
             for (auto &x : initial)
                 x = rng() & rng() & rng();
@@ -109,6 +111,13 @@ void benchmark(const Variants &variants, unsigned samples) {
                         page = UINT32_MAX;
                     break;
                 case 6:
+                    page = group % 100 == 0 ? group : UINT32_MAX;
+                    break;
+                case 7:
+                    if (r % 100)
+                        page = UINT32_MAX;
+                    break;
+                case 8:
                     page = UINT32_MAX;
                     break;
                 }
@@ -122,7 +131,7 @@ void benchmark(const Variants &variants, unsigned samples) {
                 if (memcmp(gpu.output.contents, expected.data(), 4 * words))
                     throw std::runtime_error(std::string("bitmap mismatch: ") + names[pattern]);
             }
-            if (!samples || pattern == 6)
+            if (!samples)
                 continue;
             std::array<std::vector<double>, 3> times;
             for (unsigned i = 0; i < samples + 3; ++i) {
@@ -133,11 +142,22 @@ void benchmark(const Variants &variants, unsigned samples) {
                         times[k].push_back(t);
                 }
             }
-            for (auto &row : times)
-                std::sort(row.begin(), row.end());
-            auto ref = times[0][samples / 2], page = times[1][samples / 2], word = times[2][samples / 2];
-            printf("%-12s baseline %7.1f us  page %7.1f us (%+.1f%%)  word %7.1f us (%+.1f%%)\n",
-                   names[pattern], ref, page, 100 * (1 - page / ref), word, 100 * (1 - word / ref));
+            // Pair adjacent rounds before sorting: frequency changes can
+            // otherwise dominate small savings. Report the middle 80% too.
+            auto median = [&](auto v) {
+                std::sort(v.begin(), v.end());
+                return v[samples / 2];
+            };
+            printf("%-12s ref %6.1f us", names[pattern], median(times[0]));
+            for (unsigned k : {1u, 2u}) {
+                std::vector<double> saved;
+                for (unsigned i = 0; i < samples; ++i)
+                    saved.push_back(100 * (1 - times[k][i] / times[0][i]));
+                std::sort(saved.begin(), saved.end());
+                printf("  %s %6.1f us  %+.1f%% [%+.1f,%+.1f]", k == 1 ? "page" : "word", median(times[k]),
+                       saved[samples / 2], saved[samples / 10], saved[samples - 1 - samples / 10]);
+            }
+            puts("");
         }
         std::cout << "All bitmap checks passed\n";
     }

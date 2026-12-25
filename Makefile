@@ -18,7 +18,9 @@ OFFLINE_CXX := /usr/bin/clang++
 OFFLINE_FLAGS := -std=c++23 -O2 -Wall -Wextra -Werror -MMD -MP
 LLVM_DIR = $(shell $(LLVM_CONFIG) --libdir)
 
-.PHONY: offline scan bench
+.PHONY: offline scan bench test
+test: offline
+	@.build/martini test
 offline: .build/martini
 scan: offline
 	@.build/martini scan "$(SHADERS)"
