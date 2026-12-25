@@ -66,7 +66,18 @@ std::vector<uint8_t> read(const std::filesystem::path &path);
 bool interpretSingle(std::span<const uint8_t> container, std::span<const uint32_t> constants,
                      std::span<const uint32_t> input, std::span<const uint32_t> params,
                      std::span<uint32_t> output);
+struct Join {
+    uint32_t value;
+    std::vector<uint32_t> incoming;
+};
+struct Block {
+    uint32_t instructions;
+    bool indirect;
+    std::vector<uint32_t> successors, predecessors;
+    std::vector<Join> joins;
+};
 struct Coverage {
+    std::vector<Block> blocks;
     std::map<std::string, size_t> counts;
     std::string rejection;
     std::vector<uint16_t> swizzles;

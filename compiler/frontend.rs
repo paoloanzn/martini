@@ -97,7 +97,9 @@ fn binding(
 }
 // Optional coverage scan. Never transfer machine code, register contents or
 // descriptor data into the report. Counts are static, not GPU profiles.
+type FlowSink = extern "C" fn(*mut std::ffi::c_void, *const u32, usize) -> bool;
 struct Report {
+    graph: Option<FlowSink>,
     ctx: *mut std::ffi::c_void,
     emit: Option<extern "C" fn(*mut std::ffi::c_void, *const u8, usize, usize)>,
     reason: &'static str,
@@ -113,6 +115,31 @@ impl Report {
         let mut counts = BTreeMap::<&str, usize>::new();
         self.add("wave", if p.wave64 { 64 } else { 32 });
         self.add("blocks", p.blocks.len());
+        // One contiguous transfer for analysis, including every incoming
+        // edge in WinMac's predecessor order. No borrowed pointers escape.
+        if let Some(send) = self.graph {
+            let mut words = vec![p.blocks.len() as u32];
+            for b in &p.blocks {
+                let edges = b.exit.successors();
+                words.extend([
+                    b.insts.len() as u32,
+                    u32::from(matches!(b.exit, Exit::Indirect)),
+                    edges.len() as u32,
+                ]);
+                words.extend(edges.iter().map(|&x| x as u32));
+                words.push(b.preds.len() as u32);
+                words.extend(b.preds.iter().map(|&x| x as u32));
+                words.push(b.phis.len() as u32);
+                for phi in &b.phis {
+                    assert_eq!(phi.args.len(), b.preds.len());
+                    words.push(phi.value.0);
+                    words.extend(phi.args.iter().map(|v| v.0));
+                }
+            }
+            if !send(self.ctx, words.as_ptr(), words.len()) {
+                self.add("graph_error", 1);
+            }
+        }
         for (index, b) in p.blocks.iter().enumerate() {
             *counts.entry("phis").or_default() += b.phis.len();
             *counts.entry("backward_edges").or_default() += b
@@ -651,6 +678,7 @@ pub unsafe extern "C" fn winmac_ssa(
     cap: usize,
     ctx: *mut std::ffi::c_void,
     emit: Option<extern "C" fn(*mut std::ffi::c_void, *const u8, usize, usize)>,
+    graph: Option<FlowSink>,
 ) -> i32 {
     std::panic::catch_unwind(|| {
         let bytes = unsafe { std::slice::from_raw_parts(data, len) };
@@ -668,6 +696,7 @@ pub unsafe extern "C" fn winmac_ssa(
         }
         let [n] = programs.as_slice() else { return 1 };
         let mut report = Report {
+            graph,
             ctx,
             emit,
             reason: "unsupported",

@@ -90,6 +90,15 @@ int main(int argc, char **argv) {
     auto empty = native::compile(load("60105ff94c"), {}, native::Reduction::Direct, &stats);
     assert(empty.route == Route::Fallback && stats.rejection == "front:no-body");
     auto complex = native::compile(load("6d7fe7745a"), {}, native::Reduction::Direct, &stats);
+    assert(stats.blocks.size() == 878 && !stats.counts.contains("graph_error"));
+    size_t instructions = 0, joins = 0;
+    for (auto &block : stats.blocks) {
+        instructions += block.instructions;
+        joins += block.joins.size();
+        for (auto &phi : block.joins)
+            assert(phi.incoming.size() == block.predecessors.size());
+    }
+    assert(instructions == 8339 && joins == 4004 && stats.counts.at("dfs_back_edges") > 0);
     assert(stats.counts["blocks"] == 878 && stats.counts["instructions"] == 8339);
     assert(stats.rejection == "front:control-flow" && stats.counts["wave"] == 32);
     assert(stats.counts["phis"] > 0 && stats.counts["s_cbranch_execz"] > 0);

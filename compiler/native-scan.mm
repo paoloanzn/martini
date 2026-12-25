@@ -105,6 +105,8 @@ int main(int argc, char **argv) try {
                 auto k = native::compile(native::read(path), roots, native::Reduction::Direct,
                                          census ? &stats : nullptr);
                 if (census && (k.route == native::Route::Metal || k.route == native::Route::Fallback)) {
+                    if (stats.counts.contains("graph_error") || stats.blocks.size() != stats.counts["blocks"])
+                        throw std::runtime_error("invalid control-flow transfer for " + path.stem().string());
                     report << path.stem().string() << '\t'
                            << (k.route == native::Route::Metal ? "native" : "fallback") << '\t'
                            << stats.rejection << '\t';

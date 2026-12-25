@@ -1,4 +1,5 @@
 #include "native.h"
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -17,7 +18,86 @@ struct Record {
 };
 static_assert(sizeof(Record) == 120 && offsetof(Record, src) == 48);
 extern "C" int32_t winmac_ssa(const uint8_t *, size_t, Record *, size_t, void *,
-                              void (*)(void *, const char *, size_t, size_t));
+                              void (*)(void *, const char *, size_t, size_t),
+                              bool (*)(void *, const uint32_t *, size_t));
+bool recordGraph(void *ctx, const uint32_t *words, size_t size) noexcept try {
+    auto &c = *static_cast<Coverage *>(ctx);
+    std::span data(words, size);
+    auto pop = [&]() {
+        if (data.empty())
+            throw std::runtime_error("truncated CFG");
+        auto w = data.front();
+        data = data.subspan(1);
+        return w;
+    };
+    auto list = [&](size_t n) {
+        if (n > data.size())
+            throw std::runtime_error("short edge list");
+        auto values = data.first(n);
+        data = data.subspan(n);
+        return std::vector<uint32_t>(values.begin(), values.end());
+    };
+    auto n = pop();
+    if (!n || n > size / 5)
+        return false;
+    std::vector<Block> blocks(n);
+    for (auto &b : blocks) {
+        b.instructions = pop();
+        b.indirect = pop();
+        b.successors = list(pop());
+        b.predecessors = list(pop());
+        auto count = pop();
+        for (unsigned i = 0; i < count; ++i)
+            b.joins.push_back({pop(), list(b.predecessors.size())});
+    }
+    if (!data.empty())
+        return false;
+    for (unsigned i = 0; i < n; ++i) {
+        auto &b = blocks[i];
+        for (auto next : b.successors)
+            if (next >= n || !std::ranges::contains(blocks[next].predecessors, i))
+                return false;
+        for (auto prev : b.predecessors)
+            if (prev >= n || !std::ranges::contains(blocks[prev].successors, i))
+                return false;
+    }
+    // Iterative DFS, avoiding host call-stack growth on deep programs.
+    std::vector<uint8_t> color(n);
+    std::vector<std::pair<unsigned, unsigned>> stack{{0, 0}};
+    unsigned cycles = 0, diamonds = 0, visited = 0;
+    while (!stack.empty()) {
+        auto &[index, j] = stack.back();
+        auto &b = blocks[index];
+        if (!color[index]) {
+            color[index] = 1;
+            ++visited;
+            if (b.successors.size() == 2) {
+                auto left = b.successors[0], right = b.successors[1];
+                auto &l = blocks[left], &r = blocks[right];
+                if (left != right && l.predecessors.size() == 1 && r.predecessors.size() == 1 &&
+                    l.successors.size() == 1 && l.successors == r.successors)
+                    ++diamonds;
+            }
+        }
+        if (j == b.successors.size()) {
+            color[index] = 2;
+            stack.pop_back();
+            continue;
+        }
+        auto next = b.successors[j++];
+        if (!color[next])
+            stack.emplace_back(next, 0);
+        else if (color[next] == 1)
+            ++cycles;
+    }
+    c.counts["unreachable"] = n - visited;
+    c.counts["dfs_back_edges"] = cycles;
+    c.counts["diamonds"] = diamonds;
+    c.blocks = std::move(blocks);
+    return true;
+} catch (...) {
+    return false;
+}
 void recordStat(void *ctx, const char *label, size_t len, size_t n) noexcept {
     auto &c = *static_cast<Coverage *>(ctx);
     try {
@@ -665,7 +745,7 @@ static int recordsFor(std::span<const uint8_t> container, std::vector<Record> &r
     records.resize(256);
     auto exportRecords = [&] {
         return winmac_ssa(container.data(), container.size(), records.data(), records.size(), coverage,
-                          coverage ? recordStat : nullptr);
+                          coverage ? recordStat : nullptr, coverage ? recordGraph : nullptr);
     };
     int count = exportRecords();
     if (count > 0 && size_t(count) > records.size()) {
