@@ -9,7 +9,7 @@
 
 namespace native {
 // Fragment is a pixel-stage function, never a compute pipeline. Requires one
-// single-sample R32Float color attachment, red writes only, blending off,
+// single-sample R32Float (red only) or RGBA32Float (all channels), blending off,
 // no depth or stencil attachment. Unknown state must retain WinMac.
 enum class Route { Invalid, OtherStage, Fallback, Metal, PixelFallback, Fragment, VertexFallback, Vertex };
 // One non-aliasing linear buffer per role, bound at offset zero. Table
@@ -21,8 +21,9 @@ struct Binding {
 enum class Reduction { Direct, SIMD, Group, Tiled, Tiled8, Packed };
 struct Kernel {
     Route route;
-    uint32_t colorBits = 0;     // Exact R32Float bits for a constant fragment.
-    bool fullscreenFar = false; // Position.Z is 1 instead of 0 for fullscreen vertices.
+    unsigned colorWords = 0;
+    std::array<uint32_t, 4> colorBits{}; // Exact R32Float or RGBA32Float bits.
+    bool fullscreenFar = false;          // Position.Z is 1 instead of 0 for fullscreen vertices.
     unsigned threads = 0, rows = 1;
     // RGBA16Uint or center-sampled RGBA8Unorm: source components 0..3, or 4 for constant zero.
     bool image = false;
@@ -91,6 +92,7 @@ struct FullscreenDraw {
     unsigned firstVertex = 0, vertexCount = 0, samples = 0;
     bool nonIndexedTriangle = false, noCull = false, noCapture = false;
     bool onlyR32Float = false, redOnly = false, noBlend = false, noDepthStencil = false;
+    bool onlyRGBA32Float = false, rgbaWrites = false;
 };
 bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw);
 // A standalone stored pass over a single exclusive target. No visibility

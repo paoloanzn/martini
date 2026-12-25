@@ -1035,15 +1035,20 @@ bool ShaderIR::validSSA() const {
     return true;
 }
 bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw) {
+    bool scalar = fragment.colorWords == 1 && draw.onlyR32Float && draw.redOnly && !draw.onlyRGBA32Float &&
+                  !draw.rgbaWrites;
+    bool rgba = fragment.colorWords == 4 && draw.onlyRGBA32Float && draw.rgbaWrites && !draw.onlyR32Float &&
+                !draw.redOnly;
     return vertex.route == Route::Vertex && fragment.route == Route::Fragment && draw.firstVertex == 0 &&
            draw.vertexCount == 3 && draw.samples == 1 && draw.nonIndexedTriangle && draw.noCull &&
-           draw.noCapture && draw.onlyR32Float && draw.redOnly && draw.noBlend && draw.noDepthStencil;
+           draw.noCapture && (scalar || rgba) && draw.noBlend && draw.noDepthStencil;
 }
 bool canClearFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw,
                         const ClearPass &pass) {
-    return canLinkFullscreen(vertex, fragment, draw) && fragment.colorBits == 0 && pass.fullViewport &&
-           pass.fullScissor && pass.fullRenderArea && pass.solidRasterization && pass.unconditionalCoverage &&
-           pass.onlyDraw && pass.unobserved && pass.exclusiveTarget && pass.store;
+    return canLinkFullscreen(vertex, fragment, draw) && fragment.colorWords == 1 &&
+           fragment.colorBits[0] == 0 && pass.fullViewport && pass.fullScissor && pass.fullRenderArea &&
+           pass.solidRasterization && pass.unconditionalCoverage && pass.onlyDraw && pass.unobserved &&
+           pass.exclusiveTarget && pass.store;
 }
 Kernel fuseImagePasses(std::span<const ImageResource> resources, std::span<const ImagePass> passes,
                        size_t producer) {
@@ -1356,17 +1361,31 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         return vertex;
     }
     if (std::string_view(ir.operations.front().name) == "pixel") {
-        if (count == 3 && mode == Reduction::Direct && ir.blocks.size() == 1) {
-            auto &mov = ir.operations[1], &color = ir.operations[2];
-            if (std::string_view(mov.name) == "v_mov_b32" && mov.width == 1 && (mov.src[0] >> 32u) == 1 &&
-                std::string_view(color.name) == "exp" && color.width == 1 && color.src[0] == mov.dst[0]) {
-                Kernel fragment{Route::Fragment};
-                fragment.colorBits = uint32_t(mov.src[0]);
-                fragment.source = "#include <metal_stdlib>\nusing namespace metal;\n"
-                                  "fragment float specialized() { return as_type<float>(" +
-                                  to_string(fragment.colorBits) + "u); }\n";
-                return fragment;
+        auto &color = ir.operations.back();
+        if (count >= 3 && count <= 6 && mode == Reduction::Direct && ir.blocks.size() == 1 &&
+            std::string_view(color.name) == "exp" && (color.width == 1 || color.width == 4)) {
+            Kernel fragment{Route::Fragment};
+            fragment.colorWords = color.width;
+            auto moves = std::span(ir.operations).subspan(1, count - 2);
+            std::string type = color.width == 1 ? "float" : "float4";
+            fragment.source = "#include <metal_stdlib>\nusing namespace metal;\nfragment " + type +
+                              " specialized() { return " + type + "(";
+            for (unsigned c = 0; c < color.width; ++c) {
+                auto mov = std::ranges::find_if(moves, [&](const Record &m) {
+                    return m.dst[0] == color.src[c] && std::string_view(m.name) == "v_mov_b32" &&
+                           m.width == 1 && (m.src[0] >> 32u) == 1;
+                });
+                if (mov == moves.end()) {
+                    ir.rejection = "lower:pixel-source";
+                    return {Route::PixelFallback};
+                }
+                fragment.colorBits[c] = uint32_t(mov->src[0]);
+                if (c)
+                    fragment.source += ", ";
+                fragment.source += "as_type<float>(" + to_string(fragment.colorBits[c]) + "u)";
             }
+            fragment.source += "); }\n";
+            return fragment;
         }
         ir.rejection = "lower:pixel";
         return {Route::PixelFallback};

@@ -1014,7 +1014,7 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
     Some(out)
 }
 
-// Only an unguarded constant reaches MRT0.X. The stored pixel program may
+// Only unguarded constants reach MRT0.X or MRT0.RGBA. Pixel programs may
 // pack its exports; raise and report the same full-width replacement code.
 fn export_pixel(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
     let StageIo::Ps {
@@ -1038,55 +1038,35 @@ fn export_pixel(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option
     let [block] = p.blocks.as_slice() else {
         return None;
     };
-    let [mov, exp, end] = block.insts.as_slice() else {
+    let [moves @ .., exp, end] = block.insts.as_slice() else {
         return None;
     };
     if block.exit != Exit::End
         || !block.phis.is_empty()
         || st.guards.iter().flatten().any(Option::is_some)
-        || mov.name() != "v_mov_b32"
+        || !(1..=4).contains(&moves.len())
         || exp.name() != "exp"
         || end.name() != "s_endpgm"
         || end.fields != (Fields::Sopp { imm: 0 })
     {
         return None;
     }
-    let Fields::Valu(v) = &mov.fields else {
+    let Fields::Exp {
+        target: 0,
+        src,
+        compr: false,
+        done: true,
+        vm: true,
+    } = &exp.fields
+    else {
         return None;
     };
-    let dst @ Operand::Vector { dwords: 1, .. } = v.dst? else {
-        return None;
-    };
-    // Keep the exact IEEE bits; exclude negative zero, subnormals and nonfinite values.
-    let bits = match v.src.as_slice() {
-        [Operand::Const(128)] => 0,
-        [Operand::Const(242)] => 1.0f32.to_bits(),
-        [Operand::Literal(bits)] if *bits == 0 || f32::from_bits(*bits).is_normal() => *bits,
-        _ => return None,
-    };
-    if *v
-        != (Valu {
-            dst: Some(dst),
-            src: v.src.clone(),
-            ..Valu::default()
-        })
-        || exp.fields
-            != (Fields::Exp {
-                target: 0,
-                src: [Some(dst), None, None, None],
-                compr: false,
-                done: true,
-                vm: true,
-            })
-    {
-        return None;
-    }
     let io = io::raise(&p, n).ok()?;
     let [
         io::Export {
-            site: (0, 1),
+            site,
             target: io::Target::Color(0),
-            values: [Some(x), None, None, None],
+            values,
             compressed: false,
             done: true,
         },
@@ -1094,26 +1074,70 @@ fn export_pixel(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option
     else {
         return None;
     };
-    if !io.inputs.is_empty() || !io.interps.is_empty() || mov.write(reg(dst)?)? != *x {
+    if !io.inputs.is_empty() || !io.interps.is_empty() || *site != (0, moves.len()) {
         return None;
     }
-    let mut constant = Record::new(mov.name())?;
-    constant.block = 0;
-    constant.index = 0;
-    constant.width = 1;
-    constant.dst[0] = x.0;
-    constant.src[0] = (1u64 << 32) | u64::from(bits);
     let mut color = Record::new(exp.name())?;
     color.block = 0;
-    color.index = 1;
-    color.width = 1;
-    color.src[0] = x.0.into();
+    color.index = site.1 as u32;
+    color.width = match src {
+        [Some(_), None, None, None] => 1,
+        [Some(_), Some(_), Some(_), Some(_)] => 4,
+        _ => return None,
+    };
+    let mut out = vec![Record::new("pixel")?];
+    for (index, mov) in moves.iter().enumerate() {
+        let Fields::Valu(v) = &mov.fields else {
+            return None;
+        };
+        let dst @ Operand::Vector { dwords: 1, .. } = v.dst? else {
+            return None;
+        };
+        if mov.name() != "v_mov_b32"
+            || *v
+                != (Valu {
+                    dst: Some(dst),
+                    src: v.src.clone(),
+                    ..Valu::default()
+                })
+        {
+            return None;
+        }
+        // Preserve exact IEEE bits; reject negative zero, subnormals and nonfinite values.
+        let bits = match v.src.as_slice() {
+            [Operand::Const(128)] => 0,
+            [Operand::Const(240)] => 0.5f32.to_bits(),
+            [Operand::Const(242)] => 1.0f32.to_bits(),
+            [Operand::Literal(bits)] if *bits == 0 || f32::from_bits(*bits).is_normal() => *bits,
+            _ => return None,
+        };
+        let value = mov.write(reg(dst)?)?;
+        if !values.contains(&Some(value)) {
+            return None;
+        }
+        let mut constant = Record::new(mov.name())?;
+        constant.block = 0;
+        constant.index = index as u32;
+        constant.width = 1;
+        constant.dst[0] = value.0;
+        constant.src[0] = (1u64 << 32) | u64::from(bits);
+        out.push(constant);
+    }
+    // Multiple channels may reference the same move, in any order.
+    for j in 0..color.width as usize {
+        let value = values[j]?;
+        if exp.read(reg(src[j]?)?)? != value || !out[1..].iter().any(|r| r.dst[0] == value.0) {
+            return None;
+        }
+        color.src[j] = value.0.into();
+    }
+    out.push(color);
     if report.emit.is_some() {
         let res = resource::track(&p, &n.layout, n.stage, Some(&st));
         report.analyze(&p, res.as_ref().ok());
     }
     report.send_graph(&p, Some(&st))?;
-    Some(vec![Record::new("pixel")?, constant, color])
+    Some(out)
 }
 
 // Position-only specialization for a nonindexed triangle with vertex IDs

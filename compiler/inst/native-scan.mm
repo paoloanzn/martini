@@ -48,8 +48,8 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
     }
     if (k.route == native::Route::Fragment && device) {
         verifyGraphics(device, k);
-        puts("native fragment: one R32Float attachment, red writes, single sample, no blending or "
-             "depth/stencil");
+        printf("native fragment: one %s attachment, single sample, no blending or depth/stencil\n",
+               k.colorWords == 4 ? "RGBA32Float (all channels)" : "R32Float (red only)");
         puts(k.source.c_str());
         return 0;
     }

@@ -97,6 +97,13 @@ int main(int argc, char **argv) {
         invalid.*field = false;
         assert(!native::canClearFullscreen(near, fragment, draw, invalid));
     }
+    auto green = native::compile(load("6f78fe3351"), {});
+    assert(green.colorWords == 4 && !native::canLinkFullscreen(near, green, draw));
+    auto rgba = draw;
+    rgba.onlyR32Float = rgba.redOnly = false;
+    rgba.onlyRGBA32Float = rgba.rgbaWrites = true;
+    assert(native::canLinkFullscreen(near, green, rgba) && !native::canLinkFullscreen(near, fragment, rgba));
+    assert(!native::canClearFullscreen(near, green, rgba, pass));
     auto quad = load("9146291b38");
     assert(native::compile({}, {}).route == Route::Invalid);
     assert(native::compile(std::span(quad).first(31), {}).route == Route::Invalid);
