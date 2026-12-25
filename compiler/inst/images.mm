@@ -640,10 +640,12 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
          "bf44f167959d523687e2a3fe64a56445d89c001998f6499ca0c2a20445e940fc", true},
     };
     constexpr float splat = std::bit_cast<float>(0x3b808081u);
+    constexpr std::array cbvColor{-3.125f, splat, 0.75f, 1.0000001f};
     constexpr struct {
         const char *path, *sha;
         std::array<float, 4> expected{};
         unsigned words = 1;
+        native::Binding uniform{};
     } fragmentPrograms[] = {
         {"61/612ac8dd504cd5d59d30b9556f40b1d07c6ec604bf74327fafc9220f2971ee6e.bin",
          "6bd7dc9dfdcbad93a3bd9941842d2b5ae411ac0fd6f2cd4958bbb9d59db3dfab"},
@@ -673,6 +675,26 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
          "2cca8ebfb3b0547caa2448315cb1367dad83b174495fce397168b361eb842c95",
          {0.5f, 0.5f, 1.f, 0.f},
          4},
+        {"a3/a34f9860df76e466dce080910c06adecc88f737d141bf7a23840a4e46e164b02.bin",
+         "854e6ac43ce43af13cb8f2cc74ac43da171905279a3cf57ec94cb16ab65a1b59",
+         cbvColor,
+         4,
+         {8, 32, 16}},
+        {"d6/d6cb1d3aba5b797151bca5f4c3eff1834898d813ab9efa8a5849c7fb961aa537.bin",
+         "e0dc9a7491f0110ccc0d0af4ef4db9eadaeb6875aeb6f36f7a927a0978cadb49",
+         cbvColor,
+         4,
+         {8, 32, 16}},
+        {"3f/3f4c3756a459177c6238a4c1f1bfbf50405fed370b3c1d45d2bccb79f103c670.bin",
+         "f925146994a8c95761e0bf9d15f7a81344724b02431e317a7e4d7350b1a4ab3f",
+         cbvColor,
+         4,
+         {8, 32, 16}},
+        {"6c/6cbeb4763b08b2e4e15e526d4a6f4605aefd83c4b489d729d7504e46bf6734f0.bin",
+         "dc778a2d3898e29b9b65b46c26225388ecaca82aad103eec21319d223e5d567e",
+         cbvColor,
+         4,
+         {9, 0, 16}},
     };
     constexpr unsigned width = 73, height = 41;
     constexpr MTLScissorRect scissor{7, 5, 53, 29};
@@ -792,10 +814,13 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
     printf("%zu depth pairs matched scissor, compare and write checks\n",
            vertices.size() * std::size(depthPrograms));
     bool firstPair = true;
-    for (auto [path, sha, expected, words] : fragmentPrograms) {
-        auto fragment = compile(path, sha, native::Route::Fragment, @"specialized");
-        if (fragment.kernel.colorWords != words)
-            throw std::runtime_error(std::string("unexpected fragment width: ") + path);
+    for (auto [path, sha, expected, words, binding] : fragmentPrograms) {
+        bool uniform = binding.step != 0;
+        auto route = uniform ? native::Route::UniformFragment : native::Route::Fragment;
+        auto fragment = compile(path, sha, route, @"specialized");
+        if (fragment.kernel.colorWords != words || fragment.kernel.uniform != binding)
+            throw std::runtime_error(std::string("unexpected fragment width or binding: ") + path);
+        const auto params = std::bit_cast<std::array<uint32_t, 4>>(expected);
         bool rgba = words == 4;
         auto target = rgba ? rgbaTarget : redTarget;
         unsigned rowBytes = width * words * 4;
@@ -828,8 +853,8 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                     .onlyRGBA32Float = target.pixelFormat == MTLPixelFormatRGBA32Float &&
                                        color.pixelFormat == target.pixelFormat,
                     .rgbaWrites = color.writeMask == MTLColorWriteMaskAll};
-                if (!native::canLinkFullscreen(vertex.kernel, fragment.kernel, draw))
-                    throw std::runtime_error("unsupported fullscreen pair: " + pair);
+                if (native::canLinkFullscreen(vertex.kernel, fragment.kernel, draw) == uniform)
+                    throw std::runtime_error("unexpected plain fullscreen link: " + pair);
                 auto state = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
                 if (!state)
                     throw std::runtime_error(error.localizedDescription.UTF8String);
@@ -851,8 +876,12 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                 auto clearColor =
                     MTLClearColorMake(std::bit_cast<float>(bits[0]), std::bit_cast<float>(bits[1]),
                                       std::bit_cast<float>(bits[2]), std::bit_cast<float>(bits[3]));
-                auto render = [&](Texture dst, MTLScissorRect rect, bool clear) {
+                auto render = [&](Texture dst, MTLScissorRect rect, bool clear,
+                                  std::span<const uint32_t> snapshot = {}) {
                     @autoreleasepool {
+                        if (uniform &&
+                            !native::canLinkUniform(vertex.kernel, fragment.kernel, draw, snapshot))
+                            throw std::runtime_error("unsupported uniform link: " + pair);
                         auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
                         pass.renderTargetArrayLength = 1;
                         auto attachment = pass.colorAttachments[0];
@@ -864,6 +893,8 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                         auto enc = [cb renderCommandEncoderWithDescriptor:pass];
                         if (!clear) {
                             [enc setRenderPipelineState:state];
+                            if (uniform)
+                                [enc setFragmentBytes:snapshot.data() length:snapshot.size_bytes() atIndex:0];
                             [enc setCullMode:MTLCullModeNone];
                             [enc setScissorRect:rect];
                             [enc drawPrimitives:MTLPrimitiveTypeTriangle
@@ -883,7 +914,7 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                 for (unsigned i = 0; i < pixels.size(); ++i)
                     pixels[i] = 0x40000000u + i;
                 [target replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:rowBytes];
-                render(target, scissor, false);
+                render(target, scissor, false, params);
                 [target getBytes:pixels.data() bytesPerRow:rowBytes fromRegion:region mipmapLevel:0];
                 for (unsigned y = 0; y < height; ++y)
                     for (unsigned x = 0; x < width; ++x) {
@@ -899,16 +930,19 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
 
                 coverage.fullScissor = true;
                 bool clearable = native::canClearFullscreen(vertex.kernel, fragment.kernel, draw, coverage);
-                if (!clearable)
+                if (clearable == uniform)
                     throw std::runtime_error("unexpected fullscreen clear contract: " + pair);
+                // Reuse the pipeline with a different immutable CBV, never a static clear.
+                constexpr std::array<uint32_t, 4> second{0x3eaaaaab, 0, 0xc0180000, 0x3f123457};
+                const auto &fullColor = uniform ? second : params;
                 std::fill(pixels.begin(), pixels.end(), 0x40000000u);
                 [target replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:rowBytes];
-                render(target, {0, 0, width, height}, true);
+                render(target, {0, 0, width, height}, clearable, fullColor);
                 [target getBytes:pixels.data() bytesPerRow:rowBytes fromRegion:region mipmapLevel:0];
                 for (size_t i = 0; i < pixels.size(); ++i)
-                    if (pixels[i] != std::bit_cast<uint32_t>(expected[i % words]))
-                        throw std::runtime_error("fullscreen clear mismatch: " + pair);
-                if (!firstPair)
+                    if (pixels[i] != fullColor[i % words])
+                        throw std::runtime_error("fullscreen color mismatch: " + pair);
+                if (uniform || !firstPair)
                     continue;
                 firstPair = false;
                 for (auto [w, h] : {std::pair{1920u, 1080u}, std::pair{2560u, 1440u}}) {

@@ -21,7 +21,8 @@ enum class Route {
     VertexFallback,
     Vertex,
     MeshFallback,
-    Depth
+    Depth,
+    UniformFragment
 };
 // One non-aliasing linear buffer per role, bound at offset zero. Table
 // offsets are in bytes; step is the number of bytes reserved per grid lane.
@@ -78,7 +79,8 @@ struct Kernel {
     // raw buffers at indices 1 and 3, in order of first use.
     Binding secondOutput{};
     bool acceptsPair(size_t firstBytes, size_t secondBytes) const;
-    // Immutable scalar reads at buffer(2). step is total required bytes.
+    // Immutable scalar reads at buffer(2), or fragment buffer(0) for UniformFragment. step is total required
+    // bytes.
     Binding uniform{};
     // A nonzero size denotes a single atomic target, not a lane array.
     unsigned atomicBytes = 0;
@@ -113,6 +115,10 @@ struct FullscreenDraw {
     bool onlyRGBA32Float = false, rgbaWrites = false;
 };
 bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw);
+// Supply a frozen copy of the exact bound CBV. Bind its first four words
+// unchanged at fragment buffer(0) until GPU completion.
+bool canLinkUniform(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw,
+                    std::span<const uint32_t> params);
 // Finite viewport-bounded position XY, matching rasterization, no stencil,
 // no early tests. Keep the original depth comparison and write state.
 struct DepthDraw {

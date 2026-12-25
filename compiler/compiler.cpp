@@ -1064,14 +1064,26 @@ bool canLinkDepth(const Kernel &vertex, const Kernel &depth, const DepthDraw &dr
     auto t = std::bit_cast<float>(threshold.front());
     return std::isfinite(t) && t >= 1.f;
 }
-bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw) {
+static bool compatibleColor(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw) {
     bool scalar = fragment.colorWords == 1 && draw.onlyR32Float && draw.redOnly && !draw.onlyRGBA32Float &&
                   !draw.rgbaWrites;
     bool rgba = fragment.colorWords == 4 && draw.onlyRGBA32Float && draw.rgbaWrites && !draw.onlyR32Float &&
                 !draw.redOnly;
-    return vertex.route == Route::Vertex && fragment.route == Route::Fragment && draw.firstVertex == 0 &&
-           draw.vertexCount == 3 && draw.samples == 1 && draw.nonIndexedTriangle && draw.noCull &&
-           draw.noCapture && (scalar || rgba) && draw.noBlend && draw.noDepthStencil;
+    return vertex.route == Route::Vertex && draw.firstVertex == 0 && draw.vertexCount == 3 &&
+           draw.samples == 1 && draw.nonIndexedTriangle && draw.noCull && draw.noCapture &&
+           (scalar || rgba) && draw.noBlend && draw.noDepthStencil;
+}
+bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw) {
+    return fragment.route == Route::Fragment && compatibleColor(vertex, fragment, draw);
+}
+bool canLinkUniform(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw,
+                    std::span<const uint32_t> params) {
+    if (fragment.route != Route::UniformFragment || !compatibleColor(vertex, fragment, draw) ||
+        params.size() < 4)
+        return false;
+    return std::ranges::all_of(params.first(4), [](uint32_t bits) {
+        return bits == 0 || std::isnormal(std::bit_cast<float>(bits));
+    });
 }
 bool canClearFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw,
                         const ClearPass &pass) {
@@ -1254,9 +1266,9 @@ bool ShaderIR::validSites() const {
             std::string_view op = r.name;
             bool input = op == "constant" || op == "table" || op == "local" || op == "local_y" ||
                          op == "local_z" || op == "group" || op == "group_y" || op == "group_z";
-            if (&r == &operations.front()
-                    ? (op != "compute" && op != "pixel" && op != "vertex" && op != "depth")
-                    : !input)
+            if (&r == &operations.front() ? (op != "compute" && op != "pixel" && op != "uniform_pixel" &&
+                                             op != "vertex" && op != "depth")
+                                          : !input)
                 return false;
             continue;
         }
@@ -1290,7 +1302,9 @@ static int recordsFor(std::span<const uint8_t> container, Coverage &ir, bool dia
     if (count > 1 && !ir.validSites()) {
         ir.rejection = "lower:sites";
         std::string_view stage = ir.operations.front().name;
-        return stage == "vertex" ? -3 : (stage == "pixel" || stage == "depth") ? -2 : 1;
+        return stage == "vertex"                                                    ? -3
+               : (stage == "pixel" || stage == "uniform_pixel" || stage == "depth") ? -2
+                                                                                    : 1;
     }
     return count;
 }
@@ -1432,6 +1446,26 @@ struct Result { float depth [[depth(any)]]; };
 fragment Result specialized(float4 position [[position]]) { return Result{position.z}; }
 )";
         return depth;
+    }
+    if (std::string_view(ir.operations.front().name) == "uniform_pixel") {
+        const auto &cbv = ir.operations[1], &color = ir.operations.back();
+        if (count != 3 || mode != Reduction::Direct || ir.blocks.size() != 1 ||
+            std::string_view(cbv.name) != "s_buffer_load_dwordx4" || cbv.width != 4 || cbv.displacement ||
+            cbv.stride || std::string_view(color.name) != "exp" || color.width != 4 ||
+            !std::equal(std::begin(cbv.dst), std::end(cbv.dst), color.src)) {
+            ir.rejection = "lower:uniform-pixel";
+            return {Route::PixelFallback};
+        }
+        Kernel fragment{Route::UniformFragment};
+        fragment.uniform = {cbv.table, cbv.offset, 16};
+        fragment.colorWords = 4;
+        fragment.source = R"(#include <metal_stdlib>
+using namespace metal;
+fragment float4 specialized(constant uint *params [[buffer(0)]]) {
+    return as_type<float4>(uint4(params[0], params[1], params[2], params[3]));
+}
+)";
+        return fragment;
     }
     if (std::string_view(ir.operations.front().name) == "pixel") {
         auto &color = ir.operations.back();

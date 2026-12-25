@@ -1269,8 +1269,100 @@ fn export_depth(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option
     Some(vec![Record::new("depth")?, frame, threshold, depth])
 }
 
-// Only unguarded constants reach MRT0.X or MRT0.RGBA. Pixel programs may
-// pack its exports; raise and report the same full-width replacement code.
+// The export already names the raised VGPR values. Fold only four identity
+// moves from a single static CBV read, retaining their sites in the graph.
+fn uniform_pixel(
+    n: &winmac_shader::NativeProgram,
+    p: &winmac_shader::ir::Program,
+    st: &winmac_shader::structure::Structured,
+    mut color: Record,
+    report: &mut Report,
+) -> Option<Vec<Record>> {
+    let [u] = n.used.as_slice() else { return None };
+    if n.vgprs != 6 || color.width != 4 || u.stride != 0 || !st.discards.is_empty() {
+        return None;
+    }
+    let [setup @ .., descriptor, load, r, g, b, a, _, _] = p.blocks[0].insts.as_slice() else {
+        return None;
+    };
+    let s = |code, dwords| Operand::Scalar { code, dwords };
+    let mov = |i: &Inst, dst, src| {
+        i.name() == "s_mov_b32"
+            && i.fields
+                == (Fields::Sop {
+                    dst: Some(s(dst, 1)),
+                    src: vec![src],
+                    imm: None,
+                })
+    };
+    let (base, offset) = match (u.user_data, u.slot, u.lower_bound, setup) {
+        (8, 0, 1, [zero]) if mov(zero, 9, Operand::Const(128)) => (8, 32),
+        (9, 1, 8, [copy, zero]) if mov(copy, 2, s(9, 1)) && mov(zero, 3, Operand::Const(128)) => {
+            (2, 0)
+        }
+        _ => return None,
+    };
+    let smem = |base, offset| Fields::Smem {
+        data: Some(s(0, 4)),
+        base,
+        offset,
+        soffset: s(125, 1),
+        cache: Default::default(),
+    };
+    if descriptor.name() != "s_load_dwordx4"
+        || descriptor.fields != smem(s(base, 2), offset)
+        || load.name() != "s_buffer_load_dwordx4"
+        || load.fields != smem(s(0, 4), 0)
+    {
+        return None;
+    }
+    let res = resource::track(p, &n.layout, n.stage, Some(st)).ok()?;
+    let site = (0, setup.len() + 1);
+    let mut cbv = Record::new(load.name())?;
+    binding(&mut cbv, n, &res, site, ResourceType::Cbv, 4)?;
+    if res.scalar.len() != 1
+        || res.descriptors.len() != 1
+        || res.scalar[0].0 != (0, setup.len())
+        || cbv.offset != offset as u32
+    {
+        return None;
+    }
+    cbv.block = 0;
+    cbv.index = site.1 as u32;
+    cbv.width = 4;
+    cbv.displacement = 0;
+    for (j, copy) in [r, g, b, a].into_iter().enumerate() {
+        let scalar = Reg::S(j as u8);
+        let vector = j as u8 + 2;
+        let word = load.write(scalar)?;
+        if load.read(scalar)? != descriptor.write(scalar)?
+            || copy.name() != "v_mov_b32"
+            || copy.fields
+                != Fields::Valu(Valu {
+                    dst: Some(Operand::Vector {
+                        reg: vector,
+                        dwords: 1,
+                    }),
+                    src: vec![s(j as u8, 1)],
+                    ..Valu::default()
+                })
+            || copy.read(scalar)? != word
+            || u64::from(copy.write(Reg::V(vector))?.0) != color.src[j]
+        {
+            return None;
+        }
+        cbv.dst[j] = word.0;
+        color.src[j] = word.0.into();
+    }
+    if report.emit.is_some() {
+        report.analyze(p, Some(&res));
+    }
+    report.send_graph(p, Some(st))?;
+    Some(vec![Record::new("uniform_pixel")?, cbv, color])
+}
+
+// Only unguarded literal or uniform colors reach MRT0. Raise and report
+// the same full-width replacement code for packed pixel exports.
 fn export_pixel(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
     let StageIo::Ps {
         inputs,
@@ -1283,7 +1375,8 @@ fn export_pixel(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option
     };
     if !n.wave64
         || !inputs.is_empty()
-        || !n.used.is_empty()
+        || n.used.len() > 1
+        || n.used.iter().any(|u| u.kind != ResourceType::Cbv)
         || !matches!(patches.as_slice(), [patch] if patch.mrt == 0)
     {
         return None;
@@ -1299,7 +1392,7 @@ fn export_pixel(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option
     if block.exit != Exit::End
         || !block.phis.is_empty()
         || st.guards.iter().flatten().any(Option::is_some)
-        || !(1..=4).contains(&moves.len())
+        || (n.used.is_empty() && !(1..=4).contains(&moves.len()))
         || exp.name() != "exp"
         || end.name() != "s_endpgm"
         || end.fields != (Fields::Sopp { imm: 0 })
@@ -1340,6 +1433,16 @@ fn export_pixel(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option
         [Some(_), Some(_), Some(_), Some(_)] => 4,
         _ => return None,
     };
+    for j in 0..color.width as usize {
+        let value = values[j]?;
+        if exp.read(reg(src[j]?)?)? != value {
+            return None;
+        }
+        color.src[j] = value.0.into();
+    }
+    if !n.used.is_empty() {
+        return uniform_pixel(n, &p, &st, color, report);
+    }
     let mut out = vec![Record::new("pixel")?];
     for (index, mov) in moves.iter().enumerate() {
         let Fields::Valu(v) = &mov.fields else {
@@ -1380,11 +1483,9 @@ fn export_pixel(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option
     }
     // Multiple channels may reference the same move, in any order.
     for j in 0..color.width as usize {
-        let value = values[j]?;
-        if exp.read(reg(src[j]?)?)? != value || !out[1..].iter().any(|r| r.dst[0] == value.0) {
+        if !out[1..].iter().any(|r| u64::from(r.dst[0]) == color.src[j]) {
             return None;
         }
-        color.src[j] = value.0.into();
     }
     out.push(color);
     if report.emit.is_some() {

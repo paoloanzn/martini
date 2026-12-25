@@ -120,6 +120,22 @@ int main(int argc, char **argv) {
     rgba.onlyRGBA32Float = rgba.rgbaWrites = true;
     assert(native::canLinkFullscreen(near, green, rgba) && !native::canLinkFullscreen(near, fragment, rgba));
     assert(native::canClearFullscreen(near, green, rgba, pass));
+    for (auto prefix : {"a34f9860df76", "d6cb1d3aba5b", "3f4c3756a459", "6cbeb4763b08"}) {
+        native::Coverage graph;
+        auto cbv = native::compile(load(prefix), {}, native::Reduction::Direct, &graph);
+        assert(cbv.route == Route::UniformFragment && graph.validSSA() && graph.validSites());
+        assert(!native::canLinkFullscreen(near, cbv, rgba) &&
+               !native::canClearFullscreen(near, cbv, rgba, pass));
+        std::array<uint32_t, 4> color{0, 0x00800000, 0x7f7fffff, 0xbf800000};
+        assert(native::canLinkUniform(near, cbv, rgba, color));
+        assert(!native::canLinkUniform(near, cbv, draw, color));
+        assert(!native::canLinkUniform(near, green, rgba, color));
+        assert(!native::canLinkUniform(near, cbv, rgba, std::span(color).first(3)));
+        for (auto bits : {1u, 0x80000000u, 0x7f800000u, 0xff800000u, 0x7fc00000u}) {
+            color[3] = bits;
+            assert(!native::canLinkUniform(near, cbv, rgba, color));
+        }
+    }
     auto depth = native::compile(load("614f1d30ab9f"), {});
     native::DepthDraw raster{.width = 64,
                              .height = 64,
