@@ -43,6 +43,11 @@ struct Kernel {
                         std::span<const uint32_t> params) const;
     std::array<unsigned, 4> channels{};
     Binding input{}, output{};
+    // Two independent same-pixel transforms: texture slots 0->1 and 2->3.
+    // All bound textures must be distinct, equal-sized RGBA16Uint views.
+    Binding imageInput2{}, imageOutput2{};
+    std::array<unsigned, 4> channels2{};
+    bool acceptsImagePair(unsigned width, unsigned height) const;
     // Fixed stores in a single thread, no inputs. Separate, non-aliasing
     // raw buffers at indices 1 and 3, in order of first use.
     Binding secondOutput{};

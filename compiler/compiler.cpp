@@ -200,6 +200,7 @@ enum class Kind {
     Data,
     Row,
     Channel,
+    SecondChannel,
     TrueMask,
     Layer,
     FloatAxis,
@@ -238,20 +239,29 @@ std::string imageSource(const Kernel &k) {
     std::string coords = k.array ? "p.xy, p.z" : "p";
     std::string source = "#include <metal_stdlib>\nusing namespace metal;\nkernel void specialized(" + tex +
                          "<" + type + ",access::read> src [[texture(0)]], " + tex + "<" + type +
-                         ",access::write> dst [[texture(1)]], " + (k.array ? "uint3" : "uint2") +
-                         " p [[thread_position_in_grid]]) {\n";
+                         ",access::write> dst [[texture(1)]], ";
+    if (k.imageOutput2.step)
+        source += "texture2d<uint,access::read> src2 [[texture(2)]], texture2d<uint,access::write> dst2 "
+                  "[[texture(3)]], ";
+    source += std::string(k.array ? "uint3" : "uint2") + " p [[thread_position_in_grid]]) {\n";
     if (k.guarded)
         source +=
             "    if (p.x >= " + to_string(k.limitX) + "u || p.y >= " + to_string(k.limitY) + "u) return;\n";
-    if (k.input.step)
-        source += "    " + type + "4 v = src.read(" + coords + ");\n";
-    source += "    dst.write(" + type + "4(";
-    for (unsigned j = 0; j < 4; ++j) {
-        if (j)
-            source += ", ";
-        source += k.channels[j] == 4 ? "0u" : "v[" + to_string(k.channels[j]) + "]";
-    }
-    return source + "), " + coords + ");\n}\n";
+    auto write = [&](const std::string &suffix, Binding input, const auto &channels) {
+        if (input.step)
+            source += "    " + type + "4 v" + suffix + " = src" + suffix + ".read(" + coords + ");\n";
+        source += "    dst" + suffix + ".write(" + type + "4(";
+        for (unsigned j = 0; j < 4; ++j) {
+            if (j)
+                source += ", ";
+            source += channels[j] == 4 ? "0u" : "v" + suffix + "[" + to_string(channels[j]) + "]";
+        }
+        source += "), " + coords + ");\n";
+    };
+    write("", k.input, k.channels);
+    if (k.imageOutput2.step)
+        write("2", k.imageInput2, k.channels2);
+    return source + "}\n";
 }
 std::string columnSource(unsigned countWord, Reduction mode) {
     std::string source =
@@ -551,21 +561,30 @@ struct Lower {
             require(store ? z.kind == Kind::Layer : (z.kind == Kind::FloatAxis && z.number == 2));
         }
         kernel.image = true;
-        auto &binding = store ? kernel.output : kernel.input;
+        bool second = store ? kernel.output.step : kernel.input.step;
+        if (second)
+            require(!kernel.sampled && !kernel.guarded && !kernel.single && !kernel.array);
+        auto &output = second ? kernel.imageOutput2 : kernel.output;
+        auto &input = second ? kernel.imageInput2 : kernel.input;
+        auto &binding = store ? output : input;
         require(!binding.step);
+        for (auto bound : {kernel.input, kernel.output, kernel.imageInput2, kernel.imageOutput2})
+            require(!bound.step || bound.table != r.table || bound.offset != r.offset);
         binding = {r.table, r.offset, kernel.sampled ? 4u : 8u};
+        auto kind = second ? Kind::SecondChannel : Kind::Channel;
+        auto &channels = second ? kernel.channels2 : kernel.channels;
         if (store) {
             require(r.width == 15);
             for (unsigned j = 0; j < 4; ++j) {
                 auto v = get(r.src[2 + j]);
-                require(v.kind == Kind::Channel || (v.kind == Kind::Literal && !v.number));
-                kernel.channels[j] = v.kind == Kind::Channel ? v.number : 4;
+                require(v.kind == kind || (v.kind == Kind::Literal && !v.number));
+                channels[j] = v.kind == kind ? v.number : 4;
             }
         } else {
             unsigned dst = 0;
             for (unsigned j = 0; j < 4; ++j)
                 if (r.width & (1u << j))
-                    put(r.dst[dst++], {Kind::Channel, j});
+                    put(r.dst[dst++], {kind, j});
         }
     }
     void buffer(const Record &r, bool store) {
@@ -894,6 +913,8 @@ struct Lower {
         require(!u.step || (u.table != t || u.offset != o));
         if (kernel.image) {
             require(kernel.sampled == bool(u.step));
+            require(!kernel.imageInput2.step || kernel.imageOutput2.step);
+            require(!kernel.imageOutput2.step || bool(kernel.input.step) == bool(kernel.imageInput2.step));
             if (kernel.halfSize.step) {
                 // The four source lanes have the same neighborhood (XOR
                 // 0,1,8,9). Under acceptsMip each possible writer agrees;
@@ -1036,9 +1057,9 @@ Kernel fuseImagePasses(std::span<const ImageResource> resources, std::span<const
         if (!kernel && !src && !dst)
             continue;
         if (!kernel || kernel->route != Route::Metal || !kernel->image || kernel->columns || kernel->single ||
-            kernel->guarded || kernel->sampled || kernel->array || kernel->halfSize.step ||
-            !kernel->threads || !kernel->rows || !images.contains(dst) || src == dst ||
-            bool(src) != bool(kernel->input.step))
+            kernel->imageOutput2.step || kernel->guarded || kernel->sampled || kernel->array ||
+            kernel->halfSize.step || !kernel->threads || !kernel->rows || !images.contains(dst) ||
+            src == dst || bool(src) != bool(kernel->input.step))
             return {Route::Fallback};
         auto &out = images.at(dst);
         if (out.resource.width % kernel->threads || out.resource.height % kernel->rows)
@@ -1120,6 +1141,10 @@ bool Kernel::acceptsScatter(size_t lanes, std::span<const uint32_t> pairs, size_
         word |= bit;
     }
     return true;
+}
+bool Kernel::acceptsImagePair(unsigned width, unsigned height) const {
+    return route == Route::Metal && image && imageOutput2.step && width && height && width <= 16384 &&
+           height <= 16384 && threads && rows && !(width % threads) && !(height % rows);
 }
 bool Kernel::acceptsPair(size_t firstBytes, size_t secondBytes) const {
     return route == Route::Metal && single && secondOutput.step && firstBytes >= output.step &&

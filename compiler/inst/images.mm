@@ -102,6 +102,109 @@ struct Pass {
         [enc dispatchThreads:grid threadsPerThreadgroup:MTLSizeMake(kernel.threads, kernel.rows, 1)];
     }
 };
+void imagePairs(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
+    // Bindings in instruction order, not descriptor offset order. Empty inputs denote a clear.
+    struct Pair {
+        const char *path, *sha;
+        native::Binding src, dst, src2, dst2;
+        unsigned secondChannel;
+    };
+    constexpr Pair pairs[] = {
+        {"28/2818f3c910f74e7065ddd810c3fe6905ccadf10e7532d00dcd43aba2f0782094.bin",
+         "adc63ca579ef0462b790cd6f1b0be7c5184bb2c7057f057a3ac6c64198874ea1",
+         {5, 32, 8},
+         {5, 64, 8},
+         {5, 0, 8},
+         {5, 96, 8},
+         0},
+        {"19/19b170273f54a47ef7938da8b024fe4ee9ed46c320ef0c6ad7fea607ae5a792f.bin",
+         "3829c57b287ef0b435c9af022fd25d44fb8be54e2c7933ae5fce6eb72ca9a0d3",
+         {4, 0, 8},
+         {4, 96, 8},
+         {4, 32, 8},
+         {4, 64, 8},
+         1},
+        {"2f/2f0101814913d7df01adb68ff3fb90ece309c93846481ed6da454383615ce51c.bin",
+         "9d57e83305406d96a050bef1893f0434c186fabb39f00832d9a70e419b6990f3",
+         {5, 0, 8},
+         {5, 96, 8},
+         {5, 32, 8},
+         {5, 64, 8},
+         0},
+        {"a2/a2fb6be0a03db27c1affae2726846b01cae15d7df40cebb21f1f8b41bbc58f95.bin",
+         "06d2f4007450834e4c853be2b65a49e1fd7f1a8ff019f674b96495e24348555a",
+         {},
+         {4, 32, 8},
+         {},
+         {4, 0, 8},
+         0},
+    };
+    constexpr unsigned size = 64;
+    using Pixel = std::array<uint16_t, 4>;
+    auto region = MTLRegionMake2D(0, 0, size, size);
+    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Uint
+                                                                   width:size
+                                                                  height:size
+                                                               mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    std::mt19937 rng(83);
+    for (const auto &test : pairs) {
+        auto bytes = native::read(root / test.path);
+        if (native::digest(bytes) != test.sha)
+            throw std::runtime_error("unexpected paired image program");
+        Pass pass(device, native::compile(bytes, {}));
+        const auto &k = pass.kernel;
+        if (k.input != test.src || k.output != test.dst || k.imageInput2 != test.src2 ||
+            k.imageOutput2 != test.dst2 || !k.acceptsImagePair(size, size) ||
+            k.acceptsImagePair(size - 1, size))
+            throw std::runtime_error(std::string("paired image contract mismatch: ") + test.path);
+        Texture textures[4] = {};
+        std::vector<Pixel> inputs[2], result(size * size, Pixel{17, 19, 23, 29});
+        auto cb = [queue commandBuffer];
+        auto enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pass.pipeline.state];
+        for (unsigned slot = 0; slot < 4; ++slot) {
+            bool input = slot % 2 == 0;
+            if (input && !test.src.step)
+                continue;
+            auto tex = textures[slot] = [device newTextureWithDescriptor:desc];
+            if (!tex)
+                throw std::runtime_error("missing paired image texture");
+            auto &pixels = input ? inputs[slot / 2] : result;
+            if (input) {
+                pixels.resize(size * size);
+                for (auto &pixel : pixels)
+                    for (auto &c : pixel)
+                        c = rng();
+            }
+            [tex replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:size * sizeof(Pixel)];
+            [enc setTexture:tex atIndex:slot];
+        }
+        [enc dispatchThreads:MTLSizeMake(size, size, 1)
+            threadsPerThreadgroup:MTLSizeMake(k.threads, k.rows, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted)
+            throw std::runtime_error("paired image dispatch failed");
+        for (unsigned j = 0; j < 2; ++j) {
+            [textures[2 * j + 1] getBytes:result.data()
+                              bytesPerRow:size * sizeof(Pixel)
+                               fromRegion:region
+                              mipmapLevel:0];
+            for (size_t i = 0; i < result.size(); ++i) {
+                Pixel expected{};
+                if (test.src.step)
+                    expected.fill(inputs[j][i][j ? test.secondChannel : 0]);
+                if (result[i] != expected)
+                    throw std::runtime_error("paired output " + std::to_string(j) +
+                                             " mismatch: " + test.path);
+            }
+        }
+    }
+    puts("4 paired image programs passed binding and CPU checks");
+}
 void centers(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root,
              unsigned samples) {
     constexpr Case sampled[] = {
@@ -501,6 +604,7 @@ void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned sampl
         throw std::runtime_error("no queue");
     columns(device, queue, root, samples);
     centers(device, queue, root, samples);
+    imagePairs(device, queue, root);
     std::vector<Pass> passes;
     for (auto &test : cases) {
         auto bytes = native::read(root / test.path);

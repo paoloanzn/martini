@@ -98,6 +98,9 @@ int main(int argc, char **argv) {
         consumer.threads = consumer.rows = 1;
         assert(pair(texel, consumer).route == Route::Fallback);
     }
+    auto twoImages = native::compile(load("19b170273f"), {});
+    assert(twoImages.acceptsImagePair(64, 64) && !twoImages.acceptsImagePair(63, 64));
+    assert(pair(twoImages, red).route == Route::Fallback);
     assert(pair(args, red).route == Route::Fallback);
     assert(pair(copy, red).route == Route::Fallback);
     assert(pair(red, clear).route == Route::Fallback);
