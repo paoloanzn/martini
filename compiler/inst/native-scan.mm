@@ -57,12 +57,13 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
         try {
             auto m = native::compileMetal(device, k.source);
             printf("native %s, %ux%u %s: %s.metal\n",
-                   k.halfSize.step ? "R32Float Q10 mip pair"
-                   : k.scatter     ? "checked scatter"
-                   : k.columns     ? "R32Uint column sum"
-                   : k.sampled     ? (k.array ? "RGBA8Unorm array center" : "RGBA8Unorm center")
-                   : k.image       ? "RGBA16Uint"
-                                   : "linear buffers",
+                   k.halfSize.step
+                       ? (k.mipChannels == 1 ? "R32Float Q10 mip pair" : "RGBA32Float Q10 mip pair")
+                   : k.scatter ? "checked scatter"
+                   : k.columns ? "R32Uint column sum"
+                   : k.sampled ? (k.array ? "RGBA8Unorm array center" : "RGBA8Unorm center")
+                   : k.image   ? "RGBA16Uint"
+                               : "linear buffers",
                    k.threads, k.rows, m.hit ? "archive hit" : "compiled", m.path.c_str());
             for (auto [role, b] : {std::pair{"input", k.input}, std::pair{"output", k.output}})
                 if (b.step)

@@ -267,6 +267,13 @@ int main(int argc, char **argv) {
         grid[0] = invalid;
         assert(!mip.acceptsMip(8, 8, scale, grid));
     }
+    auto rgbMip = native::compile(load("de525ef36c"), {});
+    std::array<float, 256> rgbaQ10{};
+    assert(rgbMip.mipChannels == 3 && rgbMip.acceptsMip(8, 8, scale, rgbaQ10));
+    assert(!rgbMip.acceptsMip(8, 8, scale, grid) && !mip.acceptsMip(8, 8, scale, rgbaQ10));
+    assert((rgbMip.channels == std::array<unsigned, 4>{0, 1, 2, 0}));
+    rgbaQ10.back() = -0.f;
+    assert(!rgbMip.acceptsMip(8, 8, scale, rgbaQ10));
     auto loop = load("d7b041be3f");
     auto column = native::compile(loop, {}, native::Reduction::Group);
     uint32_t params[23] = {};

@@ -47,9 +47,11 @@ struct Kernel {
     unsigned countWord = 0;
     bool acceptsColumns(unsigned width, unsigned height, std::span<const uint32_t> params) const;
     bool sampled = false, array = false;
-    // Non-aliasing R32Float mip pair (textures 1 and 2). Immutable Q10
+    // Non-aliasing mip pair (textures 1 and 2), R32Float for one sampled
+    // channel or RGBA32Float for 2..4 sampled channels. Immutable Q10
     // input snapshot; dispatch one thread per 2x2 quad, not per pixel.
     Binding halfSize{};
+    unsigned mipChannels = 0;
     bool acceptsMip(unsigned w, unsigned h, std::span<const uint32_t> params,
                     std::span<const float> texels) const;
     unsigned reciprocalX = 0, reciprocalY = 0, lod = UINT32_MAX;
