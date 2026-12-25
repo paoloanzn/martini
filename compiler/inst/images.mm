@@ -968,10 +968,36 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
     params[416 / 4] = std::bit_cast<uint32_t>(1.f);
     params[420 / 4] = std::bit_cast<uint32_t>(-2.f);
     params[428 / 4] = std::bit_cast<uint32_t>(1.f);
+    // Sample at pixel centers so the CPU can identify the exact texel, including zero alpha.
+    MTLTextureDescriptor *alphaDesc = [desc copy];
+    alphaDesc.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    alphaDesc.usage = MTLTextureUsageShaderRead;
+    auto alphaTexture = [device newTextureWithDescriptor:alphaDesc];
+    if (!alphaTexture)
+        throw std::runtime_error("missing alpha texture");
+    std::vector<std::array<uint8_t, 4>> texels(width * height);
+    for (unsigned i = 0; i < texels.size(); ++i)
+        texels[i] = {17, 93, 251, uint8_t(i * 73 + 29)};
+    [alphaTexture replaceRegion:region mipmapLevel:0 withBytes:texels.data() bytesPerRow:width * 4];
+    const std::string oracle = R"(#include <metal_stdlib>
+using namespace metal;
+struct V { float4 position [[position]]; float2 uv; };
+vertex V triangle(uint i [[vertex_id]], constant float &z [[buffer(0)]]) {
+    float2 uv = float2(i & 2, (i << 1) & 2);
+    return {float4(uv * float2(2, -2) + float2(-1, 1), z, 1), uv};
+}
+fragment void sampleAlpha(V v [[stage_in]], texture2d<float> tex [[texture(0)]],
+                          constant float &scale [[buffer(0)]], constant float *threshold [[buffer(1)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);
+    if (threshold[1] > scale * tex.sample(s, v.uv).a) discard_fragment();
+})";
+    auto sampledAlpha = depthPipeline(metalFunction(oracle, @"triangle", "alpha oracle"),
+                                      metalFunction(oracle, @"sampleAlpha", "alpha oracle"));
     // Frozen SRV snapshots. Both the index and threshold have decoy words at byte zero.
     constexpr uint32_t indices[] = {99, 3};
     constexpr uint32_t scale[] = {std::bit_cast<uint32_t>(1.f)};
     constexpr uint32_t alphaThreshold[] = {0x3f800000u, 0};
+    constexpr uint32_t negativeThreshold[] = {0x3f800000u, std::bit_cast<uint32_t>(-0.25f)};
     constexpr uint32_t positiveThreshold[] = {0x3f800000u, std::bit_cast<uint32_t>(0.25f)};
     const native::AlphaBindings bindings{.indexOffset = 4,
                                          .textureIndex = indices[1],
@@ -1014,10 +1040,6 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                 if (!vertex.kernel.fullscreenUV)
                     continue;
                 auto invalid = bindings;
-                invalid.threshold = positiveThreshold;
-                if (native::canLinkAlpha(vertex.kernel, k, alphaDraw, invalid))
-                    throw std::runtime_error("accepted positive alpha threshold: " + pair);
-                invalid = bindings;
                 invalid.indexOffset = 0;
                 if (native::canLinkAlpha(vertex.kernel, k, alphaDraw, invalid))
                     throw std::runtime_error("accepted wrong texture index: " + pair);
@@ -1031,7 +1053,11 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
             auto state = depthPipeline(vertex.function, fragment.function);
             bool far = radial || vertex.kernel.fullscreenFar;
             auto check = [&](Plan plan, const auto &snapshot, MTLCompareFunction compare, bool write,
-                             bool changed, bool full = false) {
+                             bool changed, bool full = false, std::span<const uint32_t> cutoff = {}) {
+                auto inputs = bindings;
+                if (!cutoff.empty())
+                    inputs.threshold = cutoff;
+                bool sample = alpha && plan == Plan::Fragment;
                 auto test = [MTLDepthStencilDescriptor new];
                 test.depthCompareFunction = compare;
                 test.depthWriteEnabled = write;
@@ -1049,7 +1075,7 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                 draw.alwaysCompare = compare == MTLCompareFunctionAlways;
                 draw.depthWrites = write;
                 draw.noDepthBounds = draw.unitDepthRange = true;
-                draw.unobservedFragment = plan != Plan::Fragment;
+                draw.unobservedFragment = alpha || plan != Plan::Fragment;
                 native::ClearPass coverage{.fullViewport = true,
                                            .fullScissor = full,
                                            .fullRenderArea = true,
@@ -1061,10 +1087,14 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                                            .store = true,
                                            .singleLayer = true,
                                            .noAlphaToOne = true};
-                if (alpha && !native::canLinkAlpha(vertex.kernel, k, draw, bindings))
-                    throw std::runtime_error("unsupported alpha draw: " + pair);
+                if (alpha) {
+                    bool eligible = std::bit_cast<float>(inputs.threshold[1]) <= 0;
+                    if (native::canLinkAlpha(vertex.kernel, k, draw, inputs) != eligible ||
+                        (!eligible && !sample))
+                        throw std::runtime_error("unexpected alpha eligibility: " + pair);
+                }
                 auto value = native::depthClear(vertex.kernel, k, draw, coverage, frame, threshold);
-                if (value.has_value() != (full && !radial))
+                if (value.has_value() != (full && !radial && !alpha))
                     throw std::runtime_error("unexpected depth clear eligibility: " + pair);
                 if (radial) {
                     auto expectPlan = [&](const auto &cb, Plan expected) {
@@ -1093,8 +1123,17 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                 auto cb = [queue commandBuffer];
                 auto enc = [cb renderCommandEncoderWithDescriptor:pass];
                 if (!clear) {
-                    // Only radial depth forces Z=1. Alpha keeps the original vertex and has no fragment.
-                    [enc setRenderPipelineState:radial && plan == Plan::VertexOnly ? vertexOnly : state];
+                    if (sample) {
+                        float z = far ? 1.f : 0.f;
+                        [enc setRenderPipelineState:sampledAlpha];
+                        [enc setVertexBytes:&z length:sizeof z atIndex:0];
+                        [enc setFragmentTexture:alphaTexture atIndex:0];
+                        [enc setFragmentBytes:inputs.scale.data() length:inputs.scale.size_bytes() atIndex:0];
+                        [enc setFragmentBytes:inputs.threshold.data()
+                                       length:inputs.threshold.size_bytes()
+                                      atIndex:1];
+                    } else
+                        [enc setRenderPipelineState:radial && plan == Plan::VertexOnly ? vertexOnly : state];
                     [enc setDepthStencilState:ds];
                     [enc setViewport:MTLViewport{0, 0, width, height, 0, 1}];
                     [enc setCullMode:MTLCullModeNone];
@@ -1110,11 +1149,16 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                 [depth getBytes:pixels.data() bytesPerRow:width * 4 fromRegion:region mipmapLevel:0];
                 for (unsigned i = 0; i < pixels.size(); ++i) {
                     bool inside = full || inScissor(i % width, i / width);
+                    if (alpha) {
+                        float a = texels[i][3] / 255.f * std::bit_cast<float>(inputs.scale[0]);
+                        inside &= a >= std::bit_cast<float>(inputs.threshold[1]);
+                    }
                     uint32_t expected = changed && inside ? (far ? 0x3f800000u : 0u) : 0x3f000000u + i;
                     if (pixels[i] != expected)
                         throw std::runtime_error("depth mismatch at pixel " + std::to_string(i) + ": " +
                                                  pair);
                 }
+                return pixels;
             };
             auto verifyDepth = [&](const auto &snapshot) {
                 for (auto plan : {Plan::Fragment, Plan::VertexOnly}) {
@@ -1125,8 +1169,20 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                     check(plan, snapshot, MTLCompareFunctionAlways, false, false);
                     check(plan, snapshot, MTLCompareFunctionAlways, true, true);
                 }
-                if (alpha)
+                if (alpha) {
+                    for (bool full : {false, true}) {
+                        auto render = [&](Plan plan, std::span<const uint32_t> cutoff) {
+                            return check(plan, snapshot, MTLCompareFunctionAlways, true, true, full, cutoff);
+                        };
+                        for (auto cutoff : {std::span(alphaThreshold), std::span(negativeThreshold)}) {
+                            auto sampled = render(Plan::Fragment, cutoff);
+                            if (sampled != render(Plan::VertexOnly, cutoff))
+                                throw std::runtime_error("alpha vertex-only mismatch: " + pair);
+                        }
+                        render(Plan::Fragment, positiveThreshold);
+                    }
                     return;
+                }
                 check(Plan::Fragment, snapshot, MTLCompareFunctionAlways, true, true, true);
                 check(Plan::Clear, snapshot, MTLCompareFunctionAlways, true, true, true);
             };
