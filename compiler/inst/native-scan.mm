@@ -114,7 +114,7 @@ int main(int argc, char **argv) try {
         unsigned compiled = 0, fallback = 0, invalid = 0;
         unsigned pixels = 0, pixelFallback = 0;
         std::string verifiedFragment, verifiedVertices[2];
-        unsigned vertices = 0, vertexFallback = 0;
+        unsigned vertices = 0, vertexFallback = 0, meshes = 0;
         fs::create_directories(".build/native");
         // Fixed offline specialization. Only root constants, not table addresses.
         uint32_t roots[9] = {0, 0, 0, 0, 0, 16, 0, 0, 4};
@@ -157,6 +157,9 @@ int main(int argc, char **argv) try {
                     case native::Route::Vertex:
                         label = "vertex";
                         break;
+                    case native::Route::MeshFallback:
+                        label = "mesh-fallback";
+                        break;
                     case native::Route::VertexFallback:
                         label = "vertex-fallback";
                         break;
@@ -173,6 +176,9 @@ int main(int argc, char **argv) try {
                         ++reasons[stats.rejection];
                 }
                 switch (k.route) {
+                case native::Route::MeshFallback:
+                    ++meshes;
+                    continue;
                 case native::Route::VertexFallback:
                     ++vertexFallback;
                     continue;
@@ -216,6 +222,7 @@ int main(int argc, char **argv) try {
             for (auto &[key, n] : reasons)
                 printf("%u blocked at %s\n", n, key.c_str());
         }
+        printf("%u mesh fallbacks\n", meshes);
         printf("%u native vertex candidates, %u vertex fallbacks\n", vertices, vertexFallback);
         printf("%u native fragment candidates, %u pixel fallbacks\n", pixels, pixelFallback);
         printf("%u native compute pipelines, %u compute fallbacks, %u invalid containers\n", compiled,

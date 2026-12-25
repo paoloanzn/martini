@@ -11,7 +11,17 @@ namespace native {
 // Fragment is a pixel-stage function, never a compute pipeline. Requires one
 // single-sample R32Float (red only) or RGBA32Float (all channels), blending off,
 // no depth or stencil attachment. Unknown state must retain WinMac.
-enum class Route { Invalid, OtherStage, Fallback, Metal, PixelFallback, Fragment, VertexFallback, Vertex };
+enum class Route {
+    Invalid,
+    OtherStage,
+    Fallback,
+    Metal,
+    PixelFallback,
+    Fragment,
+    VertexFallback,
+    Vertex,
+    MeshFallback
+};
 // One non-aliasing linear buffer per role, bound at offset zero. Table
 // offsets are in bytes; step is the number of bytes reserved per grid lane.
 struct Binding {

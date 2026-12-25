@@ -1326,6 +1326,10 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
     Coverage scratch;
     auto &ir = coverage ? *coverage : scratch;
     int count = recordsFor(container, ir, coverage != nullptr);
+    if (count == -4) {
+        ir.rejection = "front:mesh";
+        return {Route::MeshFallback};
+    }
     if (count == -3) {
         if (ir.rejection.empty())
             ir.rejection = "front:vertex";

@@ -1304,7 +1304,7 @@ fn export_vertex(n: &winmac_shader::NativeProgram, report: &mut Report) -> Optio
     Some(vec![header, position])
 }
 
-/// -3: unsupported vertex, -2: unsupported pixel, -1: malformed,
+/// -4: unsupported mesh, -3: unsupported vertex, -2: unsupported pixel, -1: malformed,
 /// 0: other stage, 1: compute fallback, >1: record count.
 /// Native records require an accepting graph callback, even without `emit`.
 ///
@@ -1340,6 +1340,12 @@ pub unsafe extern "C" fn winmac_ssa(
             reason: "unsupported",
         };
         let out = match programs.as_slice() {
+            [n] if n.stage == HwStage::Ms => {
+                report.add("wave", if n.wave64 { 64 } else { 32 });
+                report.add("vgprs", usize::from(n.vgprs));
+                report.add("resources", n.used.len());
+                return -4;
+            }
             [n] if n.stage == HwStage::Vs => {
                 let Some(out) = export_vertex(n, &mut report) else {
                     return -3;

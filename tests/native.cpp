@@ -48,6 +48,11 @@ int main(int argc, char **argv) {
                 return native::read(entry.path());
         throw std::runtime_error("missing fixture " + prefix);
     };
+    native::Coverage meshIR;
+    auto mesh = native::compile(load("612afa899000"), {}, native::Reduction::Direct, &meshIR);
+    assert(mesh.route == Route::MeshFallback && mesh.source.empty());
+    assert(meshIR.counts.at("wave") == 64 && meshIR.counts.at("vgprs") == 190);
+    assert(meshIR.counts.at("resources") == 29 && !meshIR.counts.contains("blocks"));
     auto pixel = load("612ac8dd504c");
     native::Coverage fragmentIR;
     auto fragment = native::compile(pixel, {}, native::Reduction::Direct, &fragmentIR);
