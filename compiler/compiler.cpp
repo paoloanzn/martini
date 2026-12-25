@@ -1089,6 +1089,16 @@ bool canClearFullscreen(const Kernel &vertex, const Kernel &fragment, const Full
                         const ClearPass &pass) {
     return canLinkFullscreen(vertex, fragment, draw) && pass.fullOverwrite();
 }
+std::optional<std::array<double, 4>> uniformClear(const Kernel &vertex, const Kernel &fragment,
+                                                  const FullscreenDraw &draw, const ClearPass &pass,
+                                                  std::span<const uint32_t> params) {
+    if (!pass.fullOverwrite() || !canLinkUniform(vertex, fragment, draw, params))
+        return std::nullopt;
+    std::array<double, 4> color{};
+    std::ranges::transform(params.first(4), color.begin(),
+                           [](uint32_t bits) { return std::bit_cast<float>(bits); });
+    return color;
+}
 bool ClearPass::fullOverwrite() const {
     return fullViewport && fullScissor && fullRenderArea && solidRasterization && unconditionalCoverage &&
            onlyDraw && unobserved && exclusiveTarget && store && singleLayer && noAlphaToOne;

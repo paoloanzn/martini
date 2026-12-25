@@ -813,7 +813,7 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
     }
     printf("%zu depth pairs matched scissor, compare and write checks\n",
            vertices.size() * std::size(depthPrograms));
-    bool firstPair = true;
+    bool firstPair = true, firstUniform = true;
     for (auto [path, sha, expected, words, binding] : fragmentPrograms) {
         bool uniform = binding.step != 0;
         auto route = uniform ? native::Route::UniformFragment : native::Route::Fragment;
@@ -887,7 +887,15 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                         auto attachment = pass.colorAttachments[0];
                         attachment.texture = dst;
                         attachment.loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
-                        attachment.clearColor = clearColor;
+                        if (uniform && clear) {
+                            auto color = native::uniformClear(vertex.kernel, fragment.kernel, draw, coverage,
+                                                              snapshot);
+                            if (!color)
+                                throw std::runtime_error("unsupported uniform clear: " + pair);
+                            auto [r, g, b, a] = *color;
+                            attachment.clearColor = MTLClearColorMake(r, g, b, a);
+                        } else
+                            attachment.clearColor = clearColor;
                         attachment.storeAction = MTLStoreActionStore;
                         auto cb = [queue commandBuffer];
                         auto enc = [cb renderCommandEncoderWithDescriptor:pass];
@@ -942,17 +950,29 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                 for (size_t i = 0; i < pixels.size(); ++i)
                     if (pixels[i] != fullColor[i % words])
                         throw std::runtime_error("fullscreen color mismatch: " + pair);
-                if (uniform || !firstPair)
+                if (uniform) {
+                    std::fill(pixels.begin(), pixels.end(), 0x40000000u);
+                    [target replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:rowBytes];
+                    render(target, {0, 0, width, height}, true, fullColor);
+                    [target getBytes:pixels.data() bytesPerRow:rowBytes fromRegion:region mipmapLevel:0];
+                    for (size_t i = 0; i < pixels.size(); ++i)
+                        if (pixels[i] != fullColor[i % words])
+                            throw std::runtime_error("uniform clear mismatch: " + pair);
+                }
+                bool &first = uniform ? firstUniform : firstPair;
+                if (!first)
                     continue;
-                firstPair = false;
+                first = false;
+                constexpr std::array<uint32_t, 4> extremes{0x00800000, 0x80800000, 0x7f7fffff, 0xff7fffff};
                 for (auto [w, h] : {std::pair{1920u, 1080u}, std::pair{2560u, 1440u}}) {
-                    desc.width = w;
-                    desc.height = h;
-                    auto full = [device newTextureWithDescriptor:desc];
+                    auto timedDesc = uniform ? rgbaDesc : desc;
+                    timedDesc.width = w;
+                    timedDesc.height = h;
+                    auto full = [device newTextureWithDescriptor:timedDesc];
                     if (!full)
                         throw std::runtime_error("missing fullscreen target");
                     auto area = MTLRegionMake2D(0, 0, w, h);
-                    std::vector<uint32_t> seed(w * h);
+                    std::vector<uint32_t> seed(w * h * words);
                     for (unsigned i = 0; i < seed.size(); ++i)
                         seed[i] = 0x3f800000u + i;
                     pixels.resize(seed.size());
@@ -961,12 +981,21 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                         double us[2];
                         for (unsigned j = 0; j < 2; ++j) {
                             bool clear = (i + j) % 2;
-                            [full replaceRegion:area mipmapLevel:0 withBytes:seed.data() bytesPerRow:w * 4];
-                            us[clear] = render(full, {.x = 0, .y = 0, .width = w, .height = h}, clear);
-                            if (i == 0) {
-                                [full getBytes:pixels.data() bytesPerRow:w * 4 fromRegion:area mipmapLevel:0];
-                                if (std::ranges::any_of(pixels, [](uint32_t bits) { return bits != 0; }))
-                                    throw std::runtime_error("fullscreen positive zero mismatch: " + pair);
+                            const auto &snapshot = uniform && i % 3 == 0 ? extremes : params;
+                            [full replaceRegion:area
+                                    mipmapLevel:0
+                                      withBytes:seed.data()
+                                    bytesPerRow:w * words * 4];
+                            us[clear] =
+                                render(full, {.x = 0, .y = 0, .width = w, .height = h}, clear, snapshot);
+                            if (i < 2) {
+                                [full getBytes:pixels.data()
+                                    bytesPerRow:w * words * 4
+                                     fromRegion:area
+                                    mipmapLevel:0];
+                                for (size_t c = 0; c < pixels.size(); ++c)
+                                    if (pixels[c] != snapshot[c % words])
+                                        throw std::runtime_error("fullscreen benchmark mismatch: " + pair);
                             }
                         }
                         if (i >= 4) {
@@ -977,9 +1006,9 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                     }
                     for (auto *times : {&draws, &clears, &gains})
                         std::ranges::sort(*times);
-                    printf("%ux%u fullscreen draw %.2f us clear %.2f us paired %+.1f%% p10 %+.1f%%\n", w, h,
-                           draws[samples / 2], clears[samples / 2], gains[samples / 2],
-                           gains[(samples - 1) / 10]);
+                    printf("%ux%u %s draw %.2f us clear %.2f us paired %+.1f%% p10 %+.1f%%\n", w, h,
+                           uniform ? "uniform RGBA" : "fullscreen", draws[samples / 2], clears[samples / 2],
+                           gains[samples / 2], gains[(samples - 1) / 10]);
                 }
             }
     }

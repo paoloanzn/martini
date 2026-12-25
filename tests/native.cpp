@@ -128,12 +128,20 @@ int main(int argc, char **argv) {
                !native::canClearFullscreen(near, cbv, rgba, pass));
         std::array<uint32_t, 4> color{0, 0x00800000, 0x7f7fffff, 0xbf800000};
         assert(native::canLinkUniform(near, cbv, rgba, color));
+        auto cleared = native::uniformClear(near, cbv, rgba, pass, color);
+        assert(cleared);
+        for (size_t i = 0; i < 4; i++)
+            assert((*cleared)[i] == std::bit_cast<float>(color[i]));
+        auto partial = pass;
+        partial.fullScissor = false;
+        assert(!native::uniformClear(near, cbv, rgba, partial, color));
         assert(!native::canLinkUniform(near, cbv, draw, color));
         assert(!native::canLinkUniform(near, green, rgba, color));
         assert(!native::canLinkUniform(near, cbv, rgba, std::span(color).first(3)));
         for (auto bits : {1u, 0x80000000u, 0x7f800000u, 0xff800000u, 0x7fc00000u}) {
             color[3] = bits;
             assert(!native::canLinkUniform(near, cbv, rgba, color));
+            assert(!native::uniformClear(near, cbv, rgba, pass, color));
         }
     }
     auto depth = native::compile(load("614f1d30ab9f"), {});

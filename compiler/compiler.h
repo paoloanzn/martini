@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -144,6 +145,11 @@ struct ClearPass {
 // MTLClearColor. The IR only admits positive zero or finite normal values.
 bool canClearFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw,
                         const ClearPass &pass);
+// Never use a uniform fragment's static colorBits. Return the exact Metal
+// clear components from this draw's validated CBV snapshot, or no clear.
+std::optional<std::array<double, 4>> uniformClear(const Kernel &vertex, const Kernel &fragment,
+                                                  const FullscreenDraw &draw, const ClearPass &pass,
+                                                  std::span<const uint32_t> params);
 // Closed offline graph: one distinct allocation per nonzero ID. Only
 // whole, single-level RGBA16Uint textures. No views, external aliases or
 // unlisted commands. A transient has no external readers or initial state.
