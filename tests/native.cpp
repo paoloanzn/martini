@@ -293,6 +293,15 @@ int main(int argc, char **argv) {
     bindings.samplerHeapBytes--;
     assert(!alphaEligible());
     bindings.samplerHeapBytes++;
+    for (auto prefix : {"0dd773b4aec5", "32652539d426", "e56ad16d03f0"}) {
+        auto immediate = native::compile(load(prefix), {}, native::Reduction::Direct, &alphaIR);
+        assert(immediate.route == Route::AlphaDepth && !immediate.alphaSampler.step && alphaIR.validSites());
+        auto fixed = bindings;
+        fixed.samplerHeapBytes = 0;
+        assert(native::canLinkAlpha(near, immediate, alphaDraw, fixed));
+        fixed.residentRGBA8 = false;
+        assert(!native::canLinkAlpha(near, immediate, alphaDraw, fixed));
+    }
     indices[1] = bindings.textureIndex = UINT32_MAX;
     bindings.textureHeapBytes = SIZE_MAX;
     assert(!alphaEligible());
