@@ -1408,11 +1408,29 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
         }
         return true;
     };
+    // A vertex ID selects the same frozen attributes and matrices throughout a
+    // draw. At 72K references at least 1/9 must repeat (16-bit ID space).
+    // Below this measured crossover avoid initializing or touching the 8 KiB map.
+    constexpr unsigned reuseThreshold = 72 * 1024;
+    auto groupIndex = [&](unsigned group) { return ids.empty() ? group : ids[group] & 65535; };
+    unsigned references = 0;
+    if (draw.groups >= reuseThreshold / 128) {
+        for (unsigned g = 0; g < draw.groups && references < reuseThreshold; ++g) {
+            unsigned index = groupIndex(g);
+            if (index >= records)
+                return 0;
+            references += 1 + (geometry[3 + 4 * index] & 127);
+        }
+    }
+    std::array<uint64_t, 1024> validated;
+    bool reuse = references >= reuseThreshold;
+    if (reuse)
+        validated.fill(0);
     // No inter-lane dependencies remain. Suppress idle waves only in the
     // measured small-meshlet regime, and size for the entire draw.
     unsigned threadsNeeded = 32;
     for (unsigned group = 0; group < draw.groups; ++group) {
-        unsigned index = ids.empty() ? group : ids[group] & 65535;
+        unsigned index = groupIndex(group);
         if (index >= records)
             return 0;
         uint32_t a = geometry[3 + 4 * index], b = geometry[4 + 4 * index];
@@ -1430,6 +1448,13 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
             return 0;
         for (size_t i = remap; i < remap + nv; ++i) {
             uint32_t id = (geometry[i / 2] >> (16 * (i & 1))) & 65535;
+            if (reuse) {
+                auto &word = validated[id / 64];
+                uint64_t bit = uint64_t{1} << (id % 64);
+                if (word & bit)
+                    continue;
+                word |= bit; // Any failed check below immediately rejects the whole draw.
+            }
             auto address = [id](uint32_t header) {
                 return ((header >> 9) & 0x7fffff) + id * ((header >> 5) & 15);
             };

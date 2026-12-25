@@ -124,6 +124,17 @@ static void checkMesh(const native::Kernel &k, bool cascade = false) {
     std::copy_n(geometry.begin() + 7, 3, many.end() - 3);
     draw.groups = n - 1;
     assert(k.meshThreads(draw, many, vertices, object, view));
+    // The reuse map must not hide an invalid vertex sharing the same bit in
+    // another word, or skip a late primitive check after repeated geometry.
+    many[4 + 4 * (n - 2)] = 3;
+    many.back() |= 64u << 16;
+    many.push_back(0);
+    assert(!k.meshThreads(draw, many, vertices, object, view));
+    many.back() = 3u << 7;
+    many[4 + 4 * (n - 2)] = 3u << 16;
+    assert(!k.meshThreads(draw, many, vertices, object, view));
+    many[4 + 4 * (n - 2)] = 0;
+    assert(k.meshThreads(draw, many, vertices, object, view));
     draw.groups = n;
     assert(!k.meshThreads(draw, many, vertices, object, view));
 }
