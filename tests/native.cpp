@@ -169,6 +169,29 @@ int main(int argc, char **argv) {
         params[7] = 0x7fc00000;
         assert(!native::parityMask(near, checker, pair, params));
     }
+    auto position = native::compile(load("58d926085fca"), {});
+    assert(position.route == Route::AttributeVertex && !native::canLinkFullscreen(position, green, rgba));
+    native::AttributeDraw attr{.raster = rgba,
+                               .stride = 36,
+                               .offsets = {0, 12, 28, 0},
+                               .widths = {3, 4, 2, 0},
+                               .verifiedFloatFetch = true,
+                               .singleInstance = true,
+                               .immutable = true};
+    std::array<float, 27> stream{};
+    assert(native::attributeLayout(position, green, attr, stream));
+    assert(!native::attributeLayout(position, green, attr, std::span(stream).first(26)));
+    for (auto field : {&native::AttributeDraw::verifiedFloatFetch, &native::AttributeDraw::singleInstance,
+                       &native::AttributeDraw::immutable}) {
+        auto invalid = attr;
+        invalid.*field = false;
+        assert(!native::attributeLayout(position, green, invalid, stream));
+    }
+    attr.offsets[2] = 32;
+    assert(!native::attributeLayout(position, green, attr, stream));
+    attr.offsets[2] = 28;
+    attr.raster.firstVertex = UINT32_MAX;
+    assert(!native::attributeLayout(position, green, attr, stream));
     auto depth = native::compile(load("614f1d30ab9f"), {});
     native::DepthDraw raster{.width = 64,
                              .height = 64,

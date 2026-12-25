@@ -715,6 +715,103 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
     if (!redTarget || !rgbaTarget)
         throw std::runtime_error("missing fullscreen render target");
     auto region = MTLRegionMake2D(0, 0, width, height);
+    constexpr struct {
+        const char *path, *sha;
+        std::array<unsigned, 4> widths;
+        unsigned positionWords;
+    } attributePrograms[] = {
+        {"58/58d926085fca4999bcd90e36030e1b3a98bfcadd51de877cfe5e6de0da688e12.bin",
+         "672f389b67f217e8cf805442d2c77fab415b0b01f69241d18386639a313e1298",
+         {3, 4, 2, 0},
+         3},
+        {"9c/9c817639bbab62ecdc587e54483d637876db07561453f6a16b2a2722e6e67cdf.bin",
+         "cb59a7e7d17e113b312bddd33d488b90d4c191cf998ca3f4790aeacb6d1ce0da",
+         {3, 4, 0, 0},
+         2},
+    };
+    const auto &literal = fragmentPrograms[8];
+    auto colorPS = compile(literal.path, literal.sha, native::Route::Fragment, @"specialized");
+    for (auto [path, sha, widths, words] : attributePrograms) {
+        auto vertex = compile(path, sha, native::Route::AttributeVertex, @"attributes");
+        const auto &v = vertex.kernel;
+        if (v.attributeWidths != widths || v.positionWords != words)
+            throw std::runtime_error(std::string("unexpected attribute fetch: ") + path);
+        native::AttributeDraw draw{.raster = {.firstVertex = 1,
+                                              .vertexCount = 6,
+                                              .samples = 1,
+                                              .nonIndexedTriangle = true,
+                                              .noCull = true,
+                                              .noCapture = true,
+                                              .noBlend = true,
+                                              .noDepthStencil = true,
+                                              .onlyRGBA32Float = true,
+                                              .rgbaWrites = true},
+                                   .stride = widths[2] ? 40u : 32u,
+                                   .offsets = {4, 16, widths[2] ? 32u : 0u, 0},
+                                   .widths = widths,
+                                   .verifiedFloatFetch = true,
+                                   .singleInstance = true,
+                                   .immutable = true};
+        // Skip a decoy record. XY exports zero depth despite the out-of-clip fetched Z.
+        unsigned stride = draw.stride / 4;
+        std::vector<float> stream(7 * stride, 3.f);
+        unsigned index = 1;
+        for (unsigned corner : {0, 1, 2, 2, 1, 3}) {
+            auto *p = stream.data() + index++ * stride + 1;
+            p[0] = corner & 1 ? 0.5f : -0.5f;
+            p[1] = corner & 2 ? 0.5f : -0.5f;
+            p[2] = words == 2 ? 2.f : 0.5f;
+        }
+        auto layout = native::attributeLayout(v, colorPS.kernel, draw, stream);
+        if (!layout || *layout != std::array<uint32_t, 2>{stride, 1})
+            throw std::runtime_error(std::string("incorrect attribute layout: ") + path);
+        auto invalid = stream;
+        for (uint32_t bits : {0x7f800000u, 0x7fc00000u}) {
+            invalid[6 * stride + words] = std::bit_cast<float>(bits);
+            if (native::attributeLayout(v, colorPS.kernel, draw, invalid))
+                throw std::runtime_error("accepted nonfinite vertex position");
+        }
+        auto pipeline = [MTLRenderPipelineDescriptor new];
+        pipeline.vertexFunction = vertex.function;
+        pipeline.fragmentFunction = colorPS.function;
+        pipeline.colorAttachments[0].pixelFormat = rgbaTarget.pixelFormat;
+        NSError *error = nil;
+        auto state = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
+        if (!state)
+            throw std::runtime_error(error.localizedDescription.UTF8String);
+        std::vector<uint32_t> pixels(width * height * 4);
+        for (unsigned i = 0; i < pixels.size(); ++i)
+            pixels[i] = 0x40000000u + i;
+        [rgbaTarget replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:width * 16];
+        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = rgbaTarget;
+        pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        auto cb = [queue commandBuffer];
+        auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+        [enc setRenderPipelineState:state];
+        [enc setCullMode:MTLCullModeNone];
+        [enc setVertexBytes:stream.data() length:stream.size() * sizeof(float) atIndex:0];
+        [enc setVertexBytes:layout->data() length:sizeof(*layout) atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                vertexStart:draw.raster.firstVertex
+                vertexCount:draw.raster.vertexCount];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted)
+            throw std::runtime_error("attribute draw failed");
+        [rgbaTarget getBytes:pixels.data() bytesPerRow:width * 16 fromRegion:region mipmapLevel:0];
+        for (unsigned i = 0; i < pixels.size(); ++i) {
+            unsigned x = i / 4 % width, y = i / 4 / width;
+            bool inside =
+                x >= width / 4 && x < width - width / 4 && y >= height / 4 && y < height - height / 4;
+            uint32_t expected = inside ? std::bit_cast<uint32_t>(literal.expected[i % 4]) : 0x40000000u + i;
+            if (pixels[i] != expected)
+                throw std::runtime_error(std::string("attribute raster mismatch: ") + path);
+        }
+    }
+    puts("XY and XYZ attribute vertices matched exact colors and untouched background");
     std::vector<Stage> vertices;
     for (auto [path, sha, far, uv] : vertexPrograms) {
         auto vertex = compile(path, sha, native::Route::Vertex, @"fullscreen");

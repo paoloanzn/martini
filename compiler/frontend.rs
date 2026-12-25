@@ -2643,6 +2643,188 @@ fn export_pixel(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option
     Some(out)
 }
 
+// The external fetch body is opaque. Recognize its ABI, not arbitrary calls:
+// the draw must independently establish a pure, matching attribute fetch.
+// PARAM exports stay in the graph and can be dropped only for an input-free
+// fragment with no stream capture or other observer of vertex parameters.
+fn attribute_vertex(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
+    use pixel_ops::{s, sop, valu};
+    use winmac_shader::native::Usage;
+    let StageIo::Vs { inputs, outputs } = &n.io else {
+        return None;
+    };
+    if !n.wave64 || !n.used.is_empty() || !(1..=4).contains(&inputs.len()) || outputs.len() > 2 {
+        return None;
+    }
+    let mut header = Record::new("attribute_vertex")?;
+    for (slot, input) in inputs.iter().enumerate() {
+        let row = usize::from(input.row);
+        if input.usage != Usage::Generic
+            || row >= 4
+            || header.src[row] != 0
+            || input.vgpr != 4 + 4 * slot as u8
+            || !matches!(input.mask, 1 | 3 | 7 | 15)
+            || u16::from(input.vgpr) + input.mask.count_ones() as u16 > n.vgprs
+        {
+            return None;
+        }
+        header.src[row] = input.mask.count_ones().into();
+    }
+    if inputs[0].row != 0 || !matches!(header.src[0], 2 | 3) {
+        return None;
+    }
+    let (p, st) = range::build(&n.code, n.wave64, n.vgprs).ok()?;
+    let st = st.ok()?;
+    let [block] = p.blocks.as_slice() else {
+        return None;
+    };
+    let [fetch, first, second, exports @ .., end] = block.insts.as_slice() else {
+        return None;
+    };
+    let pair = s(4, 2);
+    if block.exit != Exit::End
+        || !block.phis.is_empty()
+        || st.guards.iter().flatten().any(Option::is_some)
+        || !st.discards.is_empty()
+        || fetch.name() != "s_swappc_b64"
+        || fetch.fields != sop(pair, &[pair])
+        || !fetch.reads.iter().map(|r| r.0).eq([Reg::S(4), Reg::S(5)])
+        || !fetch.writes.iter().map(|r| r.0).eq([Reg::S(4), Reg::S(5)])
+        || exports.len() != 1 + outputs.len().max(1)
+        || end.name() != "s_endpgm"
+        || end.fields != (Fields::Sopp { imm: 0 })
+    {
+        return None;
+    }
+    let io = io::raise(&p, n).ok()?;
+    if !io.interps.is_empty() || io.exports.len() != exports.len() {
+        return None;
+    }
+    // WinMac models the fetch results as entry SSA values. Never count an
+    // implicit old VGPR (e.g. VertexId) as an attribute or constant.
+    let mut attributes = std::collections::BTreeMap::new();
+    for input in inputs {
+        for channel in 0..header.src[usize::from(input.row)] as u8 {
+            let reg = Reg::V(input.vgpr + channel);
+            let &(_, id) = p.inputs.iter().find(|r| r.0 == reg)?;
+            if !io.inputs.contains(&(
+                id,
+                io::Input::Attribute {
+                    row: input.row,
+                    channel,
+                },
+            )) {
+                return None;
+            }
+            attributes.insert(id, (input.row, channel));
+        }
+    }
+    let mut constants = [None; 2];
+    for mov in [first, second] {
+        let Fields::Valu(op) = &mov.fields else {
+            return None;
+        };
+        let dst @ Operand::Vector {
+            reg: index,
+            dwords: 1,
+        } = op.dst?
+        else {
+            return None;
+        };
+        let [src @ Operand::Const(128 | 242)] = op.src.as_slice() else {
+            return None;
+        };
+        if mov.name() != "v_mov_b32"
+            || mov.fields != valu(dst, &[*src])
+            || u16::from(index) >= n.vgprs
+        {
+            return None;
+        }
+        constants[usize::from(*src == Operand::Const(242))] = Some(mov.write(reg(dst)?)?);
+    }
+    let [Some(zero), Some(one)] = constants else {
+        return None;
+    };
+    let mut position = Record::new("exp")?;
+    position.width = 4;
+    position.block = 0;
+    position.index = 3;
+    for (j, (inst, export)) in exports.iter().zip(&io.exports).enumerate() {
+        let Fields::Exp {
+            target,
+            src,
+            compr: false,
+            done,
+            vm: false,
+        } = &inst.fields
+        else {
+            return None;
+        };
+        let (expected, semantic) = if j == 0 {
+            (12, io::Target::Position(0))
+        } else if outputs.is_empty() {
+            (32, io::Target::Unread)
+        } else {
+            let output = outputs[j - 1];
+            if output.usage != Usage::Generic
+                || output.fp16
+                || output.pack2
+                || output.param != j as u8 - 1
+                || output.row != j as u8
+            {
+                return None;
+            }
+            (
+                32 + output.param,
+                io::Target::Param {
+                    usage: Usage::Generic,
+                    row: output.row,
+                },
+            )
+        };
+        if inst.name() != "exp"
+            || *target != expected
+            || *done != (j == 0)
+            || export.compressed
+            || export.done != *done
+            || export.site != (0, 3 + j)
+            || export.target != semantic
+        {
+            return None;
+        }
+        for (c, &source) in src.iter().enumerate() {
+            let value = inst.read(reg(source?)?)?;
+            if export.values[c] != Some(value) {
+                return None;
+            }
+            let attribute = attributes.get(&value).copied();
+            if j != 0 {
+                if attribute.is_none() && value != zero && value != one {
+                    return None;
+                }
+                continue;
+            }
+            match c {
+                0 | 1 if attribute == Some((0, c as u8)) => {}
+                2 if attribute == Some((0, 2)) => header.width = 3,
+                2 if value == zero => header.width = 2,
+                3 if value == one => {}
+                _ => return None,
+            }
+            position.src[c] = value.0.into();
+        }
+    }
+    let res = resource::track(&p, &n.layout, n.stage, Some(&st)).ok()?;
+    if !res.scalar.is_empty() || !res.descriptors.is_empty() {
+        return None;
+    }
+    if report.emit.is_some() {
+        report.analyze(&p, Some(&res));
+    }
+    report.send_graph(&p, Some(&st))?;
+    Some(vec![header, position])
+}
+
 // Position-only specialization for a nonindexed triangle with vertex IDs
 // 0,1,2. Preserve PARAM0's proven row in the header for link-time checks.
 // Dropping the varying requires a compatible fragment and no stream capture.
@@ -2851,7 +3033,9 @@ pub unsafe extern "C" fn winmac_ssa(
                 return -4;
             }
             [n] if n.stage == HwStage::Vs => {
-                let Some(out) = export_vertex(n, &mut report) else {
+                let Some(out) =
+                    export_vertex(n, &mut report).or_else(|| attribute_vertex(n, &mut report))
+                else {
                     return -3;
                 };
                 out

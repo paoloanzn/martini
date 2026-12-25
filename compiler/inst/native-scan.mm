@@ -13,8 +13,11 @@ static bool writeDXIL(void *ctx, const uint8_t *bytes, size_t n) {
 static void verifyGraphics(id<MTLDevice> device, const native::Kernel &k) {
     NSError *error = nil;
     auto library = [device newLibraryWithSource:@(k.source.c_str()) options:nil error:&error];
-    bool vertex = k.route == native::Route::Vertex;
-    auto function = [library newFunctionWithName:vertex ? @"fullscreen" : @"specialized"];
+    bool attribute = k.route == native::Route::AttributeVertex;
+    bool vertex = attribute || k.route == native::Route::Vertex;
+    auto function = [library newFunctionWithName:attribute ? @"attributes"
+                                                 : vertex  ? @"fullscreen"
+                                                           : @"specialized"];
     if (!function || function.functionType != (vertex ? MTLFunctionTypeVertex : MTLFunctionTypeFragment))
         throw std::runtime_error(error ? error.localizedDescription.UTF8String : "missing graphics function");
 }
@@ -40,6 +43,13 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
                stats.counts["instructions"], stats.counts["blocks"], stats.counts["phis"]);
     if (k.route == native::Route::Invalid)
         throw std::runtime_error("invalid container");
+    if (k.route == native::Route::AttributeVertex && device) {
+        verifyGraphics(device, k);
+        printf("attribute vertex: %u position components; require attributeLayout for external fetch\n",
+               k.positionWords);
+        puts(k.source.c_str());
+        return 0;
+    }
     if (k.route == native::Route::Vertex && device) {
         verifyGraphics(device, k);
         puts("native fullscreen vertex: IDs 0..2, no capture or culling, requires canLinkFullscreen");
@@ -159,7 +169,7 @@ int main(int argc, char **argv) try {
         unsigned compiled = 0, fallback = 0, invalid = 0;
         unsigned pixels = 0, pixelFallback = 0, uniforms = 0, parity = 0, radial = 0, depths = 0;
         std::string verifiedFragment, verifiedVertices[2];
-        unsigned vertices = 0, vertexFallback = 0, meshes = 0;
+        unsigned vertices = 0, attributes = 0, vertexFallback = 0, meshes = 0;
         fs::create_directories(".build/native");
         // Fixed offline specialization. Only root constants, not table addresses.
         uint32_t roots[9] = {0, 0, 0, 0, 0, 16, 0, 0, 4};
@@ -211,6 +221,9 @@ int main(int argc, char **argv) try {
                     case native::Route::PixelFallback:
                         label = "pixel-fallback";
                         break;
+                    case native::Route::AttributeVertex:
+                        label = "attribute-vertex";
+                        break;
                     case native::Route::Vertex:
                         label = "vertex";
                         break;
@@ -238,6 +251,10 @@ int main(int argc, char **argv) try {
                     continue;
                 case native::Route::VertexFallback:
                     ++vertexFallback;
+                    continue;
+                case native::Route::AttributeVertex:
+                    verifyGraphics(device, k);
+                    ++attributes;
                     continue;
                 case native::Route::Vertex:
                     if (verifiedVertices[k.fullscreenFar] != k.source) {
@@ -302,14 +319,16 @@ int main(int argc, char **argv) try {
                 printf("%u blocked at %s\n", n, key.c_str());
         }
         printf("%u mesh fallbacks\n", meshes);
-        printf("%u native vertex candidates, %u vertex fallbacks\n", vertices, vertexFallback);
+        printf("%u fullscreen and %u attribute vertex candidates, %u vertex fallbacks\n", vertices,
+               attributes, vertexFallback);
         printf("%u literal, %u uniform color, %u parity, %u conditional radial and %u conditional depth "
                "candidates, %u pixel "
                "fallbacks\n",
                pixels, uniforms, parity, radial, depths, pixelFallback);
         printf("%u native compute candidates, %u compute fallbacks, %u invalid containers\n", compiled,
                fallback, invalid);
-        return invalid || !(compiled || pixels || uniforms || parity || radial || vertices || depths);
+        return invalid ||
+               !(compiled || pixels || uniforms || parity || radial || vertices || attributes || depths);
     }
 } catch (const std::exception &e) {
     fprintf(stderr, "%s\n", e.what());

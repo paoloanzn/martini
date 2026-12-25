@@ -1220,14 +1220,43 @@ std::optional<double> depthClear(const Kernel &vertex, const Kernel &depth, cons
         return std::nullopt;
     return vertex.fullscreenFar ? 1.0 : 0.0;
 }
-static bool compatibleColor(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw) {
+static bool compatibleTarget(const Kernel &fragment, const FullscreenDraw &draw) {
     bool scalar = fragment.colorWords == 1 && draw.onlyR32Float && draw.redOnly && !draw.onlyRGBA32Float &&
                   !draw.rgbaWrites;
     bool rgba = fragment.colorWords == 4 && draw.onlyRGBA32Float && draw.rgbaWrites && !draw.onlyR32Float &&
                 !draw.redOnly;
-    return vertex.route == Route::Vertex && draw.firstVertex == 0 && draw.vertexCount == 3 &&
-           draw.samples == 1 && draw.nonIndexedTriangle && draw.noCull && draw.noCapture &&
+    return draw.samples == 1 && draw.nonIndexedTriangle && draw.noCull && draw.noCapture &&
            (scalar || rgba) && draw.noBlend && draw.noDepthStencil;
+}
+static bool compatibleColor(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw) {
+    return vertex.route == Route::Vertex && !draw.firstVertex && draw.vertexCount == 3 &&
+           compatibleTarget(fragment, draw);
+}
+std::optional<std::array<uint32_t, 2>> attributeLayout(const Kernel &vertex, const Kernel &fragment,
+                                                       const AttributeDraw &draw,
+                                                       std::span<const float> stream) {
+    const auto &r = draw.raster;
+    if (vertex.route != Route::AttributeVertex || fragment.route != Route::Fragment ||
+        !compatibleTarget(fragment, r) || !r.vertexCount || r.vertexCount % 3 || !draw.verifiedFloatFetch ||
+        !draw.singleInstance || !draw.immutable || draw.widths != vertex.attributeWidths || !draw.stride ||
+        draw.stride % 4)
+        return std::nullopt;
+    for (size_t row = 0; row < draw.widths.size(); row++) {
+        auto offset = draw.offsets[row];
+        if (offset % 4 || offset > draw.stride || draw.widths[row] > (draw.stride - offset) / 4)
+            return std::nullopt;
+    }
+    auto stride = draw.stride / 4, offset = draw.offsets[0] / 4;
+    uint64_t end = uint64_t(r.firstVertex) + r.vertexCount;
+    if (end > stream.size() / stride || end > UINT32_MAX / stride)
+        return std::nullopt;
+    for (size_t i = r.firstVertex; i < end; ++i)
+        for (unsigned j = 0; j < vertex.positionWords; ++j) {
+            float f = stream[i * stride + offset + j];
+            if (!std::isfinite(f) || std::fpclassify(f) == FP_SUBNORMAL)
+                return std::nullopt;
+        }
+    return std::array{stride, offset};
 }
 bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw) {
     return fragment.route == Route::Fragment && compatibleColor(vertex, fragment, draw);
@@ -1470,7 +1499,9 @@ bool ShaderIR::validSites() const {
             std::string_view op = r.name;
             bool input = op == "constant" || op == "table" || op == "local" || op == "local_y" ||
                          op == "local_z" || op == "group" || op == "group_y" || op == "group_z";
-            if (&r == &operations.front() ? (op != "compute" && op != "vertex" && !pixelStage(op)) : !input)
+            if (&r == &operations.front()
+                    ? (op != "compute" && op != "vertex" && op != "attribute_vertex" && !pixelStage(op))
+                    : !input)
                 return false;
             continue;
         }
@@ -1504,7 +1535,7 @@ static int recordsFor(std::span<const uint8_t> container, Coverage &ir, bool dia
     if (count > 1 && !ir.validSites()) {
         ir.rejection = "lower:sites";
         std::string_view stage = ir.operations.front().name;
-        return stage == "vertex" ? -3 : pixelStage(stage) ? -2 : 1;
+        return (stage == "vertex" || stage == "attribute_vertex") ? -3 : pixelStage(stage) ? -2 : 1;
     }
     return count;
 }
@@ -1605,6 +1636,27 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         return {Route::OtherStage};
     if (count == 1)
         return {Route::Fallback};
+    if (std::string_view(ir.operations.front().name) == "attribute_vertex") {
+        const auto &header = ir.operations.front(), &position = ir.operations.back();
+        if (count != 2 || mode != Reduction::Direct || ir.blocks.size() != 1 ||
+            std::string_view(position.name) != "exp" || position.width != 4 ||
+            (header.width != 2 && header.width != 3) || header.src[0] < header.width ||
+            std::ranges::any_of(std::span(header.src).first(4), [](auto n) { return n > 4; })) {
+            ir.rejection = "lower:attribute-vertex";
+            return {Route::VertexFallback};
+        }
+        Kernel k{Route::AttributeVertex};
+        std::copy_n(header.src, 4, k.attributeWidths.begin());
+        k.positionWords = header.width;
+        k.source = R"(#include <metal_stdlib>
+using namespace metal;
+vertex float4 attributes(uint id [[vertex_id]],device const float *stream [[buffer(0)]],constant uint2 &layout [[buffer(1)]]) {
+    uint p=id*layout.x+layout.y;
+    return float4(stream[p],stream[p+1],)";
+        k.source += k.positionWords == 3 ? "stream[p+2]" : "0.0f";
+        k.source += ",1.0f);\n}\n";
+        return k;
+    }
     if (std::string_view(ir.operations.front().name) == "vertex") {
         auto z = ir.operations.front().displacement;
         auto &position = ir.operations.back();

@@ -25,7 +25,8 @@ enum class Route {
     Depth,
     UniformFragment,
     Parity,
-    Radial
+    Radial,
+    AttributeVertex
 };
 // One non-aliasing linear buffer per role, bound at offset zero. Table
 // offsets are in bytes; step is the number of bytes reserved per grid lane.
@@ -45,9 +46,11 @@ struct Kernel {
     Binding depthFrame{}, depthThreshold{};
     unsigned colorWords = 0;
     std::array<uint32_t, 4> colorBits{}; // Exact R32Float or RGBA32Float bits.
-    bool radialBypass = false;           // Require a uniform branch around all dynamic sampling.
-    bool fullscreenUV = false;           // Original Generic row 1 is (U,V,0,1).
-    bool fullscreenFar = false;          // Position.Z is 1 instead of 0 for fullscreen vertices.
+    std::array<unsigned, 4> attributeWidths{};
+    unsigned positionWords = 0;
+    bool radialBypass = false;  // Require a uniform branch around all dynamic sampling.
+    bool fullscreenUV = false;  // Original Generic row 1 is (U,V,0,1).
+    bool fullscreenFar = false; // Position.Z is 1 instead of 0 for fullscreen vertices.
     unsigned threads = 0, rows = 1;
     // RGBA16Uint or center-sampled RGBA8Unorm: source components 0..3, or 4 for constant zero.
     bool image = false;
@@ -129,6 +132,19 @@ struct FullscreenDraw {
     bool onlyR32Float = false, redOnly = false, noBlend = false, noDepthStencil = false;
     bool onlyRGBA32Float = false, rgbaWrites = false;
 };
+// One interleaved stream starting at buffer(0), offsets and stride in bytes.
+// verifiedFloatFetch certifies that the external fetch is pure per-vertex
+// float32, identity row/channel mapping, no indexing or instance adjustment.
+struct AttributeDraw {
+    FullscreenDraw raster;
+    unsigned stride = 0;
+    std::array<unsigned, 4> offsets{}, widths{};
+    bool verifiedFloatFetch = false, singleInstance = false, immutable = false;
+};
+// Upload this exact uint2 at vertex buffer(1) and keep the stream immutable.
+std::optional<std::array<uint32_t, 2>> attributeLayout(const Kernel &vertex, const Kernel &fragment,
+                                                       const AttributeDraw &draw,
+                                                       std::span<const float> stream);
 bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw);
 // Supply a frozen copy of the exact bound CBV. Bind its first four words
 // unchanged at fragment buffer(0) until GPU completion.
