@@ -111,6 +111,7 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
             printf("native %s, %ux%u %s: %s.metal\n",
                    k.halfSize.step
                        ? (k.mipChannels == 1 ? "R32Float Q10 mip chain" : "RGBA32Float Q10 mip chain")
+                   : k.d16Copy  ? "RGBA16Uint packed buffer copy"
                    : k.tileFill ? "RGBA32Float tile fill"
                    : k.scatter  ? "checked scatter"
                    : k.columns  ? "R32Uint column sum"
@@ -138,6 +139,8 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
                 puts("  requires identity R32Uint output view; check accepts with identityR32Output");
             if (k.scatter)
                 puts("  requires acceptsScatter on immutable pairs before dispatch");
+            if (k.d16Copy)
+                puts("  check acceptsCopy with frozen CBV and identity RGBA16Uint views; groups 64x1x1");
             if (k.tileFill)
                 puts("  check acceptsTiles on frozen R32Uint list; Metal groups 16x16x1");
             if (k.columns)

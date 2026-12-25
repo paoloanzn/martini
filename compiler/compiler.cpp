@@ -1355,6 +1355,40 @@ bool ClearPass::fullOverwrite() const {
     return fullViewport && fullScissor && fullRenderArea && solidRasterization && unconditionalCoverage &&
            onlyDraw && unobserved && exclusiveTarget && store && singleLayer && noAlphaToOne;
 }
+bool Kernel::acceptsCopy(unsigned groupsX, unsigned groupsY, CopyView src, CopyView dst,
+                         std::span<const uint32_t> p) const {
+    auto valid = [](CopyView view) {
+        return view.allocation && view.identityRGBA16Uint && !(view.offset % 8) && !(view.bytes % 8) &&
+               view.offset <= view.allocationBytes && view.bytes <= view.allocationBytes - view.offset;
+    };
+    if (route != Route::Metal || !d16Copy || d16Copy > 4 || !groupsX || groupsX > 65535 || !groupsY ||
+        groupsY > (d16Copy == 4 ? 65535u : 1u) || p.size() < (d16Copy == 4 ? 9u : 4u) || !valid(src) ||
+        !valid(dst) || src.allocation == dst.allocation)
+        return false;
+    uint64_t limit = d16Copy == 3 ? 2ull * p[1] : (uint64_t(p[d16Copy == 4 ? 3 : 2]) + 3) / 4;
+    if (!limit || limit > UINT32_MAX)
+        return false;
+    uint64_t count = std::min<uint64_t>(64 * groupsX, limit);
+    uint64_t scale = d16Copy == 1 ? 1 : 8;
+    uint64_t read = scale * p[d16Copy == 3 ? 2 : 1], write = scale * p[0];
+    if (d16Copy == 4) {
+        // Nonnegative pitches make the last live lane of the last row maximal.
+        // The first destination stride is the smallest after rounding down.
+        uint64_t y = groupsY - 1;
+        if (p[6] + y > UINT32_MAX || (y && p[3] / 4 < count))
+            return false;
+        uint64_t row = (p[6] + y) * p[5];
+        if (row > UINT32_MAX)
+            return false;
+        read += row + p[7];
+        write += y * p[3];
+    }
+    auto fits = [count](uint64_t base, size_t bytes) {
+        uint64_t last = base + 4 * (count - 1);
+        return last <= UINT32_MAX && (last >> 2) < bytes / 8;
+    };
+    return fits(read, src.bytes) && fits(write, dst.bytes);
+}
 bool Kernel::acceptsTiles(unsigned width, unsigned height, unsigned baseMip, size_t groups,
                           std::span<const uint32_t> indices, std::span<const uint32_t> params) const {
     if (route != Route::Metal || !tileFill || baseMip || !groups || groups > 65535 || !width || !height ||
@@ -1563,7 +1597,7 @@ bool Kernel::acceptsPreserved(size_t lanes, size_t inBytes, size_t outBytes, uin
 }
 bool Kernel::accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t uniformBytes,
                      bool identityR32Output) const {
-    if (secondOutput.step || (r32Output && !identityR32Output))
+    if (d16Copy || secondOutput.step || (r32Output && !identityR32Output))
         return false;
     auto fits = [&](unsigned step, size_t length) {
         return !step || (lanes <= UINT32_MAX / step && lanes <= length / step);
@@ -1606,8 +1640,8 @@ bool ShaderIR::validSites() const {
             std::string_view op = r.name;
             bool input = op == "constant" || op == "table" || op == "local" || op == "local_y" ||
                          op == "local_z" || op == "group" || op == "group_y" || op == "group_z";
-            if (&r == &operations.front() ? (op != "compute" && op != "tile_fill" && op != "vertex" &&
-                                             op != "attribute_vertex" && !pixelStage(op))
+            if (&r == &operations.front() ? (op != "compute" && op != "tile_fill" && op != "d16_copy" &&
+                                             op != "vertex" && op != "attribute_vertex" && !pixelStage(op))
                                           : !input)
                 return false;
             continue;
@@ -1743,6 +1777,48 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         return {Route::OtherStage};
     if (count == 1)
         return {Route::Fallback};
+    if (std::string_view(ir.operations.front().name) == "d16_copy") {
+        const auto &h = ir.operations.front();
+        auto cbv = [&](unsigned index, unsigned displacement) {
+            auto &r = ir.operations[index];
+            return std::string_view(r.name) == "s_buffer_load_dwordx4" && r.table == 4 && r.offset == 64 &&
+                   r.width == 4 && r.displacement == displacement && r.block == index - 1;
+        };
+        bool pitched = h.displacement == 4;
+        if (mode != Reduction::Direct || ir.blocks.size() != 3 || h.width != 64 || h.stride != 1 ||
+            h.table != 4 || h.offset || h.src[0] != 4 || h.src[1] != 32 || h.displacement < 1 ||
+            h.displacement > 4 || count != (pitched ? 3 : 2) || !cbv(1, 0) || (pitched && !cbv(2, 20))) {
+            ir.rejection = "lower:d16-copy";
+            return {Route::Fallback};
+        }
+        Kernel k{Route::Metal};
+        k.d16Copy = h.displacement;
+        k.threads = h.width;
+        k.input = {4, 32, 8};
+        k.output = {4, 0, 8};
+        k.uniform = {4, 64, pitched ? 36u : 16u};
+        k.source = "#include <metal_stdlib>\nusing namespace metal;\nkernel void specialized("
+                   "device const uint2 *src [[buffer(0)]], device uint2 *dst [[buffer(1)]], "
+                   "constant uint *p [[buffer(2)]], uint2 id [[thread_position_in_grid]]) {\n"
+                   "    uint x=id.x, y=id.y;\n";
+        switch (k.d16Copy) {
+        case 1:
+            k.source += "    if (4*x < p[2]) dst[x+(p[0]>>2)] = src[x+(p[1]>>2)];\n";
+            break;
+        case 2:
+            k.source += "    if (4*x < p[2]) dst[x+2*p[0]] = src[x+2*p[1]];\n";
+            break;
+        case 3:
+            k.source += "    if (x < 2*p[1]) dst[x+2*p[0]] = src[x+2*p[2]];\n";
+            break;
+        case 4:
+            k.source += "    if (4*x < p[3]) dst[x+2*p[0]+((y*p[3])>>2)] = "
+                        "src[x+2*p[1]+(((p[6]+y)*p[5]+p[7])>>2)];\n";
+            break;
+        }
+        k.source += "}\n";
+        return k;
+    }
     if (std::string_view(ir.operations.front().name) == "tile_fill") {
         const auto &header = ir.operations.front(), &tiles = ir.operations.back();
         if (mode != Reduction::Direct || (count != 2 && count != 3) || header.width != 4 ||

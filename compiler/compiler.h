@@ -41,6 +41,11 @@ struct ClearPass;
 struct MipView {
     unsigned selected = 0, base = 0, count = 0, width = 0, height = 0;
 };
+struct CopyView {
+    uint64_t allocation; // Stable backing identity, not a view handle.
+    size_t offset, bytes, allocationBytes;
+    bool identityRGBA16Uint;
+};
 struct Kernel {
     Route route;
     // Depth is a candidate only. Bindings describe the original immutable
@@ -63,6 +68,10 @@ struct Kernel {
     bool fullscreenUV = false;  // Original Generic row 1 is (U,V,0,1).
     bool fullscreenFar = false; // Position.Z is 1 instead of 0 for fullscreen vertices.
     unsigned threads = 0, rows = 1;
+    // D16 copies use view-relative eight-byte elements and frozen CBV words.
+    unsigned d16Copy = 0;
+    bool acceptsCopy(unsigned groupsX, unsigned groupsY, CopyView src, CopyView dst,
+                     std::span<const uint32_t> params) const;
     // RGBA16Uint or center-sampled RGBA8Unorm: source components 0..3, or 4 for constant zero.
     bool image = false;
     // Immutable identity R32Uint tile list at buffer(0), disjoint from

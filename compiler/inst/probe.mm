@@ -824,6 +824,105 @@ void pairedOutputs(Device device, id<MTLCommandQueue> queue, const std::filesyst
           });
     puts("3 paired raw outputs passed CPU and padding checks");
 }
+void d16Copies(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
+    // CPU ranges in eight-byte elements, decoded independently of the Metal address expressions.
+    constexpr struct {
+        const char *path, *sha;
+        unsigned variant;
+        std::array<uint32_t, 9> params;
+        unsigned source, destination, count, pitch = 0, rows = 1;
+    } programs[] = {
+        {"7d/7dfd9a07e164f0119b807c5f75c64c5c02e244b1d06bc13fa1c7a02c759bb7a8.bin",
+         "c316e8ea23a1c1eeccc7572bfb878f2c41b32e38f56a45513f65cc28c60dced4",
+         1,
+         {12, 28, 268},
+         7,
+         3,
+         67},
+        {"17/17fba369586b4b791d09eebd72ca07d285048f9b5cff41803b60445b975efc7b.bin",
+         "fffab0c824514a9c98bc92bb762071b071e6d06261663b8ce8ac22e1ad335698",
+         2,
+         {3, 7, 268},
+         14,
+         6,
+         67},
+        {"1c/1c149749f2e451237030cfd6f69fe7095c8a8b4d54af330840646c377670a63d.bin",
+         "823e33fd1b179ee3ee3b46b2a994d1734ac332e2c40e6bbf42e5a7deb5f45616",
+         3,
+         {3, 33, 7},
+         14,
+         6,
+         66},
+        {"91/918081d4df02c5bc4ea958dbe19a2e6b0bbafe9428dc37b67b9c3c9796345fe6.bin",
+         "e2d7f6c55a08c26d0a150de81b9f80cd26da8e4dc96deb1088ba7b34c3ccc2b2",
+         4,
+         {3, 7, 0, 268, 0, 320, 2, 12, 0},
+         177,
+         6,
+         67,
+         80,
+         3},
+    };
+    constexpr unsigned groupsX = 2, viewBytes = 4096, allocationBytes = viewBytes + 768;
+    std::mt19937_64 rng(16);
+    for (const auto &test : programs)
+        @autoreleasepool {
+            auto bytes = native::read(root / test.path);
+            if (native::digest(bytes) != test.sha)
+                throw std::runtime_error(std::string("unexpected D16 program: ") + test.path);
+            auto k = native::compile(bytes, {});
+            if (k.route != native::Route::Metal || k.d16Copy != test.variant || k.threads != 64)
+                throw std::runtime_error(std::string("unexpected D16 kernel: ") + test.path);
+            // Independent random bits in all four channels and the padding before and after each view.
+            std::vector<uint64_t> input(allocationBytes / 8), expected(input.size());
+            for (auto &word : input)
+                word = rng();
+            for (auto &word : expected)
+                word = rng();
+            auto in = [device newBufferWithBytes:input.data()
+                                          length:allocationBytes
+                                         options:MTLResourceStorageModeShared];
+            auto out = [device newBufferWithBytes:expected.data()
+                                           length:allocationBytes
+                                          options:MTLResourceStorageModeShared];
+            if (!in || !out)
+                throw std::runtime_error("D16 allocation failed");
+            auto view = [](id<MTLBuffer> buffer, size_t offset) {
+                return native::CopyView{.allocation = buffer.gpuAddress,
+                                        .offset = offset,
+                                        .bytes = viewBytes,
+                                        .allocationBytes = buffer.length,
+                                        .identityRGBA16Uint = true};
+            };
+            auto src = view(in, 256), dst = view(out, 512);
+            auto params = std::span(test.params).first(test.variant == 4 ? 9 : 4);
+            if (!k.acceptsCopy(groupsX, test.rows, src, dst, params))
+                throw std::runtime_error(std::string("unsupported D16 copy: ") + test.path);
+            // The second group has only two or three live lanes. All other words must retain their seed.
+            for (unsigned y = 0; y < test.rows; ++y)
+                std::copy_n(input.begin() + src.offset / 8 + test.source + y * test.pitch, test.count,
+                            expected.begin() + dst.offset / 8 + test.destination + y * test.count);
+            auto pipeline = native::compileMetal(device, k.source);
+            if (pipeline.state.maxTotalThreadsPerThreadgroup < 64)
+                throw std::runtime_error("insufficient D16 group capacity");
+            auto cb = [queue commandBuffer];
+            auto enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pipeline.state];
+            [enc setBuffer:in offset:src.offset atIndex:0];
+            [enc setBuffer:out offset:dst.offset atIndex:1];
+            [enc setBytes:params.data() length:params.size_bytes() atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(groupsX, test.rows, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted ||
+                memcmp(in.contents, input.data(), in.length) ||
+                memcmp(out.contents, expected.data(), out.length))
+                throw std::runtime_error(std::string("D16 copy or padding mismatch: ") + test.path);
+        }
+    puts("4 D16 copies matched raw bits, guarded tails and view padding");
+}
 void r32Outputs(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
     enum Writes { ClearOne, ResetFour, Sparse, CopyCount, ClearAll, RootLimit, ProductLimit };
     struct Program {
@@ -1244,6 +1343,7 @@ int main(int argc, char **argv) try {
             materialBlit(device, queue, argv[1], n);
         }
         pairedOutputs(device, queue, argv[1]);
+        d16Copies(device, queue, argv[1]);
         r32Outputs(device, queue, argv[1]);
         singleLane(device, queue, argv[1]);
         for (unsigned test = 0; test < std::size(fixtures); ++test)

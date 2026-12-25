@@ -643,21 +643,21 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
     let [threads, rows, 1] = cs.threads else {
         return None;
     };
-    if cs.threads == [4, 16, 1]
-        && cs.rsrc2 == 2444
-        && n.wave64
+    if n.wave64
         && let Ok(structured) = &st
-        && let Some(out) = tile_fill::export(
-            n,
-            &p,
-            structured,
-            tracked.as_ref().and_then(|r| r.as_ref().ok()),
-        )
     {
-        if report.emit.is_none() {
-            report.send_graph(&p, Some(structured))?;
+        let resources = tracked.as_ref().and_then(|r| r.as_ref().ok());
+        let specialized = match (cs.threads, cs.rsrc2) {
+            ([4, 16, 1], 2444) => tile_fill::export(n, &p, structured, resources),
+            ([64, 1, 1], 138 | 2442) => d16_copy::export(n, &p, structured, resources),
+            _ => None,
+        };
+        if let Some(out) = specialized {
+            if report.emit.is_none() {
+                report.send_graph(&p, Some(structured))?;
+            }
+            return Some(out);
         }
-        return Some(out);
     }
     report.reason = "control-flow";
     let blocks = &p.blocks;
@@ -1357,6 +1357,355 @@ mod pixel_ops {
             soffset: s(125, 1),
             cache: Default::default(),
         }
+    }
+}
+
+// D16 is register packing, not a byte-copy guarantee. A blit requires
+// independently verified identity integer views and nonwrapping ranges.
+mod d16_copy {
+    use super::*;
+    use Operand::Const;
+    use pixel_ops::{check, load, s, sop, v, valu};
+    use winmac_shader::ir::Program;
+    use winmac_shader::structure::{Atom, Bool, LaneExit, Structured};
+
+    // Header displacement. C is the CBV in dwords, x the global lane,
+    // y the group row. Pairs below are (source, destination) element indices.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Variant {
+        Bytes = 1,  // 4x < C2; (4x + (C1,C0)) >> 2
+        Blocks = 2, // 4x < C2; (4x + 8*(C1,C0)) >> 2
+        Pairs = 3,  // x < 2*C1; (4x + 8*(C2,C0)) >> 2
+        Rows = 4,   // 4x < C3; (4x + 8*(C1,C0) + ((C6+y)*C5+C7,y*C3)) >> 2
+    }
+
+    fn code(p: &Program, st: &Structured, variant: Variant) -> Option<()> {
+        use Variant::*;
+        let [entry, body, end] = p.blocks.as_slice() else {
+            return None;
+        };
+        let [
+            LaneExit::Branch {
+                when,
+                taken: 2,
+                not_taken: 1,
+            },
+            LaneExit::Jump(2),
+            LaneExit::End,
+        ] = st.exits.as_slice()
+        else {
+            return None;
+        };
+        if entry.exit
+            != (Exit::Branch {
+                taken: 2,
+                not_taken: 1,
+            })
+            || body.exit != Exit::Jump(2)
+            || end.exit != Exit::End
+            || !entry.preds.is_empty()
+            || body.preds != [0]
+            || end.preds != [0, 1]
+            || p.blocks.iter().any(|b| !b.phis.is_empty())
+            || !st.discards.is_empty()
+            || st.guards.iter().flatten().any(Option::is_some)
+            || st.reach[0] != Bool::TRUE
+            || st.reach[2] != Bool::TRUE
+        {
+            return None;
+        }
+        let scalar = |name, dst, a, b| (name, sop(s(dst, 1), &[s(a, 1), b]));
+        let mov = |dst, src| ("s_mov_b32", sop(s(dst, 1), &[s(src, 1)]));
+        let desc = |dst, offset| ("s_load_dwordx4", load(s(dst, 4), s(4, 2), offset));
+        let cbv =
+            |dst, base, offset| ("s_buffer_load_dwordx4", load(s(dst, 4), s(base, 4), offset));
+        let mut setup = vec![mov(2, 5), ("s_mov_b32", sop(s(5, 1), &[Const(128)]))];
+        if variant == Pairs {
+            setup.extend([
+                ("v_lshl_add_u32", valu(v(0), &[s(2, 1), Const(134), v(0)])),
+                desc(8, 64),
+                cbv(0, 8, 0),
+                scalar("s_lshl_b32", 1, 1, Const(129)),
+            ]);
+        } else {
+            let base = if variant == Rows { 12 } else { 8 };
+            setup.extend([
+                scalar("s_lshl_b32", 0, 2, Const(134)),
+                desc(base, 64),
+                ("v_add_lshl_u32", valu(v(0), &[v(0), s(0, 1), Const(130)])),
+            ]);
+            if variant == Rows {
+                setup.push(mov(7, 6));
+            }
+            setup.push(cbv(8, base, 0));
+        }
+        let (limit, skip) = match variant {
+            Bytes => (10, 15),
+            Blocks => (10, 17),
+            Pairs => (1, 17),
+            Rows => (11, 25),
+        };
+        setup.extend([
+            ("v_cmpx_gt_u32", valu(s(126, 2), &[s(limit, 1), v(0)])),
+            ("s_cbranch_execz", Fields::Sopp { imm: skip }),
+        ]);
+        let defs = check(&entry.insts, &setup, p.inputs.iter().copied().collect())?;
+        let cmp = &entry.insts[setup.len() - 2];
+        let active = Atom::Lane(cmp.write(Reg::S(126))?);
+        if st.bools.node(*when)? != (active, Bool::TRUE, Bool::FALSE)
+            || st.bools.node(st.reach[1])? != (active, Bool::FALSE, Bool::TRUE)
+        {
+            return None;
+        }
+        let data = if variant == Pairs { 0 } else { 1 };
+        let access = |name, addr, base| {
+            (
+                name,
+                Fields::Buffer {
+                    data: Some(Operand::Vector {
+                        reg: data,
+                        dwords: 2,
+                    }),
+                    addr: v(addr),
+                    rsrc: s(base, 4),
+                    soffset: Const(128),
+                    offset: 0,
+                    offen: false,
+                    idxen: true,
+                    format: None,
+                    lds: false,
+                    tfe: false,
+                    cache: Default::default(),
+                },
+            )
+        };
+        let read = |addr, base| access("buffer_load_format_d16_xyzw", addr, base);
+        let write = |addr, base| access("buffer_store_format_d16_xyzw", addr, base);
+        let quarter = |r| ("v_lshrrev_b32", valu(v(r), &[Const(130), v(r)]));
+        let add = |dst, src| ("v_add_nc_u32", valu(v(dst), &[s(src, 1), v(0)]));
+        let scaled = |dst, src, x| {
+            (
+                "v_lshl_add_u32",
+                valu(v(dst), &[s(src, 1), Const(131), v(x)]),
+            )
+        };
+        let ops = match variant {
+            Bytes | Blocks => vec![
+                desc(0, 32),
+                if variant == Bytes {
+                    add(1, 9)
+                } else {
+                    scaled(1, 9, 0)
+                },
+                if variant == Bytes {
+                    add(0, 8)
+                } else {
+                    scaled(0, 8, 0)
+                },
+                quarter(1),
+                quarter(0),
+                read(1, 0),
+                desc(0, 0),
+                write(0, 0),
+            ],
+            Pairs => vec![
+                desc(8, 32),
+                ("v_lshlrev_b32", valu(v(2), &[Const(130), v(0)])),
+                desc(4, 0),
+                scaled(0, 2, 2),
+                scaled(2, 0, 2),
+                quarter(0),
+                quarter(2),
+                read(0, 8),
+                write(2, 4),
+            ],
+            Rows => vec![
+                cbv(12, 12, 20),
+                desc(0, 32),
+                scalar("s_lshl_b32", 6, 9, Const(131)),
+                scalar("s_add_i32", 10, 13, s(7, 1)),
+                scalar("s_mul_i32", 10, 10, s(12, 1)),
+                scalar("s_add_i32", 9, 14, s(10, 1)),
+                scalar("s_add_i32", 9, 9, s(6, 1)),
+                add(1, 9),
+                quarter(1),
+                read(1, 0),
+                desc(0, 0),
+                scalar("s_lshl_b32", 4, 8, Const(131)),
+                scalar("s_mul_i32", 5, 11, s(7, 1)),
+                scalar("s_add_i32", 5, 5, s(4, 1)),
+                add(0, 5),
+                quarter(0),
+                write(0, 0),
+            ],
+        };
+        let defs = check(&body.insts, &ops, defs)?;
+        check(&end.insts, &[("s_endpgm", Fields::Sopp { imm: 0 })], defs)?;
+        let load = body
+            .insts
+            .iter()
+            .find(|i| i.name() == "buffer_load_format_d16_xyzw")?;
+        let store = body.insts.last()?;
+        if load.writes.len() != 2 || !store.writes.is_empty() {
+            return None;
+        }
+        for half in 0..2 {
+            let reg = Reg::V(data + half);
+            let exec = Reg::S(126 + half);
+            if store.read(reg)? != load.write(reg)?
+                || [entry.insts.last()?, load, store]
+                    .iter()
+                    .any(|i| i.read(exec) != cmp.write(exec))
+            {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn records(
+        n: &winmac_shader::NativeProgram,
+        p: &Program,
+        res: &Resources,
+        variant: Variant,
+    ) -> Option<Vec<Record>> {
+        let (first, source, read, dest, write) = match variant {
+            Variant::Bytes | Variant::Blocks => (5, 0, 5, 6, 7),
+            Variant::Pairs => (4, 0, 7, 2, 8),
+            Variant::Rows => (6, 1, 9, 10, 16),
+        };
+        if res.scalar.len() != 3
+            || res.descriptors.len() != 3 + usize::from(variant == Variant::Rows)
+        {
+            return None;
+        }
+        let bound = |site: resource::Site, load: resource::Site, kind, offset| {
+            let inst = &p.blocks[site.0].insts[site.1];
+            let writes = &p.blocks[load.0].insts[load.1].writes;
+            if writes.len() != 4
+                || writes.iter().any(|&(reg, id)| inst.read(reg) != Some(id))
+                || !res.descriptors.iter().any(|d| {
+                    d.site == site
+                        && d.role == Role::Resource
+                        && d.source == (Source::Loaded { load, first: 0 })
+                })
+            {
+                return None;
+            }
+            let mut r = Record::new(inst.name())?;
+            binding(&mut r, n, res, site, kind, 4)?;
+            if (r.table, r.offset) != (4, offset) {
+                return None;
+            }
+            r.block = site.0 as u32;
+            r.index = site.1 as u32;
+            Some(r)
+        };
+        let src = bound((1, read), (1, source), ResourceType::Uav, 32)?;
+        let dst = bound((1, write), (1, dest), ResourceType::Uav, 0)?;
+        let mut header = Record::new("d16_copy")?;
+        header.width = 64;
+        header.stride = 1;
+        header.table = dst.table;
+        header.offset = dst.offset;
+        header.src[0] = src.table.into();
+        header.src[1] = src.offset.into();
+        header.displacement = variant as u32;
+        let mut out = vec![header];
+        // Both loads lack an instruction guard. The pitched extension is
+        // still in the active block, not an unconditional entry read.
+        let mut cbv = |site: resource::Site, base, displacement| {
+            let mut r = bound(site, (0, 3), ResourceType::Cbv, 64)?;
+            r.width = 4;
+            r.displacement = displacement;
+            let inst = &p.blocks[site.0].insts[site.1];
+            for j in 0..4 {
+                r.dst[j] = inst.write(Reg::S(base + j as u8))?.0;
+            }
+            out.push(r);
+            Some(())
+        };
+        cbv((0, first), if variant == Variant::Pairs { 0 } else { 8 }, 0)?;
+        if variant == Variant::Rows {
+            cbv((1, 0), 12, 20)?;
+        }
+        Some(out)
+    }
+
+    pub(super) fn export(
+        n: &winmac_shader::NativeProgram,
+        p: &Program,
+        st: &Structured,
+        tracked: Option<&Resources>,
+    ) -> Option<Vec<Record>> {
+        let [dst, src, cb] = n.used.as_slice() else {
+            return None;
+        };
+        let StageIo::Cs(cs) = &n.io else {
+            return None;
+        };
+        if n.vgprs != 3 {
+            return None;
+        }
+        let variant = match (cs.rsrc2, cb.lower_bound) {
+            (138, 3) => Variant::Bytes,
+            (138, 2) => Variant::Blocks,
+            (138, 0) => Variant::Pairs,
+            (2442, 1) => Variant::Rows,
+            _ => return None,
+        };
+        for (u, kind, offset, register, stride) in [
+            (dst, ResourceType::Uav, 0, 12, 4),
+            (src, ResourceType::Uav, 8, 7, 4),
+            (cb, ResourceType::Cbv, 16, cb.lower_bound, 0),
+        ] {
+            if u.kind != kind
+                || u.root != RootType::Table
+                || (
+                    u.user_data,
+                    u.slot,
+                    u.table_offset_dwords,
+                    u.lower_bound,
+                    u.stride,
+                    u.dwords,
+                ) != (4, 0, offset, register, stride, 4)
+            {
+                return None;
+            }
+            let mut roots = n.layout.iter().filter(|r| {
+                r.root == RootType::Table
+                    && r.user_data == 4
+                    && r.slot == 0
+                    && r.table_offset_dwords == offset
+            });
+            let root = roots.next()?;
+            if root.sgprs != 1 || root.base_register != register || roots.next().is_some() {
+                return None;
+            }
+        }
+        code(p, st, variant)?;
+        let io = io::raise(p, n).ok()?;
+        let input = |reg| p.inputs.iter().find(|(r, _)| *r == reg).map(|(_, id)| *id);
+        let mut expected = vec![(input(Reg::S(5))?, io::Input::GroupId(0))];
+        if variant == Variant::Rows {
+            expected.push((input(Reg::S(6))?, io::Input::GroupId(1)));
+        }
+        expected.push((input(Reg::V(0))?, io::Input::ThreadIdInGroup(0)));
+        if variant == Variant::Rows {
+            expected.push((input(Reg::V(1))?, io::Input::ThreadIdInGroup(1)));
+        }
+        if io.inputs != expected || !io.exports.is_empty() || !io.interps.is_empty() {
+            return None;
+        }
+        let resources;
+        let res = match tracked {
+            Some(r) => r,
+            None => {
+                resources = resource::track(p, &n.layout, n.stage, Some(st)).ok()?;
+                &resources
+            }
+        };
+        records(n, p, res, variant)
     }
 }
 

@@ -425,6 +425,36 @@ int main(int argc, char **argv) {
         assert(pair(texel, consumer).route == Route::Fallback);
     }
     {
+        native::CopyView src{1, 16, 512, 528, true}, dst{2, 0, 512, 512, true};
+        auto bytes = native::compile(load("7dfd9a07e164"), {});
+        uint32_t params[] = {4, 8, 248, 0};
+        assert(bytes.d16Copy == 1 && bytes.acceptsCopy(1, 1, src, dst, params));
+        assert(!bytes.accepts(64, 512, 512, 16));
+        assert(!bytes.acceptsCopy(1, 1, src, src, params));
+        assert(!bytes.acceptsCopy(1, 2, src, dst, params));
+        assert(!bytes.acceptsCopy(1, 1, src, dst, std::span(params).first(3)));
+        for (auto invalid : {native::CopyView{0, 16, 512, 528, true},
+                             {1, 4, 512, 528, true},
+                             {1, 16, 512, 527, true},
+                             {1, 16, 512, 528, false}})
+            assert(!bytes.acceptsCopy(1, 1, invalid, dst, params));
+        params[2]++;
+        assert(!bytes.acceptsCopy(1, 1, src, dst, params)); // Last partial word needs a full element.
+        params[0] = params[1] = 0;
+        params[2] = 260;
+        assert(bytes.acceptsCopy(1, 1, src, dst, params)); // Dispatch ends before the guard.
+        assert(!bytes.acceptsCopy(2, 1, src, dst, params));
+        params[1] = 1u << 31;
+        assert(!native::compile(load("1c149749f2e4"), {}).acceptsCopy(1, 1, src, dst, params));
+        auto pitched = native::compile(load("918081d4df02"), {});
+        uint32_t rows[] = {0, 0, 0, 126, 0, 128, 0, 0, 0};
+        assert(!pitched.acceptsCopy(1, 2, src, dst, rows)); // Row 1 would repeat element 31.
+        rows[3] = 128;
+        assert(pitched.acceptsCopy(1, 2, src, dst, rows));
+        rows[6] = UINT32_MAX;
+        assert(!pitched.acceptsCopy(1, 2, src, dst, rows));
+    }
+    {
         auto tiles = native::compile(load("7cd148448c6f"), {});
         auto clipped = native::compile(load("d042b7d14bd1"), {});
         uint32_t list[] = {0, 65537};
