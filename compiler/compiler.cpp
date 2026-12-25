@@ -4,11 +4,14 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/PatternMatch.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/Support/KnownBits.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
@@ -237,6 +240,114 @@ std::string compile(Module &mod, bool mergeWord, Kernel &kernel) {
     return text;
 }
 
+// Analysis variant, requiring an immutable packed t0/space2 snapshot. L1
+// stays at the same offsets. L2's {view,start} becomes view | start, only
+// when all view IDs fit 16 bits and all starts are 64 KiB aligned.
+// WinMac's null entry is read separately, so it must also be unpacked.
+size_t compactTable(Module &m) {
+    auto *f = m.getFunction("main");
+    if (!f || m.getTargetTriple().getArch() != Triple::dxil)
+        return 0;
+    CallInst *root = nullptr;
+    for (auto &block : *f)
+        for (auto &inst : block) {
+            auto *bind = op(&inst, "dx.op.createHandleFromBinding", 217, 4);
+            if (!bind || !record(bind->getArgOperand(1), {0, 0, 2, 0}))
+                continue;
+            if (root || !bind->hasOneUse() || !literal(bind->getArgOperand(2), 0) ||
+                !literal(bind->getArgOperand(3), 0))
+                return 0;
+            root = bind;
+        }
+    if (!root)
+        return 0;
+    auto *map = op(*root->user_begin(), "dx.op.annotateHandle", 216, 3);
+    if (!map || !record(map->getArgOperand(2), {11, 0}))
+        return 0;
+    struct Lookup {
+        CallInst *load;
+        bool pair;
+        SmallVector<ExtractValueInst *> fields;
+    };
+    std::vector<Lookup> loads;
+    size_t pairs = 0;
+    for (auto *user : map->users()) {
+        auto *load = op(user, "dx.op.rawBufferLoad.f32", 139, 6);
+        if (!load || load->getArgOperand(1) != map || !isa<UndefValue>(load->getArgOperand(3)) ||
+            !literal(load->getArgOperand(5), 4))
+            return 0;
+        auto *offset = load->getArgOperand(2), *mask = load->getArgOperand(4);
+        Value *index = nullptr;
+        using namespace PatternMatch;
+        if (literal(mask, 1)) {
+            // Single dword loads are L1 or the translator's constant null view.
+            if (!literal(offset, 16384)) {
+                Value *region = nullptr;
+                if (!match(offset, m_Shl(m_Value(region), m_SpecificInt(2))))
+                    return 0;
+                if (computeKnownBits(region, m.getDataLayout()).getMaxValue().uge(4096)) {
+                    // A region index can also be range-limited by the
+                    // translator's 40-bit address guard, not a literal mask.
+                    auto *sel = dyn_cast<SelectInst>(region);
+                    if (!sel || !literal(sel->getFalseValue(), 0))
+                        return 0;
+                    auto *cmp = dyn_cast<ICmpInst>(sel->getCondition());
+                    if (!cmp || cmp->getPredicate() != ICmpInst::ICMP_ULT ||
+                        !literal(cmp->getOperand(1), 256))
+                        return 0;
+                    if (!match(sel->getTrueValue(),
+                               m_Or(m_Shl(m_Specific(cmp->getOperand(0)), m_SpecificInt(4)),
+                                    m_LShr(m_Value(), m_SpecificInt(28)))))
+                        return 0;
+                }
+                continue;
+            }
+        } else if (literal(mask, 3) &&
+                   match(offset, m_Add(m_Shl(m_Value(index), m_SpecificInt(3)), m_SpecificInt(16384)))) {
+            ++pairs;
+        } else
+            return 0;
+        Lookup lookup{load, index != nullptr, {}};
+        for (auto *u : load->users()) {
+            auto *field = dyn_cast<ExtractValueInst>(u);
+            if (!field || !field->getType()->isFloatTy() || field->getNumIndices() != 1 ||
+                field->getIndices()[0] > (index ? 1u : 0u))
+                return 0;
+            for (auto *v : field->users())
+                if (!isa<BitCastInst>(v) || !v->getType()->isIntegerTy(32))
+                    return 0;
+            lookup.fields.push_back(field);
+        }
+        loads.push_back(std::move(lookup));
+    }
+    if (!pairs)
+        return 0;
+    for (auto &[load, pair, fields] : loads) {
+        IRBuilder<> b(load);
+        if (pair) {
+            // Re-read the address after prior rewrites of dependent lookups.
+            auto *offset = load->getArgOperand(2);
+            auto *relative = b.CreateSub(offset, b.getInt32(16384));
+            load->setArgOperand(2, b.CreateAdd(b.CreateLShr(relative, 1), b.getInt32(16384)));
+            load->setArgOperand(4, b.getInt8(1));
+        }
+        b.SetInsertPoint(load->getNextNode());
+        auto *bits = b.CreateBitCast(b.CreateExtractValue(load, 0), b.getInt32Ty());
+        for (auto *field : fields) {
+            auto *part = b.CreateAnd(bits, field->getIndices()[0] ? 0xffff0000u : 0xffffu);
+            while (!field->use_empty()) {
+                auto *cast = dyn_cast<BitCastInst>(*field->user_begin());
+                cast->replaceAllUsesWith(part);
+                cast->eraseFromParent();
+            }
+            field->eraseFromParent();
+        }
+    }
+    if (verifyModule(m, &errs()))
+        throw std::runtime_error("invalid compact page IR");
+    return pairs;
+}
+
 void test() {
     auto fixture = MemoryBuffer::getFile("tests/bitmap.ll");
     if (!fixture)
@@ -271,6 +382,23 @@ void test() {
         }
         throw std::runtime_error("accepted truncated input");
     }
+    auto table = MemoryBuffer::getFile("tests/pages.ll");
+    if (!table)
+        throw std::runtime_error("missing table fixture");
+    auto pageIR = (*table)->getBuffer().str();
+    auto packed = parse(pageIR);
+    if (compactTable(*packed) != 1 || compactTable(*packed) != 0)
+        throw std::runtime_error("bad packed transformation");
+    for (auto [from, to] :
+         std::initializer_list<std::pair<Bytes, Bytes>>{{"i32 2,i8 0", "i32 2,i8 1"},
+                                                        {"i8 3,i32 4", "i8 7,i32 4"},
+                                                        {"i32 16384,i32 undef", "i32 16388,i32 undef"},
+                                                        {"%pair,1", "%pair,2"}}) {
+        auto changed = pageIR;
+        changed.replace(changed.find(from), from.size(), to);
+        if (compactTable(*parse(changed)))
+            throw std::runtime_error("unsafe page match");
+    }
     auto baseline = parse(text);
     auto marks = sites(*baseline);
     if (marks.size() != 1)
@@ -292,7 +420,7 @@ void run(fs::path dir, Bytes prefix, unsigned samples) {
     }
     if (!prefix.empty() && paths.size() != 1)
         throw std::runtime_error("expected exactly one cache record; use SHADER=<unique prefix>");
-    size_t shaders = 0, changed = 0, total = 0, failed = 0;
+    size_t shaders = 0, changed = 0, total = 0, failed = 0, tables = 0, pairs = 0;
     std::vector<std::pair<size_t, std::string>> ranked;
     for (auto &path : paths) {
         try {
@@ -306,6 +434,26 @@ void run(fs::path dir, Bytes prefix, unsigned samples) {
             LLVMContext ctx;
             auto m = decode(bc, ctx);
             auto n = sites(*m).size();
+            auto packed = compactTable(*m);
+            if (packed) {
+                ++tables;
+                pairs += packed;
+                if (!prefix.empty()) {
+                    std::error_code error;
+                    auto name = ".build/" + key(path).substr(0, 16) + "-packed.ll";
+                    raw_fd_ostream output(name, error);
+                    if (error)
+                        throw std::runtime_error(error.message());
+                    m->print(output, nullptr);
+                    output.close();
+                    if (output.has_error())
+                        throw std::runtime_error("failed to write packed IR");
+                    std::cout << name << ": " << packed
+                              << " two-word loads narrowed; requires packed table\n";
+                    if (!n)
+                        return;
+                }
+            }
             if (!n)
                 continue;
             ++changed;
@@ -338,6 +486,8 @@ void run(fs::path dir, Bytes prefix, unsigned samples) {
     }
     if (!prefix.empty())
         throw std::runtime_error("not an eligible compute shader");
+    std::cout << tables << " shaders with " << pairs
+              << " packable two-word loads (conditional on snapshot)\n";
     std::sort(ranked.rbegin(), ranked.rend());
     std::cout << shaders << " compute shaders, " << changed << " eligible, " << total << " bitmap sites, "
               << failed << " failures\n";
@@ -350,7 +500,12 @@ void run(fs::path dir, Bytes prefix, unsigned samples) {
 int main(int argc, char **argv) try {
     if (argc == 3 && Bytes(argv[1]) == "scan")
         run(argv[2], "", 0);
-    else if (argc == 5 && Bytes(argv[1]) == "bench") {
+    else if (argc == 3 && Bytes(argv[1]) == "pages") {
+        int n = std::stoi(argv[2]);
+        if (n < 3 || n > 501)
+            throw std::runtime_error("expected 3..501 samples");
+        pagesBenchmark(n);
+    } else if (argc == 5 && Bytes(argv[1]) == "bench") {
         unsigned n = 0;
         Bytes arg = argv[4];
         auto [p, ec] = std::from_chars(arg.begin(), arg.end(), n);
@@ -360,7 +515,7 @@ int main(int argc, char **argv) try {
     } else if (argc == 2 && Bytes(argv[1]) == "test")
         test();
     else
-        throw std::runtime_error("usage: martini scan DIR | bench DIR PREFIX SAMPLES | test");
+        throw std::runtime_error("usage: martini scan DIR | bench DIR PREFIX SAMPLES | pages SAMPLES | test");
     return 0;
 } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

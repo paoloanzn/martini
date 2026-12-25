@@ -18,7 +18,9 @@ OFFLINE_CXX := /usr/bin/clang++
 OFFLINE_FLAGS := -std=c++23 -O2 -Wall -Wextra -Werror -MMD -MP
 LLVM_DIR = $(shell $(LLVM_CONFIG) --libdir)
 
-.PHONY: offline scan bench test
+.PHONY: offline scan bench test pages
+pages: offline
+	@.build/martini pages "$(SAMPLES)"
 test: offline
 	@.build/martini test
 offline: .build/martini
@@ -31,11 +33,11 @@ bench: offline
 	@mkdir -p $@
 .build/compiler.o: compiler/compiler.cpp | .build
 	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -isystem $(shell $(LLVM_CONFIG) --includedir) -c $< -o $@
-.build/metal.o: compiler/metal.mm | .build
+.build/%.o: compiler/%.mm | .build
 	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -fobjc-arc -c $< -o $@
-.build/martini: .build/compiler.o .build/metal.o
+.build/martini: .build/compiler.o .build/metal.o .build/pages.o
 	$(OFFLINE_CXX) $^ -L$(LLVM_DIR) -Wl,-rpath,$(LLVM_DIR) $(shell $(LLVM_CONFIG) --libs) -framework Metal -framework Foundation -o $@
--include .build/compiler.d .build/metal.d
+-include .build/compiler.d .build/metal.d .build/pages.d
 
 # Whole-shader comparisons need Apple's Metal Shader Converter SDK.
 .PHONY: replay

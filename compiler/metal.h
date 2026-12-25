@@ -9,3 +9,4 @@ struct Kernel {
 };
 using Variants = std::array<Kernel, 3>;
 void benchmark(const Variants &variants, unsigned samples);
+void pagesBenchmark(unsigned samples);
