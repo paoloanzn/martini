@@ -1,5 +1,5 @@
+#include "archive.h"
 #include "native.h"
-#include <CommonCrypto/CommonDigest.h>
 #import <Metal/Metal.h>
 #include <algorithm>
 #include <array>
@@ -40,17 +40,7 @@ constexpr Recipe recipes[] = {
     {"96ebd0e8", "13ee23d71fb541c45c2c44c39fd5f577c6067f127096ab0483495de83401afca",
      "d03e92d301ccb71e7a40d3c5d74d38b8c8d286684be2a89a0c1f6a6a965d1ec3",
      "14fbdec23a3bde1c0b230ddda159f8633e2183ff5a2cd74ad22b079da153d45e", Op::Dispatch, 64, 8}};
-std::string digest(std::span<const uint8_t> b) {
-    unsigned char hash[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(b.data(), b.size(), hash);
-    std::string hex;
-    for (auto byte : hash) {
-        char pair[3];
-        snprintf(pair, 3, "%02x", byte);
-        hex += pair;
-    }
-    return hex;
-}
+using native::digest;
 Bytes read(const fs::path &path, const Recipe &r) {
     std::ifstream input(path, std::ios::binary);
     uint32_t header[3];
@@ -101,13 +91,20 @@ Pipeline convert(id<MTLDevice> device, const Bytes &dxbc, IRGPUFamily family) {
         throw std::runtime_error(err.localizedDescription.UTF8String);
     return pipeline(device, lib, @"main");
 }
-Pipeline direct(id<MTLDevice> device, const native::Kernel &kernel) {
-    auto src = @(kernel.source.c_str());
-    NSError *error = nil;
-    auto lib = [device newLibraryWithSource:src options:nil error:&error];
-    if (!lib)
-        throw std::runtime_error(error.localizedDescription.UTF8String);
-    return pipeline(device, lib, @"specialized");
+double quantile(std::vector<double> v, unsigned percent = 50) {
+    std::sort(v.begin(), v.end());
+    return v[(v.size() - 1) * percent / 100];
+}
+using Times = std::vector<double>;
+struct Savings {
+    double median, low, high;
+    bool reliable() const { return median > 3 && low > 0; }
+};
+Savings paired(const Times &baseline, const Times &candidate) {
+    Times savings;
+    for (size_t i = 0; i < baseline.size(); ++i)
+        savings.push_back(100 * (1 - candidate[i] / baseline[i]));
+    return {quantile(savings), quantile(savings, 10), quantile(savings, 90)};
 }
 void run(id<MTLDevice> device, const Recipe &r, const Bytes &bytes, const fs::path &containers,
          unsigned samples) {
@@ -129,8 +126,13 @@ void run(id<MTLDevice> device, const Recipe &r, const Bytes &bytes, const fs::pa
     if (kernel.route != native::Route::Metal || kernel.threads != r.threads || kernel.input != input ||
         kernel.output != output)
         throw std::runtime_error("unsupported native binding contract");
+    auto compiled = native::compileMetal(device, kernel.source);
     std::array<Pipeline, 3> states = {convert(device, bytes, IRGPUFamilyApple10),
-                                      convert(device, bytes, IRGPUFamilyApple11), direct(device, kernel)};
+                                      convert(device, bytes, IRGPUFamilyApple11), compiled.state};
+    std::array<unsigned, 5> groups = {r.threads, r.threads, r.threads, 128, 256};
+    if (compiled.state.threadExecutionWidth != 32 ||
+        compiled.state.maxTotalThreadsPerThreadgroup < groups.back())
+        throw std::runtime_error("unsupported native group geometry");
     auto queue = [device newCommandQueue];
     if (!queue)
         throw std::runtime_error("no command queue");
@@ -185,8 +187,8 @@ void run(id<MTLDevice> device, const Recipe &r, const Bytes &bytes, const fs::pa
                 @autoreleasepool {
                     auto cb = [queue commandBuffer];
                     auto enc = [cb computeCommandEncoder];
-                    [enc setComputePipelineState:states[variant]];
-                    if (variant == 2) {
+                    [enc setComputePipelineState:states[std::min(variant, 2u)]];
+                    if (variant >= 2) {
                         [enc setBuffer:in offset:0 atIndex:0];
                         [enc setBuffer:out offset:0 atIndex:1];
                     } else {
@@ -198,7 +200,7 @@ void run(id<MTLDevice> device, const Recipe &r, const Bytes &bytes, const fs::pa
                     }
                     for (unsigned n = 0; n < repeats; ++n)
                         [enc dispatchThreads:MTLSizeMake(count, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(variant == 2 ? 256 : r.threads, 1, 1)];
+                            threadsPerThreadgroup:MTLSizeMake(groups[variant], 1, 1)];
                     [enc endEncoding];
                     [cb commit];
                     [cb waitUntilCompleted];
@@ -207,25 +209,68 @@ void run(id<MTLDevice> device, const Recipe &r, const Bytes &bytes, const fs::pa
                     return 1e6 * (cb.GPUEndTime - cb.GPUStartTime) / repeats;
                 }
             };
-            for (unsigned k = 0; k < 3; ++k) {
+            for (unsigned k = 0; k < groups.size(); ++k) {
                 memset(out.contents, 0xa5, out.length);
                 measure(k, 1);
                 if (memcmp(out.contents, expected.data(), out.length))
                     throw std::runtime_error(std::string(r.prefix) + " mismatch at variant " +
                                              std::to_string(k));
             }
-            std::array<std::vector<double>, 3> times;
-            for (unsigned i = 0; i < samples + 3; ++i)
-                for (unsigned j = 0; j < 3; ++j) {
-                    unsigned k = (i + (i % 2 ? 2 - j : j)) % 3;
-                    double t = measure(k, count < 65536 ? 64 : 4);
-                    if (i >= 3)
+            const unsigned repeats = count < 65536 ? 64 : 4;
+            std::array<Times, 5> times;
+            for (unsigned i = 0; i < samples + 5; ++i) {
+                // Rotate both the first variant and direction each round.
+                for (unsigned j = 0; j < groups.size(); ++j) {
+                    unsigned k = (i + (i % 2 ? groups.size() - 1 - j : j)) % groups.size();
+                    double t = measure(k, repeats);
+                    if (i >= 5)
                         times[k].push_back(t);
                 }
-            for (auto &v : times)
-                std::sort(v.begin(), v.end());
-            printf("%s %7u lanes Apple10 %7.2f us Apple11 %7.2f us native %7.2f us\n", r.prefix, count,
-                   times[0][samples / 2], times[1][samples / 2], times[2][samples / 2]);
+            }
+            unsigned best = 2;
+            for (unsigned k = 3; k < groups.size(); ++k)
+                if (paired(times[0], times[k]).median > paired(times[0], times[best]).median)
+                    best = k;
+            // Confirm the selected geometry on fresh AB/BA pairs; don't
+            // promote a winner based on samples used for candidate selection.
+            Times reference, trial;
+            for (unsigned i = 0; i < samples; ++i) {
+                if (i % 2)
+                    trial.push_back(measure(best, repeats));
+                reference.push_back(measure(0, repeats));
+                if (!(i % 2))
+                    trial.push_back(measure(best, repeats));
+            }
+            auto confirm = paired(reference, trial);
+            bool promote = samples >= 9 && paired(times[0], times[best]).reliable() && confirm.reliable();
+            printf("%s %7u lanes Apple10 %.2f Apple11 %.2f native[%u,128,256] %.2f %.2f %.2f us; confirm %u: "
+                   "%+.1f%% [%+.1f,%+.1f] %s\n",
+                   r.prefix, count, quantile(times[0]), quantile(times[1]), r.threads, quantile(times[2]),
+                   quantile(times[3]), quantile(times[4]), groups[best], confirm.median, confirm.low,
+                   confirm.high, promote ? "native" : "fallback");
+            // Results are offline decisions, scoped to this source, hardware,
+            // exact input pair and dispatch size. Never patch WinMac's cache.
+            if (samples >= 9) {
+                auto path = compiled.path + "-" + r.originalDigest + "-" + r.digest + "-" +
+                            std::to_string(count) + ".json";
+                NSDictionary *result = @{
+                    @"lanes" : @(count),
+                    @"samples" : @(samples),
+                    @"route" : promote ? @"native" : @"fallback",
+                    @"threads" : @(promote ? groups[best] : r.threads),
+                    @"candidate" : @(groups[best]),
+                    @"medianPercent" : @(confirm.median),
+                    @"p10" : @(confirm.low),
+                    @"p90" : @(confirm.high),
+                    @"apple10Us" : @(quantile(reference)),
+                    @"nativeUs" : @(quantile(trial))
+                };
+                NSData *json = [NSJSONSerialization dataWithJSONObject:result
+                                                               options:NSJSONWritingPrettyPrinted
+                                                                 error:nil];
+                if (![json writeToFile:@(path.c_str()) atomically:YES])
+                    throw std::runtime_error("failed to save tuning result");
+            }
         }
     }
 }

@@ -1,7 +1,5 @@
+#include "archive.h"
 #include "native.h"
-#import <Metal/Metal.h>
-#include <array>
-#include <fstream>
 #include <stdexcept>
 namespace fs = std::filesystem;
 int main(int argc, char **argv) try {
@@ -33,20 +31,10 @@ int main(int argc, char **argv) try {
                 case native::Route::Metal:
                     break;
                 }
-                NSError *err = nil;
-                auto lib = [device newLibraryWithSource:@(k.source.c_str()) options:nil error:&err];
-                auto fn = [lib newFunctionWithName:@"specialized"];
-                auto pso = [device newComputePipelineStateWithFunction:fn error:&err];
-                if (!pso)
-                    throw std::runtime_error(err ? err.localizedDescription.UTF8String : "no function");
-                auto key = path.stem().string();
-                std::ofstream out(".build/native/" + key + ".metal");
-                out << k.source;
-                out.close();
-                if (!out)
-                    throw std::runtime_error("source write failed");
-                printf("%.16s threads %u SIMD %zu in %u B out %u B per lane\n", key.c_str(), k.threads,
-                       size_t(pso.threadExecutionWidth), k.input.step, k.output.step);
+                auto pipeline = native::compileMetal(device, k.source);
+                printf("%.16s threads %u SIMD %zu in %u B out %u B per lane %s\n", path.stem().c_str(),
+                       k.threads, size_t(pipeline.state.threadExecutionWidth), k.input.step, k.output.step,
+                       pipeline.hit ? "archive hit" : "compiled");
                 ++compiled;
             }
         }
