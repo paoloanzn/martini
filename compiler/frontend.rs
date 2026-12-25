@@ -112,6 +112,47 @@ fn registers(words: &mut Vec<u32>, regs: &[(Reg, winmac_shader::ir::Value)]) {
         words.extend([register(reg), v.0]);
     }
 }
+// Only materialize reachable decision nodes. Postorder numbering keeps
+// shared subexpressions shared, with 0/1 reserved for false/true.
+fn conditions(words: &mut Vec<u32>, st: &winmac_shader::structure::Structured) {
+    use winmac_shader::structure::{Atom, Bool, LaneExit};
+    let mut ids = std::collections::HashMap::from([(Bool::FALSE, 0u32), (Bool::TRUE, 1)]);
+    let count = words.len();
+    words.push(0);
+    let mut roots = vec![];
+    for (exit, guards) in st.exits.iter().zip(&st.guards) {
+        if let LaneExit::Branch { when, .. } = exit {
+            roots.push(*when);
+        }
+        roots.extend(guards.iter().map(|g| g.unwrap_or(Bool::TRUE)));
+    }
+    let mut stack = Vec::new();
+    for &root in &roots {
+        stack.push(root);
+        while let Some(node) = stack.pop() {
+            if ids.contains_key(&node) {
+                continue;
+            }
+            let (atom, lo, hi) = st.bools.node(node).unwrap();
+            if !ids.contains_key(&lo) || !ids.contains_key(&hi) {
+                stack.extend([node, lo, hi]);
+                continue;
+            }
+            let (kind, arg) = match atom {
+                Atom::Lane(v) => (0, u64::from(v.0)),
+                Atom::Uniform(v) => (1, u64::from(v.0)),
+                Atom::Phi(v) => (2, u64::from(v.0)),
+                Atom::Quad(v) => (3, u64::from(v.0)),
+                Atom::Opaque(v) => (4, u64::from(v.0)),
+                Atom::Constant(bits) => (5, bits),
+            };
+            words.extend([kind, arg as u32, (arg >> 32) as u32, ids[&lo], ids[&hi]]);
+            ids.insert(node, ids.len() as u32);
+        }
+    }
+    words[count] = ids.len() as u32;
+    words.extend(roots.iter().map(|b| ids[b]));
+}
 type FlowSink = extern "C" fn(*mut std::ffi::c_void, *const u32, usize) -> bool;
 struct Report {
     graph: Option<FlowSink>,
@@ -125,7 +166,12 @@ impl Report {
             f(self.ctx, name.as_ptr(), name.len(), count)
         }
     }
-    fn analyze(&self, p: &winmac_shader::ir::Program, res: Option<&Resources>) {
+    fn analyze(
+        &self,
+        p: &winmac_shader::ir::Program,
+        res: Option<&Resources>,
+        st: Option<&winmac_shader::structure::Structured>,
+    ) {
         use std::collections::BTreeMap;
         let mut counts = BTreeMap::<&str, usize>::new();
         self.add("wave", if p.wave64 { 64 } else { 32 });
@@ -165,6 +211,11 @@ impl Report {
                     registers(&mut words, &inst.reads);
                     registers(&mut words, &inst.writes);
                 }
+            }
+            if let Some(st) = st {
+                conditions(&mut words, st);
+            } else {
+                words.push(0);
             }
             if !send(self.ctx, words.as_ptr(), words.len()) {
                 self.add("graph_error", 1);
@@ -229,7 +280,7 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
     let (p, st) = range::build(&n.code, n.wave64, n.vgprs).ok()?;
     let tracked = if report.emit.is_some() {
         let result = resource::track(&p, &n.layout, n.stage, st.as_ref().ok());
-        report.analyze(&p, result.as_ref().ok());
+        report.analyze(&p, result.as_ref().ok(), st.as_ref().ok());
         Some(result)
     } else {
         None

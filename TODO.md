@@ -2,7 +2,7 @@
 
 Keep transformations bit-exact and fall back to WinMac when unproven.
 
-- [ ] Export decoded modifiers, lane guards and bindings; lower general branches, loops and parallel phi assignments.
+- [ ] Export decoded modifiers and bindings; lower general branches, loops and parallel phi assignments.
 - [ ] Extend exact ALU, texture, Wave32/64, LDS, barrier and atomic support; cover other shader stages.
 - [ ] Lower dynamic descriptors and title memory; validate compact tables against WinMac mirror semantics.
 - [ ] Extend whole-texture fusion to subresources, aliases and multi-output passes.

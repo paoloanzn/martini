@@ -146,6 +146,19 @@ int main(int argc, char **argv) {
     assert(!column.acceptsColumns(512, 256, params));
     assert(pair(column, red).route == Route::Fallback);
     native::Coverage stats;
+    native::compile(loop, {}, native::Reduction::Direct, &stats);
+    assert(stats.counts.at("uniform_branches") == 2 && !stats.counts.at("lane_branches"));
+    for (auto block : {0, 2}) {
+        auto &node = stats.conditions.at(stats.blocks.at(block).branch);
+        assert(node.uniform && node.atom == native::Condition::Atom::Uniform);
+        assert(node.low == (block == 2) && node.high == (block == 0));
+    }
+    native::compile(load("1d449fb6a2"), {}, native::Reduction::Direct, &stats);
+    assert(stats.counts.at("lane_branches") == 1 && !stats.counts.at("guarded_instructions"));
+    auto &x = stats.conditions.at(stats.blocks.at(0).branch);
+    auto &y = stats.conditions.at(x.high);
+    assert(x.atom == native::Condition::Atom::Lane && y.atom == x.atom && x.argument != y.argument);
+    assert(x.low == 1 && y.low == 1 && y.high == 0);
     auto empty = native::compile(load("60105ff94c"), {}, native::Reduction::Direct, &stats);
     assert(empty.route == Route::Fallback && stats.rejection == "front:no-body");
     auto complex = native::compile(load("6d7fe7745a"), {}, native::Reduction::Direct, &stats);

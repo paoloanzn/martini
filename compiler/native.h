@@ -84,9 +84,18 @@ bool interpretSingle(std::span<const uint8_t> container, std::span<const uint32_
 struct RegisterValue {
     uint32_t reg, value;
 };
+// WinMac's per-lane decision DAG. Nodes 0 and 1 are false and true;
+// UINT32_MAX means unavailable, never permission to execute unguarded.
+struct Condition {
+    enum class Atom { Lane, Uniform, Phi, Quad, Opaque, Constant } atom;
+    uint64_t argument; // SSA ID, or all 64 bits for a constant lane mask
+    uint32_t low, high;
+    bool uniform;
+};
 struct Instruction {
     uint32_t opcode;
     std::vector<RegisterValue> reads, writes;
+    uint32_t guard = UINT32_MAX;
 };
 struct Join {
     RegisterValue result;
@@ -95,10 +104,12 @@ struct Join {
 struct Block {
     std::vector<Instruction> instructions;
     bool indirect = false;
+    uint32_t branch = UINT32_MAX; // true selects successors[0]
     std::vector<uint32_t> successors, predecessors;
     std::vector<Join> joins;
 };
 struct Coverage {
+    std::vector<Condition> conditions;
     std::vector<RegisterValue> inputs;
     std::vector<std::string> opcodes;
     std::vector<Block> blocks;

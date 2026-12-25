@@ -76,6 +76,46 @@ bool recordGraph(void *ctx, const uint32_t *words, size_t size) noexcept try {
             writes += b.instructions.back().writes.size();
         }
     }
+    auto nodes = pop();
+    if (nodes) {
+        using Atom = Condition::Atom;
+        if (nodes < 2 || nodes - 2 > data.size() / 5)
+            return false;
+        c.conditions.reserve(nodes);
+        for (unsigned i : {0u, 1u})
+            c.conditions.push_back({Atom::Constant, i ? UINT64_MAX : 0, i, i, true});
+        for (unsigned i = 2; i < nodes; ++i) {
+            auto kind = pop(), arg = pop(), upper = pop(), low = pop(), high = pop();
+            if (kind > unsigned(Atom::Constant) || (kind != unsigned(Atom::Constant) && upper) || low >= i ||
+                high >= i || low == high)
+                return false;
+            bool uniform =
+                Atom(kind) == Atom::Uniform && c.conditions[low].uniform && c.conditions[high].uniform;
+            c.conditions.push_back({Atom(kind), (uint64_t(upper) << 32) | arg, low, high, uniform});
+        }
+        unsigned shared = 0, lane = 0, guarded = 0;
+        for (auto &b : blocks) {
+            if (b.successors.size() == 2) {
+                b.branch = pop();
+                if (b.branch >= nodes)
+                    return false;
+                if (c.conditions[b.branch].uniform)
+                    ++shared;
+                else
+                    ++lane;
+            }
+            for (auto &inst : b.instructions) {
+                inst.guard = pop();
+                if (inst.guard >= nodes)
+                    return false;
+                guarded += inst.guard != 1;
+            }
+        }
+        c.counts["uniform_branches"] = shared;
+        c.counts["lane_branches"] = lane;
+        c.counts["guarded_instructions"] = guarded;
+    } else
+        c.counts["unstructured"] = 1;
     if (!data.empty())
         return false;
     for (unsigned i = 0; i < n; ++i) {
