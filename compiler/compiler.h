@@ -208,6 +208,9 @@ struct ParityDraw {
 // Bind only the returned word at fragment buffer(0). A zero mask is valid.
 std::optional<uint32_t> parityMask(const Kernel &vertex, const Kernel &fragment, const ParityDraw &draw,
                                    std::span<const uint32_t> params);
+// Both targets must be exclusive. Clear all channels to zero at slot 0 and one at slot 1.
+bool canClearParity(const Kernel &vertex, const Kernel &fragment, const ParityDraw &draw,
+                    std::span<const uint32_t> params, const ClearPass &pass);
 // Finite viewport-bounded position XY, matching rasterization, no stencil,
 // no early tests. Keep the original depth comparison and write state.
 struct DepthDraw {

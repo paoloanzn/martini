@@ -1098,6 +1098,17 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                                         .noDepthStencil = true,
                                         .noAlphaToOne = true,
                                         .matchingPixelCenters = true};
+    const native::ClearPass parityPass{.fullViewport = true,
+                                       .fullScissor = true,
+                                       .fullRenderArea = true,
+                                       .solidRasterization = true,
+                                       .unconditionalCoverage = true,
+                                       .onlyDraw = true,
+                                       .unobserved = true,
+                                       .exclusiveTarget = true, // Both distinct MRT allocations.
+                                       .store = true,
+                                       .singleLayer = true,
+                                       .noAlphaToOne = true};
     for (auto [path, sha] : parityPrograms) {
         auto fragment = compile(path, sha, native::Route::Parity, @"specialized");
         if (fragment.kernel.uniform != native::Binding{9, 0, 32})
@@ -1112,7 +1123,7 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                 pipeline.colorAttachments[t].pixelFormat = mrt[t].pixelFormat;
                 auto color = pass.colorAttachments[t];
                 color.texture = mrt[t];
-                color.loadAction = MTLLoadActionLoad;
+                color.clearColor = MTLClearColorMake(t, t, t, t);
                 color.storeAction = MTLStoreActionStore;
             }
             NSError *error = nil;
@@ -1121,14 +1132,9 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                 throw std::runtime_error(error.localizedDescription.UTF8String);
             std::vector<uint32_t> pixels(width * height * 4);
             auto seed = [](unsigned t, unsigned i) { return 0x40000000u + (t << 20) + i; };
-            for (uint32_t bits = 0; bits < 16; ++bits) {
-                uint32_t params[8] = {};
-                for (unsigned j = 0; j < 4; ++j)
-                    params[4 + j] = bits & (1u << j) ? 0x3f800000u : 0x3f7fffffu;
-                auto mask = native::parityMask(vertex.kernel, fragment.kernel, parityDraw, params);
-                if (!mask || *mask != bits)
-                    throw std::runtime_error("incorrect parity mask: " + pair);
+            auto render = [&](uint32_t mask, bool full, bool clear) {
                 for (unsigned t = 0; t < 2; ++t) {
+                    pass.colorAttachments[t].loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
                     for (unsigned i = 0; i < pixels.size(); ++i)
                         pixels[i] = seed(t, i);
                     [mrt[t] replaceRegion:region
@@ -1138,16 +1144,36 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                 }
                 auto cb = [queue commandBuffer];
                 auto enc = [cb renderCommandEncoderWithDescriptor:pass];
-                [enc setRenderPipelineState:state];
-                [enc setCullMode:MTLCullModeNone];
-                [enc setScissorRect:scissor];
-                [enc setFragmentBytes:&*mask length:sizeof(*mask) atIndex:0];
-                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                if (!clear) {
+                    [enc setRenderPipelineState:state];
+                    [enc setCullMode:MTLCullModeNone];
+                    if (!full)
+                        [enc setScissorRect:scissor];
+                    [enc setFragmentBytes:&mask length:sizeof(mask) atIndex:0];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                }
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
                 if (cb.status != MTLCommandBufferStatusCompleted)
                     throw std::runtime_error("parity pass failed: " + pair);
+            };
+            for (uint32_t bits = 0; bits < 16; ++bits) {
+                uint32_t params[8] = {};
+                for (unsigned j = 0; j < 4; ++j)
+                    params[4 + j] = bits & (1u << j) ? 0x3f800000u : 0x3f7fffffu;
+                auto mask = native::parityMask(vertex.kernel, fragment.kernel, parityDraw, params);
+                if (!mask || *mask != bits)
+                    throw std::runtime_error("incorrect parity mask: " + pair);
+                auto eligible = [&](const native::ClearPass &coverage) {
+                    return native::canClearParity(vertex.kernel, fragment.kernel, parityDraw, params,
+                                                  coverage);
+                };
+                auto partial = parityPass;
+                partial.fullScissor = false;
+                if (eligible(partial) || eligible(parityPass) != (bits == 15))
+                    throw std::runtime_error("unexpected parity clear eligibility: " + pair);
+                render(*mask, false, false);
                 for (unsigned t = 0; t < 2; ++t) {
                     [mrt[t] getBytes:pixels.data() bytesPerRow:width * 16 fromRegion:region mipmapLevel:0];
                     for (unsigned i = 0; i < pixels.size(); ++i) {
@@ -1159,10 +1185,32 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                                                      std::to_string(bits) + " mismatch: " + pair);
                     }
                 }
+                if (bits != 15)
+                    continue;
+                auto shared = parityPass;
+                shared.exclusiveTarget = false;
+                if (eligible(shared))
+                    throw std::runtime_error("accepted shared parity clear: " + pair);
+                std::array<std::vector<uint32_t>, 2> reference;
+                render(*mask, true, false);
+                for (unsigned t = 0; t < 2; ++t) {
+                    reference[t].resize(pixels.size());
+                    [mrt[t] getBytes:reference[t].data()
+                         bytesPerRow:width * 16
+                          fromRegion:region
+                         mipmapLevel:0];
+                }
+                render(*mask, true, true);
+                for (unsigned t = 0; t < 2; ++t) {
+                    [mrt[t] getBytes:pixels.data() bytesPerRow:width * 16 fromRegion:region mipmapLevel:0];
+                    if (pixels != reference[t])
+                        throw std::runtime_error("parity clear MRT" + std::to_string(t) +
+                                                 " mismatch: " + pair);
+                }
             }
         }
     }
-    printf("%zu parity pairs matched both targets for all 16 masks\n",
+    printf("%zu parity pairs matched both targets for all 16 masks and fullscreen clears\n",
            vertices.size() * std::size(parityPrograms));
     constexpr struct {
         const char *path, *sha;

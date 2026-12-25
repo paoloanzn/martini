@@ -1205,6 +1205,10 @@ std::optional<uint32_t> parityMask(const Kernel &vertex, const Kernel &fragment,
     }
     return mask;
 }
+bool canClearParity(const Kernel &vertex, const Kernel &fragment, const ParityDraw &draw,
+                    std::span<const uint32_t> params, const ClearPass &pass) {
+    return pass.fullOverwrite() && parityMask(vertex, fragment, draw, params) == 15u;
+}
 std::string fullscreenSource(bool far) {
     std::string source = "#include <metal_stdlib>\nusing namespace metal;\n"
                          "vertex float4 fullscreen(uint i [[vertex_id]]) {\n"
