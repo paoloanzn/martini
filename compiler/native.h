@@ -18,8 +18,14 @@ enum class Reduction { Direct, SIMD, Group };
 struct Kernel {
     Route route;
     unsigned threads = 0, rows = 1;
-    // RGBA16Uint only: source components 0..3, or 4 for constant zero.
+    // RGBA16Uint or center-sampled RGBA8Unorm: source components 0..3, or 4 for constant zero.
     bool image = false;
+    bool sampled = false, array = false;
+    unsigned reciprocalX = 0, reciprocalY = 0, lod = UINT32_MAX;
+    // Matched one-mip RGBA8Unorm views, no swizzle or aliasing. Check
+    // immutable parameter snapshot before using the center specialization.
+    bool acceptsCenters(unsigned width, unsigned height, unsigned layers,
+                        std::span<const uint32_t> params) const;
     std::array<unsigned, 4> channels{};
     Binding input{}, output{};
     // Immutable scalar reads at buffer(2). step is total required bytes.

@@ -31,14 +31,20 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
     if (k.route == native::Route::Metal && device) {
         try {
             auto m = native::compileMetal(device, k.source);
-            printf("native %s, %ux%u %s: %s.metal\n", k.image ? "RGBA16Uint" : "linear buffers", k.threads,
-                   k.rows, m.hit ? "archive hit" : "compiled", m.path.c_str());
+            printf("native %s, %ux%u %s: %s.metal\n",
+                   k.sampled ? (k.array ? "RGBA8Unorm array center" : "RGBA8Unorm center")
+                   : k.image ? "RGBA16Uint"
+                             : "linear buffers",
+                   k.threads, k.rows, m.hit ? "archive hit" : "compiled", m.path.c_str());
             for (auto [role, b] : {std::pair{"input", k.input}, std::pair{"output", k.output}})
                 if (b.step)
                     printf("  %s: user[%u] + %u bytes, %u B/lane\n", role, b.table, b.offset, b.step);
             if (k.uniform.step)
                 printf("  params: user[%u] + %u bytes, %u B minimum\n", k.uniform.table, k.uniform.offset,
                        k.uniform.step);
+            if (k.sampled)
+                printf("  check acceptsCenters: reciprocal XY words %u,%u, level zero, single mip\n",
+                       k.reciprocalX, k.reciprocalY);
             if (k.atomicBytes)
                 printf("  atomic target: %u B minimum\n", k.atomicBytes);
             return 0;

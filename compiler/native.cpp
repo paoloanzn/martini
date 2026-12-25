@@ -24,7 +24,21 @@ void require(bool ok) {
 using std::to_string;
 // Keep linear addresses separate from arbitrary lane data. No address may
 // depend on a loaded value, nor can a table pointer be used as arithmetic.
-enum class Kind { Group, Local, Table, Literal, Linear, Data, Row, Channel };
+enum class Kind {
+    Group,
+    Local,
+    Table,
+    Literal,
+    Linear,
+    Data,
+    Row,
+    Channel,
+    Layer,
+    FloatAxis,
+    Center,
+    Normalized,
+    Param
+};
 struct Value {
     Kind kind;
     uint32_t number = 0;
@@ -35,6 +49,7 @@ struct Value {
             return to_string(number) + "u";
         case Kind::Linear:
             return "(i*" + to_string(number) + "u)";
+        case Kind::Param:
         case Kind::Data:
             return expr;
         default:
@@ -43,19 +58,21 @@ struct Value {
     }
 };
 std::string imageSource(const Kernel &k) {
-    std::string source =
-        "#include <metal_stdlib>\nusing namespace metal;\nkernel void "
-        "specialized(texture2d<uint,access::read> src [[texture(0)]], texture2d<uint,access::write> dst "
-        "[[texture(1)]], uint2 p [[thread_position_in_grid]]) {\n";
+    std::string type = k.sampled ? "float" : "uint", tex = k.array ? "texture2d_array" : "texture2d";
+    std::string coords = k.array ? "p.xy, p.z" : "p";
+    std::string source = "#include <metal_stdlib>\nusing namespace metal;\nkernel void specialized(" + tex +
+                         "<" + type + ",access::read> src [[texture(0)]], " + tex + "<" + type +
+                         ",access::write> dst [[texture(1)]], " + (k.array ? "uint3" : "uint2") +
+                         " p [[thread_position_in_grid]]) {\n";
     if (k.input.step)
-        source += "    uint4 v = src.read(p);\n";
-    source += "    dst.write(uint4(";
+        source += "    " + type + "4 v = src.read(" + coords + ");\n";
+    source += "    dst.write(" + type + "4(";
     for (unsigned j = 0; j < 4; ++j) {
         if (j)
             source += ", ";
         source += k.channels[j] == 4 ? "0u" : "v[" + to_string(k.channels[j]) + "]";
     }
-    return source + "), p);\n}\n";
+    return source + "), " + coords + ");\n}\n";
 }
 struct Lower {
     Kernel kernel{Route::Metal};
@@ -65,13 +82,13 @@ struct Lower {
     Reduction mode = Reduction::Direct;
     std::string guard;
     void uniform(const Record &r) {
-        require(!kernel.image && r.width <= 4 && r.displacement <= 65536 && kernel.rows == 1);
-        bufferSeen = true;
+        require(!kernel.image && r.width <= 4 && r.displacement <= 65536);
         auto &b = kernel.uniform;
         require(!b.step || (b.table == r.table && b.offset == r.offset));
         b = {r.table, r.offset, std::max(b.step, r.displacement + 4 * r.width)};
         for (unsigned j = 0; j < r.width; ++j)
-            put(r.dst[j], {Kind::Data, 0, "params[" + to_string(r.displacement / 4 + j) + "]"});
+            put(r.dst[j],
+                {Kind::Param, r.displacement / 4 + j, "params[" + to_string(r.displacement / 4 + j) + "]"});
     }
     void predicate(const Record &r) {
         require(!kernel.image && kernel.rows == 1);
@@ -126,6 +143,10 @@ struct Lower {
     }
     Value alu(const Record &r, std::span<const uint32_t> constants) const {
         std::string_view op = r.name;
+        if (op == "group_z")
+            return {Kind::Layer};
+        if (op == "local_z")
+            return {Kind::Literal, 0};
         if (op == "local")
             return {Kind::Local};
         if (op == "group")
@@ -141,9 +162,19 @@ struct Lower {
             return {Kind::Literal, constants[r.table]};
         }
         auto a = get(r.src[0]);
-        if (op == "s_mov_b32" || (op == "v_mov_b32" && r.width == 1))
+        if (op == "s_movk_i32" || op == "s_mov_b32" || (op == "v_mov_b32" && r.width == 1))
             return a;
+        if (op == "v_cvt_f32_u32" && r.width == 1) {
+            require((a.kind == Kind::Linear && a.number == 1) || a.kind == Kind::Row ||
+                    a.kind == Kind::Layer);
+            return {Kind::FloatAxis, a.kind == Kind::Linear ? 0u : a.kind == Kind::Row ? 1u : 2u};
+        }
         auto b = get(r.src[1]);
+        if (op == "v_add_f32" && r.width == 2 && a.kind == Kind::Literal && a.number == 0x3f000000 &&
+            b.kind == Kind::FloatAxis && b.number < 2)
+            return {Kind::Center, b.number};
+        if (op == "v_mul_legacy_f32" && r.width == 2 && a.kind == Kind::Param && b.kind == Kind::Center)
+            return {Kind::Normalized, a.number * 2 + b.number};
         // Group*size+local is the grid coordinate on each axis. With no
         // EXEC writes, barriers, LDS or wave ops, the physical group is free.
         if (op == "v_lshl_add_u32" && r.width == 3) {
@@ -185,11 +216,31 @@ struct Lower {
     }
     void image(const Record &r, bool store) {
         auto x = get(r.src[0]), y = get(r.src[1]);
-        require(!bufferSeen && x.kind == Kind::Linear && x.number == 1 && y.kind == Kind::Row);
+
+        std::string_view op = r.name;
+        if (op == "image_sample_l" || op == "image_sample_lz") {
+            require(!kernel.image && x.kind == Kind::Normalized && y.kind == Kind::Normalized &&
+                    !(x.number & 1) && (y.number & 1));
+            kernel.reciprocalX = x.number / 2;
+            kernel.reciprocalY = y.number / 2;
+            if (op == "image_sample_l") {
+                auto level = get(r.src[2]);
+                require(level.kind == Kind::Param);
+                kernel.lod = level.number;
+            }
+            kernel.sampled = true;
+            kernel.array = r.stride;
+        } else
+            require(x.kind == Kind::Linear && x.number == 1 && y.kind == Kind::Row);
+        require(!bufferSeen && kernel.array == bool(r.stride));
+        if (kernel.array) {
+            auto z = get(r.displacement);
+            require(store ? z.kind == Kind::Layer : (z.kind == Kind::FloatAxis && z.number == 2));
+        }
         kernel.image = true;
         auto &binding = store ? kernel.output : kernel.input;
         require(!binding.step);
-        binding = {r.table, r.offset, 8};
+        binding = {r.table, r.offset, kernel.sampled ? 4u : 8u};
         if (store) {
             require(r.width == 15);
             for (unsigned j = 0; j < 4; ++j) {
@@ -261,7 +312,7 @@ struct Lower {
                 uniform(r);
             else if (op.starts_with("buffer_"))
                 buffer(r, op.starts_with("buffer_store_"));
-            else if (op == "image_load" || op == "image_store")
+            else if (op.starts_with("image_"))
                 image(r, op == "image_store");
             else
                 put(r.dst[0], alu(r, constants));
@@ -272,9 +323,11 @@ struct Lower {
         auto u = kernel.uniform;
         require(!u.step || (u.table != t || u.offset != o));
         if (kernel.image) {
+            require(kernel.sampled == bool(u.step));
             kernel.source = imageSource(kernel);
             return kernel;
         }
+        require(kernel.rows == 1);
         kernel.source = "#include <metal_stdlib>\nusing namespace metal;\nkernel void specialized(device "
                         "const uint* in [[buffer(0)]], device ";
         kernel.source += kernel.atomicBytes ? "atomic_uint" : "uint";
@@ -291,8 +344,8 @@ struct Lower {
 };
 } // namespace
 Kernel fusePrivateImage(const Kernel &a, const Kernel &b) {
-    if (!a.image || !b.image || a.route != Route::Metal || b.route != Route::Metal || !b.input.step ||
-        a.threads != b.threads || a.rows != b.rows)
+    if (a.sampled || b.sampled || !a.image || !b.image || a.route != Route::Metal ||
+        b.route != Route::Metal || !b.input.step || a.threads != b.threads || a.rows != b.rows)
         return {Route::Fallback};
     Kernel out = b;
     out.input = a.input;
@@ -303,6 +356,20 @@ Kernel fusePrivateImage(const Kernel &a, const Kernel &b) {
             c = a.channels.at(c);
     out.source = imageSource(out);
     return out;
+}
+bool Kernel::acceptsCenters(unsigned w, unsigned h, unsigned layers, std::span<const uint32_t> params) const {
+    // For power-of-two dimensions <= 16384, x, x+0.5 and multiplication
+    // by the reciprocal are exactly representable in binary32. Linear
+    // filtering at this center gives unit weight to precisely one texel.
+    if (!sampled || route != Route::Metal || !std::has_single_bit(w) || !std::has_single_bit(h) ||
+        w > 16384 || h > 16384 || !layers || layers > (array ? 2048u : 1u) || w % threads || h % rows ||
+        params.size_bytes() < uniform.step)
+        return false;
+    auto matches = [&](unsigned index, float expected) {
+        return index < params.size() && params[index] == std::bit_cast<uint32_t>(expected);
+    };
+    return matches(reciprocalX, 1.f / w) && matches(reciprocalY, 1.f / h) &&
+           (lod == UINT32_MAX || matches(lod, 0.f));
 }
 bool Kernel::accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t uniformBytes) const {
     auto fits = [&](unsigned step, size_t length) {

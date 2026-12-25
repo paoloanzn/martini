@@ -48,6 +48,7 @@ fn read(i: &Inst, o: Operand) -> Option<u64> {
     let bits = match o {
         Operand::Const(n @ 128..=192) => u32::from(n - 128),
         Operand::Const(n @ 193..=208) => 192u32.wrapping_sub(n.into()),
+        Operand::Const(240) => 0.5f32.to_bits(),
         Operand::Literal(n) => n,
         _ => return Some(i.read(reg(o)?)?.0.into()),
     };
@@ -134,6 +135,8 @@ fn export(n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
     let mut out = vec![header];
     for (v, input) in io.inputs {
         let mut r = Record::new(match input {
+            io::Input::GroupId(2) => "group_z",
+            io::Input::ThreadIdInGroup(2) => "local_z",
             io::Input::GroupId(0) => "group",
             io::Input::GroupId(1) => "group_y",
             io::Input::ThreadIdInGroup(1) => "local_y",
@@ -227,6 +230,17 @@ fn export(n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
                         r.src[j] = read(i, o)?;
                     }
                 }
+                (
+                    Fields::Sop {
+                        dst: Some(dst),
+                        src,
+                        imm: Some(imm),
+                    },
+                    "s_movk_i32",
+                ) if src.is_empty() => {
+                    r.dst[0] = i.write(reg(*dst)?)?.0;
+                    r.src[0] = (1u64 << 32) | u64::from(*imm as i16 as i32 as u32);
+                }
                 (Fields::Valu(v), _)
                     if *v
                         == (Valu {
@@ -259,10 +273,10 @@ fn export(n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
                         data: Operand::Vector { reg, dwords },
                         addr,
                         rsrc: Operand::Scalar { dwords: 8, .. },
-                        sampler: None,
+                        sampler,
                         dmask,
-                        dim: 1,
-                        unorm: true,
+                        dim: dim @ (1 | 5),
+                        unorm,
                         r128: false,
                         a16: false,
                         d16: false,
@@ -270,11 +284,46 @@ fn export(n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
                         lwe: false,
                         cache,
                     },
-                    name @ ("image_load" | "image_store"),
+                    name @ ("image_load" | "image_store" | "image_sample_l" | "image_sample_lz"),
                 ) if !cache.glc && !cache.slc && !cache.dlc => {
-                    let [Operand::Vector { reg: xy, dwords: 2 }] = addr.as_slice() else {
+                    let [
+                        Operand::Vector {
+                            reg: xy,
+                            dwords: count,
+                        },
+                    ] = addr.as_slice()
+                    else {
                         return None;
                     };
+                    let sample = name.starts_with("image_sample");
+                    let array = *dim == 5;
+                    if *count != 2 + u8::from(array) + u8::from(name == "image_sample_l")
+                        || *unorm == sample
+                        || sampler.is_some() != sample
+                    {
+                        return None;
+                    }
+                    if sample {
+                        // Immediate clamp-to-edge, linear min/mag, point mip, zero bias.
+                        let d = res
+                            .descriptors
+                            .iter()
+                            .find(|d| d.role == Role::Sampler && d.site == site)?;
+                        if !matches!(&d.source, Source::Constant(words) if words.as_slice()==[146,12582912,340787200,0])
+                        {
+                            return None;
+                        }
+                        if name == "image_sample_l" {
+                            r.src[2] = i.read(Reg::V(xy.checked_add(count - 1)?))?.0.into();
+                        }
+                    }
+                    if array {
+                        r.displacement = i.read(Reg::V(xy.checked_add(2)?))?.0;
+                        if !sample && name != "image_store" {
+                            return None;
+                        }
+                    }
+
                     let store = name == "image_store";
                     if *dmask == 0
                         || *dmask > 15
@@ -295,6 +344,7 @@ fn export(n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
                         },
                         8,
                     )?;
+                    r.stride = u32::from(array);
                     r.width = (*dmask).into();
                     r.src[0] = i.read(Reg::V(*xy))?.0.into();
                     r.src[1] = i.read(Reg::V(xy.checked_add(1)?))?.0.into();

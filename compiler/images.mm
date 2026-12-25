@@ -1,6 +1,7 @@
 #include "archive.h"
 #include "native.h"
 #include <algorithm>
+#include <bit>
 #include <random>
 #include <vector>
 
@@ -62,10 +63,164 @@ struct Pass {
             threadsPerThreadgroup:MTLSizeMake(kernel.threads, kernel.rows, 1)];
     }
 };
+void centers(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root,
+             unsigned samples) {
+    constexpr Case sampled[] = {
+        {"e1/e11233923e92d901852a3185931da179659b1bd3426843985b2a5b36f4017ad0.bin",
+         "9db794d95f1c9f73b135661cfcc3d8f93fb3c5fb2fd0b76fbff43865d1e538f4",
+         {0, 1, 2, 3}},
+        {"cf/cf221d361747421d98a5faca5c308d90d1c5d91c43b73b2ef51ae59f147f4fe5.bin",
+         "940506a4f4a5c35df44dc779db1bf8102b2727d7ed7fa2076cd73a10691da38e",
+         {0, 1, 2, 0}},
+        {"ce/cedbff472d562f548cefefe56c9e13837d8da99b213727b59cf0323acd30e501.bin",
+         "84d618806e51d7829eefdf7af938e0de8512b72bccd81840589395723f560939",
+         {0, 1, 0, 0}},
+        {"59/59c954da37bd8ee75f42e3a0fa78bf28fc74cabed4ac789637d6affe7f48bf56.bin",
+         "2f6d32104984abcbf846e27be88c1a71791a9d3336fbcd24cd738dac110f41fb",
+         {0, 0, 0, 0}},
+        {"9c/9c264b3402cfedba7efb4792a1cf1e69df805bf30e10fca1b0db8ca7aa5992e3.bin",
+         "96e5756907f71671826a712671a3cdacd0d2673848e0135d82ab505a86ca6983",
+         {0, 1, 2, 3}},
+        {"79/79ad50d3044e9b2fa0a94e2b9f44d3a1eaea02cc6c5404b44c8c1d1736456113.bin",
+         "d348bd5b523f189eac14e2adedc44727f05d205b0947bc5b53d48c3e285fd765",
+         {0, 1, 2, 0}},
+        {"6a/6ab847c8ba37983319a7496252df67a69b9d148eea737709b958bf91e916e23b.bin",
+         "d5ab2ff45c3e5472717808e17f235ca99560b6a3a3e50d3965c0cc85799f7334",
+         {0, 1, 0, 0}},
+        {"40/40f2f9ed6d702c113c6225093e2dcce7a52830bfaacddb0583d4ce1422ba08b5.bin",
+         "fb4907be7aceec60c7e0f2cc1ab8aa0be6086cc7ba9ef82f308074e3ea77d865",
+         {0, 0, 0, 0}},
+        {"04/04a194a335f14776515b22ca5718388e8e20d57ed5e6f9c40dd4de66e9d7baac.bin",
+         "4f64a1c535ed3bd4e2e97a280356c8156b3f4b9ccaa7abbb2c5bb73209502142",
+         {0, 0, 0, 0}},
+    };
+    for (unsigned j = 0; j < std::size(sampled); ++j)
+        @autoreleasepool {
+            const auto &test = sampled[j];
+            auto bytes = native::read(root / test.path);
+            if (native::digest(bytes) != test.sha)
+                throw std::runtime_error("unexpected sampler program");
+            auto k = native::compile(bytes, {});
+            bool array = j >= 4 && j < 8;
+            unsigned width = 1024, height = 512, layers = array ? 3 : 1;
+            uint32_t params[8] = {};
+            unsigned base = j == 8 ? 6 : 0;
+            params[base] = std::bit_cast<uint32_t>(1.f / width);
+            params[base + 1] = std::bit_cast<uint32_t>(1.f / height);
+            if (k.channels != test.channels || k.array != array ||
+                !k.acceptsCenters(width, height, layers, params) ||
+                k.acceptsCenters(width + 8, height, layers, params) ||
+                k.acceptsCenters(width, height / 2, layers, params) ||
+                k.acceptsCenters(width, height, layers, {}))
+                throw std::runtime_error("sample specialization contract mismatch");
+            if (j != 8) {
+                params[2] = 0x3f800000;
+                if (k.acceptsCenters(width, height, layers, params))
+                    throw std::runtime_error("accepted nonzero LOD");
+                params[2] = 0;
+            }
+            auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                           width:width
+                                                                          height:height
+                                                                       mipmapped:NO];
+            desc.textureType = array ? MTLTextureType2DArray : MTLTextureType2D;
+            desc.arrayLength = layers;
+            desc.storageMode = MTLStorageModeShared;
+            desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            auto src = [device newTextureWithDescriptor:desc], dst = [device newTextureWithDescriptor:desc];
+            if (!src || !dst)
+                throw std::runtime_error("missing sampler resources");
+            using Pixel = std::array<uint8_t, 4>;
+            std::vector<Pixel> input(width * height * layers), result(input.size());
+            std::mt19937 rng(3737);
+            for (auto &pixel : input)
+                for (auto &c : pixel)
+                    c = rng();
+            auto transfer = [&](Texture tex, auto &pixels, bool upload) {
+                for (unsigned z = 0; z < layers; ++z) {
+                    auto ptr = pixels.data() + width * height * z;
+                    auto region = MTLRegionMake2D(0, 0, width, height);
+                    if (upload)
+                        [tex replaceRegion:region
+                               mipmapLevel:0
+                                     slice:z
+                                 withBytes:ptr
+                               bytesPerRow:width * 4
+                             bytesPerImage:width * height * 4];
+                    else
+                        [tex getBytes:ptr
+                              bytesPerRow:width * 4
+                            bytesPerImage:width * height * 4
+                               fromRegion:region
+                              mipmapLevel:0
+                                    slice:z];
+                }
+            };
+            transfer(src, input, true);
+            std::string tex = array ? "texture2d_array" : "texture2d";
+            std::string sample =
+                "#include <metal_stdlib>\nusing namespace metal;\nkernel void specialized(" + tex +
+                "<float> a [[texture(0)]], " + tex +
+                "<float,access::write> b [[texture(1)]], constant float2 &scale [[buffer(0)]], uint3 p "
+                "[[thread_position_in_grid]]) {constexpr sampler s(coord::normalized, "
+                "address::clamp_to_edge,filter::linear,mip_filter::nearest);float4 "
+                "c=a.sample(s,(float2(p.xy)+0.5f)*scale," +
+                (array ? "p.z," : "") + "level(0.f));b.write(c.";
+            for (auto c : test.channels)
+                sample += "rgba"[c];
+            sample += array ? ",p.xy,p.z);}" : ",p.xy);}";
+            native::Compiled variants[] = {native::compileMetal(device, sample),
+                                           native::compileMetal(device, k.source)};
+            auto launch = [&](unsigned v) {
+                @autoreleasepool {
+                    auto cb = [queue commandBuffer];
+                    auto e = [cb computeCommandEncoder];
+                    [e setComputePipelineState:variants[v].state];
+                    [e setTexture:src atIndex:0];
+                    [e setTexture:dst atIndex:1];
+                    if (!v)
+                        [e setBytes:params + base length:8 atIndex:0];
+                    [e dispatchThreads:MTLSizeMake(width, height, layers)
+                        threadsPerThreadgroup:MTLSizeMake(k.threads, k.rows, 1)];
+                    [e endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if (cb.status != MTLCommandBufferStatusCompleted || cb.GPUEndTime <= cb.GPUStartTime)
+                        throw std::runtime_error("sampler dispatch failed");
+                    return 1e6 * (cb.GPUEndTime - cb.GPUStartTime);
+                }
+            };
+            for (unsigned v : {0, 1}) {
+                std::fill(result.begin(), result.end(), Pixel{17, 19, 23, 29});
+                transfer(dst, result, true);
+                launch(v);
+                transfer(dst, result, false);
+                for (size_t i = 0; i < result.size(); ++i)
+                    for (unsigned c = 0; c < 4; ++c)
+                        if (result[i][c] != input[i][test.channels[c]])
+                            throw std::runtime_error("sampled output mismatch");
+            }
+            if (j == 0 || j == 4) {
+                std::vector<double> savings;
+                for (unsigned i = 0; i < samples + 4; ++i) {
+                    double t[2];
+                    t[i % 2] = launch(i % 2);
+                    t[1 - i % 2] = launch(1 - i % 2);
+                    if (i >= 4)
+                        savings.push_back(100 * (1 - t[1] / t[0]));
+                }
+                std::sort(savings.begin(), savings.end());
+                printf("center %ux%ux%u direct vs linear %+.1f%% [%.1f,%.1f]\n", width, height, layers,
+                       savings[samples / 2], savings[(samples - 1) / 10], savings[(samples - 1) * 9 / 10]);
+            }
+        }
+    puts("9 center sample programs passed filtered and CPU checks");
+}
 void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned samples) {
     auto queue = [device newCommandQueue];
     if (!queue)
         throw std::runtime_error("no queue");
+    centers(device, queue, root, samples);
     std::vector<Pass> passes;
     for (auto &test : cases) {
         auto bytes = native::read(root / test.path);
