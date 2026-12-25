@@ -52,7 +52,8 @@ enum class Kind {
     Normalized,
     Param,
     BoundX,
-    BoundY
+    BoundY,
+    Index
 };
 struct Value {
     Kind kind;
@@ -64,6 +65,7 @@ struct Value {
             return to_string(number) + "u";
         case Kind::Linear:
             return "(i*" + to_string(number) + "u)";
+        case Kind::Index:
         case Kind::Param:
         case Kind::Data:
             return expr;
@@ -153,7 +155,7 @@ struct Lower {
         return it->second;
     }
     void put(uint32_t dst, Value v) {
-        if (v.kind == Kind::Data) {
+        if (v.kind == Kind::Data || v.kind == Kind::Index) {
             auto name = "v" + to_string(dst);
             body += "    uint " + name + " = " + v.expr + ";\n";
             v.expr = name;
@@ -282,6 +284,14 @@ struct Lower {
         require(!kernel.image && kernel.rows == 1);
         bufferSeen = true;
         auto addr = get(r.src[0]);
+        if (addr.kind == Kind::Index && store) {
+            require(!kernel.output.step && kernel.input.step == 8 && r.stride == 4 && !r.displacement &&
+                    r.width == 1 && std::string_view(r.name) == "buffer_store_dword");
+            kernel.output = {r.table, r.offset, 4};
+            kernel.scatter = true;
+            body += "    out[" + addr.msl() + "] = " + get(r.src[1]).msl() + ";\n";
+            return;
+        }
         require(addr.kind == Kind::Linear && r.width >= 1 && r.width <= 4);
         std::string name = store ? "buffer_store_dword" : "buffer_load_dword";
         if (r.width > 1)
@@ -316,7 +326,8 @@ struct Lower {
                 if (store)
                     body += "    out[" + index(j) + "] = " + get(r.src[j + 1]).msl() + ";\n";
                 else
-                    put(r.dst[j], {Kind::Data, 0, "in[" + index(j) + "]"});
+                    put(r.dst[j], {step == 8 && !r.displacement && !j ? Kind::Index : Kind::Data, 0,
+                                   "in[" + index(j) + "]"});
             }
     }
     Kernel columns(std::span<const Record> records) {
@@ -428,7 +439,7 @@ struct Lower {
             std::string_view op = r.name;
             if (coverage)
                 coverage->rejection = "lower:" + std::string(op);
-            require(!kernel.atomicBytes);
+            require(!kernel.atomicBytes && !kernel.scatter);
             if (op == "s_cbranch_execz") {
                 auto x = get(r.src[0]), y = get(r.src[1]);
                 if (x.kind == Kind::BoundY)
@@ -511,11 +522,33 @@ bool Kernel::acceptsCenters(unsigned w, unsigned h, unsigned layers, std::span<c
     return matches(reciprocalX, 1.f / w) && matches(reciprocalY, 1.f / h) &&
            (lod == UINT32_MAX || matches(lod, 0.f));
 }
+bool Kernel::acceptsScatter(size_t lanes, std::span<const uint32_t> pairs, size_t outBytes,
+                            size_t paramBytes) const {
+    // Prove all destinations distinct even if the predicate changes. Check
+    // inactive lanes too; a failed check always keeps the original path.
+    if (!scatter || route != Route::Metal || !threads || !lanes || lanes % threads ||
+        lanes > UINT32_MAX / 8 || lanes > pairs.size() / 2 || uniform.step > paramBytes ||
+        lanes > outBytes / 4)
+        return false;
+    size_t words = std::min<size_t>(UINT32_MAX / 4, outBytes / 4);
+    std::vector<uint64_t> seen((words + 63) / 64);
+    for (size_t i = 0; i < lanes; ++i) {
+        auto index = pairs[i * 2];
+        if (index >= words)
+            return false;
+        auto bit = uint64_t{1} << (index % 64);
+        auto &word = seen[index / 64];
+        if (word & bit)
+            return false;
+        word |= bit;
+    }
+    return true;
+}
 bool Kernel::accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t uniformBytes) const {
     auto fits = [&](unsigned step, size_t length) {
         return !step || (lanes <= UINT32_MAX / step && lanes <= length / step);
     };
-    return !image && route == Route::Metal && threads && lanes && lanes % threads == 0 &&
+    return !image && !scatter && route == Route::Metal && threads && lanes && lanes % threads == 0 &&
            fits(input.step, inBytes) &&
            (atomicBytes ? outBytes >= atomicBytes : fits(output.step, outBytes)) &&
            uniformBytes >= uniform.step;

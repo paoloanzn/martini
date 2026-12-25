@@ -50,6 +50,8 @@ constexpr Fixture fixtures[] = {
      "91370169eed32f25bf385dabe80afe5b662187c86115a18b7468c6a1c7a9553c", 1},
     {"1e/1e2975e51218868a769565b736a03e599a3e1ed7d64bb412a9bd23039dd0d416.bin",
      "faac5e5ee0e5e12494c2cf93ea3b69a31a63c4a2a8613ebe76676ba84f0f7283", 2},
+    {"9f/9f1f02d6a35cd506b53faf314ee7848100a4a28ebdba611ed7543c7a641d7c45.bin",
+     "ebf6a068462badbf24e40d2f17ae562ffd134ed723633147597ee2be76747622", 1},
 };
 // CPU expressions derived independently from the audited GFX10 operations.
 void reference(unsigned test, unsigned i, unsigned limit, const uint32_t *src, const uint32_t *params,
@@ -124,16 +126,41 @@ void run(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &
         u[j] = rng();
     u[0] = u[11] = u[12] = u[13] = limit;
     u[14] = 1;
+    if (test == 10) {
+        u[2] = limit;
+        for (unsigned i = 0; i < count; ++i)
+            src[i * 2] = (i * 73 + 29) % count;
+    }
     std::vector<uint32_t> expected(out.length / 4, 0xa5a5a5a5);
     for (unsigned i = 0; i < count; ++i)
-        reference(test, i, limit, src, u, expected.data() + i * f.stride);
+        if (test == 10) {
+            if (i < limit)
+                expected[src[2 * i]] = src[2 * i + 1];
+        } else
+            reference(test, i, limit, src, u, expected.data() + i * f.stride);
     std::vector<native::Compiled> variants;
     for (auto mode : {native::Reduction::Direct, native::Reduction::SIMD, native::Reduction::Group}) {
         if (test && mode != native::Reduction::Direct)
             break;
         auto k = native::compile(bytes, roots, mode);
-        if (!k.guarded || !k.accepts(count, in.length, test ? out.length - 256 : 16, params.length) ||
-            (test == 0 && k.atomicBytes != 16) || (test && k.output.step != 4 * f.stride))
+        if (test == 10) {
+            auto valid = [&] {
+                return k.acceptsScatter(count, {src, count * 2}, out.length - 256, params.length);
+            };
+            if (!valid() || k.accepts(count, in.length, out.length, params.length))
+                throw std::runtime_error("invalid scatter contract");
+            auto first = src[0];
+            src[0] = src[2];
+            if (valid())
+                throw std::runtime_error("duplicate destination");
+            src[0] = count;
+            if (valid())
+                throw std::runtime_error("destination overrun");
+            src[0] = first;
+            if (!valid())
+                throw std::runtime_error("snapshot changed");
+        } else if (!k.guarded || !k.accepts(count, in.length, test ? out.length - 256 : 16, params.length) ||
+                   (test == 0 && k.atomicBytes != 16) || (test && k.output.step != 4 * f.stride))
             throw std::runtime_error(std::string("unexpected contract: ") + f.path);
         auto p = native::compileMetal(device, k.source);
         if (mode != native::Reduction::Direct && p.state.threadExecutionWidth != 32)
@@ -243,7 +270,7 @@ int main(int argc, char **argv) try {
                 @autoreleasepool {
                     run(device, queue, argv[1], test, 2048, limit, 0);
                 }
-        puts("10 guarded kernels passed all CPU and padding checks");
+        puts("11 guarded kernels passed all CPU and padding checks");
         for (unsigned count : {4096u, 262144u, 1048576u})
             @autoreleasepool {
                 run(device, queue, argv[1], 0, count, count - 13, n);

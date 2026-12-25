@@ -40,6 +40,11 @@ struct Kernel {
     Binding uniform{};
     // A nonzero size denotes a single atomic target, not a lane array.
     unsigned atomicBytes = 0;
+    // Frozen non-aliasing index/value pairs. Caller must keep this exact
+    // snapshot immutable until GPU completion. Ordinary accepts rejects it.
+    bool scatter = false;
+    bool acceptsScatter(size_t lanes, std::span<const uint32_t> pairs, size_t outBytes,
+                        size_t paramBytes) const;
     bool guarded = false;
     unsigned limitX = 0, limitY = 0;
     std::string source{};

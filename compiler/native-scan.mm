@@ -36,7 +36,8 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
         try {
             auto m = native::compileMetal(device, k.source);
             printf("native %s, %ux%u %s: %s.metal\n",
-                   k.columns   ? "R32Uint column sum"
+                   k.scatter   ? "checked scatter"
+                   : k.columns ? "R32Uint column sum"
                    : k.sampled ? (k.array ? "RGBA8Unorm array center" : "RGBA8Unorm center")
                    : k.image   ? "RGBA16Uint"
                                : "linear buffers",
@@ -47,6 +48,8 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
             if (k.uniform.step)
                 printf("  params: user[%u] + %u bytes, %u B minimum\n", k.uniform.table, k.uniform.offset,
                        k.uniform.step);
+            if (k.scatter)
+                puts("  requires acceptsScatter on immutable pairs before dispatch");
             if (k.columns)
                 printf("  single group; check acceptsColumns with height in params[%u]\n", k.countWord);
             if (k.sampled)
