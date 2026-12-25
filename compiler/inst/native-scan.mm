@@ -45,11 +45,14 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
                    k.threads, k.rows, m.hit ? "archive hit" : "compiled", m.path.c_str());
             for (auto [role, b] : {std::pair{"input", k.input}, std::pair{"output", k.output}})
                 if (b.step)
-                    printf("  %s: user[%u] + %u bytes, %u B/lane\n", role, b.table, b.offset, b.step);
+                    printf("  %s: user[%u] + %u bytes, %u B%s\n", role, b.table, b.offset, b.step,
+                           k.initializer ? "" : "/lane");
             if (k.uniform.step)
                 printf("  params: user[%u] + %u bytes, %u B minimum\n", k.uniform.table, k.uniform.offset,
                        k.uniform.step);
-            if (k.single)
+            if (k.initializer)
+                printf("  exactly one group of %u; fixed output span %u B\n", k.threads, k.output.step);
+            else if (k.single)
                 printf("  one thread only%s\n", k.r32Input ? ", identity R32Uint input" : "");
             if (k.scatter)
                 puts("  requires acceptsScatter on immutable pairs before dispatch");

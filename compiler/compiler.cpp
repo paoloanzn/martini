@@ -547,7 +547,7 @@ struct Lower {
         require(!kernel.image && kernel.rows == 1);
         bufferSeen = true;
         auto addr = get(r.src[0]);
-        if (kernel.single) {
+        if (kernel.single || kernel.initializer) {
             // Fixed byte intervals in a single active lane. No intervening
             // observers or other groups can race these writes.
             require(addr.kind == Kind::Literal && r.width >= 1 && r.width <= 4 && r.displacement % 4 == 0 &&
@@ -728,6 +728,59 @@ struct Lower {
         kernel.source = columnSource(kernel.countWord, mode);
         return kernel;
     }
+    void initializer(const ShaderIR &ir, std::span<const uint32_t> constants, const Record &cmp) {
+        require(mode == Reduction::Direct && kernel.rows == 1 && cmp.block == 0);
+        auto &entry = ir.blocks.front();
+        require(entry.branch < ir.conditions.size() && entry.successors.size() == 2);
+        auto &condition = ir.conditions[entry.branch];
+        bool lane = std::string_view(cmp.name) == "v_cmpx_eq_u32";
+        require(condition.argument == cmp.dst[0] && condition.low == lane && condition.high == !lane &&
+                condition.atom == (lane ? Condition::Atom::Lane : Condition::Atom::Uniform));
+        require(lane || kernel.single);
+        kernel.initializer = true;
+        auto taken = entry.successors[0], fallthrough = entry.successors[1];
+        bool branched = false, alternate = false;
+        for (auto &r : std::span(ir.operations).subspan(1)) {
+            std::string_view op = r.name;
+            if (&r == &cmp)
+                continue;
+            if (op == (lane ? "s_cbranch_execz" : "s_cbranch_scc1")) {
+                require(r.block == 0 && r.src[0] == cmp.dst[0] && r.index == cmp.index + 1);
+                auto lhs = get(cmp.src[0]), rhs = get(cmp.src[1]);
+                if (lane) {
+                    require(lhs.kind == Kind::Literal && !lhs.number && rhs.kind == Kind::Local &&
+                            !rhs.number);
+                    if (!kernel.single)
+                        body += "    if(i!=0u) return;\n";
+                } else {
+                    require(lhs.kind == Kind::Param && rhs.kind == Kind::Literal);
+                    body += "    if(" + lhs.msl() + " == " + rhs.msl() + ") {\n";
+                }
+                branched = true;
+                continue;
+            }
+            if (branched && !lane) {
+                if (r.block == taken && !alternate) {
+                    require(kernel.output.step);
+                    body += "    } else {\n";
+                    alternate = true;
+                }
+                require(r.block == (alternate ? taken : fallthrough));
+            }
+            if (op == "s_buffer_load_dword" && !branched && !lane)
+                uniform(r);
+            else if (op.starts_with("buffer_store_dword") && branched) {
+                require(r.stride == 1 && r.src[0] == (1ull << 32u));
+                buffer(r, true);
+            } else if (op == "table" || op == "local" || op == "s_mov_b32" || op == "v_mov_b32")
+                put(r.dst[0], alu(r, constants));
+            else
+                throw Unsupported{};
+        }
+        require(branched && (lane || alternate));
+        if (alternate)
+            body += "    }\n";
+    }
     Kernel run(const ShaderIR &ir, std::span<const uint32_t> constants) {
         std::span records(ir.operations);
         kernel.threads = records.front().width;
@@ -736,8 +789,18 @@ struct Lower {
                 uint64_t(kernel.threads) * kernel.rows <= 1024);
         kernel.single = kernel.threads == 1 && kernel.rows == 1;
         auto &entry = ir.blocks.front();
-        if (ir.blocks.size() != 1 && (ir.blocks.size() != 3 || entry.instructions.empty() ||
-                                      ir.opcodes[entry.instructions.back().opcode] != "s_cbranch_execz"))
+        auto cmp = std::ranges::find_if(records, [](const Record &r) {
+            std::string_view name = r.name;
+            return name == "v_cmpx_eq_u32" || name == "s_cmp_lg_u32";
+        });
+        if (cmp != records.end()) {
+            if (coverage)
+                coverage->rejection = "lower:initializer";
+            initializer(ir, constants, *cmp);
+            records = records.first(1);
+        } else if (ir.blocks.size() != 1 &&
+                   (ir.blocks.size() != 3 || entry.instructions.empty() ||
+                    ir.opcodes[entry.instructions.back().opcode] != "s_cbranch_execz"))
             return columns(ir);
         require(mode != Reduction::Tiled && mode != Reduction::Tiled8);
         for (auto &r : records.subspan(1)) {
@@ -1016,6 +1079,9 @@ bool Kernel::accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t unifo
     auto fits = [&](unsigned step, size_t length) {
         return !step || (lanes <= UINT32_MAX / step && lanes <= length / step);
     };
+    if (initializer)
+        return route == Route::Metal && threads && lanes == threads && outBytes >= output.step &&
+               uniformBytes >= uniform.step;
     return (!single || lanes == 1) && !image && !scatter && route == Route::Metal && threads && lanes &&
            lanes % threads == 0 && fits(input.step, inBytes) &&
            (atomicBytes ? outBytes >= atomicBytes : fits(output.step, outBytes)) &&

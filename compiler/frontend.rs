@@ -308,6 +308,138 @@ fn counted_candidate(blocks: &[winmac_shader::ir::Block]) -> bool {
     }
     scc1 && scc0 && backward
 }
+// Fixed-offset initializers either select one local lane or choose between
+// two terminal store sequences. Keep the CFG intact, including empty exits.
+fn initializer(
+    blocks: &[winmac_shader::ir::Block],
+    st: &winmac_shader::structure::Structured,
+    wave64: bool,
+    threads: u32,
+) -> Option<()> {
+    use winmac_shader::structure::{Atom, Bool, LaneExit};
+    let entry = blocks.first()?;
+    let LaneExit::Branch {
+        when,
+        taken: 2,
+        not_taken: 1,
+    } = st.exits[0]
+    else {
+        return None;
+    };
+    if entry.exit
+        != (Exit::Branch {
+            taken: 2,
+            not_taken: 1,
+        })
+        || st.guards.iter().flatten().any(Option::is_some)
+    {
+        return None;
+    }
+    let stores = |b: &winmac_shader::ir::Block| {
+        b.insts.iter().all(|i| {
+            matches!(
+                i.name(),
+                "s_mov_b32"
+                    | "v_mov_b32"
+                    | "s_load_dwordx4"
+                    | "s_endpgm"
+                    | "buffer_store_dwordx2"
+                    | "buffer_store_dwordx3"
+                    | "buffer_store_dwordx4"
+            )
+        }) && b
+            .insts
+            .iter()
+            .any(|i| i.name().starts_with("buffer_store_"))
+    };
+    let ends = |b: &winmac_shader::ir::Block| {
+        b.exit == Exit::End && b.insts.last().is_some_and(|i| i.name() == "s_endpgm")
+    };
+    let condition = st.bools.node(when)?;
+    if wave64 {
+        let [_, left, right] = blocks else {
+            return None;
+        };
+        if threads != 1
+            || !ends(left)
+            || !ends(right)
+            || !stores(left)
+            || !stores(right)
+            || !entry.insts.iter().map(Inst::name).eq([
+                "s_mov_b32",
+                "s_load_dwordx4",
+                "s_buffer_load_dword",
+                "s_load_dwordx4",
+                "s_cmp_lg_u32",
+                "s_cbranch_scc1",
+            ])
+        {
+            return None;
+        }
+        let cmp = &entry.insts[4];
+        let Fields::Sop { src, .. } = &cmp.fields else {
+            return None;
+        };
+        let [word, Operand::Const(129)] = src.as_slice() else {
+            return None;
+        };
+        let scc = cmp.write(Reg::Scc)?;
+        return (entry.insts[2].write(reg(*word)?)? == cmp.read(reg(*word)?)?
+            && entry.insts[5].read(Reg::Scc)? == scc
+            && condition == (Atom::Uniform(scc), Bool::FALSE, Bool::TRUE))
+            .then_some(());
+    }
+    let [first, cmp, branch] = entry.insts.as_slice() else {
+        return None;
+    };
+    let exec = Reg::S(126);
+    let mask = cmp.write(exec)?;
+    if first.name() != "s_mov_b32"
+        || cmp.name() != "v_cmpx_eq_u32"
+        || branch.name() != "s_cbranch_execz"
+        || branch.read(exec)? != mask
+        || condition != (Atom::Lane(mask), Bool::TRUE, Bool::FALSE)
+    {
+        return None;
+    }
+    match blocks {
+        [_, body, end]
+            if threads == 32 && body.exit == Exit::Jump(2) && stores(body) && ends(end) =>
+        {
+            // The saved mask must reach only the final restore, with no
+            // instruction observing the restored EXEC before termination.
+            let [restore, _] = end.insts.as_slice() else {
+                return None;
+            };
+            let [(saved @ Reg::S(0..=105), value)] = first.writes.as_slice() else {
+                return None;
+            };
+            if first.read(exec)? != cmp.read(exec)?
+                || restore.name() != "s_mov_b32"
+                || restore.read(*saved)? != *value
+                || restore.write(exec).is_none()
+                || entry
+                    .insts
+                    .iter()
+                    .chain(&body.insts)
+                    .any(|i| i.read(*saved) == Some(*value))
+            {
+                return None;
+            }
+        }
+        [_, jump, end, body]
+            if threads == 1
+                && jump.exit == Exit::Jump(3)
+                && jump.insts.len() == 1
+                && jump.insts[0].name() == "s_branch"
+                && end.insts.len() == 1
+                && ends(end)
+                && ends(body)
+                && stores(body) => {}
+        _ => return None,
+    }
+    Some(())
+}
 fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
     report.reason = "ssa";
     let (p, st) = range::build(&n.code, n.wave64, n.vgprs).ok()?;
@@ -327,10 +459,15 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
     report.reason = "control-flow";
     let blocks = &p.blocks;
     let counted = counted_candidate(blocks);
+    let init = rows == 1
+        && matches!(blocks.len(), 3 | 4)
+        && st
+            .as_ref()
+            .is_ok_and(|st| initializer(blocks, st, n.wave64, threads).is_some());
     // A terminal EXEC guard only skips the side-effecting tail. No joins
     // carrying values, mask restoration, wave operations or divergent barriers.
     let guarded = match blocks.as_slice() {
-        _ if counted => false,
+        _ if counted || init => false,
         [b] if b.exit == Exit::End => false,
         [a, b, end]
             if a.exit
@@ -389,6 +526,15 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
         .ok()?;
     report.reason = "io";
     let io = io::raise(&p, n).ok()?;
+    let mut output = None;
+    let local = if init {
+        let [(id, io::Input::ThreadIdInGroup(0))] = io.inputs.as_slice() else {
+            return None;
+        };
+        Some(*id)
+    } else {
+        None
+    };
     let mut header = Record::new("compute")?;
     header.width = threads;
     header.stride = rows;
@@ -428,12 +574,12 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
             let terminal = index + 1 == b.insts.len();
             match (&i.fields, i.name()) {
                 (Fields::Sopp { .. }, "s_branch")
-                    if counted && terminal && matches!(b.exit, Exit::Jump(_)) =>
+                    if (counted || init) && terminal && matches!(b.exit, Exit::Jump(_)) =>
                 {
                     continue;
                 }
                 (Fields::Sopp { .. }, "s_cbranch_scc1" | "s_cbranch_scc0")
-                    if counted && terminal && matches!(b.exit, Exit::Branch { .. }) =>
+                    if (counted || init) && terminal && matches!(b.exit, Exit::Branch { .. }) =>
                 {
                     r.src[0] = i.read(Reg::Scc)?.0.into();
                 }
@@ -443,14 +589,25 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                         src,
                         imm: None,
                     },
-                    "s_cmp_eq_u32",
-                ) if counted && src.len() == 2 => {
+                    name @ ("s_cmp_eq_u32" | "s_cmp_lg_u32"),
+                ) if src.len() == 2
+                    && ((counted && name == "s_cmp_eq_u32")
+                        || (init && name == "s_cmp_lg_u32")) =>
+                {
                     r.dst[0] = i.write(Reg::Scc)?.0;
                     r.src[0] = read(i, src[0])?;
                     r.src[1] = read(i, src[1])?;
                 }
                 (Fields::Sopp { imm: 0 }, "s_endpgm") if terminal && b.exit == Exit::End => {
                     break;
+                }
+                (Fields::Sop { .. }, "s_mov_b32")
+                    if init && threads == 32 && matches!(site, (0, 0) | (2, 0)) =>
+                {
+                    continue;
+                }
+                (Fields::Sopp { .. }, "s_cbranch_execz") if init && block == 0 && terminal => {
+                    r.src[0] = i.read(Reg::S(126))?.0.into();
                 }
                 (Fields::Sopp { .. }, "s_cbranch_execz") if guarded && block == 0 && terminal => {
                     if let Some((x, y)) = bounds {
@@ -502,7 +659,21 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                     && !cache.slc
                     && !cache.dlc =>
                 {
-                    binding(&mut r, n, &res, site, ResourceType::Srv, 4)?;
+                    if init && *offset != 0 {
+                        return None;
+                    }
+                    binding(
+                        &mut r,
+                        n,
+                        &res,
+                        site,
+                        if init {
+                            ResourceType::Cbv
+                        } else {
+                            ResourceType::Srv
+                        },
+                        4,
+                    )?;
                     r.width = (*dwords).into();
                     r.displacement = *offset as u32;
                     for j in 0..*dwords {
@@ -605,6 +776,20 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                             return None;
                         };
                         r.dst[0] = i.write(Reg::S(code))?.0;
+                    } else if init && i.name() == "v_cmpx_eq_u32" {
+                        let [Operand::Const(128), x] = v.src.as_slice() else {
+                            return None;
+                        };
+                        if v.dst
+                            != Some(Operand::Scalar {
+                                code: 126,
+                                dwords: 1,
+                            })
+                            || i.read(reg(*x)?)? != local?
+                        {
+                            return None;
+                        }
+                        r.dst[0] = i.write(Reg::S(126))?.0;
                     } else if i.name() == "v_cmpx_gt_u32" {
                         if !guarded
                             || block != 0
@@ -740,8 +925,11 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                         ..
                     },
                     name,
-                ) if (*offen != *idxen || (!*offen && !*idxen && threads == 1 && rows == 1))
-                    && !cache.glc
+                ) if (if init {
+                    !*offen && !*idxen && offset % 4 == 0
+                } else {
+                    *offen != *idxen || (!*offen && !*idxen && threads == 1 && rows == 1)
+                }) && !cache.glc
                     && !cache.slc
                     && !cache.dlc
                     && (1..=4).contains(dwords) =>
@@ -769,6 +957,12 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                         },
                         4,
                     )?;
+                    if init {
+                        let key = (r.table, r.offset);
+                        if r.stride != 1 || output.replace(key).is_some_and(|prev| prev != key) {
+                            return None;
+                        }
+                    }
                     if (*offen && r.stride != 1) || (*idxen && r.stride % 4 != 0) {
                         return None;
                     }

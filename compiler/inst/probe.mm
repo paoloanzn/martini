@@ -324,6 +324,73 @@ kernel void specialized(device const uint* input [[buffer(0)]],device const uint
     }
     puts("65536 swizzle immediates passed full and masked Wave64 checks");
 }
+void branchInitializers(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
+    auto check = [&](const char *path, const char *sha, unsigned lanes, unsigned outputBytes,
+                     unsigned paramBytes, auto reference) {
+        auto bytes = native::read(root / path);
+        if (native::digest(bytes) != sha)
+            throw std::runtime_error(std::string("unexpected initializer: ") + path);
+        auto k = native::compile(bytes, {}, native::Reduction::Direct);
+        std::array<uint32_t, 64> expected;
+        if (!k.accepts(lanes, 0, outputBytes, paramBytes) ||
+            k.accepts(lanes, 0, outputBytes - 1, paramBytes) ||
+            !k.accepts(lanes, 0, sizeof(expected), paramBytes) ||
+            k.accepts(lanes - 1, 0, sizeof(expected), paramBytes) ||
+            k.accepts(lanes * 2, 0, 2 * sizeof(expected), paramBytes) ||
+            (paramBytes && k.accepts(lanes, 0, outputBytes, paramBytes - 1)))
+            throw std::runtime_error(std::string("unexpected initializer contract: ") + path);
+        auto pipeline = native::compileMetal(device, k.source);
+        auto out = [device newBufferWithLength:sizeof(expected) options:MTLResourceStorageModeShared];
+        if (!out)
+            throw std::runtime_error("initializer allocation failed");
+        for (uint32_t param : {0u, 1u, 2u, UINT32_MAX}) {
+            // Preserve distinct sentinels in skipped words, record gaps and trailing padding.
+            for (unsigned i = 0; i < expected.size(); ++i)
+                expected[i] = 0xdead0000u + i + 37 * param;
+            memcpy(out.contents, expected.data(), out.length);
+            reference(expected, param);
+            auto cb = [queue commandBuffer];
+            auto e = [cb computeCommandEncoder];
+            [e setComputePipelineState:pipeline.state];
+            [e setBuffer:out offset:0 atIndex:1];
+            if (paramBytes)
+                [e setBytes:&param length:paramBytes atIndex:2];
+            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(lanes, 1, 1)];
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted ||
+                memcmp(out.contents, expected.data(), out.length))
+                throw std::runtime_error(std::string("initializer mismatch: ") + path);
+        }
+    };
+    check("da/da72acbf805a315d74562fe1179db6361c7ca1b11fd0de3a26f0768b7a413d34.bin",
+          "bf7a876d757015454ad0f312ef45e76878a782ee31ed7399f0bd332cca2f71d2", 32, 24, 0,
+          [](auto &dst, uint32_t) {
+              dst[0] = dst[1] = dst[3] = dst[5] = 0;
+              dst[2] = dst[4] = 0x46800000;
+          });
+    check("a1/a13866a15dcd0efbcfb0893d1da1c044f58bac68fda61070d7c81920f3955f32.bin",
+          "300f1cf7154684abd42597431fe57bce489938b67207d6eeda884b4de25cb2a4", 1, 176, 0,
+          [](auto &dst, uint32_t) {
+              for (unsigned i = 0; i < 48; i += 8) {
+                  dst[i] = dst[i + 3] = 0;
+                  dst[i + 1] = dst[i + 2] = 1;
+              }
+          });
+    check("a8/a80558ee7a6a21907c5fad87b4013887030f8df576fa2bc55a6860b2768a1e03.bin",
+          "ab71e8e21e62e04a5bd2080deb543f10adffca5ea731e19303ff718324bd021c", 1, 16, 4,
+          [](auto &dst, uint32_t param) {
+              if (param == 1) {
+                  dst[0] = 0;
+                  dst[1] = dst[2] = 1;
+              } else {
+                  dst[0] = 384;
+                  dst[1] = dst[2] = dst[3] = 0;
+              }
+          });
+    puts("3 branch initializers passed CPU and padding checks");
+}
 void singleLane(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
     struct Program {
         const char *path, *sha;
@@ -611,6 +678,7 @@ int main(int argc, char **argv) try {
         swizzles(device, queue, argv[1]);
         maskedShuffles(device, queue);
         mipAgreement(device, queue);
+        branchInitializers(device, queue, argv[1]);
         singleLane(device, queue, argv[1]);
         for (unsigned test = 0; test < std::size(fixtures); ++test)
             for (unsigned limit : {0u, 1u, 31u, 32u, 33u, 65u, 2048u})

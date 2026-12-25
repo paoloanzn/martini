@@ -124,6 +124,20 @@ int main(int argc, char **argv) {
     images[0].transient = true;
     assert(pair(rg, red).route == Route::Fallback);
     images[0].transient = false;
+    auto checkInitializer = [&](const char *id, unsigned lanes, unsigned bytes, unsigned params) {
+        auto code = load(id);
+        native::Coverage flow;
+        auto init = native::compile(code, {}, native::Reduction::Direct, &flow);
+        assert(init.initializer && flow.validSites() && flow.validSSA());
+        assert(init.source == native::compile(code, {}).source);
+        assert(init.accepts(lanes, 0, bytes, params));
+        assert(!init.accepts(lanes, 0, bytes - 1, params));
+        assert(!init.accepts(lanes * 2, 0, bytes * 2, params));
+        assert(native::compile(code, {}, native::Reduction::Group).route == Route::Fallback);
+    };
+    checkInitializer("da72acbf805a", 32, 24, 0);
+    checkInitializer("a13866a15dcd", 1, 176, 0);
+    checkInitializer("a80558ee7a6a", 1, 16, 4);
     auto guarded = native::compile(load("05e074ad67"), {});
     assert(guarded.guarded && guarded.accepts(256, 0, 1024, 60));
     assert(!guarded.accepts(256, 0, 1024, 59));

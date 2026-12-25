@@ -53,6 +53,9 @@ struct Kernel {
     // Dispatch exactly one thread. For images this only clears texel (0,0).
     // Formatted buffer reads require an identity R32Uint view of the same bytes.
     bool single = false, r32Input = false;
+    // Exactly one original group. Only local lane zero writes; output.step
+    // is the full fixed span, not a byte stride per dispatched thread.
+    bool initializer = false;
     bool acceptsScatter(size_t lanes, std::span<const uint32_t> pairs, size_t outBytes,
                         size_t paramBytes) const;
     bool guarded = false;
