@@ -8,7 +8,10 @@
 #include <vector>
 
 namespace native {
-enum class Route { Invalid, OtherStage, Fallback, Metal };
+// Fragment is a pixel-stage function, never a compute pipeline. Requires one
+// single-sample R32Float color attachment, red writes only, blending off,
+// no depth or stencil attachment. Unknown state must retain WinMac.
+enum class Route { Invalid, OtherStage, Fallback, Metal, PixelFallback, Fragment };
 // One non-aliasing linear buffer per role, bound at offset zero. Table
 // offsets are in bytes; step is the number of bytes reserved per grid lane.
 struct Binding {

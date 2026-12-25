@@ -10,6 +10,13 @@ static bool writeDXIL(void *ctx, const uint8_t *bytes, size_t n) {
     file.close();
     return file.good();
 }
+static void verifyFragment(id<MTLDevice> device, const native::Kernel &k) {
+    NSError *error = nil;
+    auto library = [device newLibraryWithSource:@(k.source.c_str()) options:nil error:&error];
+    auto function = [library newFunctionWithName:@"specialized"];
+    if (!function || function.functionType != MTLFunctionTypeFragment)
+        throw std::runtime_error(error ? error.localizedDescription.UTF8String : "missing fragment");
+}
 static int one(id<MTLDevice> device, const fs::path &root, std::string_view prefix,
                std::span<const uint32_t> constants) {
     if (prefix.size() < 2 || prefix.find_first_not_of("0123456789abcdef") != prefix.npos)
@@ -32,6 +39,13 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
                stats.counts["instructions"], stats.counts["blocks"], stats.counts["phis"]);
     if (k.route == native::Route::Invalid)
         throw std::runtime_error("invalid container");
+    if (k.route == native::Route::Fragment && device) {
+        verifyFragment(device, k);
+        puts("native fragment: one R32Float attachment, red writes, single sample, no blending or "
+             "depth/stencil");
+        puts(k.source.c_str());
+        return 0;
+    }
     if (k.route == native::Route::Metal && device) {
         try {
             auto m = native::compileMetal(device, k.source);
@@ -91,6 +105,8 @@ int main(int argc, char **argv) try {
             throw std::runtime_error("usage: native-scan CONTAINERS [PREFIX]");
         auto device = MTLCreateSystemDefaultDevice();
         unsigned compiled = 0, fallback = 0, invalid = 0;
+        unsigned pixels = 0, pixelFallback = 0;
+        std::string verifiedFragment;
         fs::create_directories(".build/native");
         // Fixed offline specialization. Only root constants, not table addresses.
         uint32_t roots[9] = {0, 0, 0, 0, 0, 16, 0, 0, 4};
@@ -114,12 +130,15 @@ int main(int argc, char **argv) try {
                 native::Coverage stats;
                 auto k = native::compile(native::read(path), roots, native::Reduction::Direct,
                                          census ? &stats : nullptr);
-                if (census && (k.route == native::Route::Metal || k.route == native::Route::Fallback)) {
+                bool pixel = k.route == native::Route::Fragment || k.route == native::Route::PixelFallback;
+                if (census &&
+                    (pixel || k.route == native::Route::Metal || k.route == native::Route::Fallback)) {
                     if (stats.counts.contains("graph_error") || stats.blocks.size() != stats.counts["blocks"])
                         throw std::runtime_error("invalid control-flow transfer for " + path.stem().string());
                     report << path.stem().string() << '\t'
-                           << (k.route == native::Route::Metal ? "native" : "fallback") << '\t'
-                           << stats.rejection << '\t';
+                           << (pixel ? (k.route == native::Route::Fragment ? "fragment" : "pixel-fallback")
+                                     : (k.route == native::Route::Metal ? "native" : "fallback"))
+                           << '\t' << stats.rejection << '\t';
                     for (auto w : stats.swizzles)
                         ++stats.counts["swizzle." + std::to_string(w)];
                     for (auto &[key, n] : stats.counts)
@@ -129,6 +148,16 @@ int main(int argc, char **argv) try {
                         ++reasons[stats.rejection];
                 }
                 switch (k.route) {
+                case native::Route::PixelFallback:
+                    ++pixelFallback;
+                    continue;
+                case native::Route::Fragment:
+                    if (verifiedFragment != k.source) {
+                        verifyFragment(device, k);
+                        verifiedFragment = k.source;
+                    }
+                    ++pixels;
+                    continue;
                 case native::Route::OtherStage:
                     continue;
                 case native::Route::Fallback:
@@ -152,9 +181,10 @@ int main(int argc, char **argv) try {
             for (auto &[key, n] : reasons)
                 printf("%u blocked at %s\n", n, key.c_str());
         }
+        printf("%u native fragment candidates, %u pixel fallbacks\n", pixels, pixelFallback);
         printf("%u native compute pipelines, %u compute fallbacks, %u invalid containers\n", compiled,
                fallback, invalid);
-        return invalid || !compiled;
+        return invalid || !(compiled || pixels);
     }
 } catch (const std::exception &e) {
     fprintf(stderr, "%s\n", e.what());

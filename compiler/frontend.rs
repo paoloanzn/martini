@@ -1014,7 +1014,102 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
     Some(out)
 }
 
-/// Negative: malformed, zero: other stage, one: fallback, >1: record count.
+// A single unguarded zero reaches only MRT0.X. The stored pixel program may
+// pack its exports; raise and report the same full-width replacement code.
+fn export_pixel(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
+    let StageIo::Ps {
+        inputs,
+        input_addr: 2,
+        db_shader_control: 16,
+        patches,
+    } = &n.io
+    else {
+        return None;
+    };
+    if !n.wave64
+        || !inputs.is_empty()
+        || !n.used.is_empty()
+        || !matches!(patches.as_slice(), [patch] if patch.mrt == 0)
+    {
+        return None;
+    }
+    let (p, st) = range::build(&n.patched_code(), n.wave64, n.vgprs).ok()?;
+    let st = st.ok()?;
+    let [block] = p.blocks.as_slice() else {
+        return None;
+    };
+    let [mov, exp, end] = block.insts.as_slice() else {
+        return None;
+    };
+    if block.exit != Exit::End
+        || !block.phis.is_empty()
+        || st.guards.iter().flatten().any(Option::is_some)
+        || mov.name() != "v_mov_b32"
+        || exp.name() != "exp"
+        || end.name() != "s_endpgm"
+        || end.fields != (Fields::Sopp { imm: 0 })
+    {
+        return None;
+    }
+    let Fields::Valu(v) = &mov.fields else {
+        return None;
+    };
+    let dst @ Operand::Vector { dwords: 1, .. } = v.dst? else {
+        return None;
+    };
+    if *v
+        != (Valu {
+            dst: Some(dst),
+            src: vec![Operand::Const(128)],
+            ..Valu::default()
+        })
+        || exp.fields
+            != (Fields::Exp {
+                target: 0,
+                src: [Some(dst), None, None, None],
+                compr: false,
+                done: true,
+                vm: true,
+            })
+    {
+        return None;
+    }
+    let io = io::raise(&p, n).ok()?;
+    let [
+        io::Export {
+            site: (0, 1),
+            target: io::Target::Color(0),
+            values: [Some(x), None, None, None],
+            compressed: false,
+            done: true,
+        },
+    ] = io.exports.as_slice()
+    else {
+        return None;
+    };
+    if !io.inputs.is_empty() || !io.interps.is_empty() || mov.write(reg(dst)?)? != *x {
+        return None;
+    }
+    let mut zero = Record::new(mov.name())?;
+    zero.block = 0;
+    zero.index = 0;
+    zero.width = 1;
+    zero.dst[0] = x.0;
+    zero.src[0] = read(mov, v.src[0])?;
+    let mut color = Record::new(exp.name())?;
+    color.block = 0;
+    color.index = 1;
+    color.width = 1;
+    color.src[0] = x.0.into();
+    if report.emit.is_some() {
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st));
+        report.analyze(&p, res.as_ref().ok());
+    }
+    report.send_graph(&p, Some(&st))?;
+    Some(vec![Record::new("pixel")?, zero, color])
+}
+
+/// -2: unsupported pixel, -1: malformed, 0: other stage, 1: compute fallback, >1: record count.
 /// Native records require an accepting graph callback, even without `emit`.
 ///
 /// # Safety
@@ -1042,19 +1137,28 @@ pub unsafe extern "C" fn winmac_ssa(
         let Ok(programs) = native_programs(part.data) else {
             return -1;
         };
-        if !programs.iter().any(|n| n.stage == HwStage::Cs) {
-            return 0;
-        }
-        let [n] = programs.as_slice() else { return 1 };
         let mut report = Report {
             graph,
             ctx,
             emit,
             reason: "unsupported",
         };
-        let Some(out) = export(n, &mut report) else {
-            report.add(report.reason, usize::MAX);
-            return 1;
+        let out = match programs.as_slice() {
+            [n] if n.stage == HwStage::Ps => {
+                let Some(out) = export_pixel(n, &mut report) else {
+                    return -2;
+                };
+                out
+            }
+            [n] if n.stage == HwStage::Cs => {
+                let Some(out) = export(n, &mut report) else {
+                    report.add(report.reason, usize::MAX);
+                    return 1;
+                };
+                out
+            }
+            _ if programs.iter().any(|n| n.stage == HwStage::Cs) => return 1,
+            _ => return 0,
         };
         if out.len() > cap {
             return i32::try_from(out.len()).unwrap_or(1);

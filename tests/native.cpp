@@ -48,6 +48,14 @@ int main(int argc, char **argv) {
                 return native::read(entry.path());
         throw std::runtime_error("missing fixture " + prefix);
     };
+    auto pixel = load("612ac8dd504c");
+    native::Coverage fragmentIR;
+    auto fragment = native::compile(pixel, {}, native::Reduction::Direct, &fragmentIR);
+    assert(fragment.route == Route::Fragment && !fragment.accepts(1, 0, 4));
+    assert(fragmentIR.validSSA() && fragmentIR.validSites() && fragmentIR.counts.at("exp") == 1);
+    assert(native::compile(pixel, {}, native::Reduction::SIMD).route == Route::PixelFallback);
+    assert(native::compile(load("61eb9a7f423e"), {}).route == Route::PixelFallback);
+    assert(native::compile(load("61efd85e554c"), {}).route == Route::OtherStage);
     auto quad = load("9146291b38");
     assert(native::compile({}, {}).route == Route::Invalid);
     assert(native::compile(std::span(quad).first(31), {}).route == Route::Invalid);

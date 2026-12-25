@@ -1196,7 +1196,7 @@ bool ShaderIR::validSites() const {
             std::string_view op = r.name;
             bool input = op == "constant" || op == "table" || op == "local" || op == "local_y" ||
                          op == "local_z" || op == "group" || op == "group_y" || op == "group_z";
-            if (&r == &operations.front() ? op != "compute" : !input)
+            if (&r == &operations.front() ? (op != "compute" && op != "pixel") : !input)
                 return false;
             continue;
         }
@@ -1229,7 +1229,7 @@ static int recordsFor(std::span<const uint8_t> container, Coverage &ir, bool dia
     ir.operations.resize(count > 1 ? count : 0);
     if (count > 1 && !ir.validSites()) {
         ir.rejection = "lower:sites";
-        return 1;
+        return std::string_view(ir.operations.front().name) == "pixel" ? -2 : 1;
     }
     return count;
 }
@@ -1310,12 +1310,31 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
     Coverage scratch;
     auto &ir = coverage ? *coverage : scratch;
     int count = recordsFor(container, ir, coverage != nullptr);
+    if (count == -2) {
+        if (ir.rejection.empty())
+            ir.rejection = "front:pixel";
+        return {Route::PixelFallback};
+    }
     if (count < 0)
         return {Route::Invalid};
     if (!count)
         return {Route::OtherStage};
     if (count == 1)
         return {Route::Fallback};
+    if (std::string_view(ir.operations.front().name) == "pixel") {
+        if (count == 3 && mode == Reduction::Direct && ir.blocks.size() == 1) {
+            auto &mov = ir.operations[1], &color = ir.operations[2];
+            if (std::string_view(mov.name) == "v_mov_b32" && mov.width == 1 && mov.src[0] == (1ull << 32u) &&
+                std::string_view(color.name) == "exp" && color.width == 1 && color.src[0] == mov.dst[0]) {
+                Kernel fragment{Route::Fragment};
+                fragment.source = "#include <metal_stdlib>\nusing namespace metal;\n"
+                                  "fragment float specialized() { return 0.0f; }\n";
+                return fragment;
+            }
+        }
+        ir.rejection = "lower:pixel";
+        return {Route::PixelFallback};
+    }
     Lower lower;
     lower.mode = mode;
     lower.coverage = coverage;
