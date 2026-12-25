@@ -175,6 +175,25 @@ int main(int argc, char **argv) {
                              .noBias = true,
                              .lateTests = true,
                              .immutableInputs = true};
+    native::Coverage radialIR;
+    auto radial = native::compile(load("6137c843ffc8"), {}, native::Reduction::Direct, &radialIR);
+    assert(radial.route == Route::Radial && radialIR.validSSA() && radialIR.validSites());
+    std::array<uint32_t, 108> cb{};
+    cb[103] = cb[104] = 0x3f800000;
+    assert(!native::canLinkRadial(near, radial, raster, cb));
+    raster.unitViewport = true;
+    assert(native::canLinkRadial(near, radial, raster, cb));
+    assert(!native::canLinkRadial(far, radial, raster, cb));
+    assert(!native::canLinkRadial(near, radial, raster, std::span(cb).first(107)));
+    for (auto offset : {103, 104, 105, 107}) {
+        auto invalid = cb;
+        for (auto bits : {0x40400000u, 0x7f800000u, 0x7fc00000u}) {
+            invalid[offset] = bits;
+            assert(!native::canLinkRadial(near, radial, raster, invalid));
+        }
+    }
+    cb[103] = 0x3f7fffff;
+    assert(!native::canLinkRadial(near, radial, raster, cb));
     std::array<uint32_t, 381> frame{};
     uint32_t threshold[] = {std::bit_cast<uint32_t>(1.f)};
     assert(native::canLinkDepth(near, depth, raster, frame, threshold));

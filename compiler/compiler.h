@@ -24,7 +24,8 @@ enum class Route {
     MeshFallback,
     Depth,
     UniformFragment,
-    Parity
+    Parity,
+    Radial
 };
 // One non-aliasing linear buffer per role, bound at offset zero. Table
 // offsets are in bytes; step is the number of bytes reserved per grid lane.
@@ -44,6 +45,7 @@ struct Kernel {
     Binding depthFrame{}, depthThreshold{};
     unsigned colorWords = 0;
     std::array<uint32_t, 4> colorBits{}; // Exact R32Float or RGBA32Float bits.
+    bool fullscreenUV = false;           // Original Generic row 1 is (U,V,0,1).
     bool fullscreenFar = false;          // Position.Z is 1 instead of 0 for fullscreen vertices.
     unsigned threads = 0, rows = 1;
     // RGBA16Uint or center-sampled RGBA8Unorm: source components 0..3, or 4 for constant zero.
@@ -150,7 +152,10 @@ struct DepthDraw {
     bool noBias = false, lateTests = false, immutableInputs = false;
     // Additional facts required to substitute an unconditional depth clear.
     bool alwaysCompare = false, depthWrites = false, noDepthBounds = false, unitDepthRange = false;
+    bool unitViewport = false; // Origin (0,0), size width x height, ordinary pixel centers.
 };
+bool canLinkRadial(const Kernel &vertex, const Kernel &depth, const DepthDraw &draw,
+                   std::span<const uint32_t> params);
 bool canLinkDepth(const Kernel &vertex, const Kernel &depth, const DepthDraw &draw,
                   std::span<const uint32_t> frame, std::span<const uint32_t> threshold);
 std::optional<double> depthClear(const Kernel &vertex, const Kernel &depth, const DepthDraw &draw,

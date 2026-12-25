@@ -1206,9 +1206,33 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
     Some(out)
 }
 
-// Exact decoded forms shared by the two discard specializations.
+// Exact decoded forms and SSA checks for pixel specializations.
 mod pixel_ops {
-    use super::{Fields, Operand, Valu};
+    use super::{Fields, Inst, Operand, Reg, Valu};
+    type Definitions = std::collections::BTreeMap<Reg, winmac_shader::ir::Value>;
+
+    // Verify every reaching definition, including both halves of EXEC, SCC
+    // and implicit FMAC accumulators. Each successor inherits its own copy.
+    pub(super) fn check(
+        insts: &[Inst],
+        ops: &[(&str, Fields)],
+        mut defs: Definitions,
+    ) -> Option<Definitions> {
+        if insts.len() != ops.len() {
+            return None;
+        }
+        for (i, (name, fields)) in insts.iter().zip(ops) {
+            if i.name() != *name
+                || &i.fields != fields
+                || i.reads.iter().any(|(r, id)| defs.get(r) != Some(id))
+            {
+                return None;
+            }
+            defs.extend(i.writes.iter().copied());
+        }
+        Some(defs)
+    }
+
     pub(super) fn s(code: u8, dwords: u8) -> Operand {
         Operand::Scalar { code, dwords }
     }
@@ -1273,24 +1297,7 @@ fn discard_code(
     {
         return None;
     }
-    // Verify every reaching definition, including both halves of EXEC, SCC
-    // and implicit FMAC accumulators. Each exit starts at the same fork.
-    let check =
-        |insts: &[Inst], ops: &[(&str, Fields)], mut defs: std::collections::BTreeMap<_, _>| {
-            if insts.len() != ops.len() {
-                return None;
-            }
-            for (i, (name, fields)) in insts.iter().zip(ops) {
-                if i.name() != *name
-                    || &i.fields != fields
-                    || i.reads.iter().any(|(r, id)| defs.get(r) != Some(id))
-                {
-                    return None;
-                }
-                defs.extend(i.writes.iter().copied());
-            }
-            Some(defs)
-        };
+    use pixel_ops::check;
     let fork = check(&entry.insts, expected, p.inputs.iter().copied().collect())?;
     check(&live.insts, survivors, fork.clone())?;
     check(&empty.insts, null, fork)?;
@@ -1657,6 +1664,291 @@ fn export_parity(n: &winmac_shader::NativeProgram, report: &mut Report) -> Optio
     Some(vec![Record::new("parity_pixel")?, params])
 }
 
+// With bounded row-1 XYZ (including helpers), scale and bias in [1,2],
+// |slope| <= 2 and |dither| <= 1, the radial term is finite and >= 1.
+// The only correction is nonnegative, so saturation and the bypass both
+// give 1. The backend must enforce those bounds and the vertex link.
+fn radial_code(
+    p: &winmac_shader::ir::Program,
+    st: &winmac_shader::structure::Structured,
+    offset: i32,
+    primitive: u8,
+) -> Option<()> {
+    use Operand::{Const, Literal};
+    use pixel_ops::{check, load, s, sop, v, valu};
+    use winmac_shader::structure::{Atom, Bool, LaneExit};
+    let [entry, slope, end] = p.blocks.as_slice() else {
+        return None;
+    };
+    let [
+        LaneExit::Branch {
+            when,
+            taken: 2,
+            not_taken: 1,
+        },
+        LaneExit::Jump(2),
+        LaneExit::End,
+    ] = st.exits.as_slice()
+    else {
+        return None;
+    };
+    if entry.exit
+        != (Exit::Branch {
+            taken: 2,
+            not_taken: 1,
+        })
+        || slope.exit != Exit::Jump(2)
+        || end.exit != Exit::End
+        || !entry.preds.is_empty()
+        || slope.preds != [0]
+        || end.preds != [0, 1]
+        || !entry.phis.is_empty()
+        || !slope.phis.is_empty()
+        || !st.discards.is_empty()
+        || st.guards.iter().flatten().any(Option::is_some)
+    {
+        return None;
+    }
+    let interp = |dst, src, chan| Fields::Vintrp {
+        dst: v(dst),
+        src: v(src),
+        attr: Operand::Attr {
+            index: 0,
+            chan,
+            high: false,
+        },
+    };
+    let modified = |dst, src: &[Operand], abs, clamp| {
+        Fields::Valu(Valu {
+            dst: Some(dst),
+            src: src.to_vec(),
+            abs,
+            clamp,
+            ..Valu::default()
+        })
+    };
+    let exec = s(126, 2);
+    let coverage = s(4, 2);
+    let quad = s(2, 2);
+    let shift = Literal(0x4249_2d33);
+    let setup = [
+        ("s_mov_b64", sop(coverage, &[exec])),
+        ("s_wqm_b64", sop(exec, &[exec])),
+        ("s_mov_b32", sop(s(2, 1), &[s(9, 1)])),
+        ("s_mov_b32", sop(s(3, 1), &[Const(128)])),
+        ("s_mov_b32", sop(s(124, 1), &[s(primitive, 1)])),
+        ("s_load_dwordx4", load(s(0, 4), s(2, 2), offset)),
+        ("v_interp_p1_f32", interp(4, 0, 0)),
+        ("v_interp_p1_f32", interp(7, 0, 1)),
+        ("v_interp_p1_f32", interp(11, 0, 2)),
+        ("v_add_f32", valu(v(2), &[shift, v(2)])),
+        ("v_interp_p2_f32", interp(4, 1, 0)),
+        ("v_interp_p2_f32", interp(7, 1, 1)),
+        ("v_interp_p2_f32", interp(11, 1, 2)),
+        (
+            "v_mul_legacy_f32",
+            valu(v(1), &[Literal(0x3d89_7143), v(2)]),
+        ),
+        ("v_add_f32", valu(v(2), &[shift, v(3)])),
+        ("v_mul_legacy_f32", valu(v(4), &[v(4), v(4)])),
+        ("v_fmac_f32", valu(v(1), &[Literal(0x3bbf_4590), v(2)])),
+        ("v_fmac_f32", valu(v(4), &[v(7), v(7)])),
+        ("s_buffer_load_dword", load(s(6, 1), s(0, 4), 412)),
+        ("s_buffer_load_dwordx4", load(s(0, 4), s(0, 4), 416)),
+        ("v_fmac_f32", valu(v(4), &[v(11), v(11)])),
+        ("v_fract_f32", valu(v(1), &[v(1)])),
+        ("v_sqrt_f32", valu(v(0), &[v(4)])),
+        (
+            "v_mul_legacy_f32",
+            valu(v(1), &[Literal(0x4253_ee82), v(1)]),
+        ),
+        ("v_fract_f32", valu(v(2), &[v(1)])),
+        ("v_mov_b32", valu(v(1), &[Const(242)])),
+        ("v_add_f32", valu(v(0), &[s(0, 1), v(0)])),
+        ("v_add_f32", modified(v(3), &[s(3, 1), s(3, 1)], 0, true)),
+        ("s_mov_b64", sop(quad, &[exec])),
+        ("v_mul_legacy_f32", valu(v(0), &[s(6, 1), v(0)])),
+        ("v_cmpx_ge_f32", valu(exec, &[v(3), v(2)])),
+        ("s_cbranch_execz", Fields::Sopp { imm: 15 }),
+    ];
+    let swizzle = |dst, offset0| Fields::Ds {
+        dst: Some(v(dst)),
+        addr: Some(v(0)),
+        data: vec![],
+        offset0,
+        offset1: 128,
+        gds: false,
+    };
+    let correction = [
+        ("ds_swizzle_b32", swizzle(1, 0)),
+        ("ds_swizzle_b32", swizzle(2, 85)),
+        ("ds_swizzle_b32", swizzle(3, 170)),
+        ("v_sub_f32", valu(v(2), &[v(2), v(1)])),
+        ("v_sub_f32", valu(v(1), &[v(3), v(1)])),
+        ("v_max_f32", modified(v(1), &[v(2), v(1)], 3, false)),
+        ("v_fmac_f32", modified(v(0), &[v(1), s(1, 1)], 2, true)),
+        ("v_mov_b32", valu(v(1), &[v(0)])),
+    ];
+    let restore = [
+        ("s_mov_b64", sop(exec, &[quad])),
+        ("s_and_b64", sop(exec, &[exec, coverage])),
+        (
+            "exp",
+            Fields::Exp {
+                target: 8,
+                src: [Some(v(1)), None, None, None],
+                compr: false,
+                done: true,
+                vm: true,
+            },
+        ),
+        ("s_endpgm", Fields::Sopp { imm: 0 }),
+    ];
+    let mut defs = check(&entry.insts, &setup, p.inputs.iter().copied().collect())?;
+    let adjusted = check(&slope.insts, &correction, defs.clone())?;
+    let [phi] = end.phis.as_slice() else {
+        return None;
+    };
+    let test = Atom::Lane(entry.insts[30].write(Reg::S(126))?);
+    if st.bools.node(*when)? != (test, Bool::TRUE, Bool::FALSE)
+        || st.bools.node(*st.reach.get(1)?)? != (test, Bool::FALSE, Bool::TRUE)
+        || st.reach.get(2) != Some(&Bool::TRUE)
+        || phi.reg != Reg::V(1)
+        || phi.args != [*defs.get(&phi.reg)?, *adjusted.get(&phi.reg)?]
+    {
+        return None;
+    }
+    // Only v1 joins. In both paths restore EXEC = WQM(original) & original.
+    defs.insert(phi.reg, phi.value);
+    check(&end.insts, &restore, defs)?;
+    for half in 0..2 {
+        let exec = Reg::S(126 + half);
+        let saved = Reg::S(4 + half);
+        let quad = Reg::S(2 + half);
+        if entry.insts[0].read(exec)? != entry.insts[1].read(exec)?
+            || entry.insts[28].read(exec)? != entry.insts[1].write(exec)?
+            || end.insts[0].read(quad)? != entry.insts[28].write(quad)?
+            || end.insts[1].read(exec)? != end.insts[0].write(exec)?
+            || end.insts[1].read(saved)? != entry.insts[0].write(saved)?
+            || end.insts[2].read(exec)? != end.insts[1].write(exec)?
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn export_radial(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
+    use winmac_shader::native::Usage;
+    let StageIo::Ps {
+        inputs,
+        input_addr: 0x302,
+        db_shader_control: 0x11,
+        patches,
+    } = &n.io
+    else {
+        return None;
+    };
+    let [u] = n.used.as_slice() else { return None };
+    let attr = inputs.first()?;
+    // Some signatures declare additional rows. Only the raised XYZ reads
+    // below may consume attributes, and all must resolve to Generic row 1.
+    if !n.wave64
+        || n.vgprs != 12
+        || !patches.is_empty()
+        || attr.usage != Usage::Generic
+        || attr.row != 1
+        || attr.attr != 0
+        || attr.mask != 7
+        || attr.flat
+        || attr.fp16
+        || attr.pack2
+        || attr.row2 != 0
+        || inputs[1..].iter().any(|a| a.attr == 0 || a.row == 1)
+        || u.kind != ResourceType::Cbv
+        || u.user_data != 9
+        || u.slot != 1
+        || u.stride != 0
+        || !matches!(u.table_offset_dwords, 16 | 24 | 32 | 40 | 48 | 56 | 64 | 88)
+    {
+        return None;
+    }
+    let (p, st) = range::build(&n.patched_code(), n.wave64, n.vgprs).ok()?;
+    let st = st.ok()?;
+    let io = io::raise(&p, n).ok()?;
+    // The primitive mask follows the user SGPRs, before the collision ID.
+    let primitive = io.initialized_sgprs?.checked_sub(2)?;
+    if !(14..=17).contains(&primitive) {
+        return None;
+    }
+    radial_code(&p, &st, (4 * u.table_offset_dwords) as i32, primitive)?;
+    let entry = &p.blocks[0].insts;
+    let end = &p.blocks[2];
+    let bary = |index| io::Input::Barycentric {
+        kind: io::Barycentric::PerspectiveCenter,
+        index,
+    };
+    if io.inputs
+        != [
+            (entry[6].read(Reg::V(0))?, bary(0)),
+            (entry[10].read(Reg::V(1))?, bary(1)),
+            (entry[9].read(Reg::V(2))?, io::Input::Position(0)),
+            (entry[14].read(Reg::V(3))?, io::Input::Position(1)),
+        ]
+        || io.interps.len() != 3
+        || end.insts[2].read(Reg::V(1))? != end.phis[0].value
+        || io.exports
+            != [io::Export {
+                site: (2, 2),
+                target: io::Target::Depth,
+                values: [Some(end.phis[0].value), None, None, None],
+                compressed: false,
+                done: true,
+            }]
+    {
+        return None;
+    }
+    for (j, (site, interp)) in io.interps.iter().enumerate() {
+        let expected = io::Interp::Interpolated {
+            attribute: io::Attribute {
+                usage: Usage::Generic,
+                row: 1,
+                channel: j as u8,
+                high: false,
+            },
+            barycentric: io::Barycentric::PerspectiveCenter,
+            first: vec![(0, 6 + j)],
+            unless: vec![],
+        };
+        if *site != (0, 10 + j) || *interp != expected {
+            return None;
+        }
+    }
+    let res = resource::track(&p, &n.layout, n.stage, Some(&st)).ok()?;
+    if res.scalar.len() != 1 || res.scalar[0].0 != (0, 5) || res.descriptors.len() != 2 {
+        return None;
+    }
+    let mut out = vec![Record::new("radial_depth")?];
+    for (index, base, width, displacement) in [(18, 6, 1, 412), (19, 0, 4, 416)] {
+        let i = &entry[index];
+        let mut r = Record::new(i.name())?;
+        binding(&mut r, n, &res, (0, index), ResourceType::Cbv, 4)?;
+        r.block = 0;
+        r.index = index as u32;
+        r.width = width;
+        r.displacement = displacement;
+        for j in 0..width {
+            r.dst[j as usize] = i.write(Reg::S(base + j as u8))?.0;
+        }
+        out.push(r);
+    }
+    if report.emit.is_some() {
+        report.analyze(&p, Some(&res));
+    }
+    report.send_graph(&p, Some(&st))?;
+    Some(out)
+}
+
 // The export already names the raised VGPR values. Fold only four identity
 // moves from a single static CBV read, retaining their sites in the graph.
 fn uniform_pixel(
@@ -1885,8 +2177,8 @@ fn export_pixel(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option
 }
 
 // Position-only specialization for a nonindexed triangle with vertex IDs
-// 0,1,2. PARAM0 stays in the graph: link only to an input-free fragment,
-// with no stream capture or other observer of vertex parameters.
+// 0,1,2. Preserve PARAM0's proven row in the header for link-time checks.
+// Dropping the varying requires a compatible fragment and no stream capture.
 fn export_vertex(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
     use winmac_shader::native::{Usage, VsOutput};
     let StageIo::Vs { inputs, outputs } = &n.io else {
@@ -2032,6 +2324,7 @@ fn export_vertex(n: &winmac_shader::NativeProgram, report: &mut Report) -> Optio
         return None;
     }
     let mut header = Record::new("vertex")?;
+    header.offset = u32::from(param != io::Target::Unread);
     header.displacement = if z == One { 1.0f32.to_bits() } else { 0 };
     let mut position = Record::new("exp")?;
     position.block = pos.site.0 as u32;
@@ -2100,6 +2393,7 @@ pub unsafe extern "C" fn winmac_ssa(
                 let Some(out) = export_pixel(n, &mut report)
                     .or_else(|| export_depth(n, &mut report))
                     .or_else(|| export_parity(n, &mut report))
+                    .or_else(|| export_radial(n, &mut report))
                 else {
                     return -2;
                 };

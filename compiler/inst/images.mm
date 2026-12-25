@@ -628,16 +628,16 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
     };
     constexpr struct {
         const char *path, *sha;
-        bool far;
+        bool far, uv;
     } vertexPrograms[] = {
         {"50/506b9f66f23c9c0aaa0f1ab16ad785250acd0eb32349855b2c77b2208596e6cf.bin",
-         "68abd88f60a9f3d0876f3514ee0f67fd2518d390da022b7e86f02664b55432a4", false},
+         "68abd88f60a9f3d0876f3514ee0f67fd2518d390da022b7e86f02664b55432a4", false, true},
         {"66/66d484832187660b2c96bf5e0d83509ef11a1ffece7f86de6eee1c974092aa3a.bin",
-         "b76f1ada9c2dd3988db2e0fdc69e90a6e50f5d3f054c660f9df3a3fe5a34a5b8", false},
+         "b76f1ada9c2dd3988db2e0fdc69e90a6e50f5d3f054c660f9df3a3fe5a34a5b8", false, false},
         {"66/666e62924089f924dedf7f06c6178b9e9f3c3eb89ffb1c37a14f3618c686dcb6.bin",
-         "467b147d537d2619529cae688a8f572a921489e24ebe8ab1242df002b2a8b6e9", true},
+         "467b147d537d2619529cae688a8f572a921489e24ebe8ab1242df002b2a8b6e9", true, false},
         {"e2/e2d6ef45c2cec15925beb91d21bb207e4badb93bdff47a4ec0b8c170eb8e4826.bin",
-         "bf44f167959d523687e2a3fe64a56445d89c001998f6499ca0c2a20445e940fc", true},
+         "bf44f167959d523687e2a3fe64a56445d89c001998f6499ca0c2a20445e940fc", true, true},
     };
     constexpr float splat = std::bit_cast<float>(0x3b808081u);
     constexpr std::array cbvColor{-3.125f, splat, 0.75f, 1.0000001f};
@@ -712,10 +712,10 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
         throw std::runtime_error("missing fullscreen render target");
     auto region = MTLRegionMake2D(0, 0, width, height);
     std::vector<Stage> vertices;
-    for (auto [path, sha, far] : vertexPrograms) {
+    for (auto [path, sha, far, uv] : vertexPrograms) {
         auto vertex = compile(path, sha, native::Route::Vertex, @"fullscreen");
-        if (vertex.kernel.fullscreenFar != far)
-            throw std::runtime_error(std::string("unexpected fullscreen depth: ") + path);
+        if (vertex.kernel.fullscreenFar != far || vertex.kernel.fullscreenUV != uv)
+            throw std::runtime_error(std::string("unexpected fullscreen depth or UV: ") + path);
         vertices.push_back(std::move(vertex));
     }
     auto inScissor = [&](unsigned x, unsigned y) {
@@ -815,11 +815,14 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
     constexpr struct {
         const char *path, *sha;
         unsigned offset;
+        bool radial = false;
     } depthPrograms[] = {
         {"61/614f1d30ab9f88c05f75999e1999d5c0dcf7a606cf05b52b7f3a8e923f1c250d.bin",
          "2777d88d0fd8ddffd00dc966689c202970bf59c534fdf3faaeb60b0f39338939", 0},
         {"0b/0b9cc83d7ced6dbdff74258dcff818707975abb31873394fe32f84a97c4bfbb4.bin",
          "ae635931e94381bcd1a10aca26d8e7bbf1315c199bd3618071a007ca69706df5", 32},
+        {"61/6137c843ffc869ebd34e05a25d4aa0d91c23d55f586b87ac34c9bfd8dc990fa3.bin",
+         "f20b4faa360722c8243ab78cd2794150e7eaf756374adc3c043bc8b0b9b00f87", 160, true},
     };
     MTLTextureDescriptor *depthDesc = [desc copy];
     depthDesc.pixelFormat = MTLPixelFormatDepth32Float;
@@ -836,19 +839,33 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                                       .singleSampleDepth32Only = true,
                                       .noBias = true,
                                       .lateTests = true,
-                                      .immutableInputs = true};
-    for (auto [path, sha, offset] : depthPrograms) {
-        auto fragment = compile(path, sha, native::Route::Depth, @"specialized");
+                                      .immutableInputs = true,
+                                      .unitViewport = true};
+    std::array<uint32_t, 432 / 4> params{};
+    params[412 / 4] = std::bit_cast<uint32_t>(1.5f);
+    params[416 / 4] = std::bit_cast<uint32_t>(1.f);
+    params[420 / 4] = std::bit_cast<uint32_t>(-2.f);
+    params[428 / 4] = std::bit_cast<uint32_t>(1.f);
+    size_t depthPairs = 0;
+    for (auto [path, sha, offset, radial] : depthPrograms) {
+        auto fragment =
+            compile(path, sha, radial ? native::Route::Radial : native::Route::Depth, @"specialized");
         const auto &k = fragment.kernel;
-        if (k.depthThreshold != native::Binding{9, offset, 4} ||
-            k.depthFrame != native::Binding{8, 1152, 1524})
+        if (radial ? k.uniform != native::Binding{9, offset, 432}
+                   : k.depthThreshold != native::Binding{9, offset, 4} ||
+                         k.depthFrame != native::Binding{8, 1152, 1524})
             throw std::runtime_error(std::string("unexpected depth bindings: ") + path);
         std::array<uint32_t, 1524 / 4> frame{};
         frame.back() = 54;
         const uint32_t threshold[] = {std::bit_cast<uint32_t>(offset ? 1.25f : 1.f)};
         for (const auto &vertex : vertices) {
             auto pair = std::string(vertex.path) + " + " + path;
-            if (!native::canLinkDepth(vertex.kernel, k, depthDraw, frame, threshold))
+            if (radial) {
+                if (native::canLinkRadial(vertex.kernel, k, depthDraw, params) != vertex.kernel.fullscreenUV)
+                    throw std::runtime_error("unexpected radial link: " + pair);
+                if (!vertex.kernel.fullscreenUV)
+                    continue;
+            } else if (!native::canLinkDepth(vertex.kernel, k, depthDraw, frame, threshold))
                 throw std::runtime_error("unsupported depth pair: " + pair);
             auto pipeline = [MTLRenderPipelineDescriptor new];
             pipeline.vertexFunction = vertex.function;
@@ -858,7 +875,7 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
             auto state = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
             if (!state)
                 throw std::runtime_error(error.localizedDescription.UTF8String);
-            bool far = vertex.kernel.fullscreenFar;
+            bool far = radial || vertex.kernel.fullscreenFar;
             auto check = [&](MTLCompareFunction compare, bool write, bool changed, bool full = false,
                              bool clear = false) {
                 auto test = [MTLDepthStencilDescriptor new];
@@ -890,7 +907,7 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                                            .singleLayer = true,
                                            .noAlphaToOne = true};
                 auto value = native::depthClear(vertex.kernel, k, draw, coverage, frame, threshold);
-                if (value.has_value() != full)
+                if (value.has_value() != (full && !radial))
                     throw std::runtime_error("unexpected depth clear eligibility: " + pair);
                 pass.depthAttachment.loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
                 if (clear)
@@ -901,6 +918,7 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                 if (!clear) {
                     [enc setRenderPipelineState:state];
                     [enc setDepthStencilState:ds];
+                    [enc setViewport:MTLViewport{0, 0, width, height, 0, 1}];
                     [enc setCullMode:MTLCullModeNone];
                     if (!full)
                         [enc setScissorRect:scissor];
@@ -924,11 +942,12 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
             check(MTLCompareFunctionGreater, true, far);
             check(MTLCompareFunctionAlways, false, false);
             check(MTLCompareFunctionAlways, true, true, true, false);
-            check(MTLCompareFunctionAlways, true, true, true, true);
+            if (!radial)
+                check(MTLCompareFunctionAlways, true, true, true, true);
+            ++depthPairs;
         }
     }
-    printf("%zu depth pairs matched scissor, compare and write checks\n",
-           vertices.size() * std::size(depthPrograms));
+    printf("%zu depth pairs matched scissor, compare and write checks\n", depthPairs);
     bool firstPair = true, firstUniform = true;
     for (auto [path, sha, expected, words, binding] : fragmentPrograms) {
         bool uniform = binding.step != 0;

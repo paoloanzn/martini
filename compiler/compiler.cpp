@@ -1157,12 +1157,28 @@ std::optional<uint32_t> parityMask(const Kernel &vertex, const Kernel &fragment,
     }
     return mask;
 }
+static bool compatibleDepth(const Kernel &vertex, const DepthDraw &draw) {
+    return vertex.route == Route::Vertex && draw.width && draw.height && draw.width <= 16384 &&
+           draw.height <= 16384 && !draw.firstVertex && draw.vertexCount == 3 && draw.nonIndexedFullscreen &&
+           draw.noCull && draw.noCapture && draw.singleSampleDepth32Only && draw.noBias && draw.lateTests &&
+           draw.immutableInputs;
+}
+bool canLinkRadial(const Kernel &vertex, const Kernel &depth, const DepthDraw &draw,
+                   std::span<const uint32_t> params) {
+    if (depth.route != Route::Radial || !compatibleDepth(vertex, draw) || !vertex.fullscreenUV ||
+        !draw.unitViewport || params.size_bytes() < 432)
+        return false;
+    auto f = [&](size_t offset) { return std::bit_cast<float>(params[offset / 4]); };
+    // Row 1 is (U,V,0,1), W=1. Even helper lanes one pixel beyond
+    // the viewport have bounded coordinates. Length is finite and >=0;
+    // scale*(bias+length) >= 1. The absolute slope term is nonnegative,
+    // so the saturated branch and the unselected default both export 1.
+    return f(412) >= 1 && f(412) <= 2 && f(416) >= 1 && f(416) <= 2 && std::abs(f(420)) <= 2 &&
+           std::abs(f(428)) <= 1;
+}
 bool canLinkDepth(const Kernel &vertex, const Kernel &depth, const DepthDraw &draw,
                   std::span<const uint32_t> frame, std::span<const uint32_t> threshold) {
-    if (vertex.route != Route::Vertex || depth.route != Route::Depth || !draw.width || !draw.height ||
-        draw.width > 16384 || draw.height > 16384 || draw.firstVertex != 0 || draw.vertexCount != 3 ||
-        !draw.nonIndexedFullscreen || !draw.noCull || !draw.noCapture || !draw.singleSampleDepth32Only ||
-        !draw.noBias || !draw.lateTests || !draw.immutableInputs ||
+    if (depth.route != Route::Depth || !compatibleDepth(vertex, draw) ||
         frame.size_bytes() < depth.depthFrame.step || threshold.empty() ||
         threshold.size_bytes() < depth.depthThreshold.step)
         return false;
@@ -1413,7 +1429,8 @@ std::vector<uint8_t> read(const std::filesystem::path &path) {
     return bytes;
 }
 static bool pixelStage(std::string_view stage) {
-    return stage == "pixel" || stage == "uniform_pixel" || stage == "parity_pixel" || stage == "depth";
+    return stage == "pixel" || stage == "uniform_pixel" || stage == "parity_pixel" ||
+           stage == "radial_depth" || stage == "depth";
 }
 bool ShaderIR::validSites() const {
     if (blocks.empty() || operations.empty() || operations.front().block != UINT32_MAX)
@@ -1574,12 +1591,32 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         }
         Kernel vertex{Route::Vertex};
         vertex.fullscreenFar = z != 0;
+        vertex.fullscreenUV = ir.operations.front().offset == 1;
         vertex.source = "#include <metal_stdlib>\nusing namespace metal;\n"
                         "vertex float4 fullscreen(uint i [[vertex_id]]) {\n"
                         "    return float4(i == 2 ? 3.0f : -1.0f, i == 1 ? -3.0f : 1.0f, ";
         vertex.source += z ? "1.0f" : "0.0f";
         vertex.source += ", 1.0f);\n}\n";
         return vertex;
+    }
+    if (std::string_view(ir.operations.front().name) == "radial_depth") {
+        const auto &scale = ir.operations[1], &rest = ir.operations.back();
+        if (count != 3 || mode != Reduction::Direct || ir.blocks.size() != 3 ||
+            std::string_view(scale.name) != "s_buffer_load_dword" || scale.displacement != 412 ||
+            scale.width != 1 || std::string_view(rest.name) != "s_buffer_load_dwordx4" ||
+            rest.displacement != 416 || rest.width != 4 || scale.table != 9 || scale.table != rest.table ||
+            scale.offset != rest.offset || scale.stride || rest.stride) {
+            ir.rejection = "lower:radial";
+            return {Route::PixelFallback};
+        }
+        Kernel k{Route::Radial};
+        k.uniform = {scale.table, scale.offset, 432};
+        k.source = R"(#include <metal_stdlib>
+using namespace metal;
+struct Result { float depth [[depth(any)]]; };
+fragment Result specialized() { return Result{1.0f}; }
+)";
+        return k;
     }
     if (std::string_view(ir.operations.front().name) == "depth") {
         if (count != 4 || mode != Reduction::Direct || ir.blocks.size() != 3) {

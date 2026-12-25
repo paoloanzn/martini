@@ -53,6 +53,13 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
         puts(k.source.c_str());
         return 0;
     }
+    if (k.route == native::Route::Radial && device) {
+        verifyGraphics(device, k);
+        printf("radial depth: require canLinkRadial with row 1 UV and CBV user[%u]+%u\n", k.uniform.table,
+               k.uniform.offset);
+        puts(k.source.c_str());
+        return 0;
+    }
     if (k.route == native::Route::Parity && device) {
         verifyGraphics(device, k);
         printf("parity fragment: require parityMask from SRV user[%u]+%u; bind mask at fragment buffer(0)\n",
@@ -148,7 +155,7 @@ int main(int argc, char **argv) try {
             throw std::runtime_error("usage: native-scan CONTAINERS [PREFIX]");
         auto device = MTLCreateSystemDefaultDevice();
         unsigned compiled = 0, fallback = 0, invalid = 0;
-        unsigned pixels = 0, pixelFallback = 0, uniforms = 0, parity = 0, depths = 0;
+        unsigned pixels = 0, pixelFallback = 0, uniforms = 0, parity = 0, radial = 0, depths = 0;
         std::string verifiedFragment, verifiedVertices[2];
         unsigned vertices = 0, vertexFallback = 0, meshes = 0;
         fs::create_directories(".build/native");
@@ -186,6 +193,9 @@ int main(int argc, char **argv) try {
                         break;
                     case native::Route::UniformFragment:
                         label = "uniform-fragment";
+                        break;
+                    case native::Route::Radial:
+                        label = "radial-depth";
                         break;
                     case native::Route::Parity:
                         label = "parity";
@@ -242,6 +252,11 @@ int main(int argc, char **argv) try {
                         verifyGraphics(device, k);
                     ++uniforms;
                     continue;
+                case native::Route::Radial:
+                    if (!radial)
+                        verifyGraphics(device, k);
+                    ++radial;
+                    continue;
                 case native::Route::Parity:
                     if (!parity)
                         verifyGraphics(device, k);
@@ -286,12 +301,13 @@ int main(int argc, char **argv) try {
         }
         printf("%u mesh fallbacks\n", meshes);
         printf("%u native vertex candidates, %u vertex fallbacks\n", vertices, vertexFallback);
-        printf("%u literal, %u uniform color, %u parity and %u conditional depth candidates, %u pixel "
+        printf("%u literal, %u uniform color, %u parity, %u conditional radial and %u conditional depth "
+               "candidates, %u pixel "
                "fallbacks\n",
-               pixels, uniforms, parity, depths, pixelFallback);
+               pixels, uniforms, parity, radial, depths, pixelFallback);
         printf("%u native compute candidates, %u compute fallbacks, %u invalid containers\n", compiled,
                fallback, invalid);
-        return invalid || !(compiled || pixels || uniforms || parity || vertices || depths);
+        return invalid || !(compiled || pixels || uniforms || parity || radial || vertices || depths);
     }
 } catch (const std::exception &e) {
     fprintf(stderr, "%s\n", e.what());
