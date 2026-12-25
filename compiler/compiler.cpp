@@ -347,6 +347,7 @@ struct Lower {
             body += "    uint contribution=0;\n    if (" + guard + ") {\n";
     }
     void atomicAdd(const Record &r) {
+        require(!kernel.image);
         // Exclusive, non-aliasing accumulator. No lane consumes an atomic
         // result. Unsigned addition is associative modulo 2^32, including
         // zero contributions from inactive lanes on either side of a barrier.
@@ -505,6 +506,8 @@ struct Lower {
         return {Kind::Data, 0, a.msl() + " * " + b.msl()};
     }
     void image(const Record &r, bool store) {
+        // A packed store must remain the only image operation.
+        require(!kernel.image || !kernel.single || !kernel.output.step);
         auto x = get(r.src[0]), y = get(r.src[1]);
 
         std::string_view op = r.name;
