@@ -1014,7 +1014,7 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
     Some(out)
 }
 
-// A single unguarded zero reaches only MRT0.X. The stored pixel program may
+// Only an unguarded constant reaches MRT0.X. The stored pixel program may
 // pack its exports; raise and report the same full-width replacement code.
 fn export_pixel(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
     let StageIo::Ps {
@@ -1057,10 +1057,17 @@ fn export_pixel(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option
     let dst @ Operand::Vector { dwords: 1, .. } = v.dst? else {
         return None;
     };
+    // Keep the exact IEEE bits; exclude negative zero, subnormals and nonfinite values.
+    let bits = match v.src.as_slice() {
+        [Operand::Const(128)] => 0,
+        [Operand::Const(242)] => 1.0f32.to_bits(),
+        [Operand::Literal(bits)] if *bits == 0 || f32::from_bits(*bits).is_normal() => *bits,
+        _ => return None,
+    };
     if *v
         != (Valu {
             dst: Some(dst),
-            src: vec![Operand::Const(128)],
+            src: v.src.clone(),
             ..Valu::default()
         })
         || exp.fields
@@ -1090,12 +1097,12 @@ fn export_pixel(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option
     if !io.inputs.is_empty() || !io.interps.is_empty() || mov.write(reg(dst)?)? != *x {
         return None;
     }
-    let mut zero = Record::new(mov.name())?;
-    zero.block = 0;
-    zero.index = 0;
-    zero.width = 1;
-    zero.dst[0] = x.0;
-    zero.src[0] = read(mov, v.src[0])?;
+    let mut constant = Record::new(mov.name())?;
+    constant.block = 0;
+    constant.index = 0;
+    constant.width = 1;
+    constant.dst[0] = x.0;
+    constant.src[0] = (1u64 << 32) | u64::from(bits);
     let mut color = Record::new(exp.name())?;
     color.block = 0;
     color.index = 1;
@@ -1106,7 +1113,7 @@ fn export_pixel(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option
         report.analyze(&p, res.as_ref().ok());
     }
     report.send_graph(&p, Some(&st))?;
-    Some(vec![Record::new("pixel")?, zero, color])
+    Some(vec![Record::new("pixel")?, constant, color])
 }
 
 // Position-only specialization for a nonindexed triangle with vertex IDs

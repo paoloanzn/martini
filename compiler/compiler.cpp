@@ -1039,6 +1039,12 @@ bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment, const Fulls
            draw.vertexCount == 3 && draw.samples == 1 && draw.nonIndexedTriangle && draw.noCull &&
            draw.noCapture && draw.onlyR32Float && draw.redOnly && draw.noBlend && draw.noDepthStencil;
 }
+bool canClearFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw,
+                        const ClearPass &pass) {
+    return canLinkFullscreen(vertex, fragment, draw) && fragment.colorBits == 0 && pass.fullViewport &&
+           pass.fullScissor && pass.fullRenderArea && pass.solidRasterization && pass.unconditionalCoverage &&
+           pass.onlyDraw && pass.unobserved && pass.exclusiveTarget && pass.store;
+}
 Kernel fuseImagePasses(std::span<const ImageResource> resources, std::span<const ImagePass> passes,
                        size_t producer) {
     if (producer >= passes.size() || passes.size() - producer < 2)
@@ -1352,11 +1358,13 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
     if (std::string_view(ir.operations.front().name) == "pixel") {
         if (count == 3 && mode == Reduction::Direct && ir.blocks.size() == 1) {
             auto &mov = ir.operations[1], &color = ir.operations[2];
-            if (std::string_view(mov.name) == "v_mov_b32" && mov.width == 1 && mov.src[0] == (1ull << 32u) &&
+            if (std::string_view(mov.name) == "v_mov_b32" && mov.width == 1 && (mov.src[0] >> 32u) == 1 &&
                 std::string_view(color.name) == "exp" && color.width == 1 && color.src[0] == mov.dst[0]) {
                 Kernel fragment{Route::Fragment};
+                fragment.colorBits = uint32_t(mov.src[0]);
                 fragment.source = "#include <metal_stdlib>\nusing namespace metal;\n"
-                                  "fragment float specialized() { return 0.0f; }\n";
+                                  "fragment float specialized() { return as_type<float>(" +
+                                  to_string(fragment.colorBits) + "u); }\n";
                 return fragment;
             }
         }

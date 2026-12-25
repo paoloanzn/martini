@@ -21,6 +21,7 @@ struct Binding {
 enum class Reduction { Direct, SIMD, Group, Tiled, Tiled8, Packed };
 struct Kernel {
     Route route;
+    uint32_t colorBits = 0;     // Exact R32Float bits for a constant fragment.
     bool fullscreenFar = false; // Position.Z is 1 instead of 0 for fullscreen vertices.
     unsigned threads = 0, rows = 1;
     // RGBA16Uint or center-sampled RGBA8Unorm: source components 0..3, or 4 for constant zero.
@@ -92,6 +93,15 @@ struct FullscreenDraw {
     bool onlyR32Float = false, redOnly = false, noBlend = false, noDepthStencil = false;
 };
 bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw);
+// A standalone stored pass over a single exclusive target. No visibility
+// queries, counters, side effects or other observers of the draw itself.
+struct ClearPass {
+    bool fullViewport = false, fullScissor = false, fullRenderArea = false;
+    bool solidRasterization = false, unconditionalCoverage = false, onlyDraw = false;
+    bool unobserved = false, exclusiveTarget = false, store = false;
+};
+bool canClearFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw,
+                        const ClearPass &pass);
 // Closed offline graph: one distinct allocation per nonzero ID. Only
 // whole, single-level RGBA16Uint textures. No views, external aliases or
 // unlisted commands. A transient has no external readers or initial state.

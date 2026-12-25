@@ -603,7 +603,8 @@ void columns(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesys
             throw std::runtime_error("column tuning write failed");
     }
 }
-void zeroFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
+void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root,
+                       unsigned samples) {
     struct Stage {
         const char *path;
         native::Kernel kernel;
@@ -640,6 +641,7 @@ void zeroFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::f
     };
     constexpr struct {
         const char *path, *sha;
+        float expected = 0;
     } fragmentPrograms[] = {
         {"61/612ac8dd504cd5d59d30b9556f40b1d07c6ec604bf74327fafc9220f2971ee6e.bin",
          "6bd7dc9dfdcbad93a3bd9941842d2b5ae411ac0fd6f2cd4958bbb9d59db3dfab"},
@@ -647,6 +649,10 @@ void zeroFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::f
          "427656ba6b0dc645a8387455e16909e590e4153c638c9514db6104c31189b0c0"},
         {"66/667252bc2564e04b37683377b688231777bc23a4dec3b047ceb0a3fc8e9f85dc.bin",
          "017b67457927b68e9fed00903d6331a48b39ca8967e6d6af906d3a7834017631"},
+        {"82/82ba4eb84558220fa9b6e020d53041aba68a1c111d9168b6be3ce8cf370aa6bd.bin",
+         "7b5991778439a8ae3fb8ea4f89f3d9f417a96213f7dc46b8a789eea22b9647e5", 1.f},
+        {"e3/e37a8900bdb9b0ab2941c99e686cecf67d48192c92e5c9c75ce2cefcba576920.bin",
+         "a4f38dad6f4f423cc0999ea7810625e6a7f05481b2088c19f5e75f43fc01c475", -10000.f},
     };
     constexpr unsigned width = 73, height = 41;
     constexpr MTLScissorRect scissor{7, 5, 53, 29};
@@ -667,7 +673,8 @@ void zeroFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::f
             throw std::runtime_error(std::string("unexpected fullscreen depth: ") + path);
         vertices.push_back(std::move(vertex));
     }
-    for (auto [path, sha] : fragmentPrograms) {
+    bool firstPair = true;
+    for (auto [path, sha, expected] : fragmentPrograms) {
         auto fragment = compile(path, sha, native::Route::Fragment, @"specialized");
         for (const auto &vertex : vertices)
             @autoreleasepool {
@@ -701,47 +708,114 @@ void zeroFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::f
                 if (!state)
                     throw std::runtime_error(error.localizedDescription.UTF8String);
 
+                native::ClearPass coverage{.fullViewport = true,
+                                           .fullScissor = false,
+                                           .fullRenderArea = true,
+                                           .solidRasterization = true,
+                                           .unconditionalCoverage = true,
+                                           .onlyDraw = true,
+                                           .unobserved = true,
+                                           .exclusiveTarget = true,
+                                           .store = true};
+                if (native::canClearFullscreen(vertex.kernel, fragment.kernel, draw, coverage))
+                    throw std::runtime_error("accepted partial scissor clear: " + pair);
+                auto render = [&](Texture dst, MTLScissorRect rect, bool clear) {
+                    @autoreleasepool {
+                        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                        auto attachment = pass.colorAttachments[0];
+                        attachment.texture = dst;
+                        attachment.loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
+                        attachment.clearColor = MTLClearColorMake(0, 0, 0, 0);
+                        attachment.storeAction = MTLStoreActionStore;
+                        auto cb = [queue commandBuffer];
+                        auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+                        if (!clear) {
+                            [enc setRenderPipelineState:state];
+                            [enc setCullMode:MTLCullModeNone];
+                            [enc setScissorRect:rect];
+                            [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                                    vertexStart:draw.firstVertex
+                                    vertexCount:draw.vertexCount];
+                        }
+                        [enc endEncoding];
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                        if (cb.status != MTLCommandBufferStatusCompleted || cb.GPUEndTime <= cb.GPUStartTime)
+                            throw std::runtime_error("fullscreen pass failed: " + pair);
+                        return 1e6 * (cb.GPUEndTime - cb.GPUStartTime);
+                    }
+                };
                 // Distinct finite sentinels detect writes or discarded contents outside the scissor.
                 std::vector<uint32_t> pixels(width * height);
                 for (unsigned i = 0; i < pixels.size(); ++i)
                     pixels[i] = 0x3f800000u + i;
                 [target replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:width * 4];
-                auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
-                pass.colorAttachments[0].texture = target;
-                pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
-                pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-                auto cb = [queue commandBuffer];
-                auto enc = [cb renderCommandEncoderWithDescriptor:pass];
-                [enc setRenderPipelineState:state];
-                [enc setCullMode:MTLCullModeNone];
-                [enc setScissorRect:scissor];
-                [enc drawPrimitives:MTLPrimitiveTypeTriangle
-                        vertexStart:draw.firstVertex
-                        vertexCount:draw.vertexCount];
-                [enc endEncoding];
-                [cb commit];
-                [cb waitUntilCompleted];
-                if (cb.status != MTLCommandBufferStatusCompleted)
-                    throw std::runtime_error("fullscreen draw failed: " + pair);
+                render(target, scissor, false);
                 [target getBytes:pixels.data() bytesPerRow:width * 4 fromRegion:region mipmapLevel:0];
                 for (unsigned y = 0; y < height; ++y)
                     for (unsigned x = 0; x < width; ++x) {
                         unsigned i = y * width + x;
                         bool inside = x >= scissor.x && x < scissor.x + scissor.width && y >= scissor.y &&
                                       y < scissor.y + scissor.height;
-                        if (pixels[i] != (inside ? 0u : 0x3f800000u + i))
+                        if (pixels[i] != (inside ? std::bit_cast<uint32_t>(expected) : 0x3f800000u + i))
                             throw std::runtime_error("MRT0.X mismatch: " + pair);
                     }
+
+                coverage.fullScissor = true;
+                bool clearable = native::canClearFullscreen(vertex.kernel, fragment.kernel, draw, coverage);
+                if (clearable != (expected == 0.f))
+                    throw std::runtime_error("unexpected fullscreen clear contract: " + pair);
+                if (!clearable)
+                    continue;
+                if (!firstPair)
+                    continue;
+                firstPair = false;
+                for (auto [w, h] : {std::pair{1920u, 1080u}, std::pair{2560u, 1440u}}) {
+                    desc.width = w;
+                    desc.height = h;
+                    auto full = [device newTextureWithDescriptor:desc];
+                    if (!full)
+                        throw std::runtime_error("missing fullscreen target");
+                    auto area = MTLRegionMake2D(0, 0, w, h);
+                    std::vector<uint32_t> seed(w * h);
+                    for (unsigned i = 0; i < seed.size(); ++i)
+                        seed[i] = 0x3f800000u + i;
+                    pixels.resize(seed.size());
+                    std::vector<double> draws, clears, gains;
+                    for (unsigned i = 0; i < samples + 4; ++i) {
+                        double us[2];
+                        for (unsigned j = 0; j < 2; ++j) {
+                            bool clear = (i + j) % 2;
+                            [full replaceRegion:area mipmapLevel:0 withBytes:seed.data() bytesPerRow:w * 4];
+                            us[clear] = render(full, {.x = 0, .y = 0, .width = w, .height = h}, clear);
+                            if (i == 0) {
+                                [full getBytes:pixels.data() bytesPerRow:w * 4 fromRegion:area mipmapLevel:0];
+                                if (std::ranges::any_of(pixels, [](uint32_t bits) { return bits != 0; }))
+                                    throw std::runtime_error("fullscreen positive zero mismatch: " + pair);
+                            }
+                        }
+                        if (i >= 4) {
+                            draws.push_back(us[0]);
+                            clears.push_back(us[1]);
+                            gains.push_back(100 * (1 - us[1] / us[0]));
+                        }
+                    }
+                    for (auto *times : {&draws, &clears, &gains})
+                        std::ranges::sort(*times);
+                    printf("%ux%u fullscreen draw %.2f us clear %.2f us paired %+.1f%% p10 %+.1f%%\n", w, h,
+                           draws[samples / 2], clears[samples / 2], gains[samples / 2],
+                           gains[(samples - 1) / 10]);
+                }
             }
     }
-    printf("%zu fullscreen pairs matched positive zero and untouched pixels\n",
+    printf("%zu fullscreen pairs matched exact constants and untouched pixels\n",
            vertices.size() * std::size(fragmentPrograms));
 }
 void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned samples) {
     auto queue = [device newCommandQueue];
     if (!queue)
         throw std::runtime_error("no queue");
-    zeroFragments(device, queue, root);
+    constantFragments(device, queue, root, samples);
     columns(device, queue, root, samples);
     centers(device, queue, root, samples);
     imagePairs(device, queue, root);
