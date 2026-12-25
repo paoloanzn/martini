@@ -509,12 +509,7 @@ void run(const fs::path &dir, Bytes prefix, unsigned samples) {
 int main(int argc, char **argv) try {
     if (argc == 3 && Bytes(argv[1]) == "scan")
         run(argv[2], "", 0);
-    else if (argc == 3 && Bytes(argv[1]) == "pages") {
-        int n = std::stoi(argv[2]);
-        if (n < 3 || n > 501)
-            throw std::runtime_error("expected 3..501 samples");
-        pagesBenchmark(n);
-    } else if (argc == 5 && Bytes(argv[1]) == "bench") {
+    else if (argc == 5 && Bytes(argv[1]) == "bench") {
         unsigned n = 0;
         Bytes arg = argv[4];
         auto [p, ec] = std::from_chars(arg.begin(), arg.end(), n);
@@ -524,7 +519,7 @@ int main(int argc, char **argv) try {
     } else if (argc == 2 && Bytes(argv[1]) == "test")
         test();
     else
-        throw std::runtime_error("usage: martini scan DIR | bench DIR PREFIX SAMPLES | pages SAMPLES | test");
+        throw std::runtime_error("usage: martini scan DIR | bench DIR PREFIX SAMPLES | test");
     return 0;
 } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

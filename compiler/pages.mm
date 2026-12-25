@@ -1,9 +1,12 @@
 #import <Metal/Metal.h>
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
+#include <cstdio>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -407,7 +410,14 @@ void compare(id<MTLDevice> d, unsigned samples, bool wide = false) {
     }
 }
 } // namespace
-void pagesBenchmark(unsigned samples) {
+int main(int argc, char **argv) try {
+    if (argc != 2)
+        throw std::runtime_error("usage: pages SAMPLES");
+    unsigned samples = 0;
+    std::string_view arg(argv[1]);
+    auto [end, error] = std::from_chars(arg.begin(), arg.end(), samples);
+    if (error != std::errc{} || end != arg.end() || samples < 3 || samples > 501)
+        throw std::runtime_error("expected 3..501 samples");
     @autoreleasepool {
         auto d = MTLCreateSystemDefaultDevice();
         if (!d)
@@ -418,4 +428,7 @@ void pagesBenchmark(unsigned samples) {
         compare(d, samples);
         compare(d, samples, true);
     }
+} catch (const std::exception &e) {
+    fprintf(stderr, "%s\n", e.what());
+    return 1;
 }

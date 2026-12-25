@@ -18,9 +18,16 @@ OFFLINE_CXX := /usr/bin/clang++
 OFFLINE_FLAGS := -std=c++23 -O2 -Wall -Wextra -Werror -MMD -MP
 LLVM_DIR = $(shell $(LLVM_CONFIG) --libdir)
 
-.PHONY: offline scan bench test pages
-pages: offline
-	@.build/martini pages "$(SAMPLES)"
+# Metal-only memory benchmarks do not require the LLVM analysis tools.
+.PHONY: pages
+pages: .build/pages
+	@$< "$(SAMPLES)"
+.build/pages: .build/pages.o
+	$(OFFLINE_CXX) $^ -framework Metal -framework Foundation -o $@
+-include .build/pages.d
+
+# Translated DXIL analysis and bitmap experiments, separate from native SSA.
+.PHONY: offline scan bench test
 test: offline
 	@.build/martini test
 offline: .build/martini
@@ -35,9 +42,9 @@ bench: offline
 	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -isystem $(shell $(LLVM_CONFIG) --includedir) -c $< -o $@
 .build/%.o: compiler/%.mm | .build
 	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -fobjc-arc -c $< -o $@
-.build/martini: .build/compiler.o .build/metal.o .build/pages.o
+.build/martini: .build/compiler.o .build/metal.o
 	$(OFFLINE_CXX) $^ -L$(LLVM_DIR) -Wl,-rpath,$(LLVM_DIR) $(shell $(LLVM_CONFIG) --libs) -framework Metal -framework Foundation -o $@
--include .build/compiler.d .build/metal.d .build/pages.d
+-include .build/compiler.d .build/metal.d
 
 # WinMac's Rust frontend only. Keep even Cargo's build products out of the submodule.
 CONTAINERS ?= $(HOME)/Library/Caches/Martini/shader-containers
@@ -100,3 +107,15 @@ probe: .build/probe
 .PHONY: coverage
 coverage: .build/native-scan
 	@$< "$(CONTAINERS)" --coverage
+
+# Lint all offline translation units, even if an earlier one has findings.
+.PHONY: lint
+lint: $(WINMAC_LIB)
+	"$(RUST_BIN)/rustfmt" --edition 2024 --check compiler/frontend.rs
+	"$(RUST_BIN)/clippy-driver" --edition 2024 --crate-type staticlib --emit metadata -D warnings -L dependency=.build/winmac/debug/deps --extern winmac_shader=$(WINMAC_LIB) compiler/frontend.rs -o .build/clippy.rmeta
+	clang-format -style='{BasedOnStyle: LLVM, IndentWidth: 4, ColumnLimit: 110}' --dry-run --Werror compiler/*.cpp compiler/*.h compiler/*.mm tests/*.cpp
+	@status=0; sdk=$$(xcrun --show-sdk-path) || exit 1; \
+	for src in compiler/*.cpp compiler/*.mm tests/*.cpp; do \
+	    case "$$src" in *.mm) arc=-fobjc-arc;; *) arc=;; esac; \
+	    clang-tidy "$$src" -- -std=c++23 -isysroot "$$sdk" $$arc -isystem "$(shell $(LLVM_CONFIG) --includedir)" -isystem /usr/local/include || status=1; \
+	done; exit $$status
