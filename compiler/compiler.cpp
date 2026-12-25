@@ -1088,7 +1088,8 @@ bool Kernel::acceptsZeroClear(unsigned width, unsigned height, const ClearPass &
            !input.step && !uniform.step && !imageOutput2.step && !halfSize.step && output.step == 8 &&
            channels == std::array<unsigned, 4>{4, 4, 4, 4} && width && height && width <= 16384 &&
            height <= 16384 && threads && rows && !(width % threads) && !(height % rows) &&
-           pass.renderableRGBA16Uint && pass.fullOverwrite();
+           pass.renderableRGBA16Uint && pass.grid == std::array<unsigned, 3>{width, height, 1} &&
+           pass.fullOverwrite();
 }
 Kernel fuseImagePasses(std::span<const ImageResource> resources, std::span<const ImagePass> passes,
                        size_t producer) {

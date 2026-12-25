@@ -179,6 +179,11 @@ int main(int argc, char **argv) {
     auto clear = native::compile(load("d101b70715"), {});
     assert(!clear.acceptsZeroClear(64, 64, pass));
     pass.renderableRGBA16Uint = true;
+    for (auto grid : {std::array{32u, 32u, 1u}, std::array{64u, 64u, 2u}, std::array{64u, 128u, 1u}}) {
+        pass.grid = grid;
+        assert(!clear.acceptsZeroClear(64, 64, pass));
+    }
+    pass.grid = {64, 64, 1};
     assert(clear.acceptsZeroClear(64, 64, pass) && !clear.acceptsZeroClear(63, 64, pass));
     assert(!red.acceptsZeroClear(64, 64, pass));
     pass.fullScissor = false;

@@ -1023,7 +1023,8 @@ void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned sampl
                                          .noAlphaToOne = true,
                                          .renderableRGBA16Uint =
                                              dst.pixelFormat == MTLPixelFormatRGBA16Uint &&
-                                             (dst.usage & MTLTextureUsageRenderTarget)};
+                                             (dst.usage & MTLTextureUsageRenderTarget),
+                                         .grid = {width, height, 1}};
             auto submit = [&](const Pass *single, bool clear = false) {
                 @autoreleasepool {
                     auto cb = [queue commandBuffer];

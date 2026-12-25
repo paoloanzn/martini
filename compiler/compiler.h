@@ -130,6 +130,8 @@ struct ClearPass {
     bool unobserved = false, exclusiveTarget = false, store = false;
     bool singleLayer = false, noAlphaToOne = false;
     bool renderableRGBA16Uint = false;
+    // Original compute grid in threads, not the texture or group size.
+    std::array<unsigned, 3> grid{};
     bool fullOverwrite() const;
 };
 // On success widen each colorBits channel from binary32 to binary64 for
