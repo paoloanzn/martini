@@ -25,7 +25,14 @@ kernel void walk(device const uint* l1 [[buffer(0)]],device const uint2* blocks 
                  device const uint2* linear [[buffer(2)]],device const uint2* addresses [[buffer(3)]],
                  device uint4* out [[buffer(4)]], device const uint* compact [[buffer(5)]],
                  device const uint *codes [[buffer(6)]],device const uint2 *exceptions [[buffer(7)]],
-                 uint i [[thread_position_in_grid]]) {
+                 uint tid [[thread_position_in_grid]], uint stride [[threads_per_grid]]) {
+#if PERSISTENT
+    // Each residue class is owned by just one thread. Never assume that
+    // Metal's recommended grid divides the logical work count.
+    for (uint i = tid; i < LANES; i += stride) {
+#else
+    uint i = tid;
+#endif
     uint2 addr=addresses[i];
     uint sum=0,marks=0;
     for(uint step=0;step<12;++step){
@@ -65,6 +72,9 @@ kernel void walk(device const uint* l1 [[buffer(0)]],device const uint2* blocks 
         addr.y=(addr.y+entry.x)&HIGH_MASK;
     }
     out[i]=uint4(addr,sum,marks);
+#if PERSISTENT
+    }
+#endif
 })";
 using Buffer = id<MTLBuffer>;
 using Pipeline = id<MTLComputePipelineState>;
@@ -209,7 +219,11 @@ void compare(id<MTLDevice> d, unsigned samples, bool wide = false) {
             }
             expected[i] = {addr.x, addr.y, sum, marks};
         }
-        std::array<Pipeline, 5> states;
+        struct Launch {
+            Pipeline pipeline;
+            unsigned threads = 32, groups = lanes / 32;
+        };
+        std::vector<Launch> launches(variants);
         unsigned width[] = {0, window, regions, window, 0};
         for (unsigned k = 0; k < variants; ++k) {
             NSError *err = nil;
@@ -241,20 +255,56 @@ void compare(id<MTLDevice> d, unsigned samples, bool wide = false) {
                     memcmp(linear.contents, blocks.contents, blocks.length))
                     throw std::runtime_error("GPU snapshot roundtrip mismatch");
             }
-            states[k] = [d newComputePipelineStateWithFunction:[lib newFunctionWithName:@"walk"] error:&err];
-            if (!states[k])
+            launches[k].pipeline = [d newComputePipelineStateWithFunction:[lib newFunctionWithName:@"walk"]
+                                                                    error:&err];
+            if (!launches[k].pipeline)
                 throw std::runtime_error(err.localizedDescription.UTF8String);
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+            if (@available(macOS 27.0, *)) {
+                if (!wide || k != 1)
+                    continue;
+                auto text =
+                    [NSString stringWithFormat:@"#define PERSISTENT 1\n#define LANES %uu\n%@", lanes, src];
+                auto persistent = [d newLibraryWithSource:text options:nil error:&err];
+                auto desc = [MTLComputePipelineDescriptor new];
+                desc.computeFunction = [persistent newFunctionWithName:@"walk"];
+                if (!desc.computeFunction)
+                    continue;
+                desc.optimizeForPersistentKernel = YES;
+                auto tuned = [d newComputePipelineStateWithDescriptor:desc
+                                                              options:MTLPipelineOptionNone
+                                                           reflection:nil
+                                                                error:&err];
+                if (!tuned)
+                    continue;
+                for (unsigned threads : {32u, 128u, 256u, 512u}) {
+                    if (threads > tuned.maxTotalThreadsPerThreadgroup ||
+                        threads > launches[1].pipeline.maxTotalThreadsPerThreadgroup)
+                        continue;
+                    auto groups = [tuned
+                        recommendedPersistentThreadgroupsPerGridForThreadsPerThreadgroup:MTLSizeMake(threads,
+                                                                                                     1, 1)];
+                    if (!groups || groups > (UINT32_MAX - lanes) / threads)
+                        continue;
+                    // Pair with ordinary dispatch at the same group size.
+                    launches.push_back({launches[1].pipeline, threads, lanes / threads});
+                    launches.push_back({tuned, threads, unsigned(groups)});
+                }
+            }
+#endif
         }
         auto run = [&](unsigned k) {
             @autoreleasepool {
                 auto cb = [queue commandBuffer];
                 auto enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:states[k]];
+                auto &launch = launches[k];
+                [enc setComputePipelineState:launch.pipeline];
                 Buffer bindings[] = {
                     l1, blocks, linear, addresses, output, k == 4 ? nativePacked : packed, codes, exceptions};
                 for (unsigned i = 0; i < 8; ++i)
                     [enc setBuffer:bindings[i] offset:0 atIndex:i];
-                [enc dispatchThreads:MTLSizeMake(lanes, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(launch.groups, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(launch.threads, 1, 1)];
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
@@ -263,16 +313,17 @@ void compare(id<MTLDevice> d, unsigned samples, bool wide = false) {
                 return 1e6 * (cb.GPUEndTime - cb.GPUStartTime);
             }
         };
-        for (unsigned k = 0; k < variants; ++k) {
+        unsigned count = launches.size();
+        for (unsigned k = 0; k < count; ++k) {
             memset(output.contents, 0xa5, output.length);
             run(k);
             if (memcmp(expected.data(), output.contents, output.length))
                 throw std::runtime_error("page output mismatch");
         }
-        std::array<std::vector<double>, 5> times;
+        std::vector<std::vector<double>> times(count);
         for (unsigned i = 0; i < samples + 3; ++i)
-            for (unsigned j = 0; j < variants; ++j) {
-                unsigned k = (i + (i % 2 ? variants - 1 - j : j)) % variants;
+            for (unsigned j = 0; j < count; ++j) {
+                unsigned k = (i + (i % 2 ? count - 1 - j : j)) % count;
                 double t = run(k);
                 if (i >= 3)
                     times[k].push_back(t);
@@ -282,9 +333,8 @@ void compare(id<MTLDevice> d, unsigned samples, bool wide = false) {
         if (wide)
             for (unsigned j = 0; j < samples; ++j)
                 gains.push_back(100 * (1 - times[1][j] / times[0][j]));
-        for (auto &v : times) {
-            if (v.empty())
-                continue;
+        for (unsigned k = 0; k < variants; ++k) {
+            auto &v = times[k];
             std::sort(v.begin(), v.end());
             printf(" %8.1f", v[samples / 2]);
         }
@@ -294,6 +344,20 @@ void compare(id<MTLDevice> d, unsigned samples, bool wide = false) {
                    gains[(samples - 1) * 9 / 10]);
         }
         puts("");
+        for (unsigned k = variants; k < count; k += 2) {
+            gains.clear();
+            for (unsigned j = 0; j < samples; ++j)
+                gains.push_back(100 * (1 - times[k + 1][j] / times[k][j]));
+            std::sort(gains.begin(), gains.end());
+            for (unsigned j : {k, k + 1})
+                std::sort(times[j].begin(), times[j].end());
+            printf("  compact %3u threads: ordinary %.1f us vs persistent %u groups %.1f us (%+.1f%% p10 "
+                   "%+.1f%%)\n",
+                   launches[k].threads, times[k][samples / 2], launches[k + 1].groups,
+                   times[k + 1][samples / 2], gains[samples / 2], gains[(samples - 1) / 10]);
+        }
+        if (wide && count == variants)
+            puts("  persistent dispatch unavailable; ordinary only");
     }
 }
 } // namespace
