@@ -124,6 +124,8 @@ int main(int argc, char **argv) {
     images[0].transient = true;
     assert(pair(rg, red).route == Route::Fallback);
     images[0].transient = false;
+    auto paired = native::compile(load("5af5bbc0c3"), {});
+    assert(paired.acceptsPair(44, 44) && !paired.acceptsPair(44, 43) && !paired.accepts(1, 0, 88));
     auto typedCode = load("654ee96fe022");
     auto typed = native::compile(typedCode, {});
     assert(typed.r32Output && typed.single && !typed.accepts(1, 0, 44));

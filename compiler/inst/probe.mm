@@ -391,6 +391,73 @@ void branchInitializers(Device device, id<MTLCommandQueue> queue, const std::fil
           });
     puts("3 branch initializers passed CPU and padding checks");
 }
+void pairedOutputs(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
+    auto check = [&](const char *path, const char *sha, native::Binding first, native::Binding second,
+                     auto reference) {
+        auto bytes = native::read(root / path);
+        if (native::digest(bytes) != sha)
+            throw std::runtime_error(std::string("unexpected paired output shader: ") + path);
+        auto k = native::compile(bytes, {});
+        std::array<uint32_t, 32> a, b;
+        if (!k.single || k.threads != 1 || k.rows != 1 || k.input.step || k.uniform.step ||
+            k.output != first || k.secondOutput != second || k.accepts(1, 0, sizeof(a)) ||
+            !k.acceptsPair(first.step, second.step) || !k.acceptsPair(sizeof(a), sizeof(b)) ||
+            k.acceptsPair(first.step - 1, sizeof(b)) || k.acceptsPair(sizeof(a), second.step - 1))
+            throw std::runtime_error(std::string("unexpected paired output contract: ") + path);
+        auto pipeline = native::compileMetal(device, k.source);
+        auto out = [device newBufferWithLength:sizeof(a) options:MTLResourceStorageModeShared];
+        auto other = [device newBufferWithLength:sizeof(b) options:MTLResourceStorageModeShared];
+        if (!out || !other)
+            throw std::runtime_error("paired output allocation failed");
+        // Distinct sentinels expose writes into record gaps and either buffer's tail.
+        for (unsigned i = 0; i < a.size(); ++i) {
+            a[i] = 0xdead0000u + i;
+            b[i] = 0xbeef0000u + i;
+        }
+        memcpy(out.contents, a.data(), out.length);
+        memcpy(other.contents, b.data(), other.length);
+        reference(a, b);
+        auto cb = [queue commandBuffer];
+        auto e = [cb computeCommandEncoder];
+        [e setComputePipelineState:pipeline.state];
+        [e setBuffer:out offset:0 atIndex:1];
+        [e setBuffer:other offset:0 atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || memcmp(out.contents, a.data(), out.length) ||
+            memcmp(other.contents, b.data(), other.length))
+            throw std::runtime_error(std::string("paired output mismatch: ") + path);
+    };
+    // Both x3 shaders write the descriptor at +32 first, leaving each fourth word intact.
+    auto triples = [](auto &a, auto &b) {
+        for (unsigned i : {0u, 8u}) {
+            a[i] = b[i] = 0;
+            a[i + 1] = a[i + 2] = b[i + 1] = b[i + 2] = 1;
+        }
+    };
+    check("5a/5af5bbc0c326779959909b79f1ece8ee6a53016d7c516472cd60e3d8a86849b7.bin",
+          "280f18906c0eb963f7ea09b4b4b1a84a93837e5b3a2e847d975e88765281eeaf", {4, 32, 44}, {4, 0, 44},
+          triples);
+    check("fa/fa76832b6ac79c3645079b72249af2f67bbd5454751864d44f9063264e0a4e06.bin",
+          "9858c288752b8f57439362bea09693472eb70250630f43a4906351239ba5a0c2", {4, 32, 44}, {4, 0, 44},
+          triples);
+    check("e7/e74cb994939d4c263079e046a56fa4e3b1feaf1c64467b588147b17ef79e7c7f.bin",
+          "df12e42346b1a53188526c8ef874715dd9ae4ba90ffc0f060c9cbc9e8bb331e9", {5, 0, 80}, {5, 32, 48},
+          [](auto &a, auto &b) {
+              a[0] = 158;
+              a[1] = a[2] = a[3] = 0;
+              a[8] = a[11] = 0;
+              a[9] = a[10] = 1;
+              a[16] = a[17] = a[18] = a[19] = 0;
+              for (unsigned i : {0u, 8u}) {
+                  b[i] = b[i + 3] = 0;
+                  b[i + 1] = b[i + 2] = 1;
+              }
+          });
+    puts("3 paired raw outputs passed CPU and padding checks");
+}
 void r32Outputs(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
     enum Writes { ClearOne, ResetFour, Sparse, CopyCount, ClearAll, RootLimit, ProductLimit };
     struct Program {
@@ -807,6 +874,7 @@ int main(int argc, char **argv) try {
         maskedShuffles(device, queue);
         mipAgreement(device, queue);
         branchInitializers(device, queue, argv[1]);
+        pairedOutputs(device, queue, argv[1]);
         r32Outputs(device, queue, argv[1]);
         singleLane(device, queue, argv[1]);
         for (unsigned test = 0; test < std::size(fixtures); ++test)

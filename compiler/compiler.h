@@ -43,6 +43,10 @@ struct Kernel {
                         std::span<const uint32_t> params) const;
     std::array<unsigned, 4> channels{};
     Binding input{}, output{};
+    // Fixed stores in a single thread, no inputs. Separate, non-aliasing
+    // raw buffers at indices 1 and 3, in order of first use.
+    Binding secondOutput{};
+    bool acceptsPair(size_t firstBytes, size_t secondBytes) const;
     // Immutable scalar reads at buffer(2). step is total required bytes.
     Binding uniform{};
     // A nonzero size denotes a single atomic target, not a lane array.

@@ -8,6 +8,7 @@
 #include <exception>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -592,13 +593,16 @@ struct Lower {
             uint64_t end = start + width * 4;
             require(start % 4 == 0 && end <= UINT32_MAX &&
                     (r.stride == 1 || r.displacement + 4 * width <= r.stride));
-            auto &b = store ? kernel.output : kernel.input;
+            bool second = store && kernel.output.step &&
+                          (kernel.output.table != r.table || kernel.output.offset != r.offset);
+            auto &b = second ? kernel.secondOutput : store ? kernel.output : kernel.input;
             require(!b.step || (b.table == r.table && b.offset == r.offset));
             b = {r.table, r.offset, std::max(b.step, unsigned(end))};
             for (unsigned j = 0; j < width; ++j) {
                 auto idx = to_string(start / 4 + j);
                 if (store)
-                    body += "    out[" + idx + "] = " + get(r.src[j + 1]).msl() + ";\n";
+                    body +=
+                        (second ? "    other[" : "    out[") + idx + "] = " + get(r.src[j + 1]).msl() + ";\n";
                 else
                     put(r.dst[j], {Kind::Data, 0, "in[" + idx + "]"});
             }
@@ -915,6 +919,11 @@ kernel void specialized(texture2d<float,access::read> src [[texture(0)]],texture
                         "const uint* in [[buffer(0)]], device ";
         kernel.source += kernel.atomicBytes ? "atomic_uint" : "uint";
         kernel.source += "* out [[buffer(1)]], ";
+        if (kernel.secondOutput.step) {
+            require(kernel.single && !kernel.initializer && !kernel.guarded && !kernel.r32Output &&
+                    !kernel.input.step && !u.step);
+            kernel.source += "device uint* other [[buffer(3)]], ";
+        }
         if (u.step)
             kernel.source += "device const uint* params [[buffer(2)]], ";
         if (mode != Reduction::Direct)
@@ -1112,9 +1121,13 @@ bool Kernel::acceptsScatter(size_t lanes, std::span<const uint32_t> pairs, size_
     }
     return true;
 }
+bool Kernel::acceptsPair(size_t firstBytes, size_t secondBytes) const {
+    return route == Route::Metal && single && secondOutput.step && firstBytes >= output.step &&
+           secondBytes >= secondOutput.step;
+}
 bool Kernel::accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t uniformBytes,
                      bool identityR32Output) const {
-    if (r32Output && !identityR32Output)
+    if (secondOutput.step || (r32Output && !identityR32Output))
         return false;
     auto fits = [&](unsigned step, size_t length) {
         return !step || (lanes <= UINT32_MAX / step && lanes <= length / step);
@@ -1195,6 +1208,7 @@ bool interpretSingle(std::span<const uint8_t> container, std::span<const uint32_
     Coverage ir;
     int count = recordsFor(container, ir, false);
     auto &code = ir.operations;
+    std::optional<Binding> outputBinding;
     require(count > 1 && ir.blocks.size() == 1 && code[0].width == 1 && code[0].stride == 1);
     std::map<uint32_t, uint32_t> values;
     std::map<uint32_t, bool> pointers;
@@ -1231,6 +1245,11 @@ bool interpretSingle(std::span<const uint8_t> container, std::span<const uint32_
             set(params[r.displacement / 4]);
         } else if (op == "buffer_load_format_x" || op == "buffer_atomic_add" ||
                    op == "buffer_store_format_xyzw" || op.starts_with("buffer_store_dword")) {
+            if (op != "buffer_load_format_x") {
+                Binding binding{r.table, r.offset, 0};
+                require(!outputBinding || *outputBinding == binding);
+                outputBinding = binding;
+            }
             uint64_t address = uint64_t(src(0)) * r.stride + r.displacement;
             require(address % 4 == 0);
             size_t index = address / 4;

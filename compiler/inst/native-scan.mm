@@ -54,6 +54,9 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
                 printf("  exactly one group of %u; fixed output span %u B\n", k.threads, k.output.step);
             else if (k.single)
                 printf("  one thread only%s\n", k.r32Input ? ", identity R32Uint input" : "");
+            if (k.secondOutput.step)
+                printf("  second output: user[%u] + %u bytes, %u B minimum; check acceptsPair\n",
+                       k.secondOutput.table, k.secondOutput.offset, k.secondOutput.step);
             if (k.r32Output)
                 puts("  requires identity R32Uint output view; check accepts with identityR32Output");
             if (k.scatter)
