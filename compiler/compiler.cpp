@@ -1357,15 +1357,26 @@ bool ClearPass::fullOverwrite() const {
 }
 unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geometry,
                              std::span<const uint32_t> vertices, std::span<const float> object,
-                             std::span<const float> view) const {
-    if (route != Route::Mesh || !draw.groups || draw.groups > 65535 || (draw.root & (1u << 28)) ||
-        !draw.directGrid || !draw.verifiedBindings || !draw.immutable || !draw.depthOnly ||
-        !draw.noFragment || !draw.matchingRaster || !draw.preciseMath || geometry.size() < 3 ||
-        vertices.size() < 32 || object.size() < 16 || view.size() < 104)
+                             std::span<const float> view, MeshRemap mapping) const {
+    if (route != Route::Mesh || !draw.groups || draw.groups > 65535 || !draw.directGrid ||
+        !draw.verifiedBindings || !draw.immutable || !draw.depthOnly || !draw.noFragment ||
+        !draw.matchingRaster || !draw.preciseMath || geometry.size() < 3 || vertices.size() < 32 ||
+        object.size() < 16 || view.size() < 104)
         return 0;
     size_t records = geometry[0] & 0x1ffffu, base = 3 + 4 * records;
-    if (draw.groups > records || geometry.size() < base)
+    if (!records || geometry.size() < base)
         return 0;
+    std::span<const uint32_t> ids;
+    if (draw.root & (1u << 28)) {
+        unsigned offset = (draw.root & 1023) * 32, first = (draw.root >> 6) & 0x1ffff0;
+        if (meshIndirectSource.empty() || !mapping.identityR32Uint ||
+            mapping.heapRoot != meshConstantRoot + 2 || mapping.descriptorOffset != offset ||
+            mapping.heapBytes < offset + 32 || mapping.words.size() < first + draw.groups)
+            return 0;
+        ids = mapping.words.subspan(first, draw.groups);
+    } else if (draw.groups > records || !mapping.words.empty()) {
+        return 0;
+    }
     // Reject denormals and nonfinite values at each rounding point. The legacy
     // multiply returns positive zero for a zero operand. Keep translation separate.
     auto safe = [](float x) { return std::bit_cast<uint32_t>(x) == 0 || std::isnormal(x); };
@@ -1401,7 +1412,10 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
     // measured small-meshlet regime, and size for the entire draw.
     unsigned threadsNeeded = 32;
     for (unsigned group = 0; group < draw.groups; ++group) {
-        uint32_t a = geometry[3 + 4 * group], b = geometry[4 + 4 * group];
+        unsigned index = ids.empty() ? group : ids[group] & 65535;
+        if (index >= records)
+            return 0;
+        uint32_t a = geometry[3 + 4 * index], b = geometry[4 + 4 * index];
         unsigned nv = 1 + (a & 127), np = 1 + ((a >> 7) & 127);
         if (nv > 16 || np > 18)
             threadsNeeded = 128;
@@ -1889,7 +1903,8 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         k.meshlets = {9, ir.operations[1].offset, 1};
         k.meshObject = {9, ir.operations[object].offset, 64};
         k.meshView = {9, ir.operations[view].offset, 416};
-        k.source = R"MSL(#include <metal_stdlib>
+        auto emitMesh = [affine](bool indirect) {
+            std::string source = R"MSL(#include <metal_stdlib>
 using namespace metal;
 struct Vertex { float4 position [[position]]; };
 using Triangles = metal::mesh<Vertex, void, 128, 128, metal::topology::triangle>;
@@ -1899,9 +1914,14 @@ float4 legacy(float4 a, float b) {
 [[mesh]] void specialized(Triangles out, device const uint *m [[buffer(0)]],
     device const uint *v [[buffer(1)]], constant float4 *object [[buffer(2)]],
     constant float4 *view [[buffer(3)]], uint i [[thread_index_in_threadgroup]],
-    uint3 group [[threadgroup_position_in_grid]]) {
+)MSL";
+            if (indirect)
+                source += "    device const uint *remap [[buffer(4)]],\n";
+            source += "    uint3 group [[threadgroup_position_in_grid]]) {\n";
+            source += indirect ? "    uint index = remap[group.x] & 65535;" : "    uint index = group.x;";
+            source += R"MSL(
     uint base = 3 + 4*(m[0] & 0x1ffffu);
-    uint a = m[3+4*group.x], b = m[4+4*group.x];
+    uint a = m[3+4*index], b = m[4+4*index];
     uint count = 1+((a>>7)&127);
     if (!i) out.set_primitive_count(count);
     if (i <= (a&127)) {
@@ -1919,9 +1939,9 @@ float4 legacy(float4 a, float b) {
         float4 pos = fma(view[23],r.y,legacy(view[22],r.x));
         pos = fma(view[24],r.z,pos);
 )MSL";
-        k.source += affine ? "        out.set_vertex(i,Vertex{pos + view[25]});"
-                           : "        out.set_vertex(i,Vertex{fma(view[25],r.w,pos)});";
-        k.source += R"MSL(
+            source += affine ? "        out.set_vertex(i,Vertex{pos + view[25]});"
+                             : "        out.set_vertex(i,Vertex{fma(view[25],r.w,pos)});";
+            source += R"MSL(
     }
     if (i < count) {
         uint t = m[base+(b>>16)+((a&0x8000)<<1)+i];
@@ -1931,6 +1951,10 @@ float4 legacy(float4 a, float b) {
     }
 }
 )MSL";
+            return source;
+        };
+        k.source = emitMesh(false);
+        k.meshIndirectSource = emitMesh(true);
         return k;
     }
     if (std::string_view(ir.operations.front().name) == "d16_copy") {

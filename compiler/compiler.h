@@ -55,15 +55,23 @@ struct MeshDraw {
     bool directGrid = false, verifiedBindings = false, immutable = false;
     bool depthOnly = false, noFragment = false, matchingRaster = false, preciseMath = false;
 };
+struct MeshRemap {
+    unsigned heapRoot = 0, descriptorOffset = 0;
+    size_t heapBytes = 0;
+    bool identityR32Uint = false;
+    std::span<const uint32_t> words{};
+};
 struct Kernel {
     Route route;
     Binding meshlets{}, meshObject{}, meshView{};
     bool meshAffine = false;
+    // For root bit 28 bind the remap starting at ((root >> 6) & 0x1ffff0) words at slot 4.
+    std::string meshIndirectSource{};
     unsigned meshVertexRoot = 0, meshConstantRoot = 0;
     // Zero rejects the draw. Dispatch the returned width, never fewer threads.
     unsigned meshThreads(const MeshDraw &draw, std::span<const uint32_t> geometry,
                          std::span<const uint32_t> vertices, std::span<const float> object,
-                         std::span<const float> view) const;
+                         std::span<const float> view, MeshRemap remap = {}) const;
     // Depth is a candidate only. Bindings describe the original immutable
     // SRV spans required by canLinkDepth, not Metal arguments.
     Binding depthFrame{}, depthThreshold{};

@@ -1713,17 +1713,21 @@ void checkMeshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const nativ
     };
     NSError *error = nil;
     auto md = [MTLMeshRenderPipelineDescriptor new];
-    md.meshFunction = function(@(k.source.c_str()), @"specialized");
     md.maxTotalThreadsPerMeshThreadgroup = 128;
     md.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-    auto mesh = [device newRenderPipelineStateWithMeshDescriptor:md
-                                                         options:MTLPipelineOptionNone
-                                                      reflection:nil
-                                                           error:&error];
-    if (!mesh)
-        throw std::runtime_error(error.localizedDescription.UTF8String);
-    if (mesh.maxTotalThreadsPerMeshThreadgroup < 128)
-        throw std::runtime_error("unsupported mesh group size");
+    auto pipeline = [&](const std::string &source) {
+        md.meshFunction = function(@(source.c_str()), @"specialized");
+        auto state = [device newRenderPipelineStateWithMeshDescriptor:md
+                                                              options:MTLPipelineOptionNone
+                                                           reflection:nil
+                                                                error:&error];
+        if (!state)
+            throw std::runtime_error(error.localizedDescription.UTF8String);
+        if (state.maxTotalThreadsPerMeshThreadgroup < 128)
+            throw std::runtime_error("unsupported mesh group size");
+        return state;
+    };
+    auto mesh = pipeline(k.source), remapped = pipeline(k.meshIndirectSource);
     auto vd = [MTLRenderPipelineDescriptor new];
     vd.vertexFunction = function(@R"(#include <metal_stdlib>
 using namespace metal;
@@ -1822,7 +1826,26 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
     badIndex[base + triangles - 1] = 81; // First invalid local ID in group 1's last triangle.
     auto pos = buffer(positions), idx = buffer(indices);
     auto m = buffer(geometry), a = buffer(object), b = buffer(view);
-    auto render = [&](const native::MeshDraw &grid, id<MTLBuffer> vertices, unsigned threads) {
+    // Word zero is a decoy. The two selected ranges map to [0,0] and [1,0], with high bits set.
+    std::array<uint32_t, 130> words{};
+    words[0] = words[1] = 1;
+    words[64] = words[65] = 0xabc00000u;
+    words[128] = 0xffff0001u;
+    words[129] = 0x12340000u;
+    auto ids = buffer(words);
+    auto repeated = draw, reversed = draw;
+    constexpr unsigned descriptor = 0x145;
+    repeated.root = (1u << 28) | (64u << 6) | descriptor;
+    reversed.root = (1u << 28) | (128u << 6) | descriptor;
+    auto large = reversed;
+    large.groups = 1;
+    const native::MeshRemap remap{.heapRoot = k.meshConstantRoot + 2,
+                                  .descriptorOffset = descriptor * 32,
+                                  .heapBytes = (descriptor + 1) * 32,
+                                  .identityR32Uint = true,
+                                  .words = words};
+    auto render = [&](const native::MeshDraw &grid, id<MTLBuffer> vertices, unsigned threads,
+                      size_t firstIndex = 0) {
         auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.depthAttachment.texture = depth;
         pass.depthAttachment.loadAction = MTLLoadActionClear;
@@ -1830,7 +1853,8 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
         pass.depthAttachment.storeAction = MTLStoreActionStore;
         auto cb = [queue commandBuffer];
         auto enc = [cb renderCommandEncoderWithDescriptor:pass];
-        [enc setRenderPipelineState:vertices ? mesh : indexed];
+        bool indirect = grid.root & (1u << 28);
+        [enc setRenderPipelineState:vertices ? (indirect ? remapped : mesh) : indexed];
         [enc setDepthStencilState:state];
         [enc setCullMode:MTLCullModeNone];
         if (vertices) {
@@ -1838,16 +1862,20 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
             [enc setMeshBuffer:vertices offset:0 atIndex:1];
             [enc setMeshBuffer:a offset:0 atIndex:2];
             [enc setMeshBuffer:b offset:0 atIndex:3];
+            if (indirect) {
+                unsigned start = (grid.root >> 6) & 0x1ffff0u;
+                [enc setMeshBuffer:ids offset:start * sizeof(uint32_t) atIndex:4];
+            }
             [enc drawMeshThreadgroups:MTLSizeMake(grid.groups, 1, 1)
                 threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
                   threadsPerMeshThreadgroup:MTLSizeMake(threads, 1, 1)];
         } else {
             [enc setVertexBuffer:pos offset:0 atIndex:0];
             [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                            indexCount:indexCounts[grid.groups - 1]
+                            indexCount:indexCounts[grid.groups - 1] - firstIndex
                              indexType:MTLIndexTypeUInt16
                            indexBuffer:idx
-                     indexBufferOffset:0];
+                     indexBufferOffset:firstIndex * sizeof(uint16_t)];
         }
         [enc endEncoding];
         [cb commit];
@@ -1865,7 +1893,10 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
     auto small = draw;
     small.groups = 1;
     auto first = render(small, nil, 0);
+    auto second = render(draw, nil, 0, indexCounts[0]);
     auto expected = render(draw, nil, 0);
+    if (second == expected || second[height / 2 * width + 3 * width / 4] >= 0x3f800000u)
+        throw std::runtime_error("invalid large mesh reference");
     if (first == expected || first[height / 2 * width + width / 4] >= 0x3f800000u)
         throw std::runtime_error("invalid small mesh reference");
     for (auto x : {width / 4, 3 * width / 4})
@@ -1890,23 +1921,45 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
             vertices[off] = (x << 8) | (y & 255u);
             vertices[off + 1] = (y >> 8) | (z << 16);
         }
-        auto indirect = draw;
-        indirect.root = 0x10000000u;
         auto smallThreads = k.meshThreads(small, geometry, vertices, object, view);
         auto mixedThreads = k.meshThreads(draw, geometry, vertices, object, view);
         if (smallThreads != 32 || mixedThreads != 128 ||
-            k.meshThreads(indirect, geometry, vertices, object, view) ||
+            k.meshThreads(reversed, geometry, vertices, object, view) ||
             k.meshThreads(draw, badIndex, vertices, object, view) ||
             k.meshThreads(draw, geometry, vertices, std::span(object).first(15), view) ||
             k.meshThreads(draw, std::span(geometry).first(geometry.size() - 1), vertices, object, view) ||
             k.meshThreads(draw, geometry, std::span(vertices).first(vertices.size() - 2), object, view) ||
             k.meshThreads(draw, geometry, vertices, object, std::span(view).first(103)))
             throw std::runtime_error("unexpected mesh draw contract");
+        auto remapThreads = [&](const native::MeshDraw &grid, const native::MeshRemap &mapping) {
+            return k.meshThreads(grid, geometry, vertices, object, view, mapping);
+        };
+        auto badWords = words;
+        badWords[129] = 2;
+        auto wrongHeap = remap, wrongOffset = remap, shortHeap = remap, wrongFormat = remap;
+        auto truncated = remap, badID = remap;
+        --wrongHeap.heapRoot;
+        wrongOffset.descriptorOffset -= 32;
+        --shortHeap.heapBytes;
+        wrongFormat.identityR32Uint = false;
+        truncated.words = std::span(words).first(129);
+        badID.words = badWords;
+        for (const auto &invalid : {wrongHeap, wrongOffset, shortHeap, wrongFormat, truncated, badID})
+            if (remapThreads(reversed, invalid))
+                throw std::runtime_error("accepted invalid mesh remap");
         auto packed = buffer(vertices);
         if (render(small, packed, smallThreads) != first)
             throw std::runtime_error("small mesh depth mismatch for mode " + std::to_string(mode));
         if (render(draw, packed, mixedThreads) != expected)
             throw std::runtime_error("mixed mesh depth mismatch for mode " + std::to_string(mode));
+        auto checkRemap = [&](const native::MeshDraw &grid, unsigned width, const auto &reference) {
+            auto threads = remapThreads(grid, remap);
+            if (threads != width || render(grid, packed, threads) != reference)
+                throw std::runtime_error("remapped mesh mismatch for mode " + std::to_string(mode));
+        };
+        checkRemap(repeated, 32, first);
+        checkRemap(large, 128, second);
+        checkRemap(reversed, 128, expected);
     }
 }
 void meshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
@@ -1934,7 +1987,7 @@ void meshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::files
                 k.meshView != native::Binding{9, affine ? 96u : 160u, 416})
                 throw std::runtime_error(std::string("unexpected mesh specialization: ") + path);
             checkMeshDepth(device, queue, k);
-            printf("%.12s: 32/128-thread mesh draws matched indexed depth for all three permutations\n",
+            printf("%.12s: direct and remapped 32/128-thread draws matched indexed depth in all modes\n",
                    path + 3);
         }
 }
