@@ -79,7 +79,7 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
             auto m = native::compileMetal(device, k.source);
             printf("native %s, %ux%u %s: %s.metal\n",
                    k.halfSize.step
-                       ? (k.mipChannels == 1 ? "R32Float Q10 mip pair" : "RGBA32Float Q10 mip pair")
+                       ? (k.mipChannels == 1 ? "R32Float Q10 mip chain" : "RGBA32Float Q10 mip chain")
                    : k.scatter ? "checked scatter"
                    : k.columns ? "R32Uint column sum"
                    : k.sampled ? (k.array ? "RGBA8Unorm array center" : "RGBA8Unorm center")
@@ -108,6 +108,12 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
                 puts("  requires acceptsScatter on immutable pairs before dispatch");
             if (k.columns)
                 printf("  single group; check acceptsColumns with height in params[%u]\n", k.countWord);
+            if (k.eighthSize.step) {
+                auto tail = native::compileMetal(device, k.mipTail);
+                printf("  required second dispatch at eighth extents: texture(3) -> texture(4), user[%u] + "
+                       "%u, %s.metal\n",
+                       k.eighthSize.table, k.eighthSize.offset, tail.path.c_str());
+            }
             if (k.quarterSize.step) {
                 auto [gx, gy] = k.mipGroup();
                 printf("  quarter size: user[%u] + %u bytes at texture(3), SIMD32, exact %ux%ux1 groups\n",
@@ -262,6 +268,8 @@ int main(int argc, char **argv) try {
                     break;
                 }
                 auto pipeline = native::compileMetal(device, k.source);
+                if (k.eighthSize.step)
+                    native::compileMetal(device, k.mipTail);
                 printf("%.16s threads %ux%u SIMD %zu in %u B out %u B per lane %s\n", path.stem().c_str(),
                        k.threads, k.rows, size_t(pipeline.state.threadExecutionWidth), k.input.step,
                        k.output.step, pipeline.hit ? "archive hit" : "compiled");
@@ -278,7 +286,7 @@ int main(int argc, char **argv) try {
         printf("%u literal, %u uniform color, %u parity and %u conditional depth candidates, %u pixel "
                "fallbacks\n",
                pixels, uniforms, parity, depths, pixelFallback);
-        printf("%u native compute pipelines, %u compute fallbacks, %u invalid containers\n", compiled,
+        printf("%u native compute candidates, %u compute fallbacks, %u invalid containers\n", compiled,
                fallback, invalid);
         return invalid || !(compiled || pixels || uniforms || parity || vertices || depths);
     }

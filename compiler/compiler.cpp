@@ -217,7 +217,11 @@ enum class Kind {
     QuarterX,
     QuarterY,
     QuadNeighbors,
-    QuadAverage
+    QuadAverage,
+    EighthX,
+    EighthY,
+    TileNeighbors,
+    TileAverage
 };
 struct Value {
     Kind kind;
@@ -463,12 +467,23 @@ struct Lower {
         }
         auto b = get(r.src[1]);
         if (op == "v_lshrrev_b32" && r.width == 2 && a.kind == Kind::Literal &&
-            (a.number == 1 || a.number == 2) && kernel.rows == 8 && kernel.threads == 8) {
+            (a.number >= 1 && a.number <= 3) && kernel.rows == 8 && kernel.threads == 8) {
             if (b.kind == Kind::Linear && b.number == 1)
-                return {a.number == 1 ? Kind::HalfX : Kind::QuarterX};
+                return {a.number == 1 ? Kind::HalfX : a.number == 2 ? Kind::QuarterX : Kind::EighthX};
             if (b.kind == Kind::Row)
-                return {a.number == 1 ? Kind::HalfY : Kind::QuarterY};
+                return {a.number == 1 ? Kind::HalfY : a.number == 2 ? Kind::QuarterY : Kind::EighthY};
         }
+        // An 8x8 wave contains four disjoint 4x4 blocks. Encode the
+        // representative lane of each block as a two-bit tile coordinate.
+        if (op == "v_readlane_b32" && r.width == 2 && a.kind == Kind::QuadAverage &&
+            b.kind == Kind::Literal) {
+            require((b.number & ~36u) == 0);
+            unsigned tile = (b.number >> 2 & 1) | (b.number >> 4 & 2);
+            return {Kind::TileNeighbors, a.number, {}, 1u << tile};
+        }
+        if (op == "v_mul_legacy_f32" && r.width == 2 && a.kind == Kind::Literal && a.number == 0x3e800000 &&
+            b.kind == Kind::TileNeighbors && b.neighbors == 15)
+            return {Kind::TileAverage, b.number};
         // A fused quarter-scale multiply recreates the local 2x2 average
         // from the unscaled sum. Its old destination holds another quad.
         if (op == "v_fmac_f32" && r.width == 3 && a.kind == Kind::Literal && a.number == 0x3e800000 &&
@@ -477,7 +492,8 @@ struct Lower {
             require(acc.kind == Kind::QuadNeighbors && acc.number == b.number && !(acc.neighbors & 1));
             return {Kind::QuadNeighbors, b.number, {}, acc.neighbors | 1};
         }
-        if (op == "v_add_f32" && r.width == 2 && a.kind == Kind::QuadNeighbors) {
+        if (op == "v_add_f32" && r.width == 2 &&
+            (a.kind == Kind::QuadNeighbors || a.kind == Kind::TileNeighbors)) {
             require(b.kind == a.kind && a.number == b.number && !(a.neighbors & b.neighbors));
             return {a.kind, a.number, {}, a.neighbors | b.neighbors};
         }
@@ -548,17 +564,20 @@ struct Lower {
 
         std::string_view op = r.name;
         bool quarter = x.kind == Kind::QuarterX && y.kind == Kind::QuarterY;
-        if (store && (quarter || (x.kind == Kind::HalfX && y.kind == Kind::HalfY))) {
-            require(kernel.output.step && (bool(kernel.halfSize.step) == quarter) &&
-                    !kernel.quarterSize.step && kernel.sampled && !kernel.guarded && r.width == 15 &&
-                    r.stride == unsigned(kernel.array));
+        bool eighth = x.kind == Kind::EighthX && y.kind == Kind::EighthY;
+        if (store && (quarter || eighth || (x.kind == Kind::HalfX && y.kind == Kind::HalfY))) {
+            require(kernel.output.step && (bool(kernel.halfSize.step) == (quarter || eighth)) &&
+                    (bool(kernel.quarterSize.step) == eighth) && !kernel.eighthSize.step && kernel.sampled &&
+                    !kernel.guarded && r.width == 15 && r.stride == unsigned(kernel.array));
             if (kernel.array)
                 require(get(r.displacement).kind == Kind::Layer);
             // The full and reduced outputs must use exactly the same channel
             // projection. Missing channels repeat red, never implicit alpha.
             for (unsigned j = 0; j < 4; ++j) {
                 auto v = get(r.src[2 + j]);
-                require(v.kind == (quarter ? Kind::QuadAverage : Kind::Average) &&
+                require(v.kind == (eighth    ? Kind::TileAverage
+                                   : quarter ? Kind::QuadAverage
+                                             : Kind::Average) &&
                         v.number == kernel.channels[j]);
                 require(v.number == j || v.number == 0);
                 kernel.mipChannels = std::max(kernel.mipChannels, v.number + 1);
@@ -569,9 +588,11 @@ struct Lower {
                 require(b.table != r.table || b.offset != r.offset);
             auto step = kernel.mipChannels == 1 ? 4u : 16u;
             kernel.input.step = kernel.output.step = step;
-            if (quarter)
-                require(kernel.halfSize.table != r.table || kernel.halfSize.offset != r.offset);
-            (quarter ? kernel.quarterSize : kernel.halfSize) = {r.table, r.offset, step};
+            for (auto prev : {kernel.halfSize, kernel.quarterSize})
+                require(!prev.step || prev.table != r.table || prev.offset != r.offset);
+            (eighth    ? kernel.eighthSize
+             : quarter ? kernel.quarterSize
+                       : kernel.halfSize) = {r.table, r.offset, step};
             return;
         }
         if (op == "image_sample_l" || op == "image_sample_lz") {
@@ -994,6 +1015,16 @@ struct Lower {
                     src += "    if(((p.x|p.y)&1)==0) small.write(total*0.0625f,p.xy/2" + layer + ");\n";
                 }
                 src += "}\n";
+                if (kernel.eighthSize.step) {
+                    auto &tail = kernel.mipTail;
+                    tail = "#include <metal_stdlib>\nusing namespace metal;\nkernel void specialized(" +
+                           texture + "read> small [[texture(3)]]," + texture +
+                           "write> dst [[texture(4)]],uint3 p [[thread_position_in_grid]]) {\n";
+                    tail += "    float4 total=0;\n    for(uint i=0;i<4;i++) {\n        uint2 "
+                            "q=p.xy*2+uint2(i&1,i>>1);\n";
+                    tail += "        total+=small.read(q" + layer + ");\n    }\n";
+                    tail += "    dst.write(total*0.25f,p.xy" + layer + ");\n}\n";
+                }
             } else
                 kernel.source = imageSource(kernel);
             return kernel;

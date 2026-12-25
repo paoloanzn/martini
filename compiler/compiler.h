@@ -59,7 +59,10 @@ struct Kernel {
     // Non-aliasing mip pair (textures 1 and 2), R32Float for one sampled
     // channel or RGBA32Float for 2..4 sampled channels. Immutable Q10
     // input snapshot; dispatch one thread per 2x2 quad, not per pixel.
-    Binding halfSize{}, quarterSize{};
+    Binding halfSize{}, quarterSize{}, eighthSize{};
+    // Mandatory second dispatch for four levels: read slot 3, write slot 4
+    // over the eighth-size grid after synchronizing the quarter output.
+    std::string mipTail{};
     // Third output at texture(3): SIMD32, full mipGroup() groups over the half grid.
     std::array<unsigned, 2> mipGroup() const;
     unsigned mipChannels = 0;

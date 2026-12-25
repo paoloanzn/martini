@@ -379,6 +379,9 @@ int main(int argc, char **argv) {
     assert(three.quarterSize.step == 4 && three.acceptsMip(16, 8, wideScale, wide, 1, 32));
     assert(!three.acceptsMip(16, 8, wideScale, wide, 1, 64));
     assert(!three.acceptsMip(16, 8, wideScale, wide));
+    auto four = native::compile(load("abf6be71893a"), {});
+    assert(four.eighthSize.step == 4 && four.acceptsMip(16, 8, wideScale, wide, 1, 32));
+    assert(three.mipTail.empty() && !four.mipTail.empty());
     grid.fill(1.f);
     assert(!three.acceptsMip(8, 8, scale, grid, 1, 32));
     auto loop = load("d7b041be3f");

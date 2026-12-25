@@ -440,9 +440,8 @@ fn initializer(
     }
     Some(())
 }
-// A split array address or a second set of XORs is only supported for
-// a full, half and optionally quarter chain. Moves and shifts can occur
-// between stores. Check both axes against the original full-size SSA.
+// Moves and shifts can occur between stores. Check each reduced address
+// against the full-size SSA, including split XYZ and reused VGPRs.
 fn mip_stores(out: &[Record], levels: usize) -> Option<()> {
     let mut images = out.iter().filter(|r| r.name.starts_with(b"image_"));
     let sample = images.next()?;
@@ -461,6 +460,29 @@ fn mip_stores(out: &[Record], levels: usize) -> Option<()> {
             || store.displacement != full.displacement
         {
             return None;
+        }
+        if levels == 4 && level == 2 {
+            // Every sampled channel contributes one lane per 4x4 quadrant
+            // of the Wave64 tile. Exclude duplicates and unrelated reads.
+            let channels = sample.width.count_ones() as usize;
+            let reads = out
+                .iter()
+                .filter(|r| r.name.starts_with(b"v_readlane_b32\0"));
+            if reads.clone().count() != 4 * channels {
+                return None;
+            }
+            for (index, &channel) in store.src[2..2 + channels].iter().enumerate() {
+                if store.src[2..2 + index].contains(&channel) {
+                    return None;
+                }
+                let mut lanes = 0u64;
+                for r in reads.clone().filter(|r| r.src[0] == channel) {
+                    lanes |= 1 << (r.src[1] as u32);
+                }
+                if lanes != (1 | 1 << 4 | 1 << 32 | 1 << 36) {
+                    return None;
+                }
+            }
         }
         for axis in 0..2 {
             if !out.iter().any(|r| {
@@ -677,6 +699,20 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                     },
                     "s_mov_b32",
                 ) if src.len() == 1 => {
+                    // Mipmap4 array schedules can insert s_mov_b32 null, 0
+                    // between lane reads. Keep the site in the graph only.
+                    if mip_levels == 4
+                        && *dst
+                            == (Operand::Scalar {
+                                code: 125,
+                                dwords: 1,
+                            })
+                        && src[0] == Operand::Const(128)
+                        && i.reads.is_empty()
+                        && i.writes.is_empty()
+                    {
+                        continue;
+                    }
                     r.dst[0] = i.write(reg(*dst)?)?.0;
                     r.src[0] = read(i, src[0])?;
                 }
@@ -762,11 +798,22 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                     r.dst[0] = i.write(Reg::V(*d))?.0;
                     r.src[0] = i.read(Reg::V(*a))?.0.into();
                     r.width = (*mask / 4).into();
-                    if matches!(r.width, 2 | 16 | 18) && mip_levels != 3 {
-                        if b.insts.iter().filter(|i| i.name() == "image_store").count() != 3 {
+                    if matches!(r.width, 2 | 16 | 18) && mip_levels < 3 {
+                        mip_levels = b.insts.iter().filter(|i| i.name() == "image_store").count();
+                        if !matches!(mip_levels, 3 | 4) {
                             return None;
                         }
-                        mip_levels = 3;
+                        // Limit four-level reads to the Mipmap4 sampler layout.
+                        // TrailMap has a separate root signature (slot 6).
+                        if mip_levels == 4
+                            && !n.used.iter().any(|u| {
+                                u.kind == ResourceType::Sampler
+                                    && u.root == RootType::ImmediateSampler
+                                    && u.slot == 11
+                            })
+                        {
+                            return None;
+                        }
                     }
                 }
                 (Fields::Valu(v), _)
@@ -802,6 +849,29 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                         r.width = 4;
                         out.push(r);
                         continue;
+                    } else if i.name() == "v_readlane_b32" {
+                        // Only the fourth mip of a single Wave64 8x8 tile.
+                        // The generic operand loop tags the inline lane ID.
+                        let [
+                            Operand::Vector {
+                                reg: src,
+                                dwords: 1,
+                            },
+                            Operand::Const(128 | 132 | 160 | 164),
+                        ] = v.src.as_slice()
+                        else {
+                            return None;
+                        };
+                        let dst @ Reg::S(_) = reg(v.dst?)? else {
+                            return None;
+                        };
+                        if mip_levels != 4
+                            || i.writes.len() != 1
+                            || !matches!(i.reads.as_slice(), [(Reg::V(v), _), (Reg::S(126), _), (Reg::S(127), _)] if v == src)
+                        {
+                            return None;
+                        }
+                        r.dst[0] = i.write(dst)?.0;
                     } else if i.name() == "v_readfirstlane_b32"
                         && threads == 1
                         && rows == 1
@@ -913,7 +983,11 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                             && cs.threads == [8, 8, 1]
                             && blocks.len() == 1
                             && (index + 2 == b.insts.len()
-                                || (mip_levels == 3 && index + 3 == b.insts.len())) =>
+                                || (mip_levels == 3 && index + 3 == b.insts.len())
+                                || (mip_levels == 4
+                                    && out
+                                        .iter()
+                                        .any(|r| r.name.starts_with(b"image_store\0")))) =>
                         {
                             mip_levels = mip_levels.max(2);
                             (*x, *y, Some(*z), 3)
