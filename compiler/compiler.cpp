@@ -1155,13 +1155,16 @@ bool ShaderIR::validSSA() const {
 }
 bool canLinkMaterial(const Kernel &vertex, const Kernel &fragment, const MaterialDraw &draw,
                      std::span<const uint32_t> params, std::span<const MaterialSlot> slots) {
-    if (vertex.route != Route::Vertex || !vertex.fullscreenUV2 || fragment.route != Route::Material ||
-        !std::has_single_bit(draw.width) || !std::has_single_bit(draw.height) || draw.width > 16384 ||
-        draw.height > 16384 || draw.firstVertex || draw.vertexCount != 3 || !draw.nonIndexedTriangle ||
-        !draw.unitViewport || !draw.noCull || !draw.noCapture || !draw.singleSampleRGBA32 ||
-        !draw.fullWrites || !draw.noBlend || !draw.noDepthStencil || !draw.noAlphaToOne ||
-        !draw.verifiedPointViews || !draw.immutable || slots.size() != fragment.materialCount ||
-        params.size() < 32 || params[30] < params[31])
+    if (vertex.route != Route::Vertex || (!fragment.rasterMaterial && !vertex.fullscreenUV2) ||
+        fragment.route != Route::Material || !std::has_single_bit(draw.width) ||
+        !std::has_single_bit(draw.height) || draw.width > 16384 || draw.height > 16384 || draw.firstVertex ||
+        draw.vertexCount != 3 || !draw.nonIndexedTriangle || !draw.unitViewport || !draw.noCull ||
+        !draw.noCapture || !draw.singleSampleRGBA32 || !draw.fullWrites || !draw.noBlend ||
+        !draw.noDepthStencil || !draw.noAlphaToOne || !draw.verifiedPointViews || !draw.immutable ||
+        slots.size() != fragment.materialCount || params.size() < 32 || params[30] < params[31])
+        return false;
+    if (fragment.rasterMaterial &&
+        (params.size() < 34 || params[4] != draw.width || draw.width != draw.height || (params[32] & 8)))
         return false;
     for (size_t i = 0; i < slots.size(); ++i) {
         const auto &slot = slots[i];
@@ -1540,8 +1543,8 @@ std::vector<uint8_t> read(const std::filesystem::path &path) {
 }
 static bool pixelStage(std::string_view stage) {
     return stage == "pixel" || stage == "uniform_pixel" || stage == "parity_pixel" ||
-           stage == "material_pixel" || stage == "immediate_alpha" || stage == "alpha_depth" ||
-           stage == "radial_depth" || stage == "bypass_depth" || stage == "depth";
+           stage == "raster_material" || stage == "material_pixel" || stage == "immediate_alpha" ||
+           stage == "alpha_depth" || stage == "radial_depth" || stage == "bypass_depth" || stage == "depth";
 }
 bool ShaderIR::validSites() const {
     if (blocks.empty() || operations.empty() || operations.front().block != UINT32_MAX)
@@ -1730,16 +1733,28 @@ vertex float4 attributes(uint id [[vertex_id]],device const float *stream [[buff
         vertex.source = fullscreenSource(vertex.fullscreenFar);
         return vertex;
     }
-    if (std::string_view(ir.operations.front().name) == "material_pixel") {
+    bool raster = std::string_view(ir.operations.front().name) == "raster_material";
+    if (raster || std::string_view(ir.operations.front().name) == "material_pixel") {
         const auto &header = ir.operations.front(), &control = ir.operations.back();
-        if (count != 2 || mode != Reduction::Direct || !header.width || header.width > 5 ||
-            std::string_view(control.name) != "s_buffer_load_dwordx2" || control.width != 2 ||
-            control.stride || control.table != 9 || control.offset != 96 || control.displacement != 120) {
+        if (count != (raster ? 3 : 2) || mode != Reduction::Direct || !header.width || header.width > 5 ||
+            std::string_view(control.name) != (raster ? "s_buffer_load_dwordx4" : "s_buffer_load_dwordx2") ||
+            control.width != (raster ? 4 : 2) || control.stride || control.table != 9 ||
+            control.offset != (raster ? 32 : 96) || control.displacement != 120) {
             ir.rejection = "lower:material";
             return {Route::PixelFallback};
         }
+        if (raster) {
+            auto &size = ir.operations[1];
+            if (std::string_view(size.name) != "s_buffer_load_dword" || size.width != 1 || size.stride ||
+                size.table != control.table || size.offset != control.offset || size.displacement != 16) {
+                ir.rejection = "lower:material-size";
+                return {Route::PixelFallback};
+            }
+        }
         Kernel k{Route::Material};
-        k.uniform = {control.table, control.offset, 128};
+        k.rasterMaterial = raster;
+        k.materialHeap = raster ? 10 : 15;
+        k.uniform = {control.table, control.offset, 120 + 4 * control.width};
         k.materialCount = header.width;
         std::string fields, args, reads;
         for (unsigned j = 0; j < header.width; ++j) {

@@ -56,6 +56,8 @@ struct Kernel {
     Binding alphaIndices{}, alphaScale{}, alphaThreshold{}, alphaSampler{}, alphaTextures{};
     bool radialBypass = false;  // Require a uniform branch around all dynamic sampling.
     bool fullscreenUV2 = false; // Row 1 is clip position, row 2 is UV.
+    bool rasterMaterial = false;
+    unsigned materialHeap = 0;
     unsigned materialCount = 0;
     std::array<unsigned, 5> materialOffsets{};
     bool fullscreenUV = false;  // Original Generic row 1 is (U,V,0,1).

@@ -613,6 +613,7 @@ void materialChecks(id<MTLDevice> device, id<MTLCommandQueue> queue, const auto 
     constexpr struct {
         const char *path, *sha;
         std::array<unsigned, 5> offsets;
+        bool raster = false;
     } programs[] = {
         {"02/02e297d5288e24b0ba6377ce26a6cde3bc0b6f1632f1acc63de3cb76e9c4b8b6.bin",
          "e7e7d28f7cdc25f1e3c7d57bbda730dcaada1684d976e6c09c021da919365c24",
@@ -659,48 +660,118 @@ void materialChecks(id<MTLDevice> device, id<MTLCommandQueue> queue, const auto 
         {"04/04357bdd338e36d9ca7d33b7b616b0c22858120632c6ec5666f4b53b2da21e00.bin",
          "33e9ed9a01e3db532def739dad5e9f2641b5766566882ad95cedf38f0ab30127",
          {32, 48, 64, 80, 96}},
+        // Raster-position variants share one reciprocal for X and Y.
+        {"d1/d126bcae5d5d8d265bc488b28b2b25ed311c9c2c611e5feffd68fc79633a2169.bin",
+         "7701df719f1fa351c6038dd6d467f46baf4d5fcbe98f7484739bfeedeaf8da59",
+         {32},
+         true},
+        {"fa/fa455c8a3c32577b4cd66e1d740d47af3d4dfb4c1483028eae1c5d797ea71a19.bin",
+         "cd0bfb80b232b13e08039eec260798a8aadd99c927722d55542b3473b5ca3a4a",
+         {32, 48},
+         true},
+        {"0d/0d1575a396dfe513750361b2a074e51b143e6e1cb3a95f6a640186db5d2ecc31.bin",
+         "eabe3f77918002bdb698fd1529f3d3d30c16334491a7c59656dd3fd521efa1b4",
+         {32, 64},
+         true},
+        {"39/3964e455e27fddc9bcc50eb115552e8c9c5cc35069e9065dc743d288a3d9d163.bin",
+         "4887bcbb8c113cc1bde762fee92e91c1d26d7b44bc633786132c36cd7ebc2d4b",
+         {32, 80},
+         true},
+        {"b7/b7cfd8dda91ebb6b6fe869c85ed2b2639d38b7b6f3885a48c4f6dfab6f204d9c.bin",
+         "cbc8baa3a09cca2ab19aa2342142ee3bafbe4767b2c833300c913f613279e943",
+         {32, 96},
+         true},
+        {"fc/fcee612943c008e066ee64fbb93fc743df14f1d577f460bc0ee07976dd02ff5b.bin",
+         "d6721e16b1a7932b47ff46c82bb15f7632f373b087b1d48c26d6f12889a37b29",
+         {32, 48, 64},
+         true},
+        {"6f/6f6a36032a2d216dd4009d4b6c0507cc3b6112f382bc932e755439bd6f26f865.bin",
+         "63dbd9e796f39e3e7a62fcb45111e26603ba60bb2a86fbf9a64b00b58d30bfaa",
+         {32, 48, 80},
+         true},
+        {"2f/2f973dc467bf0cab3ccd87be3a983b50ee0668b5342628e2c9f12f11a4096603.bin",
+         "d2f3898c989710813b173d55d8226e5946282797712e1a824cc830c7529c1633",
+         {32, 48, 96},
+         true},
+        {"b9/b948b9d8a45811ee3d638afa0c9ed9e188a2b53ed6d9acf65abf1f559345a7ee.bin",
+         "b018c43618d968e6ca28adcbd1c0795be7157d5786d0ed5eb148bc48c530599a",
+         {32, 64, 80},
+         true},
+        {"28/280967ad158cee0b8b4c4137e2dac7a80f66005ad419b6569d91e856680c51da.bin",
+         "35c0787a9e28d9f95673294dcc94dfdcac4e9cb2de91c8355b0d3c86554c2eac",
+         {32, 64, 96},
+         true},
+        {"f0/f02418839edb26508593399add44eb0ac24947dad1f58fceec8d2a9d31a52f50.bin",
+         "987b9d7c8670f73c816bbe6916f70f979576516f1618376b5075ee237f5323ed",
+         {32, 80, 96},
+         true},
+        {"99/994eedc5d4fa12015e240793fdf73e55de2b3c968fe902956e89415b9ea5c59a.bin",
+         "5fb9d4ad5b86cfa0aa4fbdab3f3f8a6f097d1d595d12a0e38fe3ad5c2b4d2e30",
+         {32, 48, 64, 80},
+         true},
+        {"22/22d21ee7c2852275ec13642c23eca61b67448b91960f2c1a6cbb77ee7fc8e39a.bin",
+         "5699e5ba007b78b034b6a20ecba02eaf8e35229f12ea5ec9c388553fc426691e",
+         {32, 48, 64, 96},
+         true},
+        {"5c/5c472b7d17c39392a6a35cd3e2d93dd1e5d5720a81bd3a8bcb31c3aa3cb7b3e0.bin",
+         "dd23138be92c06fe4dae8609fe7ba91de121241db33069149f7746fb27d057c9",
+         {32, 48, 80, 96},
+         true},
+        {"bc/bcc8d92a0bd59d1cb13153076bb4620fee89b74973557f8abe94a8373b9d32a4.bin",
+         "413a90444d53122e9c48c07b510eeeb60f529de49d71a2b20756cfc90e1349e1",
+         {32, 64, 80, 96},
+         true},
+        {"8c/8cc145f51766de800931356ea1be0eddbb5ff4c3bdb440af4f2303fe1630e089.bin",
+         "a9e8dc80fd41a80e5f8334aa11e8619e3edeab3629db7895877f15fb4119da43",
+         {32, 48, 64, 80, 96},
+         true},
     };
-    constexpr unsigned w = 64, h = 32;
+    constexpr unsigned w = 64;
     constexpr MTLScissorRect rect{5, 3, 51, 23};
-    const native::MaterialDraw draw{.width = w,
-                                    .height = h,
-                                    .vertexCount = 3,
-                                    .textureHeapBytes = 16 * 32,
-                                    .nonIndexedTriangle = true,
-                                    .unitViewport = true,
-                                    .noCull = true,
-                                    .noCapture = true,
-                                    .singleSampleRGBA32 = true,
-                                    .fullWrites = true,
-                                    .noBlend = true,
-                                    .noDepthStencil = true,
-                                    .noAlphaToOne = true,
-                                    .verifiedPointViews = true,
-                                    .immutable = true};
-    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
-                                                                   width:w
-                                                                  height:h
-                                                               mipmapped:NO];
-    desc.storageMode = MTLStorageModeShared;
-    auto region = MTLRegionMake2D(0, 0, w, h);
     // Distinct normal floats per attachment, coordinate and channel, with positive zero mixed in.
     auto input = [](unsigned t, unsigned i) { return i % 19 ? 0xbf000000u + (t << 16) + i : 0u; };
     auto seed = [](unsigned t, unsigned i) { return 0x40000000u + (t << 16) + i; };
-    std::array<uint32_t, w * h * 4> words;
-    for (auto [path, sha, offsets] : programs)
+    for (auto [path, sha, offsets, raster] : programs)
         @autoreleasepool {
             auto fragment = compile(path, sha, native::Route::Material, @"specialized");
             const auto &k = fragment.kernel;
             unsigned count = std::find(offsets.begin(), offsets.end(), 0u) - offsets.begin();
-            if (k.materialCount != count || k.materialOffsets != offsets)
+            if (k.rasterMaterial != raster || k.materialCount != count || k.materialOffsets != offsets)
                 throw std::runtime_error(std::string("unexpected material layout: ") + path);
+            const unsigned h = raster ? w : 32;
+            const native::MaterialDraw draw{.width = w,
+                                            .height = h,
+                                            .vertexCount = 3,
+                                            .textureHeapBytes = 16 * 32,
+                                            .nonIndexedTriangle = true,
+                                            .unitViewport = true,
+                                            .noCull = true,
+                                            .noCapture = true,
+                                            .singleSampleRGBA32 = true,
+                                            .fullWrites = true,
+                                            .noBlend = true,
+                                            .noDepthStencil = true,
+                                            .noAlphaToOne = true,
+                                            .verifiedPointViews = true,
+                                            .immutable = true};
+            auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+                                                                           width:w
+                                                                          height:h
+                                                                       mipmapped:NO];
+            desc.storageMode = MTLStorageModeShared;
+            auto region = MTLRegionMake2D(0, 0, w, h);
+            std::vector<uint32_t> words(w * h * 4);
             auto pipeline = [MTLRenderPipelineDescriptor new];
             pipeline.vertexFunction = vertex.function;
             pipeline.fragmentFunction = fragment.function;
             auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
             Texture sources[5]{};
             // The unsigned layer range [start, end) at bytes 120 and 124 is empty.
-            std::array<uint32_t, 32> params{};
+            std::vector<uint32_t> params(raster ? 34 : 32);
+            if (raster) {
+                params[4] = w;
+                params[32] = 4; // Other flags do not enable RGB normalization.
+            }
             params[30] = 7;
             params[31] = 5;
             std::vector<native::MaterialSlot> slots;
@@ -732,6 +803,18 @@ void materialChecks(id<MTLDevice> device, id<MTLCommandQueue> queue, const auto 
             live[30] = live[31] - 1;
             if (native::canLinkMaterial(vertex.kernel, k, draw, live, slots))
                 throw std::runtime_error(std::string("accepted live material loop: ") + path);
+            if (raster) {
+                auto wrongSize = params, normalize = params;
+                wrongSize[4] = w / 2;
+                normalize[32] |= 8;
+                auto rectangle = draw;
+                rectangle.height = h / 2;
+                if (native::canLinkMaterial(vertex.kernel, k, draw, wrongSize, slots) ||
+                    native::canLinkMaterial(vertex.kernel, k, draw, normalize, slots) ||
+                    native::canLinkMaterial(vertex.kernel, k, rectangle, params, slots) ||
+                    native::canLinkMaterial(vertex.kernel, k, draw, std::span(params).first(33), slots))
+                    throw std::runtime_error(std::string("accepted invalid raster material: ") + path);
+            }
             if (!native::canLinkMaterial(vertex.kernel, k, draw, params, slots))
                 throw std::runtime_error(std::string("unsupported material draw: ") + path);
             NSError *error = nil;
@@ -741,7 +824,7 @@ void materialChecks(id<MTLDevice> device, id<MTLCommandQueue> queue, const auto 
             auto cb = [queue commandBuffer];
             auto enc = [cb renderCommandEncoderWithDescriptor:pass];
             [enc setRenderPipelineState:state];
-            [enc setViewport:MTLViewport{0, 0, w, h, 0, 1}];
+            [enc setViewport:MTLViewport{0, 0, w, double(h), 0, 1}];
             [enc setCullMode:MTLCullModeNone];
             [enc setScissorRect:rect];
             for (unsigned t = 0; t < count; ++t)

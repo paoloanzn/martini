@@ -2120,9 +2120,10 @@ fn export_alpha(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option
     Some(out)
 }
 
-// Conditional specialization: the draw must supply row-2 fullscreen UVs,
-// exact centers and frozen point-sampled views, and prove unsigned CB[30]
-// >= CB[31]. Only that edge bypasses the layer loop. Keep the original CFG.
+// Both routes require exact texel centers, frozen point-sampled views and
+// unsigned CB[30] >= CB[31] to bypass the layer loop. material_pixel uses
+// row-2 fullscreen UVs. raster_material requires CB[4] == width == height
+// and (CB[32] & 8) == 0; the x4 control read extends through byte 135.
 mod material {
     use super::*;
     use pixel_ops::{Definitions, check, load, s, sop, v, valu};
@@ -2138,9 +2139,8 @@ mod material {
         p: &Program,
         st: &Structured,
         io: &io::Io,
-        res: &Resources,
         header: &mut Record,
-    ) -> Option<(Definitions, Channels, Record)> {
+    ) -> Option<(Definitions, Channels)> {
         use Operand::{Const, Literal};
         let block = p.blocks.first()?;
         let e = &block.insts;
@@ -2284,7 +2284,6 @@ mod material {
         if count != 4 {
             ops.push(pair.clone());
         }
-        let shifts = ops.len();
         let shift_regs = match count {
             3 => [0, 8, 46, 0, 0],
             5 => [0, 8, 30, 28, 62],
@@ -2296,7 +2295,6 @@ mod material {
         if count == 1 {
             ops.push(cmp.clone());
         }
-        let textures = ops.len();
         let tex_regs = match count {
             3 => [56, 8, 20, 0, 0],
             5 => [72, 8, 20, 88, 36],
@@ -2320,50 +2318,18 @@ mod material {
         let samples = ops.len();
         let mut channels = Channels::new();
         for j in 0..count {
-            let sample = &e[samples + j];
-            let Fields::Image {
-                data: Operand::Vector { reg, .. },
-                ..
-            } = sample.fields
-            else {
-                return None;
-            };
-            let rgb = header.src[j] == 48;
-            let words = if rgb { 3 } else { 4 };
-            if u16::from(reg.checked_add(words)?) > n.vgprs {
-                return None;
-            }
             ops.push((
                 "image_sample",
-                Fields::Image {
-                    data: Operand::Vector { reg, dwords: words },
-                    addr: if count == 5 {
-                        vec![v(11), v(10)]
-                    } else {
-                        vec![Operand::Vector {
-                            reg: uv[0],
-                            dwords: 2,
-                        }]
-                    },
-                    rsrc: s(tex_regs[j], 8),
-                    sampler: Some(s(sampler, 4)),
-                    dmask: if rgb { 7 } else { 15 },
-                    dim: 1,
-                    unorm: false,
-                    r128: false,
-                    a16: false,
-                    d16: false,
-                    tfe: false,
-                    lwe: false,
-                    cache: Default::default(),
-                },
+                sample_fields(
+                    &e[samples + j],
+                    n.vgprs,
+                    uv,
+                    tex_regs[j],
+                    sampler,
+                    header.src[j] as u32,
+                    &mut channels,
+                )?,
             ));
-            for k in 0..words {
-                channels.insert(
-                    sample.write(Reg::V(reg + k))?,
-                    (header.src[j] as u32, k as usize),
-                );
-            }
         }
         if count == 4 {
             pair_site = ops.len();
@@ -2382,15 +2348,100 @@ mod material {
         if count == 4 {
             ops.push(cmp);
         }
-        let LaneExit::Branch {
-            when,
-            taken,
-            not_taken: 1,
-        } = st.exits[0]
+        let compare = e.iter().find(|i| i.name() == "s_cmp_ge_u32")?;
+        let (_, branch) = uniform_edge(p, st, 0, compare)?;
+        ops.push(("s_cbranch_scc1", branch));
+        let defs = check(e, &ops, p.inputs.iter().copied().collect())?;
+        for reg in [Reg::S(control), Reg::S(control + 1)] {
+            if compare.read(reg)? != e[pair_site].write(reg)? {
+                return None;
+            }
+        }
+        Some((defs, channels))
+    }
+
+    // Both families export the sampled channels verbatim except byte 48,
+    // whose RGB result must be completed by an explicit one in finish().
+    fn sample_fields(
+        i: &Inst,
+        vgprs: u16,
+        uv: [u8; 2],
+        texture: u8,
+        sampler: u8,
+        offset: u32,
+        channels: &mut Channels,
+    ) -> Option<Fields> {
+        let Fields::Image {
+            data: Operand::Vector { reg, .. },
+            ..
+        } = i.fields
         else {
             return None;
         };
-        let branch = e.last()?;
+        let dwords = if offset == 48 { 3 } else { 4 };
+        if u16::from(reg.checked_add(dwords)?) > vgprs {
+            return None;
+        }
+        for k in 0..dwords {
+            channels.insert(i.write(Reg::V(reg + k))?, (offset, k as usize));
+        }
+        let addr = if uv[1] == uv[0] + 1 {
+            vec![Operand::Vector {
+                reg: uv[0],
+                dwords: 2,
+            }]
+        } else {
+            vec![v(uv[0]), v(uv[1])]
+        };
+        Some(Fields::Image {
+            data: Operand::Vector { reg, dwords },
+            addr,
+            rsrc: s(texture, 8),
+            sampler: Some(s(sampler, 4)),
+            dmask: if offset == 48 { 7 } else { 15 },
+            dim: 1,
+            unorm: false,
+            r128: false,
+            a16: false,
+            d16: false,
+            tfe: false,
+            lwe: false,
+            cache: Default::default(),
+        })
+    }
+
+    fn sites(e: &[Inst], name: &str) -> Vec<usize> {
+        e.iter()
+            .enumerate()
+            .filter_map(|(j, i)| (i.name() == name).then_some(j))
+            .collect()
+    }
+
+    // Raster variants use position rather than interpolated UVs. Keep the
+    // selected normalization condition tied to the original x4 load.
+    struct Raster {
+        mask: u8,
+        flags: (Reg, Value),
+    }
+
+    // Check the machine edge and the exact uniform condition in the lane CFG.
+    fn uniform_edge(
+        p: &Program,
+        st: &Structured,
+        b: usize,
+        compare: &Inst,
+    ) -> Option<(usize, Fields)> {
+        let block = &p.blocks[b];
+        let branch = block.insts.last()?;
+        let LaneExit::Branch {
+            when,
+            taken,
+            not_taken,
+        } = st.exits[b]
+        else {
+            return None;
+        };
+        let scc = compare.write(Reg::Scc)?;
         let delta = p
             .blocks
             .get(taken)?
@@ -2398,41 +2449,325 @@ mod material {
             .checked_sub(branch.machine.offset + 4)?;
         if delta % 4 != 0
             || delta / 4 > i16::MAX as usize
-            || block.exit
-                != (Exit::Branch {
-                    taken,
-                    not_taken: 1,
-                })
-        {
-            return None;
-        }
-        ops.push((
-            "s_cbranch_scc1",
-            Fields::Sopp {
-                imm: (delta / 4) as u16,
-            },
-        ));
-        let defs = check(e, &ops, p.inputs.iter().copied().collect())?;
-        let compare = e.iter().find(|i| i.name() == "s_cmp_ge_u32")?;
-        let scc = compare.write(Reg::Scc)?;
-        for reg in [Reg::S(control), Reg::S(control + 1)] {
-            if compare.read(reg)? != e[pair_site].write(reg)? {
-                return None;
-            }
-        }
-        if branch.read(Reg::Scc)? != scc
+            || not_taken != b + 1
+            || block.exit != (Exit::Branch { taken, not_taken })
+            || branch.read(Reg::Scc)? != scc
             || st.bools.node(when)? != (Atom::Uniform(scc), Bool::FALSE, Bool::TRUE)
         {
             return None;
         }
-        let result = bindings(
-            n,
-            res,
-            e,
-            header,
-            [indices, shifts, textures, samples, pair_site],
-        )?;
-        Some((defs, channels, result))
+        Some((
+            taken,
+            Fields::Sopp {
+                imm: (delta / 4) as u16,
+            },
+        ))
+    }
+
+    // Position.xy * rcp(float(CB[4])) is the same center grid only for a
+    // matching square power-of-two viewport. The linker must check CB[4].
+    fn raster_entry(
+        n: &winmac_shader::NativeProgram,
+        p: &Program,
+        st: &Structured,
+        io: &io::Io,
+        header: &mut Record,
+    ) -> Option<(Definitions, Channels, Raster)> {
+        use Operand::{Const, Literal};
+        let block = p.blocks.first()?;
+        let e = &block.insts;
+        let count = header.width as usize;
+        // The narrow SGPR schedule reuses s0:7 for successive descriptors.
+        let (mask, cb, control, sampler) = match (count, n.vgprs) {
+            (1, 28) => (36, 16, 28, 44),
+            (2, 32) => (36, 24, 28, 40),
+            (3, 36) => (40, 32, 28, 44),
+            (4, 38 | 40) if e.get(4)?.write(Reg::S(8)).is_some() => (52, 44, 40, 56),
+            (4, 40) | (5, 42) => (36, 16, 28, 12),
+            _ => return None,
+        };
+        let narrow = sampler == 12;
+        if e.len() != 24 + 4 * count
+            || !block.preds.is_empty()
+            || !block.phis.is_empty()
+            || io.initialized_sgprs != Some(14)
+            || st.guards[0].iter().any(Option::is_some)
+            || !st.discards.is_empty()
+        {
+            return None;
+        }
+        let input = |r| {
+            p.inputs
+                .iter()
+                .find(|(reg, _)| *reg == Reg::V(r))
+                .map(|(_, id)| *id)
+        };
+        let bary = |index| io::Input::Barycentric {
+            kind: io::Barycentric::PerspectiveCenter,
+            index,
+        };
+        if io.inputs
+            != [
+                (input(0)?, bary(0)),
+                (input(1)?, bary(1)),
+                (input(2)?, io::Input::Position(0)),
+                (input(3)?, io::Input::Position(1)),
+            ]
+            || io.interps.len() != 2
+        {
+            return None;
+        }
+        let zero = Const(128);
+        let mov = |dst, src| ("s_mov_b32", sop(s(dst, 1), &[src]));
+        let table = if narrow { 20 } else { 14 };
+        let exec = s(126, 2);
+        let mut ops = vec![
+            ("s_mov_b64", sop(s(mask, 2), &[exec])),
+            ("s_wqm_b64", sop(exec, &[exec])),
+            mov(table, s(9, 1)),
+            mov(table + 1, zero),
+            if narrow {
+                mov(124, s(12, 1))
+            } else {
+                mov(8, s(11, 1))
+            },
+            ("s_load_dwordx4", load(s(cb, 4), s(table, 2), 32)),
+        ];
+        if narrow {
+            ops.extend([mov(8, s(11, 1)), mov(11, zero)]);
+        } else {
+            ops.push(mov(11, zero));
+        }
+        let sampler_start = if narrow { 10 } else { 7 };
+        let words = [
+            mov(sampler, zero),
+            mov(sampler + 1, Literal(0x00c00000)),
+            ("s_brev_b32", sop(s(sampler + 2, 1), &[Const(168)])),
+            mov(sampler + 3, zero),
+        ];
+        let [flags] = sites(e, "s_buffer_load_dwordx4")[..] else {
+            return None;
+        };
+        let [cmp] = sites(e, "s_cmp_ge_u32")[..] else {
+            return None;
+        };
+        let [convert] = sites(e, "v_cvt_f32_u32")[..] else {
+            return None;
+        };
+        let [rcp] = sites(e, "v_rcp_iflag_f32")[..] else {
+            return None;
+        };
+        let [x, y] = sites(e, "v_mul_legacy_f32")[..] else {
+            return None;
+        };
+        let loads = sites(e, "s_buffer_load_dword");
+        if loads.len() != count + 1
+            || sites(e, "v_interp_p1_f32").len() != 2
+            || sites(e, "v_interp_p2_f32").len() != 2
+        {
+            return None;
+        }
+        let dim = u8::from(narrow);
+        let tmp = if narrow { 0 } else { 4 };
+        let Reg::V(uv) = e[x].writes.first()?.0 else {
+            return None;
+        };
+        if !matches!(uv, 2 | 6 | 9) {
+            return None;
+        }
+        for (site, producer, r) in [
+            (convert, loads[0], Reg::S(dim)),
+            (rcp, convert, Reg::V(tmp)),
+            (x, rcp, Reg::V(tmp)),
+            (y, rcp, Reg::V(tmp)),
+            (cmp, flags, Reg::S(control)),
+            (cmp, flags, Reg::S(control + 1)),
+        ] {
+            if e[site].read(r)? != e[producer].write(r)? {
+                return None;
+            }
+        }
+        if e[x].read(Reg::V(2))? != input(2)? || e[y].read(Reg::V(3))? != input(3)? {
+            return None;
+        }
+        let mut channels = Channels::new();
+        let (mut index, mut shift, mut texture, mut sample) = (0, 0, 0, 0);
+        let shift_regs = if narrow {
+            [0; 5]
+        } else if count == 1 {
+            [1; 5]
+        } else {
+            [0, 9, 13, 32, 0]
+        };
+        let tex_regs = if narrow { [0; 5] } else { [0, 16, 24, 32, 0] };
+        let mut indices = [0; 5];
+        let (_, branch) = uniform_edge(p, st, 0, &e[cmp])?;
+        let mut seen = [false; 2];
+        for (j, i) in e.iter().enumerate().take(e.len() - 1).skip(ops.len()) {
+            if (sampler_start..sampler_start + 4).contains(&j) {
+                ops.push(words[j - sampler_start].clone());
+                continue;
+            }
+            if !narrow && j == 11 {
+                ops.push(mov(124, s(12, 1)));
+                continue;
+            }
+            let fields = match i.name() {
+                "v_interp_p1_f32" | "v_interp_p2_f32" => {
+                    let Fields::Vintrp {
+                        dst,
+                        attr:
+                            Operand::Attr {
+                                chan: chan @ 0..=1, ..
+                            },
+                        ..
+                    } = i.fields
+                    else {
+                        return None;
+                    };
+                    let Reg::V(d) = reg(dst)? else { return None };
+                    if u16::from(d) >= n.vgprs {
+                        return None;
+                    }
+                    let phase = u8::from(i.name() == "v_interp_p2_f32");
+                    if phase == 1 {
+                        let (
+                            _,
+                            io::Interp::Interpolated {
+                                attribute,
+                                barycentric: io::Barycentric::PerspectiveCenter,
+                                first,
+                                unless,
+                            },
+                        ) = io.interps.iter().find(|(site, _)| *site == (0, j))?
+                        else {
+                            return None;
+                        };
+                        if *attribute
+                            != (io::Attribute {
+                                usage: Usage::Generic,
+                                row: 1,
+                                channel: chan,
+                                high: false,
+                            })
+                            || first.len() != 1
+                            || first[0].0 != 0
+                            || !unless.is_empty()
+                            || seen[chan as usize]
+                        {
+                            return None;
+                        }
+                        seen[chan as usize] = true;
+                    }
+                    Fields::Vintrp {
+                        dst,
+                        src: v(phase),
+                        attr: Operand::Attr {
+                            index: 0,
+                            chan,
+                            high: false,
+                        },
+                    }
+                }
+                "s_buffer_load_dword" if j == loads[0] => load(s(dim, 1), s(cb, 4), 16),
+                "s_buffer_load_dword" if index < count => {
+                    let Fields::Smem { offset, .. } = i.fields else {
+                        return None;
+                    };
+                    if !matches!(offset, 32 | 48 | 64 | 80 | 96)
+                        || (index == 0 && offset != 32)
+                        || (index > 0 && header.src[index - 1] >= offset as u64)
+                    {
+                        return None;
+                    }
+                    header.src[index] = offset as u64;
+                    let dst = if narrow {
+                        if count == 5 {
+                            [0, 22, 9, 0, 0][index]
+                        } else {
+                            [0, 9, 0, 0][index]
+                        }
+                    } else {
+                        index as u8 + 1
+                    };
+                    indices[index] = dst;
+                    index += 1;
+                    load(s(dst, 1), s(cb, 4), offset)
+                }
+                "s_buffer_load_dwordx4" => load(s(control, 4), s(cb, 4), 120),
+                "v_cvt_f32_u32" => valu(v(tmp), &[s(dim, 1)]),
+                "v_rcp_iflag_f32" => valu(v(tmp), &[v(tmp)]),
+                "v_mul_legacy_f32" => {
+                    let k = u8::from(j == y);
+                    valu(v(uv + k), &[v(2 + k), v(tmp)])
+                }
+                "s_lshl_b32" if shift < index => {
+                    let k = shift;
+                    shift += 1;
+                    sop(s(shift_regs[k], 1), &[s(indices[k], 1), Const(133)])
+                }
+                "s_load_dwordx8" if texture < shift => {
+                    let k = texture;
+                    texture += 1;
+                    Fields::Smem {
+                        data: Some(s(tex_regs[k], 8)),
+                        base: s(10, 2),
+                        offset: 0,
+                        soffset: s(shift_regs[k], 1),
+                        cache: Default::default(),
+                    }
+                }
+                "s_cmp_ge_u32" => Fields::Sop {
+                    dst: None,
+                    src: vec![s(control, 1), s(control + 1, 1)],
+                    imm: None,
+                },
+                "image_sample" if sample < texture => {
+                    for k in [
+                        x,
+                        y,
+                        sampler_start,
+                        sampler_start + 1,
+                        sampler_start + 2,
+                        sampler_start + 3,
+                    ] {
+                        let [(r, id)] = e[k].writes.as_slice() else {
+                            return None;
+                        };
+                        if i.read(*r) != Some(*id) {
+                            return None;
+                        }
+                    }
+                    let j = sample;
+                    sample += 1;
+                    sample_fields(
+                        i,
+                        n.vgprs,
+                        [uv, uv + 1],
+                        tex_regs[j],
+                        sampler,
+                        header.src[j] as u32,
+                        &mut channels,
+                    )?
+                }
+                _ => return None,
+            };
+            ops.push((i.name(), fields));
+        }
+        if sample != count || seen != [true, true] {
+            return None;
+        }
+        ops.push(("s_cbranch_scc1", branch));
+        let defs = check(e, &ops, p.inputs.iter().copied().collect())?;
+        let flag = Reg::S(control + 2);
+        Some((
+            defs,
+            channels,
+            Raster {
+                mask,
+                flags: (flag, e[flags].write(flag)?),
+            },
+        ))
     }
 
     // Prove all descriptors used before the branch. The loop's SRV and
@@ -2442,9 +2777,21 @@ mod material {
         res: &Resources,
         e: &[Inst],
         header: &Record,
-        [indices, shifts, textures, samples, pair]: [usize; 5],
-    ) -> Option<Record> {
+        raster: bool,
+    ) -> Option<Vec<Record>> {
         let count = header.width as usize;
+        let mut indices = sites(e, "s_buffer_load_dword");
+        let shifts = sites(e, "s_lshl_b32");
+        let textures = sites(e, "s_load_dwordx8");
+        let samples = sites(e, "image_sample");
+        if indices.len() != count + usize::from(raster)
+            || shifts.len() != count
+            || textures.len() != count
+            || samples.len() != count
+        {
+            return None;
+        }
+        let (table_offset, heap) = if raster { (32, 10) } else { (96, 15) };
         let descriptor = |site, role| {
             res.descriptors
                 .iter()
@@ -2462,38 +2809,63 @@ mod material {
                     .iter()
                     .all(|&(reg, id)| e[site].read(reg) == Some(id))
         };
-        let mut r = Record::new(e[pair].name())?;
-        binding(&mut r, n, res, (0, pair), ResourceType::Cbv, 4)?;
-        if (r.table, r.offset, r.stride) != (9, 96, 0) || !loaded(pair, 5) {
-            return None;
-        }
-        r.block = 0;
-        r.index = pair as u32;
-        r.width = 2;
-        r.displacement = 120;
-        for (dst, (_, id)) in r.dst.iter_mut().zip(&e[pair].writes) {
-            *dst = id.0;
-        }
-        for (src, (_, id)) in r.src.iter_mut().zip(&e[5].writes) {
-            *src = id.0.into();
+        let control = |site: usize, width, displacement| {
+            let mut r = Record::new(e[site].name())?;
+            binding(&mut r, n, res, (0, site), ResourceType::Cbv, 4)?;
+            if (r.table, r.offset, r.stride) != (9, table_offset, 0)
+                || !loaded(site, 5)
+                || e[site].writes.len() != width
+            {
+                return None;
+            }
+            r.block = 0;
+            r.index = site as u32;
+            r.width = width as u32;
+            r.displacement = displacement;
+            for (dst, (_, id)) in r.dst.iter_mut().zip(&e[site].writes) {
+                *dst = id.0;
+            }
+            for (src, (_, id)) in r.src.iter_mut().zip(&e[5].writes) {
+                *src = id.0.into();
+            }
+            Some(r)
+        };
+        let mut records = Vec::new();
+        if raster {
+            let [flags] = sites(e, "s_buffer_load_dwordx4")[..] else {
+                return None;
+            };
+            if indices[0] >= flags {
+                return None;
+            }
+            records.push(control(indices.remove(0), 1, 16)?);
+            records.push(control(flags, 4, 120)?);
+        } else {
+            let [pair] = sites(e, "s_buffer_load_dwordx2")[..] else {
+                return None;
+            };
+            records.push(control(pair, 2, 120)?);
         }
         for j in 0..count {
-            let load = textures + j;
-            let sample = samples + j;
+            let load = textures[j];
+            let sample = samples[j];
+            let [(index, index_id)] = e[indices[j]].writes.as_slice() else {
+                return None;
+            };
             let (_, a) = res.scalar.iter().find(|(site, _)| *site == (0, load))?;
             let root = n.layout.get(a.param)?;
-            let (shifted, id) = e[shifts + j].writes[0];
+            let (shifted, id) = *e[shifts[j]].writes.first()?;
             if root.root != RootType::ResourceHeap
                 || (
                     root.user_data,
                     root.slot,
                     root.sgprs,
                     root.table_offset_dwords,
-                ) != (15, 0, 1, 0)
+                ) != (heap, 0, 1, 0)
                 || a.offset != 0
                 || a.dynamic != Some(id)
-                || !loaded(indices + j, 5)
-                || e[shifts + j].read(Reg::S(j as u8))? != e[indices + j].write(Reg::S(j as u8))?
+                || !loaded(indices[j], 5)
+                || e[shifts[j]].read(*index)? != *index_id
                 || e[load].read(shifted)? != id
                 || !loaded(sample, load)
                 || !matches!(descriptor(sample, Role::Sampler), Some(Source::Constant(words))
@@ -2502,6 +2874,9 @@ mod material {
                 return None;
             }
             // Include the noncontiguous UV pair and all four sampler words.
+            if raster {
+                continue;
+            } // raster_entry checks the interleaved producers.
             for k in [8, 11, 12, 13, 14, 15] {
                 let [(reg, id)] = e[k].writes.as_slice() else {
                     return None;
@@ -2511,7 +2886,7 @@ mod material {
                 }
             }
         }
-        Some(r)
+        Some(records)
     }
 
     // Join either directly or after an edge-local register shuffle. Never
@@ -2523,24 +2898,31 @@ mod material {
         mut defs: Definitions,
         mut channels: Channels,
         header: &Record,
+        raster: Option<Raster>,
     ) -> Option<()> {
         let Exit::Branch { taken, .. } = p.blocks[0].exit else {
             return None;
         };
         let end = p.blocks.len() - 1;
         let count = header.width as usize;
-        if taken < 2 || end - taken > 1 || io.exports.len() != count {
+        let join = if raster.is_some() {
+            end.checked_sub(2)?
+        } else {
+            end
+        };
+        if taken < 2 || taken > join || join - taken > 1 || io.exports.len() != count {
             return None;
         }
         let mut pred = 0;
         let mut target = 0;
-        for b in taken..=end {
+        for b in (taken..=join).chain((join != end).then_some(end)) {
             let block = &p.blocks[b];
             if st.guards[b].iter().any(Option::is_some) {
                 return None;
             }
-            if b == end {
-                if block.exit != Exit::End || st.exits[b] != LaneExit::End || block.preds.len() != 2
+            if b == join || b == end {
+                if (b == end && (block.exit != Exit::End || st.exits[b] != LaneExit::End))
+                    || block.preds.len() != 2
                 {
                     return None;
                 }
@@ -2554,8 +2936,8 @@ mod material {
                         channels.insert(phi.value, c);
                     }
                 }
-            } else if block.exit != Exit::Jump(end)
-                || st.exits[b] != LaneExit::Jump(end)
+            } else if block.exit != Exit::Jump(join)
+                || st.exits[b] != LaneExit::Jump(join)
                 || block.preds != [0]
                 || !block.phis.is_empty()
             {
@@ -2564,7 +2946,40 @@ mod material {
             let exec = s(126, 2);
             let mut ops = Vec::new();
             if b == taken {
-                ops.push(("s_and_b64", sop(exec, &[exec, s(18, 2)])));
+                let mask = raster.as_ref().map_or(18, |r| r.mask);
+                ops.push(("s_and_b64", sop(exec, &[exec, s(mask, 2)])));
+            }
+            // Skip normalization only when bit 3 of CB[32] is clear.
+            if let Some(r) = &raster
+                && b == join
+            {
+                let (reg, id) = r.flags;
+                let Reg::S(flag) = reg else { return None };
+                let [and, cmp, _] = block.insts.get(ops.len()..)? else {
+                    return None;
+                };
+                let (target, branch) = uniform_edge(p, st, b, cmp)?;
+                if target != end
+                    || and.read(reg)? != id
+                    || cmp.read(Reg::S(0))? != and.write(Reg::S(0))?
+                {
+                    return None;
+                }
+                ops.extend([
+                    (
+                        "s_and_b32",
+                        sop(s(0, 1), &[s(flag, 1), Operand::Const(136)]),
+                    ),
+                    (
+                        "s_cmp_eq_u32",
+                        Fields::Sop {
+                            dst: None,
+                            src: vec![s(0, 1), Operand::Const(128)],
+                            imm: None,
+                        },
+                    ),
+                    ("s_cbranch_scc1", branch),
+                ]);
             }
             for (j, i) in block.insts.iter().enumerate().skip(ops.len()) {
                 match (&i.fields, i.name()) {
@@ -2632,7 +3047,7 @@ mod material {
     ) -> Option<Vec<Record>> {
         let StageIo::Ps {
             inputs,
-            input_addr: 2,
+            input_addr,
             db_shader_control: 16,
             patches,
         } = &n.io
@@ -2652,10 +3067,15 @@ mod material {
         let [sampler, layers, cb] = n.used.as_slice() else {
             return None;
         };
+        let raster = match (*input_addr, inputs.as_slice()) {
+            (2, rows) if rows == [input(0, 7), input(1, 3)] => false,
+            (0x302, rows) if rows == [input(0, 15)] => true,
+            _ => return None,
+        };
         let width = patches.len();
         if !n.wave64
             || !(1..=5).contains(&width)
-            || inputs.as_slice() != [input(0, 7), input(1, 3)]
+            || (raster && (layers.lower_bound, sampler.lower_bound, sampler.slot) != (19, 15, 14))
             || n.used.iter().any(|u| u.dwords != 4)
             || sampler.kind != ResourceType::Sampler
             || sampler.root != RootType::ImmediateSampler
@@ -2686,7 +3106,11 @@ mod material {
                 cb.table_offset_dwords,
                 cb.stride,
                 cb.lower_bound,
-            ) != (9, 1, 24, 0, 21)
+            ) != if raster {
+                (9, 1, 8, 0, 4)
+            } else {
+                (9, 1, 24, 0, 21)
+            }
         {
             return None;
         }
@@ -2707,14 +3131,28 @@ mod material {
         let st = st.ok()?;
         let io = io::raise(&p, n).ok()?;
         let res = resource::track(&p, &n.layout, n.stage, Some(&st)).ok()?;
-        let mut header = Record::new("material_pixel")?;
+        let mut header = Record::new(if raster {
+            "raster_material"
+        } else {
+            "material_pixel"
+        })?;
         header.width = width as u32;
-        let (defs, channels, control) = entry(n, &p, &st, &io, &res, &mut header)?;
-        finish(&p, &st, &io, defs, channels, &header)?;
+        let (defs, channels, extra) = if raster {
+            let (defs, channels, r) = raster_entry(n, &p, &st, &io, &mut header)?;
+            (defs, channels, Some(r))
+        } else {
+            let (defs, channels) = entry(n, &p, &st, &io, &mut header)?;
+            (defs, channels, None)
+        };
+        let controls = bindings(n, &res, &p.blocks[0].insts, &header, raster)?;
+        finish(&p, &st, &io, defs, channels, &header, extra)?;
         for (j, patch) in patches.iter().enumerate() {
             let (block, index) = io.exports[j].site;
             let inst = &p.blocks[block].insts[index];
+            // Do not accept branches into the middle of an export patch,
+            // even when the decoder drops its leading padding instructions.
             if patch.mrt as usize != j
+                || p.blocks[block].offset > patch.offset as usize * 4
                 || patch.code.len() != 6
                 || patch.code[..4] != [0xbf800000; 4]
                 || inst.machine.offset != (patch.offset as usize + 4) * 4
@@ -2727,7 +3165,7 @@ mod material {
             report.analyze(&p, Some(&res));
         }
         report.send_graph(&p, Some(&st))?;
-        Some(vec![header, control])
+        Some(std::iter::once(header).chain(controls).collect())
     }
 }
 
