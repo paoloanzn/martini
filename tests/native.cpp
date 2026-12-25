@@ -384,6 +384,16 @@ int main(int argc, char **argv) {
     assert(three.mipTail.empty() && !four.mipTail.empty());
     grid.fill(1.f);
     assert(!three.acceptsMip(8, 8, scale, grid, 1, 32));
+    auto trail = native::compile(load("d38c615b0678"), {});
+    uint32_t reciprocal[] = {std::bit_cast<uint32_t>(1.f / 32)};
+    std::array<float, 32 * 32 * 4> trailTexels{};
+    assert(trail.sourceMip == 3 &&
+           trail.acceptsMip(32, 32, reciprocal, trailTexels, 1, 32, {3, 0, 4, 256, 256}));
+    assert(!trail.acceptsMip(32, 32, reciprocal, trailTexels, 1, 32));
+    assert(!trail.acceptsMip(32, 32, reciprocal, trailTexels, 1, 32, {2, 0, 4, 256, 256}));
+    assert(!trail.acceptsMip(32, 32, reciprocal, trailTexels, 1, 32, {3, 0, 3, 256, 256}));
+    assert(!trail.acceptsMip(32, 32, reciprocal, trailTexels, 1, 32, {3, 1, 4, 256, 256}));
+    assert(!trail.acceptsMip(32, 32, reciprocal, trailTexels, 1, 32, {3, 0, 4, 512, 256}));
     auto loop = load("d7b041be3f");
     auto column = native::compile(loop, {}, native::Reduction::Group);
     uint32_t params[23] = {};

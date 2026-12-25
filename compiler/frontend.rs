@@ -498,6 +498,55 @@ fn mip_stores(out: &[Record], levels: usize) -> Option<()> {
     }
     images.next().is_none().then_some(())
 }
+// The sampler words are checked at the sample site. Only TrailMap's
+// four-level RG chain uses a literal LOD and one reciprocal for both axes.
+fn four_level_sampler(n: &winmac_shader::NativeProgram, out: &mut [Record]) -> Option<()> {
+    let mut samplers = n.used.iter().filter(|u| u.kind == ResourceType::Sampler);
+    let sampler = samplers.next()?;
+    if samplers.next().is_some() || sampler.root != RootType::ImmediateSampler {
+        return None;
+    }
+    if sampler.slot == 11 {
+        // Only the validated slot-6 path may export a folded literal LOD.
+        let sample = out
+            .iter()
+            .find(|r| r.name.starts_with(b"image_sample_l\0"))?;
+        return (sample.src[2] <= u64::from(u32::MAX)).then_some(());
+    }
+    if sampler.slot != 6 || sampler.lower_bound != 3 || sampler.dwords != 4 {
+        return None;
+    }
+    let index = out
+        .iter()
+        .position(|r| r.name.starts_with(b"image_sample_l\0"))?;
+    let (prior, images) = out.split_at_mut(index);
+    let sample = images.first_mut()?;
+    if (sample.table, sample.offset, sample.stride, sample.width) != (4, 0, 0, 3) {
+        return None;
+    }
+    let reciprocal = prior.iter().find(|r| {
+        r.name.starts_with(b"s_buffer_load_dword\0")
+            && (r.table, r.offset, r.displacement, r.stride) == (4, 160, 0, 0)
+    })?;
+    for &axis in &sample.src[..2] {
+        if !prior.iter().any(|r| {
+            r.name.starts_with(b"v_mul_legacy_f32\0")
+                && r.width == 2
+                && u64::from(r.dst[0]) == axis
+                && r.src[0] == u64::from(reciprocal.dst[0])
+        }) {
+            return None;
+        }
+    }
+    let level = prior.iter().find(|r| {
+        r.name.starts_with(b"v_mov_b32\0")
+            && r.width == 1
+            && u64::from(r.dst[0]) == sample.src[2]
+            && r.src[0] == (1 << 32 | u64::from(3.0f32.to_bits()))
+    })?;
+    sample.src[2] = level.src[0];
+    Some(())
+}
 fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
     report.reason = "ssa";
     let (p, st) = range::build(&n.code, n.wave64, n.vgprs).ok()?;
@@ -801,17 +850,6 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                     if matches!(r.width, 2 | 16 | 18) && mip_levels < 3 {
                         mip_levels = b.insts.iter().filter(|i| i.name() == "image_store").count();
                         if !matches!(mip_levels, 3 | 4) {
-                            return None;
-                        }
-                        // Limit four-level reads to the Mipmap4 sampler layout.
-                        // TrailMap has a separate root signature (slot 6).
-                        if mip_levels == 4
-                            && !n.used.iter().any(|u| {
-                                u.kind == ResourceType::Sampler
-                                    && u.root == RootType::ImmediateSampler
-                                    && u.slot == 11
-                            })
-                        {
                             return None;
                         }
                     }
@@ -1150,6 +1188,10 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
     if mip_levels != 0 {
         report.reason = "image_store";
         mip_stores(&out, mip_levels)?;
+        if mip_levels == 4 {
+            report.reason = "image_sample_l";
+            four_level_sampler(n, &mut out)?;
+        }
     }
     // A header alone collides with the fallback sentinel.
     if out.len() == 1 {

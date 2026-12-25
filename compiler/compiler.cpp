@@ -602,8 +602,14 @@ struct Lower {
             kernel.reciprocalY = y.number / 2;
             if (op == "image_sample_l") {
                 auto level = get(r.src[2]);
-                require(level.kind == Kind::Param);
-                kernel.lod = level.number;
+                if (level.kind == Kind::Literal) {
+                    require(r.src[2] == 0x140400000ull && level.number == 0x40400000 && !r.stride &&
+                            kernel.reciprocalX == kernel.reciprocalY);
+                    kernel.sourceMip = 3;
+                } else {
+                    require(level.kind == Kind::Param);
+                    kernel.lod = level.number;
+                }
             }
             kernel.sampled = true;
             kernel.array = r.stride;
@@ -978,6 +984,7 @@ struct Lower {
             require(kernel.sampled == bool(u.step));
             require(!kernel.imageInput2.step || kernel.imageOutput2.step);
             require(!kernel.imageOutput2.step || bool(kernel.input.step) == bool(kernel.imageInput2.step));
+            require(!kernel.sourceMip || (kernel.eighthSize.step && kernel.mipChannels == 2));
             if (kernel.halfSize.step) {
                 // The four source lanes have the same neighborhood (XOR
                 // 0,1,8,9). Under acceptsMip each possible writer agrees;
@@ -1006,7 +1013,8 @@ struct Lower {
                     src += "uint3 p [[thread_position_in_grid]]) {\n";
                 src += "    float4 total=0;\n    for(uint i=0;i<4;i++) {\n        uint2 "
                        "q=p.xy*2+uint2(i&1,i>>1);\n";
-                src += "        float4 x=src.read(q" + layer + ")." + projection + ";\n";
+                std::string readArgs = kernel.sourceMip ? "," + to_string(kernel.sourceMip) : layer;
+                src += "        float4 x=src.read(q" + readArgs + ")." + projection + ";\n";
                 src += "        dst.write(x,q" + layer + ");\n        total+=x;\n    }\n";
                 src += "    mip.write(total*0.25f,p.xy" + layer + ");\n";
                 if (kernel.quarterSize.step) {
@@ -1283,7 +1291,12 @@ std::array<unsigned, 2> Kernel::mipGroup() const {
     return mipChannels == 1 ? std::array{8u, 4u} : std::array{16u, 8u};
 }
 bool Kernel::acceptsMip(unsigned w, unsigned h, std::span<const uint32_t> params,
-                        std::span<const float> texels, unsigned layers, unsigned simdWidth) const {
+                        std::span<const float> texels, unsigned layers, unsigned simdWidth,
+                        MipView view) const {
+    if (view.selected != sourceMip ||
+        (sourceMip && (view.base || view.count <= sourceMip || view.width > 16384 || view.height > 16384 ||
+                       w != h || view.width >> sourceMip != w || view.height >> sourceMip != h)))
+        return false;
     auto [gx, gy] = mipGroup();
     if (quarterSize.step && (simdWidth != 32 || w % (2 * gx) || h % (2 * gy)))
         return false;

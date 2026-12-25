@@ -50,6 +50,8 @@ For three outputs, keep the same half-resolution grid and add a quarter-size tex
 
 For four outputs, compile both `source` and `mipTail` before choosing Metal. The fourth average combines one value from each 4×4 block of the original 8×8 wave. After the first dispatch, synchronize texture writes and dispatch `mipTail` at `(width/8, height/8, layers)`. It reads the quarter-size texture at slot 3 and writes slot 4. The quarter-size texture needs both shader-read and shader-write usage.
 
+TrailMap uses the same four outputs but explicitly reads level 3 of a square source. Bind the original mipmapped texture, pass the selected mip index, original view base, mip count and texture dimensions and use that level’s dimensions, reciprocal and input snapshot in `acceptsMip`.
+
 The first pixel shaders we lower write a constant to the red channel or all four channels of color attachment zero. We preserve the exact bits of positive zero or a normal finite float. The fragment route requires one R32Float attachment with red writes or one RGBA32Float attachment with all channels enabled, one sample, no blending, and no depth or stencil. The shader container doesn’t prove those render states, so a native fragment **candidate** still needs a compatible pipeline. Unsupported states stay on WinMac.
 
 The fullscreen vertex specialization proves the position of each vertex from the original SSA. It keeps the near or far depth and drops the unused parameter export only when linked to the input-free fragment above. Use `canLinkFullscreen` and require a nonindexed triangle with vertex IDs 0, 1, 2, no culling and no stream capture. The offline render test pairs compatible shaders; it doesn’t establish which pairs occur in the game.

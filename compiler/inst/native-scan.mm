@@ -108,6 +108,9 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
                 puts("  requires acceptsScatter on immutable pairs before dispatch");
             if (k.columns)
                 printf("  single group; check acceptsColumns with height in params[%u]\n", k.countWord);
+            if (k.sourceMip)
+                printf("  bind original mipmapped source; check dimensions and snapshot of square level %u\n",
+                       k.sourceMip);
             if (k.eighthSize.step) {
                 auto tail = native::compileMetal(device, k.mipTail);
                 printf("  required second dispatch at eighth extents: texture(3) -> texture(4), user[%u] + "

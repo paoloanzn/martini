@@ -34,6 +34,9 @@ struct Binding {
 };
 enum class Reduction { Direct, SIMD, Group, Tiled, Tiled8, Packed };
 struct ClearPass;
+struct MipView {
+    unsigned selected = 0, base = 0, count = 0, width = 0, height = 0;
+};
 struct Kernel {
     Route route;
     // Depth is a candidate only. Bindings describe the original immutable
@@ -65,9 +68,11 @@ struct Kernel {
     std::string mipTail{};
     // Third output at texture(3): SIMD32, full mipGroup() groups over the half grid.
     std::array<unsigned, 2> mipGroup() const;
-    unsigned mipChannels = 0;
+    // Bind the entire source texture. Width, height and texels describe
+    // the selected level, not the base level, when sourceMip is nonzero.
+    unsigned mipChannels = 0, sourceMip = 0;
     bool acceptsMip(unsigned w, unsigned h, std::span<const uint32_t> params, std::span<const float> texels,
-                    unsigned layers = 1, unsigned simdWidth = 0) const;
+                    unsigned layers = 1, unsigned simdWidth = 0, MipView view = {}) const;
     unsigned reciprocalX = 0, reciprocalY = 0, lod = UINT32_MAX;
     // Matched one-mip RGBA8Unorm views, no swizzle or aliasing. Check
     // immutable parameter snapshot before using the center specialization.
