@@ -94,21 +94,70 @@ bool pack(Pair entry, uint32_t &out) {
 // A dynamic slot, unaligned start or unrelated pair needs both full words.
 // Never truncate; exceeding the exception pool rejects the entire snapshot.
 constexpr unsigned bias = 0x180000, nullView = 0x170003;
-bool encode(Pair p, unsigned &code, Pair *exceptions, unsigned &used) {
-    if (p.x == nullView && p.y == 0) {
-        code = 0;
+// A slot is owned by exactly one exceptional entry. Recycle the old slots
+// for the entire dirty interval before encoding it, so even a full pool
+// allows an exception to move earlier in the interval. Only update between
+// submissions after the last GPU reader completes. Failure invalidates the
+// candidate; the original two-word table remains the authoritative fallback.
+struct Snapshot {
+    unsigned *codes;
+    Pair *exceptions;
+    unsigned allocated = 0;
+    std::vector<uint16_t> recycled{};
+    std::array<std::vector<uint16_t>, 513> owned{};
+    bool valid = true;
+    unsigned live() const { return allocated - recycled.size(); }
+    bool update(const Pair *entries, unsigned first, unsigned end) {
+        if (!valid || first > end || end > 513 * pages || first % pages || end % pages) {
+            valid = false;
+            return false;
+        }
+        for (auto b = first / pages; b < end / pages; ++b) {
+            recycled.insert(recycled.end(), owned[b].begin(), owned[b].end());
+            owned[b].clear();
+        }
+        for (auto i = first; i < end; ++i) {
+            auto p = entries[i];
+            auto delta = p.x - bias;
+            if (p.x == nullView && p.y == 0)
+                codes[i] = 0;
+            else if (delta < 2 * 65534 && !(delta & 1) && !(p.y & 65535))
+                codes[i] = p.y | (delta / 2 + 1);
+            else {
+                unsigned slot;
+                if (!recycled.empty()) {
+                    slot = recycled.back();
+                    recycled.pop_back();
+                } else if (allocated < 65536)
+                    slot = allocated++;
+                else {
+                    valid = false;
+                    return false;
+                }
+                owned[i / pages].push_back(slot);
+                codes[i] = 65535 | (slot << 16);
+                exceptions[slot] = p;
+            }
+        }
         return true;
     }
-    auto delta = p.x - bias;
-    if (delta < 2 * 65534 && !(delta & 1) && !(p.y & 65535)) {
-        code = p.y | (delta / 2 + 1);
-        return true;
-    }
-    if (used >= 65536)
-        return false;
-    code = 65535 | (used << 16);
-    exceptions[used++] = p;
-    return true;
+};
+void checkPool() {
+    constexpr unsigned end = 65536 + pages;
+    std::vector<unsigned> codes(end);
+    std::vector<Pair> entries(end, Pair{1, 1}), exceptions(65536);
+    Snapshot s{codes.data(), exceptions.data()};
+    if (!s.update(entries.data(), pages, end) || s.live() != 65536 || codes.back() != UINT32_MAX)
+        throw std::runtime_error("last escape slot rejected");
+    entries.back() = {nullView, 0};
+    std::fill_n(entries.begin(), pages, Pair{nullView, 0});
+    entries.front() = {123, 123};
+    if (!s.update(entries.data(), 0, end) || s.live() != 65536 || codes.back() ||
+        exceptions[codes.front() >> 16].x != 123)
+        throw std::runtime_error("escape move at capacity failed");
+    entries.back() = {1, 1};
+    if (s.update(entries.data(), 65536, end) || s.valid || s.update(entries.data(), 0, pages))
+        throw std::runtime_error("escape overflow accepted");
 }
 void compare(id<MTLDevice> d, unsigned samples, bool wide = false) {
     auto queue = [d newCommandQueue];
@@ -150,36 +199,31 @@ void compare(id<MTLDevice> d, unsigned samples, bool wide = false) {
         entries[pages + 1] = {bias + 2 * 65533, 0xffff0000};
         entries[pages + 2] = {bias + 2 * 65534, 0};
         entries[pages + 3] = {UINT32_MAX, UINT32_MAX};
-        unsigned used = 0;
-        auto side = static_cast<Pair *>(exceptions.contents);
+        Snapshot snapshot{static_cast<unsigned *>(codes.contents), static_cast<Pair *>(exceptions.contents)};
         auto start = std::chrono::steady_clock::now();
-        for (unsigned i = 0; i < 513 * pages; ++i)
-            if (!encode(entries[i], static_cast<uint32_t *>(codes.contents)[i], side, used))
-                throw std::runtime_error("snapshot fallback");
+        if (!snapshot.update(entries, 0, 513 * pages))
+            throw std::runtime_error("snapshot fallback");
         double ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         printf("Wide views: %u exact escapes; full CPU rebuild %.2f ms; two-level vs biased+escapes (us)\n",
-               used, ms);
-        // A bounded batch of dirty blocks can be rewritten between GPU
-        // submissions. Append-only exceptions avoid stale aliases; exhaust
-        // the pool and the whole candidate must be rebuilt or discarded.
-        auto mirror = static_cast<uint32_t *>(codes.contents);
+               snapshot.live(), ms);
+        // Exercise more exception allocations than the pool can hold without
+        // reuse, alternating aligned, null, and unaligned views across blocks.
         std::vector<double> cost;
-        for (unsigned batch = 0; batch < 31; ++batch) {
+        for (unsigned batch = 0; batch < 501; ++batch) {
             unsigned first = pages * (1 + (batch * 11) % 500);
             entries[first + 7] = {0x170005, 0x10001 + batch};
+            entries[first + pages + 7] = {nullView, 0};
+            entries[first + 2 * pages + 7] = {bias, 0};
             auto begin = std::chrono::steady_clock::now();
-            for (unsigned i = first; i < first + 8 * pages; ++i)
-                if (!encode(entries[i], mirror[i], side, used))
-                    throw std::runtime_error("dirty snapshot fallback");
+            if (!snapshot.update(entries, first, first + 8 * pages))
+                throw std::runtime_error("dirty snapshot fallback");
             cost.push_back(
                 std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count());
         }
         std::sort(cost.begin(), cost.end());
-        printf("8 changed blocks: %.2f us CPU median; %u/65536 escape slots consumed\n", cost[15], used);
-        unsigned full = 65536, unused = 0;
-        if (encode({1, 1}, unused, side, full))
-            throw std::runtime_error("escape overflow accepted");
+        printf("8 changed blocks: %.2f us CPU median over %zu updates; %u live, %u/65536 slots allocated\n",
+               cost[cost.size() / 2], cost.size(), snapshot.live(), snapshot.allocated);
     } else {
         // Build immutable snapshots once. Updating this mirror is not timed.
         for (unsigned i = 0; i < regions; ++i)
@@ -368,6 +412,7 @@ void pagesBenchmark(unsigned samples) {
             throw std::runtime_error("no Metal device");
         puts("Synthetic dependent walks (us): two-level, 2 MiB window, 128 MiB flat, packed 1 MiB window, "
              "packed two-level");
+        checkPool();
         compare(d, samples);
         compare(d, samples, true);
     }
