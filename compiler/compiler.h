@@ -27,7 +27,8 @@ enum class Route {
     Parity,
     Radial,
     AttributeVertex,
-    AlphaDepth
+    AlphaDepth,
+    Material
 };
 // One non-aliasing linear buffer per role, bound at offset zero. Table
 // offsets are in bytes; step is the number of bytes reserved per grid lane.
@@ -54,6 +55,9 @@ struct Kernel {
     unsigned alphaIndexWord = 0;
     Binding alphaIndices{}, alphaScale{}, alphaThreshold{}, alphaSampler{}, alphaTextures{};
     bool radialBypass = false;  // Require a uniform branch around all dynamic sampling.
+    bool fullscreenUV2 = false; // Row 1 is clip position, row 2 is UV.
+    unsigned materialCount = 0;
+    std::array<unsigned, 5> materialOffsets{};
     bool fullscreenUV = false;  // Original Generic row 1 is (U,V,0,1).
     bool fullscreenFar = false; // Position.Z is 1 instead of 0 for fullscreen vertices.
     unsigned threads = 0, rows = 1;
@@ -160,6 +164,22 @@ bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment, const Fulls
 // unchanged at fragment buffer(0) until GPU completion.
 bool canLinkUniform(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw,
                     std::span<const uint32_t> params);
+// All views matching the full viewport, one level, identity RGBA32Float,
+// positive zero or finite normal values. Verify the original heap, UV center
+// mapping and point-wrap sampler. Bind resolved textures in MRT order.
+struct MaterialDraw {
+    unsigned width = 0, height = 0, firstVertex = 0, vertexCount = 0;
+    size_t textureHeapBytes = 0;
+    bool nonIndexedTriangle = false, unitViewport = false, noCull = false, noCapture = false,
+         singleSampleRGBA32 = false, fullWrites = false, noBlend = false, noDepthStencil = false,
+         noAlphaToOne = false, verifiedPointViews = false, immutable = false;
+};
+struct MaterialSlot {
+    uint32_t index;
+    uint64_t source, target;
+}; // backing allocation IDs
+bool canLinkMaterial(const Kernel &vertex, const Kernel &fragment, const MaterialDraw &draw,
+                     std::span<const uint32_t> params, std::span<const MaterialSlot> slots);
 // Two distinct RGBA32Float targets; raster XY must address the same pixels
 // as the original draw. No target may alias the immutable SRV snapshot.
 struct ParityDraw {

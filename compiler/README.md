@@ -62,6 +62,8 @@ For a standalone, unobserved, full-target constant draw, `canClearFullscreen` le
 
 For uniform RGBA exports, `canLinkUniform` checks a frozen copy of the bound constant buffer. Bind those same four words at fragment buffer zero. `uniformClear` can instead return a clear color from that snapshot under the same full-overwrite conditions. Never use a uniform shader’s static color bits. For compute zero fills, `acceptsZeroClear` additionally requires a renderable RGBA16Uint view and the original grid in threads to match the entire destination, with exactly one layer.
 
+For material draws, `canLinkMaterial` requires the vertex that exports clip position in row 1 and UVs in row 2. Unsigned words 30 and 31 of the immutable constant buffer at table 9 + 96 must prove the layer loop is empty (`start >= end`). Verify each heap index, power-of-two texel mapping, single-level point-wrap views and distinct target allocations. Read in MRT order, replacing alpha with one only for the source indexed at byte 48. A partial scissor still limits the writes.
+
 The following pixel families require additional checks:
 
 - `parityMask` turns four immutable shader resource values into four survival bits. Bind the returned word at fragment buffer zero. Each pixel chooses a bit by X and Y parity. Survivors write zero and one to two distinct RGBA32Float targets; discarded pixels keep both previous values. The raster pixel coordinates must match the original draw.

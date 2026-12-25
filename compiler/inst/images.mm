@@ -603,6 +603,135 @@ void columns(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesys
             throw std::runtime_error("column tuning write failed");
     }
 }
+void materialChecks(id<MTLDevice> device, id<MTLCommandQueue> queue, const auto &compile) {
+    auto vertex = compile("61/61035531f438567cbd89955542c3a79b572db820fd1e2cf1fb8a233170283d6e.bin",
+                          "e76a11e1acc191f8f23be0b7d92dc8598a5d0454ed9bf55631cf9be2b50ab77c",
+                          native::Route::Vertex, @"fullscreen");
+    if (!vertex.kernel.fullscreenUV2)
+        throw std::runtime_error("missing material UV producer");
+    // CBV byte offsets in export order, independently decoded from the original shaders.
+    constexpr struct {
+        const char *path, *sha;
+        unsigned count;
+        std::array<unsigned, 5> offsets;
+    } programs[] = {
+        {"0d/0d2f4e89f13dde98f7ea29bb160bfea7fbfc445fd868c2259b805a4ed01837a2.bin",
+         "bd01ee0e6e80ed214c97e7ce45190eefc0452af1ac44da31f6d798216b74cde3",
+         2,
+         {32, 96}},
+        {"61/6165239867942290fe4bb00c07aaba2393e8df9e31b0e7bc21ee89bc81fd8043.bin",
+         "98716a8ad61a71d1ab1b73c4d5d0c719e0087dfbcae01d68d5ad26779cdd7b9a",
+         3,
+         {32, 48, 80}},
+        {"04/04357bdd338e36d9ca7d33b7b616b0c22858120632c6ec5666f4b53b2da21e00.bin",
+         "33e9ed9a01e3db532def739dad5e9f2641b5766566882ad95cedf38f0ab30127",
+         5,
+         {32, 48, 64, 80, 96}},
+    };
+    constexpr unsigned w = 64, h = 32;
+    constexpr MTLScissorRect rect{5, 3, 51, 23};
+    const native::MaterialDraw draw{.width = w,
+                                    .height = h,
+                                    .vertexCount = 3,
+                                    .textureHeapBytes = 16 * 32,
+                                    .nonIndexedTriangle = true,
+                                    .unitViewport = true,
+                                    .noCull = true,
+                                    .noCapture = true,
+                                    .singleSampleRGBA32 = true,
+                                    .fullWrites = true,
+                                    .noBlend = true,
+                                    .noDepthStencil = true,
+                                    .noAlphaToOne = true,
+                                    .verifiedPointViews = true,
+                                    .immutable = true};
+    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+                                                                   width:w
+                                                                  height:h
+                                                               mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    auto region = MTLRegionMake2D(0, 0, w, h);
+    // Distinct normal floats per attachment, coordinate and channel, with positive zero mixed in.
+    auto input = [](unsigned t, unsigned i) { return i % 19 ? 0xbf000000u + (t << 16) + i : 0u; };
+    auto seed = [](unsigned t, unsigned i) { return 0x40000000u + (t << 16) + i; };
+    std::array<uint32_t, w * h * 4> words;
+    for (auto [path, sha, count, offsets] : programs)
+        @autoreleasepool {
+            auto fragment = compile(path, sha, native::Route::Material, @"specialized");
+            const auto &k = fragment.kernel;
+            if (k.materialCount != count ||
+                !std::equal(offsets.begin(), offsets.begin() + count, k.materialOffsets.begin()))
+                throw std::runtime_error(std::string("unexpected material layout: ") + path);
+            auto pipeline = [MTLRenderPipelineDescriptor new];
+            pipeline.vertexFunction = vertex.function;
+            pipeline.fragmentFunction = fragment.function;
+            auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            Texture sources[5]{};
+            // Equal range endpoints at bytes 120 and 124 skip the layer loop.
+            std::array<uint32_t, 32> params{};
+            std::vector<native::MaterialSlot> slots;
+            for (unsigned t = 0; t < count; ++t) {
+                desc.usage = MTLTextureUsageShaderRead;
+                sources[t] = [device newTextureWithDescriptor:desc];
+                desc.usage = MTLTextureUsageRenderTarget;
+                auto target = [device newTextureWithDescriptor:desc];
+                if (!sources[t] || !target)
+                    throw std::runtime_error("missing material texture");
+                for (unsigned i = 0; i < words.size(); ++i)
+                    words[i] = input(t, i);
+                [sources[t] replaceRegion:region mipmapLevel:0 withBytes:words.data() bytesPerRow:w * 16];
+                for (unsigned i = 0; i < words.size(); ++i)
+                    words[i] = seed(t, i);
+                [target replaceRegion:region mipmapLevel:0 withBytes:words.data() bytesPerRow:w * 16];
+                uint32_t index = 3 + t * 2;
+                params[offsets[t] / 4] = index;
+                slots.push_back({.index = index,
+                                 .source = sources[t].gpuResourceID._impl,
+                                 .target = target.gpuResourceID._impl});
+                pipeline.colorAttachments[t].pixelFormat = target.pixelFormat;
+                auto color = pass.colorAttachments[t];
+                color.texture = target;
+                color.loadAction = MTLLoadActionLoad;
+                color.storeAction = MTLStoreActionStore;
+            }
+            if (!native::canLinkMaterial(vertex.kernel, k, draw, params, slots))
+                throw std::runtime_error(std::string("unsupported material draw: ") + path);
+            NSError *error = nil;
+            auto state = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
+            if (!state)
+                throw std::runtime_error(error.localizedDescription.UTF8String);
+            auto cb = [queue commandBuffer];
+            auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+            [enc setRenderPipelineState:state];
+            [enc setViewport:MTLViewport{0, 0, w, h, 0, 1}];
+            [enc setCullMode:MTLCullModeNone];
+            [enc setScissorRect:rect];
+            for (unsigned t = 0; t < count; ++t)
+                [enc setFragmentTexture:sources[t] atIndex:t];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:draw.vertexCount];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted)
+                throw std::runtime_error(std::string("material draw failed: ") + path);
+            for (unsigned t = 0; t < count; ++t) {
+                [pass.colorAttachments[t].texture getBytes:words.data()
+                                               bytesPerRow:w * 16
+                                                fromRegion:region
+                                               mipmapLevel:0];
+                for (unsigned i = 0; i < words.size(); ++i) {
+                    unsigned x = i / 4 % w, y = i / 4 / w;
+                    bool inside =
+                        x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height;
+                    uint32_t value = offsets[t] == 48 && i % 4 == 3 ? 0x3f800000u : input(t, i);
+                    if (words[i] != (inside ? value : seed(t, i)))
+                        throw std::runtime_error("material MRT" + std::to_string(t) + " mismatch at word " +
+                                                 std::to_string(i) + ": " + path);
+                }
+            }
+        }
+    puts("2, 3 and 5 material targets matched exact samples and untouched pixels");
+}
 void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root,
                        unsigned samples) {
     struct Stage {
@@ -630,6 +759,7 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
         auto function = route == native::Route::AlphaDepth ? nil : metalFunction(k.source, entry, path);
         return Stage{path, std::move(k), function};
     };
+    materialChecks(device, queue, compile);
     constexpr struct {
         const char *path, *sha;
         bool far, uv;

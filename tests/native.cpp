@@ -169,6 +169,48 @@ int main(int argc, char **argv) {
         params[7] = 0x7fc00000;
         assert(!native::parityMask(near, checker, pair, params));
     }
+    {
+        auto producer = native::compile(load("61035531f438"), {});
+        native::Coverage flow;
+        auto material = native::compile(load("0d2f4e89f13d"), {}, native::Reduction::Direct, &flow);
+        assert(producer.fullscreenUV2 && !producer.fullscreenUV && flow.validSites() && flow.validSSA());
+        assert(material.route == Route::Material && material.materialCount == 2);
+        native::MaterialDraw full{.width = 64,
+                                  .height = 32,
+                                  .vertexCount = 3,
+                                  .textureHeapBytes = 128,
+                                  .nonIndexedTriangle = true,
+                                  .unitViewport = true,
+                                  .noCull = true,
+                                  .noCapture = true,
+                                  .singleSampleRGBA32 = true,
+                                  .fullWrites = true,
+                                  .noBlend = true,
+                                  .noDepthStencil = true,
+                                  .noAlphaToOne = true,
+                                  .verifiedPointViews = true,
+                                  .immutable = true};
+        std::array<uint32_t, 32> params{};
+        params[8] = 2;
+        params[24] = 3;
+        native::MaterialSlot slots[] = {{2, 1, 2}, {3, 3, 4}};
+        auto materialOK = [&] { return native::canLinkMaterial(producer, material, full, params, slots); };
+        assert(materialOK() && !native::canLinkMaterial(near, material, full, params, slots));
+        params[31] = 1;
+        assert(!materialOK());
+        params[30] = UINT32_MAX;
+        assert(materialOK());
+        slots[1].target = 1;
+        assert(!materialOK());
+        slots[1].target = 2;
+        assert(!materialOK());
+        slots[1].target = 4;
+        full.textureHeapBytes--;
+        assert(!materialOK());
+        full.textureHeapBytes = SIZE_MAX;
+        params[24] = slots[1].index = UINT32_MAX;
+        assert(!materialOK());
+    }
     auto position = native::compile(load("58d926085fca"), {});
     assert(position.route == Route::AttributeVertex && !native::canLinkFullscreen(position, green, rgba));
     native::AttributeDraw attr{.raster = rgba,

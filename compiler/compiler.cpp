@@ -1153,6 +1153,29 @@ bool ShaderIR::validSSA() const {
     }
     return true;
 }
+bool canLinkMaterial(const Kernel &vertex, const Kernel &fragment, const MaterialDraw &draw,
+                     std::span<const uint32_t> params, std::span<const MaterialSlot> slots) {
+    if (vertex.route != Route::Vertex || !vertex.fullscreenUV2 || fragment.route != Route::Material ||
+        !std::has_single_bit(draw.width) || !std::has_single_bit(draw.height) || draw.width > 16384 ||
+        draw.height > 16384 || draw.firstVertex || draw.vertexCount != 3 || !draw.nonIndexedTriangle ||
+        !draw.unitViewport || !draw.noCull || !draw.noCapture || !draw.singleSampleRGBA32 ||
+        !draw.fullWrites || !draw.noBlend || !draw.noDepthStencil || !draw.noAlphaToOne ||
+        !draw.verifiedPointViews || !draw.immutable || slots.size() != fragment.materialCount ||
+        params.size() < 32 || params[30] < params[31])
+        return false;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const auto &slot = slots[i];
+        if (!slot.source || !slot.target || params[fragment.materialOffsets[i] / 4] != slot.index ||
+            slot.index > UINT32_MAX / 32 || slot.index >= draw.textureHeapBytes / 32)
+            return false;
+        for (size_t j = 0; j < slots.size(); ++j) {
+            if (slot.target == slots[j].source || (i != j && slot.target == slots[j].target) ||
+                (slot.index == slots[j].index && slot.source != slots[j].source))
+                return false;
+        }
+    }
+    return true;
+}
 std::optional<uint32_t> parityMask(const Kernel &vertex, const Kernel &fragment, const ParityDraw &draw,
                                    std::span<const uint32_t> params) {
     if (vertex.route != Route::Vertex || fragment.route != Route::Parity || !draw.width || !draw.height ||
@@ -1517,7 +1540,8 @@ std::vector<uint8_t> read(const std::filesystem::path &path) {
 }
 static bool pixelStage(std::string_view stage) {
     return stage == "pixel" || stage == "uniform_pixel" || stage == "parity_pixel" ||
-           stage == "alpha_depth" || stage == "radial_depth" || stage == "bypass_depth" || stage == "depth";
+           stage == "material_pixel" || stage == "alpha_depth" || stage == "radial_depth" ||
+           stage == "bypass_depth" || stage == "depth";
 }
 bool ShaderIR::validSites() const {
     if (blocks.empty() || operations.empty() || operations.front().block != UINT32_MAX)
@@ -1702,8 +1726,40 @@ vertex float4 attributes(uint id [[vertex_id]],device const float *stream [[buff
         Kernel vertex{Route::Vertex};
         vertex.fullscreenFar = z != 0;
         vertex.fullscreenUV = ir.operations.front().offset == 1;
+        vertex.fullscreenUV2 = ir.operations.front().offset == 2;
         vertex.source = fullscreenSource(vertex.fullscreenFar);
         return vertex;
+    }
+    if (std::string_view(ir.operations.front().name) == "material_pixel") {
+        const auto &header = ir.operations.front(), &control = ir.operations.back();
+        if (count != 2 || mode != Reduction::Direct || !header.width || header.width > 5 ||
+            std::string_view(control.name) != "s_buffer_load_dwordx2" || control.width != 2 ||
+            control.stride || control.table != 9 || control.offset != 96 || control.displacement != 120) {
+            ir.rejection = "lower:material";
+            return {Route::PixelFallback};
+        }
+        Kernel k{Route::Material};
+        k.uniform = {control.table, control.offset, 128};
+        k.materialCount = header.width;
+        std::string fields, args, reads;
+        for (unsigned j = 0; j < header.width; ++j) {
+            auto offset = header.src[j];
+            if (offset < 32 || offset > 96 || offset % 16 || (j && offset <= header.src[j - 1])) {
+                ir.rejection = "lower:material-layout";
+                return {Route::PixelFallback};
+            }
+            k.materialOffsets[j] = unsigned(offset);
+            auto id = to_string(j);
+            fields += "    float4 c" + id + " [[color(" + id + ")]];\n";
+            args += ", texture2d<float, access::read> src" + id + " [[texture(" + id + ")]]";
+            reads += "    result.c" + id + " = src" + id + ".read(uint2(p.xy));\n";
+            if (offset == 48)
+                reads += "    result.c" + id + ".a = 1.0f;\n";
+        }
+        k.source = "#include <metal_stdlib>\nusing namespace metal;\nstruct Output {\n" + fields +
+                   "};\nfragment Output specialized(float4 p [[position]]" + args +
+                   ") {\n    Output result;\n" + reads + "    return result;\n}\n";
+        return k;
     }
     if (std::string_view(ir.operations.front().name) == "alpha_depth") {
         if (count != 6 || mode != Reduction::Direct || ir.blocks.size() != 3) {

@@ -1979,6 +1979,617 @@ fn export_alpha(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option
     Some(out)
 }
 
+// Conditional specialization: the draw must supply row-2 fullscreen UVs,
+// exact centers and frozen point-sampled views, and prove unsigned CB[30]
+// >= CB[31]. Only that edge bypasses the layer loop. Keep the original CFG.
+mod material {
+    use super::*;
+    use pixel_ops::{Definitions, check, load, s, sop, v, valu};
+    use winmac_shader::ir::{Program, Value};
+    use winmac_shader::native::{PsInput, Usage};
+    use winmac_shader::structure::{Atom, Bool, LaneExit, Structured};
+
+    // (CBV byte offset, channel) for each value produced on the selected edge.
+    type Channels = std::collections::BTreeMap<Value, (u32, usize)>;
+
+    fn entry(
+        n: &winmac_shader::NativeProgram,
+        p: &Program,
+        st: &Structured,
+        io: &io::Io,
+        res: &Resources,
+        header: &mut Record,
+    ) -> Option<(Definitions, Channels, Record)> {
+        use Operand::{Const, Literal};
+        let block = p.blocks.first()?;
+        let e = &block.insts;
+        let count = header.width as usize;
+        // Register allocation of the pointer copies, CBV, control pair and UV.
+        let (table, heap, cb, control, uv) = match count {
+            1 => (20, 24, 8, 26, [2, 3]),
+            2 => (32, 28, 20, 30, [6, 7]),
+            3 => (40, 36, 28, 38, [6, 7]),
+            4 => (46, 44, 36, 24, [6, 7]),
+            5 => (56, 52, 44, 54, [11, 10]),
+            _ => return None,
+        };
+        let sampler = cb + 4;
+        let mov = |dst, src| ("s_mov_b32", sop(s(dst, 1), &[src]));
+        let interp = |index, chan, src, dst| {
+            (
+                if src == 0 {
+                    "v_interp_p1_f32"
+                } else {
+                    "v_interp_p2_f32"
+                },
+                Fields::Vintrp {
+                    dst: v(dst),
+                    src: v(src),
+                    attr: Operand::Attr {
+                        index,
+                        chan,
+                        high: false,
+                    },
+                },
+            )
+        };
+        let exec = s(126, 2);
+        let zero = Const(128);
+        let mut ops = vec![
+            ("s_mov_b64", sop(s(18, 2), &[exec])),
+            ("s_wqm_b64", sop(exec, &[exec])),
+            mov(table, s(9, 1)),
+            mov(table + 1, zero),
+            mov(heap, s(15, 1)),
+            ("s_load_dwordx4", load(s(cb, 4), s(table, 2), 96)),
+            mov(heap + 1, zero),
+            mov(124, s(17, 1)),
+            mov(sampler, zero),
+            interp(1, 0, 0, uv[0]),
+            interp(1, 1, 0, uv[1]),
+            mov(sampler + 1, Literal(0x00c00000)),
+            ("s_brev_b32", sop(s(sampler + 2, 1), &[Const(168)])),
+            mov(sampler + 3, zero),
+            interp(1, 0, 1, uv[0]),
+            interp(1, 1, 1, uv[1]),
+        ];
+        if e.len() != 23 + 4 * count
+            || !block.preds.is_empty()
+            || !block.phis.is_empty()
+            || io.initialized_sgprs != Some(19)
+            || st.guards[0].iter().any(Option::is_some)
+            || !st.discards.is_empty()
+        {
+            return None;
+        }
+        let bary = |index| io::Input::Barycentric {
+            kind: io::Barycentric::PerspectiveCenter,
+            index,
+        };
+        if io.inputs
+            != [
+                (e[9].read(Reg::V(0))?, bary(0)),
+                (e[14].read(Reg::V(1))?, bary(1)),
+            ]
+        {
+            return None;
+        }
+        for (j, &dst) in uv.iter().enumerate() {
+            let expected = io::Interp::Interpolated {
+                attribute: io::Attribute {
+                    usage: Usage::Generic,
+                    row: 2,
+                    channel: j as u8,
+                    high: false,
+                },
+                barycentric: io::Barycentric::PerspectiveCenter,
+                first: vec![(0, 9 + j)],
+                unless: vec![],
+            };
+            if !io.interps.contains(&((0, 14 + j), expected))
+                || e[14 + j].read(Reg::V(dst))? != e[9 + j].write(Reg::V(dst))?
+            {
+                return None;
+            }
+        }
+        // The row-1 interpolation is dead on this edge. It can straddle the samples.
+        let split = count == 4 && e[16].name() == "v_interp_p1_f32";
+        if count == 5 {
+            ops.extend([
+                interp(0, 0, 0, 13),
+                interp(0, 1, 0, 14),
+                interp(0, 0, 1, 13),
+                interp(0, 1, 1, 14),
+            ]);
+        }
+        if split {
+            ops.extend([interp(0, 1, 0, 11), interp(0, 1, 1, 11)]);
+        }
+        let indices = ops.len();
+        let mut last = 0;
+        for j in 0..count {
+            let Fields::Smem { offset, .. } = e[indices + j].fields else {
+                return None;
+            };
+            if !matches!(offset, 32 | 48 | 64 | 80 | 96)
+                || offset <= last
+                || (j == 0 && offset != 32)
+            {
+                return None;
+            }
+            last = offset;
+            header.src[j] = offset as u64;
+            ops.push(("s_buffer_load_dword", load(s(j as u8, 1), s(cb, 4), offset)));
+        }
+        // Limit the proof to the observed layouts and register bounds.
+        let vgprs = match &header.src[..count] {
+            [32, 80] => 35,
+            [32, 64, 80, 96] => return None,
+            _ => 24 + count as u16 * 4,
+        };
+        if n.vgprs != vgprs {
+            return None;
+        }
+        let pair = ("s_buffer_load_dwordx2", load(s(control, 2), s(cb, 4), 120));
+        let cmp = (
+            "s_cmp_ge_u32",
+            Fields::Sop {
+                dst: None,
+                src: vec![s(control, 1), s(control + 1, 1)],
+                imm: None,
+            },
+        );
+        let mut pair_site = ops.len();
+        if count != 4 {
+            ops.push(pair.clone());
+        }
+        let shifts = ops.len();
+        let shift_regs = match count {
+            3 => [0, 8, 46, 0, 0],
+            5 => [0, 8, 30, 28, 62],
+            _ => [0, 8, 20, 30, 0],
+        };
+        for (j, &dst) in shift_regs[..count].iter().enumerate() {
+            ops.push(("s_lshl_b32", sop(s(dst, 1), &[s(j as u8, 1), Const(133)])));
+        }
+        if count == 1 {
+            ops.push(cmp.clone());
+        }
+        let textures = ops.len();
+        let tex_regs = match count {
+            3 => [56, 8, 20, 0, 0],
+            5 => [72, 8, 20, 88, 36],
+            _ => [0, 8, 20, 28, 0],
+        };
+        for j in 0..count {
+            ops.push((
+                "s_load_dwordx8",
+                Fields::Smem {
+                    data: Some(s(tex_regs[j], 8)),
+                    base: s(heap, 2),
+                    offset: 0,
+                    soffset: s(shift_regs[j], 1),
+                    cache: Default::default(),
+                },
+            ));
+        }
+        if count != 1 && count != 4 {
+            ops.push(cmp.clone());
+        }
+        let samples = ops.len();
+        let mut channels = Channels::new();
+        for j in 0..count {
+            let sample = &e[samples + j];
+            let Fields::Image {
+                data: Operand::Vector { reg, .. },
+                ..
+            } = sample.fields
+            else {
+                return None;
+            };
+            let rgb = header.src[j] == 48;
+            let words = if rgb { 3 } else { 4 };
+            if u16::from(reg.checked_add(words)?) > n.vgprs {
+                return None;
+            }
+            ops.push((
+                "image_sample",
+                Fields::Image {
+                    data: Operand::Vector { reg, dwords: words },
+                    addr: if count == 5 {
+                        vec![v(11), v(10)]
+                    } else {
+                        vec![Operand::Vector {
+                            reg: uv[0],
+                            dwords: 2,
+                        }]
+                    },
+                    rsrc: s(tex_regs[j], 8),
+                    sampler: Some(s(sampler, 4)),
+                    dmask: if rgb { 7 } else { 15 },
+                    dim: 1,
+                    unorm: false,
+                    r128: false,
+                    a16: false,
+                    d16: false,
+                    tfe: false,
+                    lwe: false,
+                    cache: Default::default(),
+                },
+            ));
+            for k in 0..words {
+                channels.insert(
+                    sample.write(Reg::V(reg + k))?,
+                    (header.src[j] as u32, k as usize),
+                );
+            }
+        }
+        if count == 4 {
+            pair_site = ops.len();
+            ops.push(pair);
+        }
+        if split {
+            ops.extend([interp(0, 0, 0, 6), interp(0, 0, 1, 6)]);
+        } else if count != 5 {
+            ops.extend([
+                interp(0, 0, 0, uv[0]),
+                interp(0, 1, 0, uv[1]),
+                interp(0, 0, 1, uv[0]),
+                interp(0, 1, 1, uv[1]),
+            ]);
+        }
+        if count == 4 {
+            ops.push(cmp);
+        }
+        let LaneExit::Branch {
+            when,
+            taken,
+            not_taken: 1,
+        } = st.exits[0]
+        else {
+            return None;
+        };
+        let branch = e.last()?;
+        let delta = p
+            .blocks
+            .get(taken)?
+            .offset
+            .checked_sub(branch.machine.offset + 4)?;
+        if delta % 4 != 0
+            || delta / 4 > i16::MAX as usize
+            || block.exit
+                != (Exit::Branch {
+                    taken,
+                    not_taken: 1,
+                })
+        {
+            return None;
+        }
+        ops.push((
+            "s_cbranch_scc1",
+            Fields::Sopp {
+                imm: (delta / 4) as u16,
+            },
+        ));
+        let defs = check(e, &ops, p.inputs.iter().copied().collect())?;
+        let compare = e.iter().find(|i| i.name() == "s_cmp_ge_u32")?;
+        let scc = compare.write(Reg::Scc)?;
+        for reg in [Reg::S(control), Reg::S(control + 1)] {
+            if compare.read(reg)? != e[pair_site].write(reg)? {
+                return None;
+            }
+        }
+        if branch.read(Reg::Scc)? != scc
+            || st.bools.node(when)? != (Atom::Uniform(scc), Bool::FALSE, Bool::TRUE)
+        {
+            return None;
+        }
+        let result = bindings(
+            n,
+            res,
+            e,
+            header,
+            [indices, shifts, textures, samples, pair_site],
+        )?;
+        Some((defs, channels, result))
+    }
+
+    // Prove all descriptors used before the branch. The loop's SRV and
+    // samplers are deliberately not part of this path's binding contract.
+    fn bindings(
+        n: &winmac_shader::NativeProgram,
+        res: &Resources,
+        e: &[Inst],
+        header: &Record,
+        [indices, shifts, textures, samples, pair]: [usize; 5],
+    ) -> Option<Record> {
+        let count = header.width as usize;
+        let descriptor = |site, role| {
+            res.descriptors
+                .iter()
+                .find(|d| d.site == (0, site) && d.role == role)
+                .map(|d| &d.source)
+        };
+        let loaded = |site, load| {
+            descriptor(site, Role::Resource)
+                == Some(&Source::Loaded {
+                    load: (0, load),
+                    first: 0,
+                })
+                && e[load]
+                    .writes
+                    .iter()
+                    .all(|&(reg, id)| e[site].read(reg) == Some(id))
+        };
+        let mut r = Record::new(e[pair].name())?;
+        binding(&mut r, n, res, (0, pair), ResourceType::Cbv, 4)?;
+        if (r.table, r.offset, r.stride) != (9, 96, 0) || !loaded(pair, 5) {
+            return None;
+        }
+        r.block = 0;
+        r.index = pair as u32;
+        r.width = 2;
+        r.displacement = 120;
+        for (dst, (_, id)) in r.dst.iter_mut().zip(&e[pair].writes) {
+            *dst = id.0;
+        }
+        for (src, (_, id)) in r.src.iter_mut().zip(&e[5].writes) {
+            *src = id.0.into();
+        }
+        for j in 0..count {
+            let load = textures + j;
+            let sample = samples + j;
+            let (_, a) = res.scalar.iter().find(|(site, _)| *site == (0, load))?;
+            let root = n.layout.get(a.param)?;
+            let (shifted, id) = e[shifts + j].writes[0];
+            if root.root != RootType::ResourceHeap
+                || (
+                    root.user_data,
+                    root.slot,
+                    root.sgprs,
+                    root.table_offset_dwords,
+                ) != (15, 0, 1, 0)
+                || a.offset != 0
+                || a.dynamic != Some(id)
+                || !loaded(indices + j, 5)
+                || e[shifts + j].read(Reg::S(j as u8))? != e[indices + j].write(Reg::S(j as u8))?
+                || e[load].read(shifted)? != id
+                || !loaded(sample, load)
+                || !matches!(descriptor(sample, Role::Sampler), Some(Source::Constant(words))
+                    if words.as_slice() == [0, 0x00c00000, 0x14000000, 0])
+            {
+                return None;
+            }
+            // Include the noncontiguous UV pair and all four sampler words.
+            for k in [8, 11, 12, 13, 14, 15] {
+                let [(reg, id)] = e[k].writes.as_slice() else {
+                    return None;
+                };
+                if e[sample].read(*reg) != Some(*id) {
+                    return None;
+                }
+            }
+        }
+        Some(r)
+    }
+
+    // Join either directly or after an edge-local register shuffle. Never
+    // import a definition from the unexecuted predecessor, even for EXEC.
+    fn finish(
+        p: &Program,
+        st: &Structured,
+        io: &io::Io,
+        mut defs: Definitions,
+        mut channels: Channels,
+        header: &Record,
+    ) -> Option<()> {
+        let Exit::Branch { taken, .. } = p.blocks[0].exit else {
+            return None;
+        };
+        let end = p.blocks.len() - 1;
+        let count = header.width as usize;
+        if taken < 2 || end - taken > 1 || io.exports.len() != count {
+            return None;
+        }
+        let mut pred = 0;
+        let mut target = 0;
+        for b in taken..=end {
+            let block = &p.blocks[b];
+            if st.guards[b].iter().any(Option::is_some) {
+                return None;
+            }
+            if b == end {
+                if block.exit != Exit::End || st.exits[b] != LaneExit::End || block.preds.len() != 2
+                {
+                    return None;
+                }
+                let edge = block.preds.iter().position(|&x| x == pred)?;
+                for phi in &block.phis {
+                    let incoming = phi.args[edge];
+                    if defs.insert(phi.reg, phi.value) != Some(incoming) {
+                        return None;
+                    }
+                    if let Some(&c) = channels.get(&incoming) {
+                        channels.insert(phi.value, c);
+                    }
+                }
+            } else if block.exit != Exit::Jump(end)
+                || st.exits[b] != LaneExit::Jump(end)
+                || block.preds != [0]
+                || !block.phis.is_empty()
+            {
+                return None;
+            }
+            let exec = s(126, 2);
+            let mut ops = Vec::new();
+            if b == taken {
+                ops.push(("s_and_b64", sop(exec, &[exec, s(18, 2)])));
+            }
+            for (j, i) in block.insts.iter().enumerate().skip(ops.len()) {
+                match (&i.fields, i.name()) {
+                    (Fields::Valu(op), "v_mov_b32") if target == 0 => {
+                        let [src] = op.src.as_slice() else {
+                            return None;
+                        };
+                        let dst = op.dst?;
+                        let Reg::V(d) = reg(dst)? else { return None };
+                        let c = match *src {
+                            Operand::Const(242) if header.src[..count].contains(&48) => (48, 3),
+                            Operand::Vector { .. } => *channels.get(&i.read(reg(*src)?)?)?,
+                            _ => return None,
+                        };
+                        channels.insert(i.write(Reg::V(d))?, c);
+                        ops.push(("v_mov_b32", valu(dst, &[*src])));
+                    }
+                    (Fields::Exp { src, .. }, "exp") if b == end => {
+                        let export = io.exports.get(target)?;
+                        let done = target + 1 == count;
+                        if export.site != (b, j)
+                            || export.target != io::Target::Color(target as u8)
+                            || export.compressed
+                            || export.done != done
+                        {
+                            return None;
+                        }
+                        for (k, &operand) in src.iter().enumerate() {
+                            let id = i.read(reg(operand?)?)?;
+                            if export.values[k] != Some(id)
+                                || channels.get(&id) != Some(&(header.src[target] as u32, k))
+                            {
+                                return None;
+                            }
+                        }
+                        ops.push((
+                            "exp",
+                            Fields::Exp {
+                                target: target as u8,
+                                src: *src,
+                                compr: false,
+                                done,
+                                vm: done,
+                            },
+                        ));
+                        target += 1;
+                    }
+                    (_, "s_endpgm")
+                        if b == end && j + 1 == block.insts.len() && target == count =>
+                    {
+                        ops.push(("s_endpgm", Fields::Sopp { imm: 0 }))
+                    }
+                    _ => return None,
+                }
+            }
+            defs = check(&block.insts, &ops, defs)?;
+            pred = b;
+        }
+        (target == count && p.blocks[end].insts.last()?.name() == "s_endpgm").then_some(())
+    }
+
+    pub(super) fn export(
+        n: &winmac_shader::NativeProgram,
+        report: &mut Report,
+    ) -> Option<Vec<Record>> {
+        let StageIo::Ps {
+            inputs,
+            input_addr: 2,
+            db_shader_control: 16,
+            patches,
+        } = &n.io
+        else {
+            return None;
+        };
+        let input = |attr, mask| PsInput {
+            usage: Usage::Generic,
+            row: attr + 1,
+            mask,
+            attr,
+            flat: false,
+            fp16: false,
+            pack2: false,
+            row2: 0,
+        };
+        let [sampler, layers, cb] = n.used.as_slice() else {
+            return None;
+        };
+        let width = patches.len();
+        if !n.wave64
+            || !(1..=5).contains(&width)
+            || inputs.as_slice() != [input(0, 7), input(1, 3)]
+            || n.used.iter().any(|u| u.dwords != 4)
+            || sampler.kind != ResourceType::Sampler
+            || sampler.root != RootType::ImmediateSampler
+            || (
+                sampler.user_data,
+                sampler.table_offset_dwords,
+                sampler.stride,
+            ) != (0, 0, 0)
+            || !n.layout.iter().any(|r| {
+                r.root == RootType::ImmediateSampler
+                    && r.slot == sampler.slot
+                    && r.base_register == sampler.lower_bound
+                    && r.sgprs == 0
+            })
+            || layers.kind != ResourceType::Srv
+            || layers.root != RootType::Table
+            || (
+                layers.user_data,
+                layers.slot,
+                layers.table_offset_dwords,
+                layers.stride,
+            ) != (9, 1, 0, 304)
+            || cb.kind != ResourceType::Cbv
+            || cb.root != RootType::Table
+            || (
+                cb.user_data,
+                cb.slot,
+                cb.table_offset_dwords,
+                cb.stride,
+                cb.lower_bound,
+            ) != (9, 1, 24, 0, 21)
+        {
+            return None;
+        }
+        // Tracking a table pointer alone does not identify its slot.
+        for u in [cb, layers] {
+            let mut slots = n.layout.iter().filter(|r| {
+                r.root == RootType::Table
+                    && r.user_data == 9
+                    && r.slot == 1
+                    && r.table_offset_dwords == u.table_offset_dwords
+            });
+            let r = slots.next()?;
+            if r.sgprs != 1 || r.base_register != u.lower_bound || slots.next().is_some() {
+                return None;
+            }
+        }
+        let (p, st) = range::build(&n.patched_code(), n.wave64, n.vgprs).ok()?;
+        let st = st.ok()?;
+        let io = io::raise(&p, n).ok()?;
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).ok()?;
+        let mut header = Record::new("material_pixel")?;
+        header.width = width as u32;
+        let (defs, channels, control) = entry(n, &p, &st, &io, &res, &mut header)?;
+        finish(&p, &st, &io, defs, channels, &header)?;
+        for (j, patch) in patches.iter().enumerate() {
+            let (block, index) = io.exports[j].site;
+            let inst = &p.blocks[block].insts[index];
+            if patch.mrt as usize != j
+                || patch.code.len() != 6
+                || patch.code[..4] != [0xbf800000; 4]
+                || inst.machine.offset != (patch.offset as usize + 4) * 4
+                || inst.machine.words != patch.code[4..]
+            {
+                return None;
+            }
+        }
+        if report.emit.is_some() {
+            report.analyze(&p, Some(&res));
+        }
+        report.send_graph(&p, Some(&st))?;
+        Some(vec![header, control])
+    }
+}
+
 // Wave size changes both halves of the mask protocol, not the selector.
 fn parity_code(
     p: &winmac_shader::ir::Program,
@@ -3233,22 +3844,27 @@ fn export_vertex(n: &winmac_shader::NativeProgram, report: &mut Report) -> Optio
     if !n.wave64 || !inputs.is_empty() || !n.used.is_empty() {
         return None;
     }
-    let param = match outputs.as_slice() {
-        [] => io::Target::Unread,
-        [
-            VsOutput {
-                usage: Usage::Generic,
-                row: 1,
-                param: 0,
-                fp16: false,
-                pack2: false,
-            },
-        ] => io::Target::Param {
-            usage: Usage::Generic,
-            row: 1,
-        },
+    // The material producer also exports clip position at row 1 and zeros
+    // at row 3. Only its second parameter is the fullscreen UV varying.
+    let uv_row = match outputs.len() {
+        0 => 0,
+        1 => 1,
+        3 => 2,
         _ => return None,
     };
+    for (j, output) in outputs.iter().enumerate() {
+        if *output
+            != (VsOutput {
+                usage: Usage::Generic,
+                row: j as u8 + 1,
+                param: j as u8,
+                fp16: false,
+                pack2: false,
+            })
+        {
+            return None;
+        }
+    }
     let (p, st) = range::build(&n.code, n.wave64, n.vgprs).ok()?;
     let st = st.ok()?;
     let [block] = p.blocks.as_slice() else {
@@ -3256,26 +3872,36 @@ fn export_vertex(n: &winmac_shader::NativeProgram, report: &mut Report) -> Optio
     };
     if block.exit != Exit::End
         || !block.phis.is_empty()
-        || block.insts.len() != 12
+        || block.insts.len() != 11 + outputs.len().max(1)
         || st.guards.iter().flatten().any(Option::is_some)
     {
         return None;
     }
     let io = io::raise(&p, n).ok()?;
-    let [pos, varying] = io.exports.as_slice() else {
+    let [pos, params @ ..] = io.exports.as_slice() else {
         return None;
     };
     if !io.interps.is_empty()
         || pos.target != io::Target::Position(0)
         || !pos.done
         || pos.compressed
-        || varying.target != param
-        || varying.done
-        || varying.compressed
-        || varying.site != (0, 10)
+        || params.len() != outputs.len().max(1)
         || !matches!(pos.site, (0, 8 | 9))
     {
         return None;
+    }
+    for (j, param) in params.iter().enumerate() {
+        let target = if uv_row == 0 {
+            io::Target::Unread
+        } else {
+            io::Target::Param {
+                usage: Usage::Generic,
+                row: j as u8 + 1,
+            }
+        };
+        if param.target != target || param.done || param.compressed || param.site != (0, 10 + j) {
+            return None;
+        }
     }
     // Track expressions by SSA value, not VGPR: the Z=1 variant reuses
     // the position X register for zero after exporting the position.
@@ -3310,11 +3936,15 @@ fn export_vertex(n: &winmac_shader::NativeProgram, report: &mut Report) -> Optio
                 },
                 "exp",
             ) if (*target == 12 && *done && index == pos.site.1)
-                || (*target == 32 && !*done && index == varying.site.1) =>
+                || (!*done
+                    && params
+                        .iter()
+                        .enumerate()
+                        .any(|(j, p)| *target == 32 + j as u8 && index == p.site.1)) =>
             {
                 continue;
             }
-            (Fields::Sopp { imm: 0 }, "s_endpgm") if index == 11 => continue,
+            (Fields::Sopp { imm: 0 }, "s_endpgm") if index + 1 == block.insts.len() => continue,
             (Fields::Valu(v), op)
                 if *v
                     == (Valu {
@@ -3361,16 +3991,19 @@ fn export_vertex(n: &winmac_shader::NativeProgram, report: &mut Report) -> Optio
     let [Some(X), Some(Y), Some(z @ (Zero | One)), Some(One)] = channels(pos) else {
         return None;
     };
-    let (u, v) = if param == io::Target::Unread {
-        (Zero, Zero)
-    } else {
-        (U, V)
-    };
-    if channels(varying) != [Some(u), Some(v), Some(Zero), Some(One)] {
-        return None;
+    let uv = [Some(U), Some(V), Some(Zero), Some(One)];
+    match params {
+        [p] if uv_row == 0 && channels(p) == [Some(Zero), Some(Zero), Some(Zero), Some(One)] => {}
+        [p] if uv_row == 1 && channels(p) == uv => {}
+        [clip, coords, zeros]
+            if z == Zero
+                && channels(clip) == channels(pos)
+                && channels(coords) == uv
+                && channels(zeros) == [Some(Zero); 4] => {}
+        _ => return None,
     }
     let mut header = Record::new("vertex")?;
-    header.offset = u32::from(param != io::Target::Unread);
+    header.offset = uv_row;
     header.displacement = if z == One { 1.0f32.to_bits() } else { 0 };
     let mut position = Record::new("exp")?;
     position.block = pos.site.0 as u32;
@@ -3443,6 +4076,7 @@ pub unsafe extern "C" fn winmac_ssa(
                     .or_else(|| export_parity(n, &mut report))
                     .or_else(|| export_radial(n, &mut report))
                     .or_else(|| export_alpha(n, &mut report))
+                    .or_else(|| material::export(n, &mut report))
                 else {
                     return -2;
                 };
