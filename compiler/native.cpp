@@ -1,6 +1,7 @@
 #include "native.h"
 #include <array>
 #include <bit>
+#include <cmath>
 #include <fstream>
 #include <map>
 #include <stdexcept>
@@ -55,7 +56,11 @@ enum class Kind {
     Param,
     BoundX,
     BoundY,
-    Index
+    Index,
+    Neighbors,
+    Average,
+    HalfX,
+    HalfY
 };
 struct Value {
     Kind kind;
@@ -185,6 +190,10 @@ struct Lower {
             return {Kind::Literal, constants[r.table]};
         }
         auto a = get(r.src[0]);
+        if (op == "ds_swizzle_b32") {
+            require(a.kind == Kind::Channel && !a.number && kernel.sampled && !kernel.array);
+            return {Kind::Neighbors, 1u << r.width};
+        }
         if (op == "v_readfirstlane_b32") {
             require(kernel.single);
             return a;
@@ -197,6 +206,22 @@ struct Lower {
             return {Kind::FloatAxis, a.kind == Kind::Linear ? 0u : a.kind == Kind::Row ? 1u : 2u};
         }
         auto b = get(r.src[1]);
+        if (op == "v_lshrrev_b32" && r.width == 2 && a.kind == Kind::Literal && a.number == 1 &&
+            kernel.rows == 8 && kernel.threads == 8) {
+            if (b.kind == Kind::Linear && b.number == 1)
+                return {Kind::HalfX};
+            if (b.kind == Kind::Row)
+                return {Kind::HalfY};
+        }
+        if (op == "v_add_f32" && r.width == 2 && a.kind == Kind::Neighbors) {
+            if (b.kind == Kind::Channel && !b.number)
+                b = {Kind::Neighbors, 1};
+            require(b.kind == Kind::Neighbors && !(a.number & b.number));
+            return {Kind::Neighbors, a.number | b.number};
+        }
+        if (op == "v_mul_legacy_f32" && r.width == 2 && a.kind == Kind::Literal && a.number == 0x3e800000 &&
+            b.kind == Kind::Neighbors && b.number == 0x303)
+            return {Kind::Average};
         if (op == "v_cmp_gt_u32" && a.kind == Kind::Literal) {
             require((b.kind == Kind::Linear && b.number == 1) || b.kind == Kind::Row);
             return {b.kind == Kind::Row ? Kind::BoundY : Kind::BoundX, a.number};
@@ -249,6 +274,16 @@ struct Lower {
         auto x = get(r.src[0]), y = get(r.src[1]);
 
         std::string_view op = r.name;
+        if (store && x.kind == Kind::HalfX && y.kind == Kind::HalfY) {
+            require(kernel.output.step && !kernel.halfSize.step && !r.stride && kernel.sampled &&
+                    !kernel.array && !kernel.guarded);
+            for (unsigned j = 0; j < 4; ++j)
+                require(get(r.src[2 + j]).kind == Kind::Average && !kernel.channels[j]);
+            for (auto b : {kernel.input, kernel.output, kernel.uniform})
+                require(b.table != r.table || b.offset != r.offset);
+            kernel.halfSize = {r.table, r.offset, 4};
+            return;
+        }
         if (op == "image_sample_l" || op == "image_sample_lz") {
             require(!kernel.image && x.kind == Kind::Normalized && y.kind == Kind::Normalized &&
                     !(x.number & 1) && (y.number & 1));
@@ -502,7 +537,24 @@ struct Lower {
         require(!u.step || (u.table != t || u.offset != o));
         if (kernel.image) {
             require(kernel.sampled == bool(u.step));
-            kernel.source = imageSource(kernel);
+            if (kernel.halfSize.step) {
+                // The four source lanes have the same neighborhood (XOR
+                // 0,1,8,9). Under acceptsMip each possible writer agrees;
+                // assign one thread to the quad, removing all lane exchanges.
+                kernel.source = R"(#include <metal_stdlib>
+using namespace metal;
+kernel void specialized(texture2d<float,access::read> src [[texture(0)]],texture2d<float,access::write> dst [[texture(1)]],texture2d<float,access::write> mip [[texture(2)]],uint2 p [[thread_position_in_grid]]) {
+    float total=0;
+    for(uint i=0;i<4;i++) {
+        uint2 q=p*2+uint2(i&1,i>>1);
+        float x=src.read(q).x;
+        dst.write(float4(x),q);
+        total+=x;
+    }
+    mip.write(float4(total*0.25f),p);
+})";
+            } else
+                kernel.source = imageSource(kernel);
             return kernel;
         }
         require(kernel.rows == 1 && (!kernel.guarded || !guard.empty()));
@@ -540,13 +592,26 @@ bool Kernel::acceptsColumns(unsigned width, unsigned height, std::span<const uin
     return route == Route::Metal && columns && width == threads && height && height <= 16384 &&
            params.size() > countWord && params[countWord] <= height;
 }
+bool Kernel::acceptsMip(unsigned w, unsigned h, std::span<const uint32_t> params,
+                        std::span<const float> texels) const {
+    if (!halfSize.step || texels.size() != size_t(w) * h)
+        return false;
+    auto center = *this;
+    center.halfSize = {};
+    if (!center.acceptsCenters(w, h, 1, params))
+        return false;
+    for (float x : texels)
+        if (std::signbit(x) || !(x <= 1.f) || std::trunc(x * 1024.f) != x * 1024.f)
+            return false;
+    return true;
+}
 bool Kernel::acceptsCenters(unsigned w, unsigned h, unsigned layers, std::span<const uint32_t> params) const {
     // For power-of-two dimensions <= 16384, x, x+0.5 and multiplication
     // by the reciprocal are exactly representable in binary32. Linear
     // filtering at this center gives unit weight to precisely one texel.
-    if (!sampled || route != Route::Metal || !std::has_single_bit(w) || !std::has_single_bit(h) ||
-        w > 16384 || h > 16384 || !layers || layers > (array ? 2048u : 1u) || w % threads || h % rows ||
-        params.size_bytes() < uniform.step)
+    if (halfSize.step || !sampled || route != Route::Metal || !std::has_single_bit(w) ||
+        !std::has_single_bit(h) || w > 16384 || h > 16384 || !layers || layers > (array ? 2048u : 1u) ||
+        w % threads || h % rows || params.size_bytes() < uniform.step)
         return false;
     auto matches = [&](unsigned index, float expected) {
         return index < params.size() && params[index] == std::bit_cast<uint32_t>(expected);

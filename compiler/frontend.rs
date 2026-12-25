@@ -418,6 +418,26 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                     r.dst[0] = i.write(reg(*dst)?)?.0;
                     r.src[0] = (1u64 << 32) | u64::from(*imm as i16 as i32 as u32);
                 }
+                (
+                    Fields::Ds {
+                        dst: Some(Operand::Vector { reg: d, dwords: 1 }),
+                        addr: Some(Operand::Vector { reg: a, dwords: 1 }),
+                        data,
+                        offset0: 31,
+                        offset1: mask @ (4 | 32 | 36),
+                        gds: false,
+                    },
+                    "ds_swizzle_b32",
+                ) if data.is_empty()
+                    && n.wave64
+                    && threads == 8
+                    && rows == 8
+                    && blocks.len() == 1 =>
+                {
+                    r.dst[0] = i.write(Reg::V(*d))?.0;
+                    r.src[0] = i.read(Reg::V(*a))?.0.into();
+                    r.width = (*mask / 4).into();
+                }
                 (Fields::Valu(v), _)
                     if *v
                         == (Valu {

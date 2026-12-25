@@ -1,6 +1,7 @@
 #include "archive.h"
 #include "native.h"
 #include <algorithm>
+#include <bit>
 #include <iostream>
 #include <objc/runtime.h>
 #include <random>
@@ -104,6 +105,58 @@ void reference(unsigned test, unsigned i, unsigned limit, const uint32_t *src, c
         throw std::runtime_error("unknown case");
     }
 }
+void checkMips(Device device, id<MTLCommandQueue> queue, const native::Kernel &k) {
+    constexpr unsigned w = 512, h = 256;
+    uint32_t params[] = {std::bit_cast<uint32_t>(1.f / w), std::bit_cast<uint32_t>(1.f / h), 0, 0};
+    std::vector<float> input(w * h), full(w * h), half(w * h / 4);
+    input[1] = 0x1p-24f;
+    if (k.acceptsMip(w, h, params, input) || k.acceptsCenters(w, h, 1, params) ||
+        k.halfSize != native::Binding{4, 64, 4})
+        throw std::runtime_error("invalid mip contract");
+    std::mt19937 rng(373);
+    for (auto &x : input)
+        x = float(rng() % 1025) / 1024.f;
+    if (!k.acceptsMip(w, h, params, input))
+        throw std::runtime_error("mip contract rejected");
+    auto texture = [&](unsigned width, unsigned height) {
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                       width:width
+                                                                      height:height
+                                                                   mipmapped:NO];
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        auto t = [device newTextureWithDescriptor:desc];
+        if (!t)
+            throw std::runtime_error("missing mip texture");
+        return t;
+    };
+    auto src = texture(w, h), dst = texture(w, h), mip = texture(w / 2, h / 2);
+    auto p = native::compileMetal(device, k.source);
+    [src replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:input.data() bytesPerRow:w * 4];
+    auto cb = [queue commandBuffer];
+    auto e = [cb computeCommandEncoder];
+    [e setComputePipelineState:p.state];
+    [e setTexture:src atIndex:0];
+    [e setTexture:dst atIndex:1];
+    [e setTexture:mip atIndex:2];
+    [e dispatchThreads:MTLSizeMake(w / 2, h / 2, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted)
+        throw std::runtime_error("mip shader failed");
+    [dst getBytes:full.data() bytesPerRow:w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+    [mip getBytes:half.data() bytesPerRow:w * 2 fromRegion:MTLRegionMake2D(0, 0, w / 2, h / 2) mipmapLevel:0];
+    if (memcmp(input.data(), full.data(), w * h * 4))
+        throw std::runtime_error("full size mip mismatch");
+    for (unsigned i = 0; i < w * h; ++i) {
+        unsigned x = i % w, y = i / w;
+        float expected = (input[i ^ 1] + input[i] + input[i ^ w] + input[i ^ w ^ 1]) * 0.25f;
+        if (memcmp(&expected, &half[(y / 2) * (w / 2) + x / 2], 4))
+            throw std::runtime_error("half mip mismatch");
+    }
+    puts("two-output Xbox mip shader matched every original lane");
+}
 // A full Wave64 consists of two independent halves for ds_swizzle_b32.
 // This validates the operation, not the shader's overlapping mip stores.
 void swizzles(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
@@ -112,7 +165,8 @@ void swizzles(Device device, id<MTLCommandQueue> queue, const std::filesystem::p
     if (native::digest(bytes) != "6ac8ff3c3c2b6f3a9280549e6b6dc0ae045fb1e6fb92b9df874b513227f60416")
         throw std::runtime_error("unexpected swizzle shader");
     native::Coverage stats;
-    native::compile(bytes, {}, native::Reduction::Direct, &stats);
+    auto kernel = native::compile(bytes, {}, native::Reduction::Direct, &stats);
+    checkMips(device, queue, kernel);
     if (stats.swizzles != std::vector<uint16_t>{0x041f, 0x201f, 0x241f} || stats.counts["wave"] != 64)
         throw std::runtime_error("unexpected swizzles");
     std::string source = R"(#include <metal_stdlib>

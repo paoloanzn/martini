@@ -36,11 +36,12 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
         try {
             auto m = native::compileMetal(device, k.source);
             printf("native %s, %ux%u %s: %s.metal\n",
-                   k.scatter   ? "checked scatter"
-                   : k.columns ? "R32Uint column sum"
-                   : k.sampled ? (k.array ? "RGBA8Unorm array center" : "RGBA8Unorm center")
-                   : k.image   ? "RGBA16Uint"
-                               : "linear buffers",
+                   k.halfSize.step ? "R32Float Q10 mip pair"
+                   : k.scatter     ? "checked scatter"
+                   : k.columns     ? "R32Uint column sum"
+                   : k.sampled     ? (k.array ? "RGBA8Unorm array center" : "RGBA8Unorm center")
+                   : k.image       ? "RGBA16Uint"
+                                   : "linear buffers",
                    k.threads, k.rows, m.hit ? "archive hit" : "compiled", m.path.c_str());
             for (auto [role, b] : {std::pair{"input", k.input}, std::pair{"output", k.output}})
                 if (b.step)
@@ -54,7 +55,10 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
                 puts("  requires acceptsScatter on immutable pairs before dispatch");
             if (k.columns)
                 printf("  single group; check acceptsColumns with height in params[%u]\n", k.countWord);
-            if (k.sampled)
+            if (k.halfSize.step)
+                printf("  half size: user[%u] + %u bytes; requires acceptsMip, dispatch at half extents\n",
+                       k.halfSize.table, k.halfSize.offset);
+            else if (k.sampled)
                 printf("  check acceptsCenters: reciprocal XY words %u,%u, level zero, single mip\n",
                        k.reciprocalX, k.reciprocalY);
             if (k.atomicBytes)
