@@ -37,8 +37,8 @@ static void checkSSA() {
     assert(!graph.validSSA());
 }
 
-static void checkMesh(const native::Kernel &k) {
-    assert(k.route == native::Route::Mesh && !k.source.empty());
+static void checkMesh(const native::Kernel &k, bool cascade = false) {
+    assert(k.route == native::Route::Mesh && !k.source.empty() && k.meshCascade == cascade);
     native::MeshDraw draw{1, 0, true, true, true, true, true, true, true};
     // One 16-byte meshlet after the 12-byte header. Triangle (0,1,2) precedes
     // three packed u16 vertex IDs; the last ID still requires a full dword.
@@ -53,6 +53,24 @@ static void checkMesh(const native::Kernel &k) {
     for (unsigned j = 0; j < 16; j += 5)
         object[j] = view[88 + j] = 1.f;
     auto accepts = [&] { return k.meshThreads(draw, geometry, vertices, object, view); };
+    if (cascade) {
+        assert(!accepts()); // The shorter draw state does not exclude parameter consumers.
+        draw.unobservedParameters = true;
+        // Only ID 2 reaches the end of the view. Move each read one word past it.
+        auto boundary = [&](unsigned slot, unsigned format, unsigned bytes) {
+            constexpr unsigned stride = 20;
+            unsigned base = sizeof(vertices) - 2 * stride - bytes;
+            vertices[slot] = (base << 7) | (stride << 3) | format;
+            assert(accepts() == 32);
+            vertices[slot] += 4u << 7;
+            assert(!accepts());
+            vertices[slot] = 0;
+        };
+        boundary(3, 2, 8);
+        boundary(3, 10, 4);
+        boundary(1, 6, 4);
+        boundary(1, 14, 16);
+    }
     assert(accepts() == 32);
     assert(!k.meshThreads(draw, std::span(geometry).first(9), vertices, object, view));
     assert(!k.meshThreads(draw, geometry, std::span(vertices).first(37), object, view));
@@ -68,6 +86,9 @@ static void checkMesh(const native::Kernel &k) {
     }
     draw.root = 1u << 28;
     assert(!accepts());
+    std::array<uint32_t, 1> ids{0};
+    native::MeshRemap mapping{k.meshConstantRoot + 2, 0, 32, true, ids};
+    assert(k.meshThreads(draw, geometry, vertices, object, view, mapping) == (cascade ? 0u : 32u));
     draw.root = 0;
     geometry[7] |= 1u << 14; // Index 3 equals the vertex count.
     assert(!accepts());
@@ -147,6 +168,10 @@ int main(int argc, char **argv) {
         assert(native::compile(bytes, {}).source == affine.source && affine.source != directMesh.source);
         checkMesh(affine);
     }
+    auto cascade = native::compile(load("32f670d4894b"), {}, native::Reduction::Direct, &meshIR);
+    assert(cascade.meshAffine && cascade.meshIndirectSource.empty());
+    assert(meshIR.validSSA() && meshIR.validSites());
+    checkMesh(cascade, true);
     assert(native::compile(load("d7f0c4d4434b"), {}).route == Route::MeshFallback);
     auto pixel = load("612ac8dd504c");
     native::Coverage fragmentIR;

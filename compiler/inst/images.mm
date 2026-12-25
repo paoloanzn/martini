@@ -1727,7 +1727,8 @@ void checkMeshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const nativ
             throw std::runtime_error("unsupported mesh group size");
         return state;
     };
-    auto mesh = pipeline(k.source), remapped = pipeline(k.meshIndirectSource);
+    auto mesh = pipeline(k.source);
+    auto remapped = k.meshCascade ? nil : pipeline(k.meshIndirectSource);
     auto vd = [MTLRenderPipelineDescriptor new];
     vd.vertexFunction = function(@R"(#include <metal_stdlib>
 using namespace metal;
@@ -1760,14 +1761,15 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
             throw std::runtime_error("mesh buffer allocation failed");
         return b;
     };
-    const native::MeshDraw draw{.groups = 2,
-                                .directGrid = true,
-                                .verifiedBindings = true,
-                                .immutable = true,
-                                .depthOnly = true,
-                                .noFragment = true,
-                                .matchingRaster = true,
-                                .preciseMath = true};
+    native::MeshDraw draw{.groups = 2,
+                          .directGrid = true,
+                          .verifiedBindings = true,
+                          .immutable = true,
+                          .depthOnly = true,
+                          .noFragment = true,
+                          .matchingRaster = true,
+                          .preciseMath = true};
+    draw.unobservedParameters = k.meshCascade;
     // Two disjoint grids: 9 vertices/8 triangles, then 81/128 (both waves).
     // Local triangle triplets precede the halfword vertex IDs, starting on an odd halfword.
     constexpr unsigned base = 3 + 4 * 2, triangles = 8 + 128, count = 9 + 81;
@@ -1832,7 +1834,7 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
     words[64] = words[65] = 0xabc00000u;
     words[128] = 0xffff0001u;
     words[129] = 0x12340000u;
-    auto ids = buffer(words);
+    auto ids = k.meshCascade ? nil : buffer(words);
     auto repeated = draw, reversed = draw;
     constexpr unsigned descriptor = 0x145;
     repeated.root = (1u << 28) | (64u << 6) | descriptor;
@@ -1893,9 +1895,9 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
     auto small = draw;
     small.groups = 1;
     auto first = render(small, nil, 0);
-    auto second = render(draw, nil, 0, indexCounts[0]);
+    auto second = k.meshCascade ? std::vector<uint32_t>{} : render(draw, nil, 0, indexCounts[0]);
     auto expected = render(draw, nil, 0);
-    if (second == expected || second[height / 2 * width + 3 * width / 4] >= 0x3f800000u)
+    if (!k.meshCascade && (second == expected || second[height / 2 * width + 3 * width / 4] >= 0x3f800000u))
         throw std::runtime_error("invalid large mesh reference");
     if (first == expected || first[height / 2 * width + width / 4] >= 0x3f800000u)
         throw std::runtime_error("invalid small mesh reference");
@@ -1921,16 +1923,44 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
             vertices[off] = (x << 8) | (y & 255u);
             vertices[off + 1] = (y >> 8) | (z << 16);
         }
+        if (k.meshCascade) {
+            // Place each elided read for ID count-1 exactly at the end of the original view.
+            auto attribute = [&](unsigned stride, unsigned bytes, unsigned format) {
+                uint32_t base = vertices.size() * sizeof(uint32_t) - (count - 1) * stride - bytes;
+                return (base << 7) | (stride << 3) | format;
+            };
+            vertices[3] = mode == 0 ? attribute(8, 8, 2) : attribute(8, 4, 0);
+            vertices[1] = mode == 1 ? attribute(4, 4, 6) : attribute(4, 16, 0);
+            auto observed = draw, indirectGrid = draw;
+            observed.unobservedParameters = false;
+            indirectGrid.directGrid = false;
+            if (k.meshThreads(observed, geometry, vertices, object, view) ||
+                k.meshThreads(indirectGrid, geometry, vertices, object, view))
+                throw std::runtime_error("accepted unsafe cascade draw");
+            for (unsigned slot : {1u, 3u}) {
+                auto outside = vertices;
+                outside[slot] += 4u << 7;
+                if (k.meshThreads(draw, geometry, outside, object, view))
+                    throw std::runtime_error("accepted out-of-bounds cascade attribute");
+            }
+        }
         auto smallThreads = k.meshThreads(small, geometry, vertices, object, view);
         auto mixedThreads = k.meshThreads(draw, geometry, vertices, object, view);
         if (smallThreads != 32 || mixedThreads != 128 ||
-            k.meshThreads(reversed, geometry, vertices, object, view) ||
+            (!k.meshCascade && k.meshThreads(reversed, geometry, vertices, object, view)) ||
             k.meshThreads(draw, badIndex, vertices, object, view) ||
             k.meshThreads(draw, geometry, vertices, std::span(object).first(15), view) ||
             k.meshThreads(draw, std::span(geometry).first(geometry.size() - 1), vertices, object, view) ||
             k.meshThreads(draw, geometry, std::span(vertices).first(vertices.size() - 2), object, view) ||
             k.meshThreads(draw, geometry, vertices, object, std::span(view).first(103)))
             throw std::runtime_error("unexpected mesh draw contract");
+        auto packed = buffer(vertices);
+        if (render(small, packed, smallThreads) != first)
+            throw std::runtime_error("small mesh depth mismatch for mode " + std::to_string(mode));
+        if (render(draw, packed, mixedThreads) != expected)
+            throw std::runtime_error("mixed mesh depth mismatch for mode " + std::to_string(mode));
+        if (k.meshCascade)
+            continue;
         auto remapThreads = [&](const native::MeshDraw &grid, const native::MeshRemap &mapping) {
             return k.meshThreads(grid, geometry, vertices, object, view, mapping);
         };
@@ -1947,11 +1977,6 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
         for (const auto &invalid : {wrongHeap, wrongOffset, shortHeap, wrongFormat, truncated, badID})
             if (remapThreads(reversed, invalid))
                 throw std::runtime_error("accepted invalid mesh remap");
-        auto packed = buffer(vertices);
-        if (render(small, packed, smallThreads) != first)
-            throw std::runtime_error("small mesh depth mismatch for mode " + std::to_string(mode));
-        if (render(draw, packed, mixedThreads) != expected)
-            throw std::runtime_error("mixed mesh depth mismatch for mode " + std::to_string(mode));
         auto checkRemap = [&](const native::MeshDraw &grid, unsigned width, const auto &reference) {
             auto threads = remapThreads(grid, remap);
             if (threads != width || render(grid, packed, threads) != reference)
@@ -1965,7 +1990,7 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
 void meshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
     constexpr struct {
         const char *path, *sha;
-        bool affine;
+        bool affine, cascade = false;
     } programs[] = {
         {"0d/0d437e1790b1959ed921d29e0ee2677920c0038d5c63163fe0025a44b30b8fce.bin",
          "b1935b3570dd4d0b9aceb3d341687e7750df32ea20568089d23c7614cec91844", false},
@@ -1973,22 +1998,26 @@ void meshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::files
          "a56870cc3ad489e3b2aab187e8d699c3c80a14b7a18e9ef5712e4a40f2b6d2a6", true},
         {"51/51ac2cddc9a90c46559a3ade03878e64267f9aac3264e87a76baad0ac212965d.bin",
          "4c635f7d813053e02d0aa61f60a40f7b2adab2d16b075a9f1b1e94abed335f8a", true},
+        {"32/32f670d4894b0ecd41b45f57f38d89ff5a5c70c196e7e43d5610ccb07496a904.bin",
+         "26b853a4d7b751759b4556ef2b3bea632220268e4b0b126351e07f629768295d", true, true},
     };
-    for (auto [path, sha, affine] : programs)
+    for (auto [path, sha, affine, cascade] : programs)
         @autoreleasepool {
             auto bytes = native::read(root / path);
             if (native::digest(bytes) != sha)
                 throw std::runtime_error(std::string("unexpected mesh fixture: ") + path);
             auto k = native::compile(bytes, {});
             // Affine programs load the view descriptor before the object descriptor.
-            if (k.route != native::Route::Mesh || k.meshAffine != affine ||
-                k.meshlets != native::Binding{9, affine ? 32u : 64u, 1} ||
-                k.meshObject != native::Binding{9, affine ? 64u : 128u, 64} ||
-                k.meshView != native::Binding{9, affine ? 96u : 160u, 416})
+            unsigned meshlets = affine && !cascade ? 32u : 64u;
+            unsigned object = meshlets + (affine ? 32u : 64u);
+            if (k.route != native::Route::Mesh || k.meshAffine != affine || k.meshCascade != cascade ||
+                k.meshIndirectSource.empty() != cascade || k.meshlets != native::Binding{9, meshlets, 1} ||
+                k.meshObject != native::Binding{9, object, 64} ||
+                k.meshView != native::Binding{9, object + 32, 416})
                 throw std::runtime_error(std::string("unexpected mesh specialization: ") + path);
             checkMeshDepth(device, queue, k);
-            printf("%.12s: direct and remapped 32/128-thread draws matched indexed depth in all modes\n",
-                   path + 3);
+            printf("%.12s: direct%s 32/128-thread draws matched indexed depth in all modes\n", path + 3,
+                   cascade ? "" : " and remapped");
         }
 }
 void tileFills(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {

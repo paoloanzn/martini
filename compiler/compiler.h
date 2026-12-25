@@ -54,6 +54,7 @@ struct MeshDraw {
     uint32_t root = 0;
     bool directGrid = false, verifiedBindings = false, immutable = false;
     bool depthOnly = false, noFragment = false, matchingRaster = false, preciseMath = false;
+    bool unobservedParameters = false; // No capture, parameter consumers or observable attribute reads.
 };
 struct MeshRemap {
     unsigned heapRoot = 0, descriptorOffset = 0;
@@ -64,7 +65,7 @@ struct MeshRemap {
 struct Kernel {
     Route route;
     Binding meshlets{}, meshObject{}, meshView{};
-    bool meshAffine = false;
+    bool meshAffine = false, meshCascade = false;
     // For root bit 28 bind the remap starting at ((root >> 6) & 0x1ffff0) words at slot 4.
     std::string meshIndirectSource{};
     unsigned meshVertexRoot = 0, meshConstantRoot = 0;

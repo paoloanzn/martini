@@ -1358,10 +1358,10 @@ bool ClearPass::fullOverwrite() const {
 unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geometry,
                              std::span<const uint32_t> vertices, std::span<const float> object,
                              std::span<const float> view, MeshRemap mapping) const {
-    if (route != Route::Mesh || !draw.groups || draw.groups > 65535 || !draw.directGrid ||
-        !draw.verifiedBindings || !draw.immutable || !draw.depthOnly || !draw.noFragment ||
-        !draw.matchingRaster || !draw.preciseMath || geometry.size() < 3 || vertices.size() < 32 ||
-        object.size() < 16 || view.size() < 104)
+    if (route != Route::Mesh || (meshCascade && !draw.unobservedParameters) || !draw.groups ||
+        draw.groups > 65535 || !draw.directGrid || !draw.verifiedBindings || !draw.immutable ||
+        !draw.depthOnly || !draw.noFragment || !draw.matchingRaster || !draw.preciseMath ||
+        geometry.size() < 3 || vertices.size() < 32 || object.size() < 16 || view.size() < 104)
         return 0;
     size_t records = geometry[0] & 0x1ffffu, base = 3 + 4 * records;
     if (!records || geometry.size() < base)
@@ -1430,7 +1430,14 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
             return 0;
         for (size_t i = remap; i < remap + nv; ++i) {
             uint32_t id = (geometry[i / 2] >> (16 * (i & 1))) & 65535;
-            size_t pos = ((vertices[0] >> 9) & 0x7fffff) + id * ((vertices[0] >> 5) & 15);
+            auto address = [id](uint32_t header) {
+                return ((header >> 9) & 0x7fffff) + id * ((header >> 5) & 15);
+            };
+            // Even dead parameter exports require proof that their original fetches were valid.
+            if (meshCascade && (address(vertices[3]) + ((vertices[3] & 15) == 2 ? 2 : 1) > vertices.size() ||
+                                address(vertices[1]) + ((vertices[1] & 15) == 6 ? 1 : 4) > vertices.size()))
+                return 0;
+            size_t pos = address(vertices[0]);
             if (pos + 2 > vertices.size())
                 return 0;
             uint32_t lo = vertices[pos], hi = vertices[pos + 1];
@@ -1738,7 +1745,7 @@ bool ShaderIR::validSites() const {
                          op == "local_z" || op == "group" || op == "group_y" || op == "group_z";
             if (&r == &operations.front()
                     ? (op != "compute" && op != "tile_fill" && op != "d16_copy" && op != "mesh_position" &&
-                       op != "vertex" && op != "attribute_vertex" && !pixelStage(op))
+                       op != "mesh_cascade" && op != "vertex" && op != "attribute_vertex" && !pixelStage(op))
                     : !input)
                 return false;
             continue;
@@ -1773,7 +1780,7 @@ static int recordsFor(std::span<const uint8_t> container, Coverage &ir, bool dia
     if (count > 1 && !ir.validSites()) {
         ir.rejection = "lower:sites";
         std::string_view stage = ir.operations.front().name;
-        if (stage == "mesh_position")
+        if (stage == "mesh_position" || stage == "mesh_cascade")
             return -4;
         return (stage == "vertex" || stage == "attribute_vertex") ? -3 : pixelStage(stage) ? -2 : 1;
     }
@@ -1877,7 +1884,8 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         return {Route::OtherStage};
     if (count == 1)
         return {Route::Fallback};
-    if (std::string_view(ir.operations.front().name) == "mesh_position") {
+    bool cascade = std::string_view(ir.operations.front().name) == "mesh_cascade";
+    if (cascade || std::string_view(ir.operations.front().name) == "mesh_position") {
         auto &h = ir.operations.front();
         auto descriptor = [&](unsigned i, unsigned block, unsigned index, unsigned stride,
                               unsigned displacement) {
@@ -1888,16 +1896,24 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         };
         bool affine = h.displacement == 1, compact = h.table == 10;
         unsigned object = affine ? 3 : 2, view = affine ? 2 : 3;
-        if (mode != Reduction::Direct || count != 4 || ir.blocks.size() != 17 || h.width != 128 ||
-            h.displacement > 1 || (h.table != 11 && !(compact && affine)) || h.offset != h.table + 2 ||
-            !descriptor(1, 0, compact ? 4 : 7, 1, 0) || !descriptor(object, 6, object - 2, 64, 0) ||
-            !descriptor(view, 6, view - 2, 0, 352)) {
+        unsigned transform = cascade ? 12 : 6;
+        if (mode != Reduction::Direct || count != 4 || ir.blocks.size() != (cascade ? 23u : 17u) ||
+            h.width != 128 || (cascade && (!compact || !affine)) || h.displacement > 1 ||
+            (h.table != 11 && !(compact && affine)) || h.offset != h.table + 2 ||
+            !descriptor(1, 0,
+                        cascade   ? 6
+                        : compact ? 4
+                                  : 7,
+                        1, 0) ||
+            !descriptor(object, transform, object - 2, 64, 0) ||
+            !descriptor(view, transform, view - 2, 0, 352)) {
             ir.rejection = "lower:mesh-position";
             return {Route::MeshFallback};
         }
         Kernel k{Route::Mesh};
         k.threads = h.width;
         k.meshAffine = affine;
+        k.meshCascade = cascade;
         k.meshVertexRoot = h.table;
         k.meshConstantRoot = h.offset;
         k.meshlets = {9, ir.operations[1].offset, 1};
@@ -1954,7 +1970,8 @@ float4 legacy(float4 a, float b) {
             return source;
         };
         k.source = emitMesh(false);
-        k.meshIndirectSource = emitMesh(true);
+        if (!cascade)
+            k.meshIndirectSource = emitMesh(true);
         return k;
     }
     if (std::string_view(ir.operations.front().name) == "d16_copy") {

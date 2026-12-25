@@ -271,7 +271,9 @@ int main(int argc, char **argv) try {
                         label = "vertex";
                         break;
                     case native::Route::Mesh:
-                        label = k.meshAffine ? "mesh-affine" : "mesh-position";
+                        label = k.meshCascade  ? "mesh-cascade"
+                                : k.meshAffine ? "mesh-affine"
+                                               : "mesh-position";
                         break;
                     case native::Route::MeshFallback:
                         label = "mesh-fallback";
