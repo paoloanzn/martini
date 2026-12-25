@@ -133,7 +133,8 @@ int main(int argc, char **argv) {
         assert(!reduction.accepts(64, 255, 16));
         assert(reduction.source.contains("threadgroup_barrier") == (mode == native::Reduction::Group));
     }
-    assert(native::compile(sum, roots, native::Reduction::Tiled).route == Route::Fallback);
+    for (auto mode : {native::Reduction::Tiled, native::Reduction::Tiled8})
+        assert(native::compile(sum, roots, mode).route == Route::Fallback);
     uint32_t atomicRoots[] = {0, 0, 0, 0, 0, 16};
     auto increment = load("f6678ddd3d0a");
     auto atomic = native::compile(increment, atomicRoots);
@@ -169,6 +170,8 @@ int main(int argc, char **argv) {
     assert(!column.acceptsColumns(512, 256, params));
     assert(pair(column, red).route == Route::Fallback);
     native::Coverage stats;
+    auto eight = native::compile(loop, {}, native::Reduction::Tiled8);
+    assert(eight.acceptsColumns(256, 136, params) && eight.source.contains("simd_sum"));
     auto tiled = native::compile(loop, {}, native::Reduction::Tiled, &stats);
     assert(tiled.columns && tiled.acceptsColumns(256, 136, params) &&
            tiled.source.contains("simd_shuffle_xor"));

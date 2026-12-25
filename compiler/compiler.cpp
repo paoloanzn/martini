@@ -260,7 +260,25 @@ std::string columnSource(unsigned countWord, Reduction mode) {
         "uint sg [[simdgroup_index_in_threadgroup]], uint groups [[simdgroups_per_threadgroup]], uint "
         "group [[threadgroup_position_in_grid]]) {\n    uint count=params[" +
         std::to_string(countWord) + "], total=0;\n";
-    if (mode == Reduction::Tiled)
+    if (mode == Reduction::Tiled8)
+        // Each SIMD32 covers eight columns by four rows. After the barrier
+        // transpose the partial sums: one SIMD group finishes each column.
+        source += R"(    uint col=lane%8, x=group*8+col;
+    if(x<src.get_width()) {
+#pragma unroll 2
+        for(uint y=sg*4+lane/8;y<count;y+=64) total+=src.read(uint2(x,y)).x;
+    }
+    total+=simd_shuffle_xor(total,8);
+    total+=simd_shuffle_xor(total,16);
+    threadgroup uint partial[16][8];
+    if(lane<8) partial[sg][col]=total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(sg>=8) return;
+    total=simd_sum(lane<16 ? partial[lane][sg] : 0u);
+    x=group*8+sg;
+    if(lane!=0 || x>=src.get_width()) return;
+)";
+    else if (mode == Reduction::Tiled)
         // A SIMD32 group covers four adjacent columns and eight rows. XOR
         // exchanges keep the two column bits fixed. All lanes hit the barrier.
         source += R"(    uint col=lane%4, x=group*4+col;
@@ -720,7 +738,7 @@ struct Lower {
         if (ir.blocks.size() != 1 && (ir.blocks.size() != 3 || entry.instructions.empty() ||
                                       ir.opcodes[entry.instructions.back().opcode] != "s_cbranch_execz"))
             return columns(ir);
-        require(mode != Reduction::Tiled);
+        require(mode != Reduction::Tiled && mode != Reduction::Tiled8);
         for (auto &r : records.subspan(1)) {
             std::string_view op = r.name;
             if (coverage)

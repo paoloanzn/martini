@@ -15,7 +15,7 @@ struct Binding {
     unsigned table, offset, step;
     bool operator==(const Binding &) const = default;
 };
-enum class Reduction { Direct, SIMD, Group, Tiled };
+enum class Reduction { Direct, SIMD, Group, Tiled, Tiled8 };
 struct Kernel {
     Route route;
     unsigned threads = 0, rows = 1;
@@ -26,6 +26,7 @@ struct Kernel {
     // SIMD32. SIMD and Group use one group per column: exactly 32 threads
     // (SIMD) or a multiple of 32 up to 1024 (Group). Tiled uses ceil(width/4)
     // full groups, each a multiple of 32 threads up to 1024.
+    // Tiled8 uses ceil(width/8) full groups of exactly 512 threads.
     bool columns = false;
     unsigned countWord = 0;
     bool acceptsColumns(unsigned width, unsigned height, std::span<const uint32_t> params) const;

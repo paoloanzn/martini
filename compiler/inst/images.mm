@@ -293,6 +293,10 @@ void columns(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesys
     for (unsigned threads : {128u, 256u, 512u, 1024u})
         if (supported(tiled, threads))
             variants.push_back({tiled, (width + 3) / 4, threads});
+    auto tiled8 = compileVariant(Reduction::Tiled8);
+    if (supported(tiled8, 512)) {
+        variants.push_back({tiled8, (width + 7) / 8, 512});
+    }
     const unsigned available = variants.size();
     auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
                                                                    width:width
@@ -309,9 +313,12 @@ void columns(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesys
     std::mt19937 rng(37);
     for (auto &u : input)
         u = rng();
-    // Force wraparound when Tiled combines different rows.
-    input[0] = UINT32_MAX;
-    input[width] = 1;
+    // Force uint32 wrap within a SIMD group, across groups and across loop iterations in Tiled8.
+    for (size_t y = 0; y < 65; ++y) {
+        std::fill_n(input.data() + y * width, 3, 0u);
+    }
+    input[0] = input[1] = input[2] = UINT32_MAX;
+    input[width] = input[4 * width + 1] = input[64 * width + 2] = 1;
     [src replaceRegion:MTLRegionMake2D(0, 0, width, height)
            mipmapLevel:0
              withBytes:input.data()
@@ -336,7 +343,8 @@ void columns(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesys
         }
     };
     auto k = native::compile(bytes, {});
-    for (unsigned rows : {0u, 1u, 2u, 7u, 8u, 9u, 31u, 32u, 33u, 135u, 511u, height}) {
+    for (unsigned rows : {0u,  1u,  2u,  3u,  4u,   5u,   7u,   8u,   9u,   31u,   32u,
+                          33u, 63u, 64u, 65u, 127u, 128u, 129u, 135u, 511u, height}) {
         params[22] = rows;
         if (!k.acceptsColumns(width, height, params))
             throw std::runtime_error("column contract rejected");
@@ -389,7 +397,7 @@ void columns(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesys
             continue;
         std::string file = variants[0].pipeline.path + "-columns-" + std::to_string(rows) + ".json";
         NSDictionary *identity = @{
-            @"schema" : @2,
+            @"schema" : @3,
             @"original" : @(native::digest(bytes).c_str()),
             @"serial" : @(variants[0].pipeline.path.c_str()),
             @"width" : @(width),
