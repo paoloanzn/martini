@@ -123,6 +123,19 @@ impl Report {
                 .count();
             *counts.entry("instructions").or_default() += b.insts.len();
             for i in &b.insts {
+                if i.name() == "ds_swizzle_b32"
+                    && let Fields::Ds {
+                        offset0,
+                        offset1,
+                        gds: false,
+                        ..
+                    } = i.fields
+                {
+                    self.add(
+                        "swizzle",
+                        usize::from(offset0) | (usize::from(offset1) << 8),
+                    );
+                }
                 *counts.entry(i.name()).or_default() += 1;
             }
         }

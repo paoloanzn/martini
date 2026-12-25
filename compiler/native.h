@@ -64,6 +64,7 @@ bool interpretSingle(std::span<const uint8_t> container, std::span<const uint32_
 struct Coverage {
     std::map<std::string, size_t> counts;
     std::string rejection;
+    std::vector<uint16_t> swizzles;
 };
 Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> constants,
                Reduction mode = Reduction::Direct, Coverage *coverage = nullptr);

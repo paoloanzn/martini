@@ -21,7 +21,9 @@ void recordStat(void *ctx, const char *label, size_t len, size_t n) noexcept {
     auto &c = *static_cast<Coverage *>(ctx);
     try {
         std::string key(label, len);
-        if (n == SIZE_MAX)
+        if (key == "swizzle")
+            c.swizzles.push_back(uint16_t(n));
+        else if (n == SIZE_MAX)
             c.rejection = "front:" + key;
         else
             c.counts[key] = n;
@@ -603,6 +605,8 @@ static int recordsFor(std::span<const uint8_t> container, std::vector<Record> &r
     int count = exportRecords();
     if (count > 0 && size_t(count) > records.size()) {
         records.resize(count);
+        if (coverage)
+            *coverage = {};
         if (exportRecords() != count)
             return -1;
     }

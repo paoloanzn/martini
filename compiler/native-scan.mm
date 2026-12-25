@@ -104,6 +104,8 @@ int main(int argc, char **argv) try {
                     report << path.stem().string() << '\t'
                            << (k.route == native::Route::Metal ? "native" : "fallback") << '\t'
                            << stats.rejection << '\t';
+                    for (auto w : stats.swizzles)
+                        ++stats.counts["swizzle." + std::to_string(w)];
                     for (auto &[key, n] : stats.counts)
                         report << key << '=' << n << ' ';
                     report << '\n';

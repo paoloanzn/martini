@@ -104,6 +104,121 @@ void reference(unsigned test, unsigned i, unsigned limit, const uint32_t *src, c
         throw std::runtime_error("unknown case");
     }
 }
+// A full Wave64 consists of two independent halves for ds_swizzle_b32.
+// This validates the operation, not the shader's overlapping mip stores.
+void swizzles(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
+    auto bytes =
+        native::read(root / "1d/1d877ce3d6275b08865f64e1d58c6fcc026b36573e601df930367e283dd3aec2.bin");
+    if (native::digest(bytes) != "6ac8ff3c3c2b6f3a9280549e6b6dc0ae045fb1e6fb92b9df874b513227f60416")
+        throw std::runtime_error("unexpected swizzle shader");
+    native::Coverage stats;
+    native::compile(bytes, {}, native::Reduction::Direct, &stats);
+    if (stats.swizzles != std::vector<uint16_t>{0x041f, 0x201f, 0x241f} || stats.counts["wave"] != 64)
+        throw std::runtime_error("unexpected swizzles");
+    std::string source = R"(#include <metal_stdlib>
+using namespace metal;
+kernel void specialized(device const uint* input [[buffer(0)]],device uint* output [[buffer(1)]],uint lane [[thread_index_in_simdgroup]],uint sg [[simdgroup_index_in_threadgroup]],uint group [[threadgroup_position_in_grid]]) {
+    uint i=group*64+sg*32+lane;
+    uint x=input[i];
+)";
+    for (unsigned j = 0; j < 3; ++j) {
+        auto w = stats.swizzles[j];
+        source += "    output[3*i+" + std::to_string(j) + "]=simd_shuffle(x,ushort(((lane&" +
+                  std::to_string(w & 31) + "u)|" + std::to_string((w >> 5) & 31) + "u)^" +
+                  std::to_string(w >> 10) + "u));\n";
+    }
+    auto pipeline = native::compileMetal(device, source + "}\n");
+    if (pipeline.state.threadExecutionWidth != 32 || pipeline.state.maxTotalThreadsPerThreadgroup < 64)
+        return;
+    constexpr unsigned count = 65536;
+    auto input = [device newBufferWithLength:count * 4 options:MTLResourceStorageModeShared],
+         output = [device newBufferWithLength:count * 12 options:MTLResourceStorageModeShared];
+    if (!input || !output)
+        throw std::runtime_error("swizzle allocation failed");
+    auto src = static_cast<uint32_t *>(input.contents), dst = static_cast<uint32_t *>(output.contents);
+    std::mt19937 rng(154);
+    for (unsigned i = 0; i < count; ++i)
+        src[i] = rng();
+    auto cb = [queue commandBuffer];
+    auto e = [cb computeCommandEncoder];
+    [e setComputePipelineState:pipeline.state];
+    [e setBuffer:input offset:0 atIndex:0];
+    [e setBuffer:output offset:0 atIndex:1];
+    [e dispatchThreadgroups:MTLSizeMake(count / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted)
+        throw std::runtime_error("swizzle dispatch failed");
+    for (unsigned i = 0; i < count; ++i)
+        if (dst[3 * i] != src[i ^ 1] || dst[3 * i + 1] != src[i ^ 8] || dst[3 * i + 2] != src[i ^ 9])
+            throw std::runtime_error("Wave64 swizzle error");
+    puts("3 Wave64 swizzle sites matched 1024 full waves (isolated operations)");
+}
+void maskedShuffles(Device device, id<MTLCommandQueue> queue) {
+    // Keep hardware lanes converged and carry both EXEC and old VGPR bits
+    // explicitly. No shuffle ever crosses a 32-lane half, including Wave64.
+    auto p = native::compileMetal(device, R"(
+#include <metal_stdlib>
+using namespace metal;
+kernel void specialized(device const uint* input [[buffer(0)]],device const uint* exec [[buffer(1)]],device uint* output [[buffer(2)]],uint lane [[thread_index_in_simdgroup]],uint sg [[simdgroup_index_in_threadgroup]],uint group [[threadgroup_position_in_grid]]) {
+    uint halfID=2*group+sg, i=halfID*32+lane;
+    uint pattern=group;
+    uint src=(pattern&32768u)?((lane&~3u)|((pattern>>(2*(lane&3u)))&3u)):(((lane&pattern&31u)|((pattern>>5)&31u))^(pattern>>10));
+    uint active=exec[halfID];
+    uint result=simd_shuffle(input[i],ushort(src));
+    if((active>>lane)&1u)output[i]=((active>>src)&1u)?result:0u;
+})");
+    if (p.state.threadExecutionWidth != 32 || p.state.maxTotalThreadsPerThreadgroup < 64)
+        return;
+    constexpr unsigned count = 65536 * 64;
+    auto make = [&](size_t size) {
+        auto b = [device newBufferWithLength:size options:MTLResourceStorageModeShared];
+        if (!b)
+            throw std::runtime_error("shuffle allocation failed");
+        return b;
+    };
+    auto source = make(count * 4), output = make(count * 4), mask = make(count / 8);
+    auto src = static_cast<uint32_t *>(source.contents), dst = static_cast<uint32_t *>(output.contents),
+         exec = static_cast<uint32_t *>(mask.contents);
+    std::mt19937 rng(273);
+    for (unsigned i = 0; i < count; ++i)
+        src[i] = rng();
+    for (unsigned round = 0; round < 2; ++round) {
+        memset(dst, 0xa5, count * 4);
+        for (unsigned j = 0; j < count / 32; ++j)
+            exec[j] = round ? (j % 97 ? rng() : 0) : UINT32_MAX;
+        auto cb = [queue commandBuffer];
+        auto e = [cb computeCommandEncoder];
+        [e setComputePipelineState:p.state];
+        [e setBuffer:source offset:0 atIndex:0];
+        [e setBuffer:mask offset:0 atIndex:1];
+        [e setBuffer:output offset:0 atIndex:2];
+        [e dispatchThreadgroups:MTLSizeMake(65536, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted)
+            throw std::runtime_error("masked shuffle dispatch failed");
+        for (unsigned i = 0; i < count; ++i) {
+            unsigned op = i / 64, lane = i % 32, from = lane;
+            if (op >= 32768)
+                from = lane / 4 * 4 + (op >> (lane % 4 * 2)) % 4;
+            else {
+                from &= op % 32;
+                from |= (op / 32) % 32;
+                from ^= op / 1024;
+            }
+            auto active = exec[i / 32];
+            unsigned expected = 0xa5a5a5a5;
+            if (active & (1u << lane))
+                expected = active & (1u << from) ? src[i - lane + from] : 0;
+            if (dst[i] != expected)
+                throw std::runtime_error("masked shuffle mismatch");
+        }
+    }
+    puts("65536 swizzle immediates passed full and masked Wave64 checks");
+}
 void singleLane(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
     struct Program {
         const char *path, *sha;
@@ -366,6 +481,8 @@ int main(int argc, char **argv) try {
                               "supportsSetThreadgroupPackingDisabled", "supportsMXUNarrowTileSizes"})
                 query<BOOL>(device, name);
         }
+        swizzles(device, queue, argv[1]);
+        maskedShuffles(device, queue);
         singleLane(device, queue, argv[1]);
         for (unsigned test = 0; test < std::size(fixtures); ++test)
             for (unsigned limit : {0u, 1u, 31u, 32u, 33u, 65u, 2048u})
