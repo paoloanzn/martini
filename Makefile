@@ -9,42 +9,23 @@ run:
 	@case "$$GAME" in /*) ;; *) GAME="$$PWD/$$GAME" ;; esac; \
 	    exec vendor/WinMac/tools/macos/repro-native.sh "$$GAME"
 
-# Offline only. Keep the launcher independent of LLVM and the local cache.
-LLVM_CONFIG ?= llvm-config
-SHADERS ?= $(HOME)/Library/Caches/Martini/shaders
-SHADER ?= 736bce4143
+# Offline only. Keep the launcher independent of the local shader caches.
 SAMPLES ?= 15
 OFFLINE_CXX := /usr/bin/clang++
 OFFLINE_FLAGS := -std=c++23 -O2 -Wall -Wextra -Werror -MMD -MP
-LLVM_DIR = $(shell $(LLVM_CONFIG) --libdir)
 
-# Metal-only memory benchmarks do not require the LLVM analysis tools.
+.build:
+	@mkdir -p $@
+.build/%.o: compiler/%.mm | .build
+	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -fobjc-arc -c $< -o $@
+
+# Standalone Metal memory benchmarks.
 .PHONY: pages
 pages: .build/pages
 	@$< "$(SAMPLES)"
 .build/pages: .build/pages.o
 	$(OFFLINE_CXX) $^ -framework Metal -framework Foundation -o $@
 -include .build/pages.d
-
-# Translated DXIL analysis and bitmap experiments, separate from native SSA.
-.PHONY: offline scan bench test
-test: offline
-	@.build/martini test
-offline: .build/martini
-scan: offline
-	@.build/martini scan "$(SHADERS)"
-bench: offline
-	@.build/martini bench "$(SHADERS)" "$(SHADER)" "$(SAMPLES)"
-
-.build:
-	@mkdir -p $@
-.build/compiler.o: compiler/compiler.cpp | .build
-	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -isystem $(shell $(LLVM_CONFIG) --includedir) -c $< -o $@
-.build/%.o: compiler/%.mm | .build
-	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -fobjc-arc -c $< -o $@
-.build/martini: .build/compiler.o .build/metal.o
-	$(OFFLINE_CXX) $^ -L$(LLVM_DIR) -Wl,-rpath,$(LLVM_DIR) $(shell $(LLVM_CONFIG) --libs) -framework Metal -framework Foundation -o $@
--include .build/compiler.d .build/metal.d
 
 # WinMac's Rust frontend only. Keep even Cargo's build products out of the submodule.
 CONTAINERS ?= $(HOME)/Library/Caches/Martini/shader-containers
@@ -66,6 +47,7 @@ $(WINMAC_LIB): vendor/WinMac/Cargo.lock vendor/WinMac/Cargo.toml $(WINMAC_SHADER
 -include .build/native-scan.d .build/native.d
 
 # Whole-shader comparisons need Apple's Metal Shader Converter SDK.
+SHADERS ?= $(HOME)/Library/Caches/Martini/shaders
 .PHONY: replay
 replay: .build/replay
 	@.build/replay "$(SHADERS)" "$(SAMPLES)" "$(CONTAINERS)"
@@ -117,5 +99,5 @@ lint: $(WINMAC_LIB)
 	@status=0; sdk=$$(xcrun --show-sdk-path) || exit 1; \
 	for src in compiler/*.cpp compiler/*.mm tests/*.cpp; do \
 	    case "$$src" in *.mm) arc=-fobjc-arc;; *) arc=;; esac; \
-	    clang-tidy "$$src" -- -std=c++23 -isysroot "$$sdk" $$arc -isystem "$(shell $(LLVM_CONFIG) --includedir)" -isystem /usr/local/include || status=1; \
+	    clang-tidy "$$src" -- -std=c++23 -isysroot "$$sdk" $$arc -isystem /usr/local/include || status=1; \
 	done; exit $$status
