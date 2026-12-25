@@ -55,7 +55,12 @@ int main(int argc, char **argv) {
     assert(fragmentIR.validSSA() && fragmentIR.validSites() && fragmentIR.counts.at("exp") == 1);
     assert(native::compile(pixel, {}, native::Reduction::SIMD).route == Route::PixelFallback);
     assert(native::compile(load("61eb9a7f423e"), {}).route == Route::PixelFallback);
-    assert(native::compile(load("61efd85e554c"), {}).route == Route::OtherStage);
+    assert(native::compile(load("61efd85e554c"), {}).route == Route::VertexFallback);
+    auto near = native::compile(load("506b9f66f2"), {});
+    auto far = native::compile(load("666e629240"), {});
+    assert(!near.fullscreenFar && far.fullscreenFar && near.source != far.source);
+    assert(native::canLinkFullscreen(near, fragment) && native::canLinkFullscreen(far, fragment));
+    assert(!native::canLinkFullscreen(fragment, near) && !native::canLinkFullscreen(near, near));
     auto quad = load("9146291b38");
     assert(native::compile({}, {}).route == Route::Invalid);
     assert(native::compile(std::span(quad).first(31), {}).route == Route::Invalid);

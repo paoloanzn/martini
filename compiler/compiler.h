@@ -11,7 +11,7 @@ namespace native {
 // Fragment is a pixel-stage function, never a compute pipeline. Requires one
 // single-sample R32Float color attachment, red writes only, blending off,
 // no depth or stencil attachment. Unknown state must retain WinMac.
-enum class Route { Invalid, OtherStage, Fallback, Metal, PixelFallback, Fragment };
+enum class Route { Invalid, OtherStage, Fallback, Metal, PixelFallback, Fragment, VertexFallback, Vertex };
 // One non-aliasing linear buffer per role, bound at offset zero. Table
 // offsets are in bytes; step is the number of bytes reserved per grid lane.
 struct Binding {
@@ -21,6 +21,7 @@ struct Binding {
 enum class Reduction { Direct, SIMD, Group, Tiled, Tiled8, Packed };
 struct Kernel {
     Route route;
+    bool fullscreenFar = false; // Position.Z is 1 instead of 0 for fullscreen vertices.
     unsigned threads = 0, rows = 1;
     // RGBA16Uint or center-sampled RGBA8Unorm: source components 0..3, or 4 for constant zero.
     bool image = false;
@@ -83,6 +84,9 @@ struct Kernel {
     bool accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t uniformBytes = 0,
                  bool identityR32Output = false) const;
 };
+// Only position is retained. Link to the input-free fragment contract above,
+// no stream capture, no culling, one nonindexed triangle with vertex IDs 0..2.
+bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment);
 // Closed offline graph: one distinct allocation per nonzero ID. Only
 // whole, single-level RGBA16Uint textures. No views, external aliases or
 // unlisted commands. A transient has no external readers or initial state.

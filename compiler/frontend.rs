@@ -1109,7 +1109,172 @@ fn export_pixel(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option
     Some(vec![Record::new("pixel")?, zero, color])
 }
 
-/// -2: unsupported pixel, -1: malformed, 0: other stage, 1: compute fallback, >1: record count.
+// Position-only specialization for a nonindexed triangle with vertex IDs
+// 0,1,2. PARAM0 stays in the graph: link only to an input-free fragment,
+// with no stream capture or other observer of vertex parameters.
+fn export_vertex(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
+    use winmac_shader::native::{Usage, VsOutput};
+    let StageIo::Vs { inputs, outputs } = &n.io else {
+        return None;
+    };
+    if !n.wave64 || !inputs.is_empty() || !n.used.is_empty() {
+        return None;
+    }
+    let param = match outputs.as_slice() {
+        [] => io::Target::Unread,
+        [
+            VsOutput {
+                usage: Usage::Generic,
+                row: 1,
+                param: 0,
+                fp16: false,
+                pack2: false,
+            },
+        ] => io::Target::Param {
+            usage: Usage::Generic,
+            row: 1,
+        },
+        _ => return None,
+    };
+    let (p, st) = range::build(&n.code, n.wave64, n.vgprs).ok()?;
+    let st = st.ok()?;
+    let [block] = p.blocks.as_slice() else {
+        return None;
+    };
+    if block.exit != Exit::End
+        || !block.phis.is_empty()
+        || block.insts.len() != 12
+        || st.guards.iter().flatten().any(Option::is_some)
+    {
+        return None;
+    }
+    let io = io::raise(&p, n).ok()?;
+    let [pos, varying] = io.exports.as_slice() else {
+        return None;
+    };
+    if !io.interps.is_empty()
+        || pos.target != io::Target::Position(0)
+        || !pos.done
+        || pos.compressed
+        || varying.target != param
+        || varying.done
+        || varying.compressed
+        || varying.site != (0, 10)
+        || !matches!(pos.site, (0, 8 | 9))
+    {
+        return None;
+    }
+    // Track expressions by SSA value, not VGPR: the Z=1 variant reuses
+    // the position X register for zero after exporting the position.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Expr {
+        Id,
+        Shifted,
+        MaskX,
+        MaskY,
+        U,
+        V,
+        X,
+        Y,
+        Zero,
+        One,
+    }
+    use Expr::*;
+    let &(id, _) = io
+        .inputs
+        .iter()
+        .find(|(_, input)| *input == io::Input::VertexId)?;
+    let mut values = std::collections::HashMap::from([(id, Id)]);
+    for (index, i) in block.insts.iter().enumerate() {
+        match (&i.fields, i.name()) {
+            (
+                Fields::Exp {
+                    target,
+                    compr: false,
+                    done,
+                    vm: false,
+                    ..
+                },
+                "exp",
+            ) if (*target == 12 && *done && index == pos.site.1)
+                || (*target == 32 && !*done && index == varying.site.1) =>
+            {
+                continue;
+            }
+            (Fields::Sopp { imm: 0 }, "s_endpgm") if index == 11 => continue,
+            (Fields::Valu(v), op)
+                if *v
+                    == (Valu {
+                        dst: v.dst,
+                        src: v.src.clone(),
+                        ..Valu::default()
+                    }) =>
+            {
+                let Reg::V(dst) = reg(v.dst?)? else {
+                    return None;
+                };
+                let arg = |o| values.get(&i.read(reg(o)?)?).copied();
+                use Operand::Const;
+                // U=float(id & 2), V=float((id << 1) & 2). Both are 0 or 2,
+                // so the byte conversions and both float FMAs are exact.
+                let expr = match (op, v.src.as_slice()) {
+                    ("v_mov_b32", [Const(128)]) => Zero,
+                    ("v_mov_b32", [Const(242)]) => One,
+                    ("v_lshlrev_b32", [Const(129), a]) if arg(*a)? == Id => Shifted,
+                    ("v_and_b32", [Const(130), a]) => match arg(*a)? {
+                        Id => MaskX,
+                        Shifted => MaskY,
+                        _ => return None,
+                    },
+                    ("v_cvt_f32_ubyte0", [a]) => match arg(*a)? {
+                        MaskX => U,
+                        MaskY => V,
+                        _ => return None,
+                    },
+                    ("v_fma_f32", [a, Const(244), Const(243)]) if arg(*a)? == U => X,
+                    ("v_fma_f32", [a, Const(245), Const(242)]) if arg(*a)? == V => Y,
+                    _ => return None,
+                };
+                values.insert(i.write(Reg::V(dst))?, expr);
+            }
+            _ => return None,
+        }
+    }
+    let channels = |export: &io::Export| {
+        export
+            .values
+            .map(|v| v.and_then(|id| values.get(&id).copied()))
+    };
+    let [Some(X), Some(Y), Some(z @ (Zero | One)), Some(One)] = channels(pos) else {
+        return None;
+    };
+    let (u, v) = if param == io::Target::Unread {
+        (Zero, Zero)
+    } else {
+        (U, V)
+    };
+    if channels(varying) != [Some(u), Some(v), Some(Zero), Some(One)] {
+        return None;
+    }
+    let mut header = Record::new("vertex")?;
+    header.displacement = if z == One { 1.0f32.to_bits() } else { 0 };
+    let mut position = Record::new("exp")?;
+    position.block = pos.site.0 as u32;
+    position.index = pos.site.1 as u32;
+    position.width = 4;
+    for (src, value) in position.src.iter_mut().zip(pos.values) {
+        *src = value?.0.into();
+    }
+    if report.emit.is_some() {
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st));
+        report.analyze(&p, res.as_ref().ok());
+    }
+    report.send_graph(&p, Some(&st))?;
+    Some(vec![header, position])
+}
+
+/// -3: unsupported vertex, -2: unsupported pixel, -1: malformed,
+/// 0: other stage, 1: compute fallback, >1: record count.
 /// Native records require an accepting graph callback, even without `emit`.
 ///
 /// # Safety
@@ -1144,6 +1309,12 @@ pub unsafe extern "C" fn winmac_ssa(
             reason: "unsupported",
         };
         let out = match programs.as_slice() {
+            [n] if n.stage == HwStage::Vs => {
+                let Some(out) = export_vertex(n, &mut report) else {
+                    return -3;
+                };
+                out
+            }
             [n] if n.stage == HwStage::Ps => {
                 let Some(out) = export_pixel(n, &mut report) else {
                     return -2;

@@ -1034,6 +1034,9 @@ bool ShaderIR::validSSA() const {
     }
     return true;
 }
+bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment) {
+    return vertex.route == Route::Vertex && fragment.route == Route::Fragment;
+}
 Kernel fuseImagePasses(std::span<const ImageResource> resources, std::span<const ImagePass> passes,
                        size_t producer) {
     if (producer >= passes.size() || passes.size() - producer < 2)
@@ -1196,7 +1199,7 @@ bool ShaderIR::validSites() const {
             std::string_view op = r.name;
             bool input = op == "constant" || op == "table" || op == "local" || op == "local_y" ||
                          op == "local_z" || op == "group" || op == "group_y" || op == "group_z";
-            if (&r == &operations.front() ? (op != "compute" && op != "pixel") : !input)
+            if (&r == &operations.front() ? (op != "compute" && op != "pixel" && op != "vertex") : !input)
                 return false;
             continue;
         }
@@ -1229,7 +1232,8 @@ static int recordsFor(std::span<const uint8_t> container, Coverage &ir, bool dia
     ir.operations.resize(count > 1 ? count : 0);
     if (count > 1 && !ir.validSites()) {
         ir.rejection = "lower:sites";
-        return std::string_view(ir.operations.front().name) == "pixel" ? -2 : 1;
+        std::string_view stage = ir.operations.front().name;
+        return stage == "vertex" ? -3 : stage == "pixel" ? -2 : 1;
     }
     return count;
 }
@@ -1310,6 +1314,11 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
     Coverage scratch;
     auto &ir = coverage ? *coverage : scratch;
     int count = recordsFor(container, ir, coverage != nullptr);
+    if (count == -3) {
+        if (ir.rejection.empty())
+            ir.rejection = "front:vertex";
+        return {Route::VertexFallback};
+    }
     if (count == -2) {
         if (ir.rejection.empty())
             ir.rejection = "front:pixel";
@@ -1321,6 +1330,23 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         return {Route::OtherStage};
     if (count == 1)
         return {Route::Fallback};
+    if (std::string_view(ir.operations.front().name) == "vertex") {
+        auto z = ir.operations.front().displacement;
+        auto &position = ir.operations.back();
+        if (count != 2 || mode != Reduction::Direct || ir.blocks.size() != 1 ||
+            std::string_view(position.name) != "exp" || position.width != 4 || (z && z != 0x3f800000u)) {
+            ir.rejection = "lower:vertex";
+            return {Route::VertexFallback};
+        }
+        Kernel vertex{Route::Vertex};
+        vertex.fullscreenFar = z != 0;
+        vertex.source = "#include <metal_stdlib>\nusing namespace metal;\n"
+                        "vertex float4 fullscreen(uint i [[vertex_id]]) {\n"
+                        "    return float4(i == 2 ? 3.0f : -1.0f, i == 1 ? -3.0f : 1.0f, ";
+        vertex.source += z ? "1.0f" : "0.0f";
+        vertex.source += ", 1.0f);\n}\n";
+        return vertex;
+    }
     if (std::string_view(ir.operations.front().name) == "pixel") {
         if (count == 3 && mode == Reduction::Direct && ir.blocks.size() == 1) {
             auto &mov = ir.operations[1], &color = ir.operations[2];

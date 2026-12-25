@@ -10,12 +10,13 @@ static bool writeDXIL(void *ctx, const uint8_t *bytes, size_t n) {
     file.close();
     return file.good();
 }
-static void verifyFragment(id<MTLDevice> device, const native::Kernel &k) {
+static void verifyGraphics(id<MTLDevice> device, const native::Kernel &k) {
     NSError *error = nil;
     auto library = [device newLibraryWithSource:@(k.source.c_str()) options:nil error:&error];
-    auto function = [library newFunctionWithName:@"specialized"];
-    if (!function || function.functionType != MTLFunctionTypeFragment)
-        throw std::runtime_error(error ? error.localizedDescription.UTF8String : "missing fragment");
+    bool vertex = k.route == native::Route::Vertex;
+    auto function = [library newFunctionWithName:vertex ? @"fullscreen" : @"specialized"];
+    if (!function || function.functionType != (vertex ? MTLFunctionTypeVertex : MTLFunctionTypeFragment))
+        throw std::runtime_error(error ? error.localizedDescription.UTF8String : "missing graphics function");
 }
 static int one(id<MTLDevice> device, const fs::path &root, std::string_view prefix,
                std::span<const uint32_t> constants) {
@@ -39,8 +40,14 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
                stats.counts["instructions"], stats.counts["blocks"], stats.counts["phis"]);
     if (k.route == native::Route::Invalid)
         throw std::runtime_error("invalid container");
+    if (k.route == native::Route::Vertex && device) {
+        verifyGraphics(device, k);
+        puts("native fullscreen vertex: IDs 0..2, no capture or culling, requires canLinkFullscreen");
+        puts(k.source.c_str());
+        return 0;
+    }
     if (k.route == native::Route::Fragment && device) {
-        verifyFragment(device, k);
+        verifyGraphics(device, k);
         puts("native fragment: one R32Float attachment, red writes, single sample, no blending or "
              "depth/stencil");
         puts(k.source.c_str());
@@ -106,7 +113,8 @@ int main(int argc, char **argv) try {
         auto device = MTLCreateSystemDefaultDevice();
         unsigned compiled = 0, fallback = 0, invalid = 0;
         unsigned pixels = 0, pixelFallback = 0;
-        std::string verifiedFragment;
+        std::string verifiedFragment, verifiedVertices[2];
+        unsigned vertices = 0, vertexFallback = 0;
         fs::create_directories(".build/native");
         // Fixed offline specialization. Only root constants, not table addresses.
         uint32_t roots[9] = {0, 0, 0, 0, 0, 16, 0, 0, 4};
@@ -130,15 +138,32 @@ int main(int argc, char **argv) try {
                 native::Coverage stats;
                 auto k = native::compile(native::read(path), roots, native::Reduction::Direct,
                                          census ? &stats : nullptr);
-                bool pixel = k.route == native::Route::Fragment || k.route == native::Route::PixelFallback;
-                if (census &&
-                    (pixel || k.route == native::Route::Metal || k.route == native::Route::Fallback)) {
-                    if (stats.counts.contains("graph_error") || stats.blocks.size() != stats.counts["blocks"])
+                if (census && k.route != native::Route::OtherStage && k.route != native::Route::Invalid) {
+                    auto blocks = stats.counts.find("blocks");
+                    if (stats.counts.contains("graph_error") ||
+                        (blocks != stats.counts.end() && stats.blocks.size() != blocks->second))
                         throw std::runtime_error("invalid control-flow transfer for " + path.stem().string());
-                    report << path.stem().string() << '\t'
-                           << (pixel ? (k.route == native::Route::Fragment ? "fragment" : "pixel-fallback")
-                                     : (k.route == native::Route::Metal ? "native" : "fallback"))
-                           << '\t' << stats.rejection << '\t';
+                    const char *label = "fallback";
+                    switch (k.route) {
+                    case native::Route::Metal:
+                        label = "native";
+                        break;
+                    case native::Route::Fragment:
+                        label = "fragment";
+                        break;
+                    case native::Route::PixelFallback:
+                        label = "pixel-fallback";
+                        break;
+                    case native::Route::Vertex:
+                        label = "vertex";
+                        break;
+                    case native::Route::VertexFallback:
+                        label = "vertex-fallback";
+                        break;
+                    default:
+                        break;
+                    }
+                    report << path.stem().string() << '\t' << label << '\t' << stats.rejection << '\t';
                     for (auto w : stats.swizzles)
                         ++stats.counts["swizzle." + std::to_string(w)];
                     for (auto &[key, n] : stats.counts)
@@ -148,12 +173,22 @@ int main(int argc, char **argv) try {
                         ++reasons[stats.rejection];
                 }
                 switch (k.route) {
+                case native::Route::VertexFallback:
+                    ++vertexFallback;
+                    continue;
+                case native::Route::Vertex:
+                    if (verifiedVertices[k.fullscreenFar] != k.source) {
+                        verifyGraphics(device, k);
+                        verifiedVertices[k.fullscreenFar] = k.source;
+                    }
+                    ++vertices;
+                    continue;
                 case native::Route::PixelFallback:
                     ++pixelFallback;
                     continue;
                 case native::Route::Fragment:
                     if (verifiedFragment != k.source) {
-                        verifyFragment(device, k);
+                        verifyGraphics(device, k);
                         verifiedFragment = k.source;
                     }
                     ++pixels;
@@ -181,10 +216,11 @@ int main(int argc, char **argv) try {
             for (auto &[key, n] : reasons)
                 printf("%u blocked at %s\n", n, key.c_str());
         }
+        printf("%u native vertex candidates, %u vertex fallbacks\n", vertices, vertexFallback);
         printf("%u native fragment candidates, %u pixel fallbacks\n", pixels, pixelFallback);
         printf("%u native compute pipelines, %u compute fallbacks, %u invalid containers\n", compiled,
                fallback, invalid);
-        return invalid || !(compiled || pixels);
+        return invalid || !(compiled || pixels || vertices);
     }
 } catch (const std::exception &e) {
     fprintf(stderr, "%s\n", e.what());

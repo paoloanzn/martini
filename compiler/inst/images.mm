@@ -604,9 +604,43 @@ void columns(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesys
     }
 }
 void zeroFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
+    struct Stage {
+        const char *path;
+        native::Kernel kernel;
+        id<MTLFunction> function;
+    };
+    auto compile = [&](const char *path, const char *sha, native::Route route, NSString *entry) {
+        auto bytes = native::read(root / path);
+        if (native::digest(bytes) != sha)
+            throw std::runtime_error(std::string("unexpected fullscreen program: ") + path);
+        auto k = native::compile(bytes, {});
+        if (k.route != route)
+            throw std::runtime_error(std::string("unexpected fullscreen route: ") + path);
+        NSError *error = nil;
+        auto library = [device newLibraryWithSource:@(k.source.c_str()) options:nil error:&error];
+        if (!library)
+            throw std::runtime_error(error.localizedDescription.UTF8String);
+        auto function = [library newFunctionWithName:entry];
+        if (!function)
+            throw std::runtime_error(std::string("missing render entry point: ") + path);
+        return Stage{path, std::move(k), function};
+    };
     constexpr struct {
         const char *path, *sha;
-    } programs[] = {
+        bool far;
+    } vertexPrograms[] = {
+        {"50/506b9f66f23c9c0aaa0f1ab16ad785250acd0eb32349855b2c77b2208596e6cf.bin",
+         "68abd88f60a9f3d0876f3514ee0f67fd2518d390da022b7e86f02664b55432a4", false},
+        {"66/66d484832187660b2c96bf5e0d83509ef11a1ffece7f86de6eee1c974092aa3a.bin",
+         "b76f1ada9c2dd3988db2e0fdc69e90a6e50f5d3f054c660f9df3a3fe5a34a5b8", false},
+        {"66/666e62924089f924dedf7f06c6178b9e9f3c3eb89ffb1c37a14f3618c686dcb6.bin",
+         "467b147d537d2619529cae688a8f572a921489e24ebe8ab1242df002b2a8b6e9", true},
+        {"e2/e2d6ef45c2cec15925beb91d21bb207e4badb93bdff47a4ec0b8c170eb8e4826.bin",
+         "bf44f167959d523687e2a3fe64a56445d89c001998f6499ca0c2a20445e940fc", true},
+    };
+    constexpr struct {
+        const char *path, *sha;
+    } fragmentPrograms[] = {
         {"61/612ac8dd504cd5d59d30b9556f40b1d07c6ec604bf74327fafc9220f2971ee6e.bin",
          "6bd7dc9dfdcbad93a3bd9941842d2b5ae411ac0fd6f2cd4958bbb9d59db3dfab"},
         {"61/61047f69eac04fa4f5278643413ddb5d924c63b157880bc8d55e519fbb9a39f3.bin",
@@ -626,65 +660,65 @@ void zeroFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::f
     if (!target)
         throw std::runtime_error("missing R32Float render target");
     auto region = MTLRegionMake2D(0, 0, width, height);
-    for (auto [path, sha] : programs)
-        @autoreleasepool {
-            auto bytes = native::read(root / path);
-            if (native::digest(bytes) != sha)
-                throw std::runtime_error(std::string("unexpected pixel program: ") + path);
-            auto k = native::compile(bytes, {});
-            if (k.route != native::Route::Fragment)
-                throw std::runtime_error(std::string("expected fragment route: ") + path);
-            auto source = k.source + R"(
-vertex float4 fullscreen(uint i [[vertex_id]]) {
-    return float4(i == 1 ? 3.f : -1.f, i == 2 ? 3.f : -1.f, 0.f, 1.f);
-})";
-            NSError *error = nil;
-            auto library = [device newLibraryWithSource:@(source.c_str()) options:nil error:&error];
-            if (!library)
-                throw std::runtime_error(error.localizedDescription.UTF8String);
-            auto pipeline = [MTLRenderPipelineDescriptor new];
-            pipeline.vertexFunction = [library newFunctionWithName:@"fullscreen"];
-            pipeline.fragmentFunction = [library newFunctionWithName:@"specialized"];
-            if (!pipeline.vertexFunction || !pipeline.fragmentFunction)
-                throw std::runtime_error("missing render entry point");
-            pipeline.rasterSampleCount = 1;
-            pipeline.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
-            pipeline.colorAttachments[0].writeMask = MTLColorWriteMaskRed;
-            pipeline.colorAttachments[0].blendingEnabled = NO;
-            auto state = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
-            if (!state)
-                throw std::runtime_error(error.localizedDescription.UTF8String);
+    std::vector<Stage> vertices;
+    for (auto [path, sha, far] : vertexPrograms) {
+        auto vertex = compile(path, sha, native::Route::Vertex, @"fullscreen");
+        if (vertex.kernel.fullscreenFar != far)
+            throw std::runtime_error(std::string("unexpected fullscreen depth: ") + path);
+        vertices.push_back(std::move(vertex));
+    }
+    for (auto [path, sha] : fragmentPrograms) {
+        auto fragment = compile(path, sha, native::Route::Fragment, @"specialized");
+        for (const auto &vertex : vertices)
+            @autoreleasepool {
+                auto pair = std::string(vertex.path) + " + " + fragment.path;
+                if (!native::canLinkFullscreen(vertex.kernel, fragment.kernel))
+                    throw std::runtime_error("unsupported fullscreen pair: " + pair);
+                NSError *error = nil;
+                auto pipeline = [MTLRenderPipelineDescriptor new];
+                pipeline.vertexFunction = vertex.function;
+                pipeline.fragmentFunction = fragment.function;
+                pipeline.rasterSampleCount = 1;
+                pipeline.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
+                pipeline.colorAttachments[0].writeMask = MTLColorWriteMaskRed;
+                pipeline.colorAttachments[0].blendingEnabled = NO;
+                auto state = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
+                if (!state)
+                    throw std::runtime_error(error.localizedDescription.UTF8String);
 
-            // Distinct finite sentinels detect writes or discarded contents outside the scissor.
-            std::vector<uint32_t> pixels(width * height);
-            for (unsigned i = 0; i < pixels.size(); ++i)
-                pixels[i] = 0x3f800000u + i;
-            [target replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:width * 4];
-            auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
-            pass.colorAttachments[0].texture = target;
-            pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
-            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-            auto cb = [queue commandBuffer];
-            auto enc = [cb renderCommandEncoderWithDescriptor:pass];
-            [enc setRenderPipelineState:state];
-            [enc setScissorRect:scissor];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if (cb.status != MTLCommandBufferStatusCompleted)
-                throw std::runtime_error(std::string("fragment draw failed: ") + path);
-            [target getBytes:pixels.data() bytesPerRow:width * 4 fromRegion:region mipmapLevel:0];
-            for (unsigned y = 0; y < height; ++y)
-                for (unsigned x = 0; x < width; ++x) {
-                    unsigned i = y * width + x;
-                    bool inside = x >= scissor.x && x < scissor.x + scissor.width && y >= scissor.y &&
-                                  y < scissor.y + scissor.height;
-                    if (pixels[i] != (inside ? 0u : 0x3f800000u + i))
-                        throw std::runtime_error(std::string("MRT0.X mismatch: ") + path);
-                }
-        }
-    puts("3 MRT0.X fragments matched positive zero and untouched pixels");
+                // Distinct finite sentinels detect writes or discarded contents outside the scissor.
+                std::vector<uint32_t> pixels(width * height);
+                for (unsigned i = 0; i < pixels.size(); ++i)
+                    pixels[i] = 0x3f800000u + i;
+                [target replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:width * 4];
+                auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                pass.colorAttachments[0].texture = target;
+                pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+                auto cb = [queue commandBuffer];
+                auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+                [enc setRenderPipelineState:state];
+                [enc setCullMode:MTLCullModeNone];
+                [enc setScissorRect:scissor];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted)
+                    throw std::runtime_error("fullscreen draw failed: " + pair);
+                [target getBytes:pixels.data() bytesPerRow:width * 4 fromRegion:region mipmapLevel:0];
+                for (unsigned y = 0; y < height; ++y)
+                    for (unsigned x = 0; x < width; ++x) {
+                        unsigned i = y * width + x;
+                        bool inside = x >= scissor.x && x < scissor.x + scissor.width && y >= scissor.y &&
+                                      y < scissor.y + scissor.height;
+                        if (pixels[i] != (inside ? 0u : 0x3f800000u + i))
+                            throw std::runtime_error("MRT0.X mismatch: " + pair);
+                    }
+            }
+    }
+    printf("%zu fullscreen pairs matched positive zero and untouched pixels\n",
+           vertices.size() * std::size(fragmentPrograms));
 }
 void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned samples) {
     auto queue = [device newCommandQueue];
