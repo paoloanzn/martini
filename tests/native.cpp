@@ -91,6 +91,27 @@ static void checkRawFlow(std::span<const uint8_t> program) {
                      native::FlowView{3, 44, false}};
     auto launch = [&] { return k.acceptsRawFlow(d, views); };
     assert(launch() && !k.acceptsFlow(d, views));
+    // Reuse the real store graph to exercise the XYZ header independently of
+    // unsupported title instructions. The raw proof only covers X lanes.
+    auto &header = ir.operations.front();
+    assert(header.offset == 1 && k.depth == 1);
+    auto grid = d;
+    grid.immutableInputs = grid.boundedAddresses = grid.exclusiveWrites = true;
+    header.offset = 32;
+    auto volume = native::lowerFlow(ir, {});
+    assert(volume.depth == 32 && !volume.acceptsFlow(grid, views));
+    grid.threads[2] = 32;
+    assert(volume.acceptsFlow(grid, views) && !volume.acceptsRawFlow(grid, views));
+    assert(std::ranges::all_of(volume.flow, [](auto &slot) { return !slot.laneStride; }));
+    auto stale = k;
+    stale.depth = 32;
+    assert(!stale.acceptsRawFlow(grid, views));
+    for (unsigned invalid : {0u, 33u, UINT32_MAX}) {
+        header.offset = grid.threads[2] = stale.depth = invalid;
+        assert(native::lowerFlow(ir, {}).route == native::Route::Fallback);
+        assert(!stale.acceptsFlow(grid, views));
+    }
+    header.offset = 1;
     assert(!k.acceptsRawFlow(d, std::span(views).first(2)));
     for (auto &view : views) {
         --view.bytes;
@@ -158,7 +179,8 @@ static void checkRawFlow(std::span<const uint8_t> program) {
 
 static void checkFlow(const native::Kernel &k) {
     using D = native::FlowDispatch;
-    D dispatch{{1, 1, 1}, {k.threads, k.rows, 1}, true, true, true, true};
+    assert(k.depth == 1); // Existing linear and 2D fixtures.
+    D dispatch{{1, 1, 1}, {k.threads, k.rows, k.depth}, true, true, true, true};
     std::vector<native::FlowView> views;
     for (auto &slot : k.flow)
         views.push_back({views.size() + 1, slot.minimumBytes, slot.typed});
@@ -2203,6 +2225,20 @@ int main(int argc, char **argv) {
         ir.operations.back().block = blocks; // A real operation must belong to the exported graph.
         assert(!ir.validSites());
     };
+    auto rejectedFlow = [&](const char *prefix, const char *legacy, const char *reason, unsigned blocks) {
+        native::Coverage ir;
+        auto k = native::compile(load(prefix), {}, native::Reduction::Direct, &ir);
+        assert(k.route == Route::Fallback && ir.blocks.size() == blocks && ir.rejection == legacy);
+        assert(ir.counts.at(reason) == 1 && !ir.counts.contains("flow.reject.flow-cfg"));
+        assert(!ir.counts.contains("flow.reject.flow-geometry"));
+    };
+    // The specialized path still requires depth one. General flow reaches
+    // instruction guards even for CS_ShadeAlpha (4x4x2) and the 4x4x4 case.
+    rejectedFlow("b80cd30e37e3", "front:geometry", "flow.reject.flow-guard", 533);
+    rejectedFlow("a64f464c720e", "front:geometry", "flow.reject.flow-guard", 62);
+    rejectedFlow("df11dcd012cd", "front:control-flow", "flow.reject.flow-guard", 31);
+    rejectedFlow("0deb101f3fa1", "front:control-flow", "flow.reject.flow-branch", 5);
+    rejectedFlow("0dec87e3f4dc", "front:control-flow", "flow.reject.flow-loop", 37);
     // Slots follow first use, not descriptor offset. Repeated CBV loads and stores reuse their slots.
     checkRawFlow(load("6a00f3f2f351"));
     flowCase("6a00f3f2f351", 32, 7,

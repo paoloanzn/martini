@@ -183,7 +183,7 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
     if (k.route == native::Route::Metal && device) {
         try {
             auto m = native::compileMetal(device, k.source);
-            printf("native %s, %ux%u %s: %s.metal\n",
+            printf("native %s, %ux%ux%u %s: %s.metal\n",
                    k.halfSize.step
                        ? (k.mipChannels == 1 ? "R32Float Q10 mip chain" : "RGBA32Float Q10 mip chain")
                    : k.isFlow() ? "control-flow kernel"
@@ -194,7 +194,7 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
                    : k.sampled  ? (k.array ? "RGBA8Unorm array center" : "RGBA8Unorm center")
                    : k.image    ? "RGBA16Uint"
                                 : "linear buffers",
-                   k.threads, k.rows, m.hit ? "archive hit" : "compiled", m.path.c_str());
+                   k.threads, k.rows, k.depth, m.hit ? "archive hit" : "compiled", m.path.c_str());
             if (k.isFlow()) {
                 puts("  require acceptsFlow with verified access bounds and exclusive writes");
                 if (k.flowLoop)
@@ -533,8 +533,8 @@ int main(int argc, char **argv) try {
                 auto pipeline = native::compileMetal(device, k.source);
                 if (k.eighthSize.step)
                     native::compileMetal(device, k.mipTail);
-                printf("%.16s threads %ux%u SIMD %zu in %u B out %u B per lane %s\n", path.stem().c_str(),
-                       k.threads, k.rows, size_t(pipeline.state.threadExecutionWidth), k.input.step,
+                printf("%.16s threads %ux%ux%u SIMD %zu in %u B out %u B per lane %s\n", path.stem().c_str(),
+                       k.threads, k.rows, k.depth, size_t(pipeline.state.threadExecutionWidth), k.input.step,
                        k.output.step, pipeline.hit ? "archive hit" : "compiled");
                 ++compiled;
             }

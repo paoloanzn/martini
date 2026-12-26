@@ -6,12 +6,16 @@
 #include <set>
 
 namespace native {
+static bool validFlowGeometry(unsigned x, unsigned y, unsigned z) {
+    return x && y && z && uint64_t(x) * y <= 1024 / z;
+}
+
 bool Kernel::acceptsFlow(const FlowDispatch &d, std::span<const FlowView> views,
                          std::span<const FlowTexture> textures) const {
-    if (route != Route::Metal || !isFlow() || flowTextures.size() != textures.size() ||
-        flow.size() != views.size() || d.threads != std::array{threads, rows, 1u} || !d.verifiedDescriptors ||
-        !d.immutableInputs || !d.boundedAddresses || !d.exclusiveWrites || (flowLoop && !d.terminates) ||
-        (flowFP32 && !d.verifiedFP32))
+    if (!isFlow() || !validFlowGeometry(threads, rows, depth) ||
+        d.threads != std::array{threads, rows, depth} || flowTextures.size() != textures.size() ||
+        flow.size() != views.size() || !d.verifiedDescriptors || !d.immutableInputs || !d.boundedAddresses ||
+        !d.exclusiveWrites || (flowLoop && !d.terminates) || (flowFP32 && !d.verifiedFP32))
         return false;
     for (unsigned count : d.groups)
         if (!count || count > 65535)
@@ -37,7 +41,7 @@ bool Kernel::acceptsFlow(const FlowDispatch &d, std::span<const FlowView> views,
 
 bool Kernel::acceptsRawFlow(FlowDispatch d, std::span<const FlowView> views) const {
     if (flowLoop || flowFP32 || !flowTextures.empty() || flow.empty() || views.size() != flow.size() ||
-        !threads || threads > 1024 || rows != 1 || d.groups[1] != 1 || d.groups[2] != 1)
+        !threads || threads > 1024 || rows != 1 || depth != 1 || d.groups[1] != 1 || d.groups[2] != 1)
         return false;
     uint64_t lanes = uint64_t(d.groups[0]) * threads;
     for (size_t i = 0; i < flow.size(); ++i) {
@@ -622,9 +626,10 @@ struct Flow {
     // Prove one raw store per slot. Track nonnegative coefficients of gid.x
     // and tid.x only; unknowns (including phis) never become addresses.
     void proveRawStores() {
-        if (kernel.flowLoop || kernel.flowFP32 || kernel.rows != 1 || !kernel.flowTextures.empty() ||
-            !std::ranges::all_of(
-                kernel.flow, [](const FlowBinding &b) { return b.write && !b.typed && b.binding.step == 1; }))
+        if (kernel.flowLoop || kernel.flowFP32 || kernel.rows != 1 || kernel.depth != 1 ||
+            !kernel.flowTextures.empty() || !std::ranges::all_of(kernel.flow, [](const FlowBinding &b) {
+                return b.write && !b.typed && b.binding.step == 1;
+            }))
             return;
         struct Linear {
             uint32_t group, local;
@@ -708,6 +713,8 @@ struct Flow {
             return fragment(roots);
         kernel.threads = ir.operations[0].width;
         kernel.rows = ir.operations[0].stride;
+        kernel.depth = ir.operations[0].offset;
+        check(validFlowGeometry(kernel.threads, kernel.rows, kernel.depth));
         std::vector<std::vector<const Record *>> records(ir.blocks.size());
         for (auto &r : std::span(ir.operations).subspan(1)) {
             if (r.block == UINT32_MAX)

@@ -3,7 +3,7 @@
 //! adjacency. Only materialize phis needed by explicit operands: old VGPR
 //! dependencies of unguarded writes need not even have an initialized value.
 //!
-//! compute_flow: width/stride = group X/Y (Z=1). Header displacement 1
+//! compute_flow: width/stride/offset = group X/Y/Z. Header displacement 1
 //! requires cyclic execution and an independent termination proof. ALU width
 //! is source count; s_cmpk retains its opcode and has an extended literal RHS;
 //! compares define one boolean at dst[0], even for Wave64. v_cndmask_b32
@@ -33,7 +33,7 @@ use winmac_shader::ir::{Program, Value};
 use winmac_shader::structure::{Atom, Bool, LaneExit, Structured};
 
 // Kahn order, not file order: forward progress need not mean increasing PC.
-fn order(p: &Program, st: &Structured) -> Option<(Vec<usize>, Option<Loops>)> {
+fn order(p: &Program, st: &Structured) -> Result<(Vec<usize>, Option<Loops>), &'static str> {
     let mut pending: Vec<_> = p.blocks.iter().map(|b| b.preds.len()).collect();
     if pending.first() != Some(&0)
         || st.reach.first() != Some(&Bool::TRUE)
@@ -42,14 +42,17 @@ fn order(p: &Program, st: &Structured) -> Option<(Vec<usize>, Option<Loops>)> {
         || st.reach.len() != pending.len()
         || !st.discards.is_empty()
     {
-        return None;
+        return Err("flow-cfg");
+    }
+    // Guarded writes need the previous VGPR along the disabled path.
+    if st.guards.iter().flatten().any(Option::is_some) {
+        return Err("flow-guard");
     }
     for (block, b) in p.blocks.iter().enumerate() {
-        if st.guards[block].len() != b.insts.len() || st.guards[block].iter().any(Option::is_some) {
-            // Guarded writes need the previous VGPR along the disabled path.
-            return None;
+        if st.guards[block].len() != b.insts.len() {
+            return Err("flow-cfg");
         }
-        let last = b.insts.last()?;
+        let last = b.insts.last().ok_or("flow-cfg")?;
         match (b.exit, st.exits[block]) {
             (Exit::End, LaneExit::End)
                 if last.name() == "s_endpgm" && last.fields == (Fields::Sopp { imm: 0 }) => {}
@@ -66,7 +69,7 @@ fn order(p: &Program, st: &Structured) -> Option<(Vec<usize>, Option<Loops>)> {
                     last.name(),
                     "s_cbranch_execz" | "s_cbranch_scc0" | "s_cbranch_scc1"
                 ) => {}
-            _ => return None,
+            _ => return Err("flow-branch"),
         }
     }
     let mut result = vec![0];
@@ -75,18 +78,18 @@ fn order(p: &Program, st: &Structured) -> Option<(Vec<usize>, Option<Loops>)> {
         cursor += 1;
         let b = &p.blocks[block];
         for next in b.exit.successors() {
-            let count = pending.get_mut(next)?;
-            *count = count.checked_sub(1)?;
+            let count = pending.get_mut(next).ok_or("flow-cfg")?;
+            *count = count.checked_sub(1).ok_or("flow-cfg")?;
             if *count == 0 {
                 result.push(next);
             }
         }
     }
     if result.len() == pending.len() {
-        return Some((result, None));
+        return Ok((result, None));
     }
-    let (blocks, loops) = Loops::prove(p, st)?;
-    Some((blocks, Some(loops)))
+    let (blocks, loops) = Loops::prove(p, st).ok_or("flow-loop")?;
+    Ok((blocks, Some(loops)))
 }
 
 // A reducible graph becomes a DAG when we omit edges to dominating headers.
@@ -797,23 +800,24 @@ pub(super) fn export(
     res: &Resources,
     report: &mut Report,
 ) -> Option<Vec<Record>> {
-    report.reason = "flow-cfg";
+    report.reason = "flow-geometry";
     let StageIo::Cs(cs) = &n.io else { return None };
-    let [threads, rows, 1] = cs.threads else {
-        return None;
-    };
+    let [threads, rows, depth] = cs.threads;
     if n.stage != HwStage::Cs
         || p.thread_counts
         || p.wave64 != n.wave64
-        || !(1..=1024).contains(&threads.checked_mul(rows)?)
+        || !(1..=1024).contains(&threads.checked_mul(rows)?.checked_mul(depth)?)
     {
         return None;
     }
-    let (blocks, loops) = order(p, st)?;
+    let (blocks, loops) = order(p, st)
+        .inspect_err(|&reason| report.reason = reason)
+        .ok()?;
     let mut header = Record::new("compute_flow")?;
     header.displacement = u32::from(loops.is_some());
     header.width = threads;
     header.stride = rows;
+    header.offset = depth;
     let mut out = vec![header];
     let mut values = Values::default();
     report.reason = "flow-input";
@@ -1330,7 +1334,7 @@ pub(super) fn pixel(n: &NativeProgram, report: &mut Report) -> Option<Vec<Record
     let [block] = p.blocks.as_slice() else {
         return None;
     };
-    if !block.phis.is_empty() || block.exit != Exit::End || order(&p, &st)?.1.is_some() {
+    if !block.phis.is_empty() || block.exit != Exit::End || order(&p, &st).ok()?.1.is_some() {
         return None;
     }
     let io = io::raise(&p, n).ok()?;
@@ -1474,7 +1478,7 @@ pub(super) fn vertex(n: &NativeProgram, report: &mut Report) -> Option<Vec<Recor
     let link = [Reg::S(4), Reg::S(5)];
     if !block.phis.is_empty()
         || block.exit != Exit::End
-        || order(&p, &st)?.1.is_some()
+        || order(&p, &st).ok()?.1.is_some()
         || fetch.name() != "s_swappc_b64"
         || fetch.fields != sop(pair, &[pair])
         || !fetch.reads.iter().map(|x| x.0).eq(link)

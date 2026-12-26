@@ -194,7 +194,7 @@ struct Kernel {
     std::array<unsigned, 5> materialOffsets{};
     bool fullscreenUV = false;  // Original Generic row 1 is (U,V,0,1).
     bool fullscreenFar = false; // Position.Z is 1 instead of 0 for fullscreen vertices.
-    unsigned threads = 0, rows = 1;
+    unsigned threads = 0, rows = 1, depth = 1;
     // D16 copies use view-relative eight-byte elements and frozen CBV words.
     unsigned d16Copy = 0;
     bool acceptsCopy(unsigned groupsX, unsigned groupsY, CopyView src, CopyView dst,
