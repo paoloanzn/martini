@@ -1272,7 +1272,8 @@ unsigned meshAlphaThreads(const Kernel &mesh, const Kernel &alpha, MeshDraw draw
                           std::span<const uint32_t> geometry, std::span<const uint32_t> vertices,
                           std::span<const float> object, std::span<const float> view,
                           const AlphaBindings &bindings) {
-    if (!mesh.meshCascade || draw.noFragment || !draw.verifiedAlphaLink || !alphaSurvives(alpha, bindings))
+    if (!mesh.meshCascade || mesh.meshSkin || draw.noFragment || !draw.verifiedAlphaLink ||
+        !alphaSurvives(alpha, bindings))
         return 0;
     // The verified fragment has no surviving effects. Retain the original attribute span checks.
     draw.noFragment = draw.unobservedParameters = true;
@@ -1879,6 +1880,10 @@ std::vector<uint8_t> read(const std::filesystem::path &path) {
         throw std::runtime_error("cannot read " + path.string());
     return bytes;
 }
+static bool skinStage(std::string_view stage) {
+    return stage == "mesh_skin" || stage == "mesh_skin_affine" || stage == "mesh_skin_linear" ||
+           stage == "mesh_skin_cascade";
+}
 static bool pixelStage(std::string_view stage) {
     return stage == "pixel" || stage == "uniform_pixel" || stage == "parity_pixel" ||
            stage == "parity_reject" || stage == "raster_material" || stage == "material_pixel" ||
@@ -1901,9 +1906,9 @@ bool ShaderIR::validSites() const {
                          op == "local_z" || op == "group" || op == "group_y" || op == "group_z";
             if (&r == &operations.front()
                     ? (op != "compute" && op != "tile_fill" && op != "d16_copy" && op != "mesh_position" &&
-                       op != "mesh_cascade" && op != "mesh_linear" && op != "mesh_depth" &&
-                       op != "mesh_skin" && op != "vertex" && op != "attribute_vertex" &&
-                       op != "attribute_affine" && !pixelStage(op))
+                       op != "mesh_cascade" && op != "mesh_linear" && op != "mesh_depth" && !skinStage(op) &&
+                       op != "vertex" && op != "attribute_vertex" && op != "attribute_affine" &&
+                       !pixelStage(op))
                     : !input)
                 return false;
             continue;
@@ -1939,7 +1944,7 @@ static int recordsFor(std::span<const uint8_t> container, Coverage &ir, bool dia
         ir.rejection = "lower:sites";
         std::string_view stage = ir.operations.front().name;
         if (stage == "mesh_position" || stage == "mesh_cascade" || stage == "mesh_linear" ||
-            stage == "mesh_depth" || stage == "mesh_skin")
+            stage == "mesh_depth" || skinStage(stage))
             return -4;
         return (stage == "vertex" || stage == "attribute_vertex" || stage == "attribute_affine") ? -3
                : pixelStage(stage)                                                               ? -2
@@ -2045,11 +2050,12 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         return {Route::OtherStage};
     if (count == 1)
         return {Route::Fallback};
-    bool cascade = std::string_view(ir.operations.front().name) == "mesh_cascade";
-    bool depthOnly = std::string_view(ir.operations.front().name) == "mesh_depth";
-    bool linear = depthOnly || std::string_view(ir.operations.front().name) == "mesh_linear";
-    bool skin = std::string_view(ir.operations.front().name) == "mesh_skin";
-    if (skin || linear || cascade || std::string_view(ir.operations.front().name) == "mesh_position") {
+    std::string_view stage = ir.operations.front().name;
+    bool cascade = stage == "mesh_cascade" || stage == "mesh_skin_cascade";
+    bool depthOnly = stage == "mesh_depth";
+    bool linear = depthOnly || stage == "mesh_linear" || stage == "mesh_skin_linear";
+    bool skin = skinStage(stage);
+    if (skin || linear || cascade || stage == "mesh_position") {
         auto &h = ir.operations.front();
         auto descriptor = [&](unsigned i, unsigned block, unsigned index, unsigned stride,
                               unsigned displacement, unsigned table = 9) {
@@ -2062,7 +2068,16 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         unsigned object = affine ? 3 : 2, view = linear ? 4 : affine ? 2 : 3;
         unsigned transform = cascade ? 12 : linear && !depthOnly ? 9 : 6;
         bool layout;
-        if (skin) {
+        if (skin && stage != "mesh_skin") {
+            object = 2;
+            view = 5;
+            layout = count == (linear ? 7 : 6) && ir.blocks.size() == transform + 15 && affine &&
+                     compact == cascade && descriptor(1, 0, cascade ? 10 : 12, 1, 0) &&
+                     descriptor(2, transform, 0, 64, 0) && descriptor(3, transform, 1, 48, 0, 8) &&
+                     descriptor(4, transform, 2, 128, 48) &&
+                     descriptor(5, transform + 4, linear ? 2 : 1, 0, linear ? 400 : 352) &&
+                     (!linear || descriptor(6, 13, 3, 0, 208));
+        } else if (skin) {
             object = 4;
             view = 5;
             layout = count == 6 && ir.blocks.size() == 21 && !affine && descriptor(1, 0, 12, 1, 0) &&
@@ -2087,15 +2102,15 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         k.threads = h.width;
         k.meshSkin = skin;
         if (skin) {
-            k.meshPalette = {8, ir.operations[2].offset, 48};
-            k.meshBoneBase = {9, ir.operations[3].offset, 52};
+            k.meshPalette = {8, ir.operations[affine ? 3 : 2].offset, 48};
+            k.meshBoneBase = {9, ir.operations[affine ? 4 : 3].offset, 52};
         }
         k.meshAffine = affine;
         k.meshCascade = cascade;
         k.meshLinear = linear;
         k.meshNoUV = depthOnly;
         if (linear)
-            k.meshOrigin = {9, ir.operations[2].offset, 224};
+            k.meshOrigin = {9, ir.operations[skin ? 6 : 2].offset, 224};
         k.meshVertexRoot = h.table;
         k.meshConstantRoot = h.offset;
         k.meshlets = {9, ir.operations[1].offset, 1};
@@ -2117,7 +2132,8 @@ float4 legacy(float4 a, float b) {
                 source += "    device const float4 *palette [[buffer(4)]], constant uint *boneBase "
                           "[[buffer(5)]],\n";
             if (linear)
-                source += "    constant uint4 *origin [[buffer(4)]],\n";
+                source += skin ? "    constant uint4 *origin [[buffer(6)]],\n"
+                               : "    constant uint4 *origin [[buffer(4)]],\n";
             if (indirect)
                 source += "    device const uint *remap [[buffer(4)]],\n";
             source += "    uint3 group [[threadgroup_position_in_grid]]) {\n";

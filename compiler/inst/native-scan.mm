@@ -62,7 +62,7 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
             printf("  root word %u%s\n", k.meshConstantRoot,
                    k.meshIndirectSource.empty() ? ", direct only" : "");
         if (k.meshLinear)
-            printf("  origin user[9]+%u at slot 4\n", k.meshOrigin.offset);
+            printf("  origin user[9]+%u at slot %u\n", k.meshOrigin.offset, k.meshSkin ? 6u : 4u);
         puts(k.source.c_str());
         return 0;
     }
@@ -211,7 +211,7 @@ int main(int argc, char **argv) try {
         unsigned pixels = 0, pixelFallback = 0, uniforms = 0, parity = 0, radial = 0, alpha = 0,
                  materials = 0, depths = 0;
         std::string verifiedFragment, verifiedVertices[2];
-        bool verifiedMesh[4]{};
+        bool verifiedMesh[2][3]{};
         unsigned vertices = 0, attributes = 0, vertexFallback = 0, meshes = 0, meshCandidates = 0;
         fs::create_directories(".build/native");
         // Fixed offline specialization. Only root constants, not table addresses.
@@ -303,9 +303,9 @@ int main(int argc, char **argv) try {
                 }
                 switch (k.route) {
                 case native::Route::Mesh:
-                    if (!verifiedMesh[k.meshSkin ? 3 : k.meshLinear ? 2 : k.meshAffine]) {
+                    if (!verifiedMesh[k.meshSkin][k.meshLinear ? 2 : k.meshAffine]) {
                         verifyGraphics(device, k);
-                        verifiedMesh[k.meshSkin ? 3 : k.meshLinear ? 2 : k.meshAffine] = true;
+                        verifiedMesh[k.meshSkin][k.meshLinear ? 2 : k.meshAffine] = true;
                     }
                     ++meshCandidates;
                     continue;
