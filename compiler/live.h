@@ -8,15 +8,25 @@ extern "C" {
 void martini_pipeline(id<MTLComputePipelineState> stock, const void *bytes, size_t length,
                       const uint8_t hash[32]);
 void martini_buffer(id<MTLBuffer> buffer, bool add);
+void martini_view(id<MTLTexture> view, bool add);
+// Keep pending GPU descriptor copies visible to dispatch guards through completion.
+void martini_copy(id<MTLBuffer> destination, size_t offset, size_t bytes, NSMutableArray *__strong *retain);
 // Returns true only after encoding the dispatch. Otherwise WinMac encodes it.
 bool martini_dispatch(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> stock,
                       id<MTLBuffer> heap, const void *arguments, size_t length, MTLSize groups,
                       MTLSize threads, NSMutableArray *retain, void **sample);
 #if __has_include(<Metal/MTL4Compiler.h>)
+// Borrowed Metal 4 command-buffer upload space. No new allocations or GPU waits.
+struct MartiniUpload {
+    uint8_t *base;
+    uint64_t address;
+    size_t capacity, *used;
+};
 bool martini_dispatch4(id<MTL4ComputeCommandEncoder> encoder, id<MTL4ArgumentTable> table,
                        id<MTLComputePipelineState> stock, id<MTLBuffer> heap, const void *arguments,
                        size_t length, MTLSize groups, MTLSize threads, NSMutableArray *retain, void **sample,
-                       NSMutableArray<void (^)(int)> *__strong *completions) API_AVAILABLE(macos(26.0));
+                       NSMutableArray<void (^)(int)> *__strong *completions, struct MartiniUpload upload)
+    API_AVAILABLE(macos(26.0));
 // The block always encodes exactly once, even when counters are unavailable.
 void martini_measure4(id<MTLDevice> device, id<MTL4ComputeCommandEncoder> encoder, void *token,
                       NSMutableArray<void (^)(int)> *__strong *completions, void (^encode)(void))

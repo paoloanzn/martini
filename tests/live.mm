@@ -19,7 +19,7 @@ extern "C" bool winmac_fallback(const uint8_t *, size_t, void *, bool (*)(void *
 
 // The translator emits standalone DXIL. WinMac's converter takes its root signature
 // from the container, unlike replay.mm which sets it on the converter directly.
-std::vector<uint32_t> stockDXIL(std::span<const uint8_t> original) {
+std::vector<uint32_t> stockDXIL(std::span<const uint8_t> original, bool typed = false) {
     std::vector<uint32_t> words;
     auto copy = [](void *ctx, const uint8_t *bytes, size_t size) {
         if (size < 32 || size % 4 || memcmp(bytes, "DXBC", 4))
@@ -33,7 +33,12 @@ std::vector<uint32_t> stockDXIL(std::span<const uint8_t> original) {
         words[7] > words.size() - 8)
         throw std::runtime_error("invalid WinMac translation");
     // RTS0 v1.1: both heaps directly indexed, eight root constants at b0, space 0.
-    constexpr uint32_t root[] = {0x30535452, 48, 2, 1, 24, 0, 0, 0xc00, 1, 0, 36, 0, 0, 8};
+    constexpr uint32_t rawRoot[] = {0x30535452, 48, 2, 1, 24, 0, 0, 0xc00, 1, 0, 36, 0, 0, 8};
+    // Typed D16 also declares the per-view stride SRV at t255, space 1.
+    constexpr uint32_t typedRoot[] = {0x30535452, 72, 2, 2,  24, 0, 0, 0xc00, 1, 0,
+                                      48,         3,  0, 60, 0,  0, 8, 255,   1, 0};
+    const std::span<const uint32_t> root =
+        typed ? std::span<const uint32_t>(typedRoot) : std::span<const uint32_t>(rawRoot);
     auto count = words[7];
     for (unsigned i = 0; i < count; ++i) {
         auto offset = words[8 + i];
@@ -53,9 +58,19 @@ std::vector<uint32_t> stockDXIL(std::span<const uint8_t> original) {
     return words;
 }
 
-void bridge(const char *path, const std::string &name, std::span<const uint8_t> original,
-            const uint8_t (&hash)[32], const uint32_t (&roots)[8], std::span<const uint32_t> data,
-            std::span<const uint32_t> initial, std::span<const uint32_t> expected) {
+const std::string zeroName = "6a04b371a8e268536803c5935e56aafebd35d671528a393e3fa27d9249cf8a32";
+
+void decodeHash(const std::string &name, uint8_t (&hash)[32]) {
+    for (size_t i = 0; i < sizeof hash; ++i) {
+        auto first = name.data() + 2 * i;
+        std::from_chars(first, first + 2, hash[i], 16);
+    }
+}
+
+void bridge(const std::filesystem::path &containers, const char *path, const std::string &name,
+            std::span<const uint8_t> original, const uint8_t (&hash)[32], const uint32_t (&roots)[8],
+            std::span<const uint32_t> data, std::span<const uint32_t> initial,
+            std::span<const uint32_t> expected) {
     // Separate the bridge's counters from the API tests linked into this executable.
     constexpr auto report = ".build/live-bridge.tsv";
     if (setenv("MARTINI_PROFILE", report, 1) || !std::ofstream(report))
@@ -70,7 +85,7 @@ void bridge(const char *path, const std::string &name, std::span<const uint8_t> 
     if (!calls || !flush)
         throw std::runtime_error("missing patched WinMac exports");
     using U64 = uint64_t;
-    enum { Init = 0, Release = 5, MakePipeline = 6, Submit = 7, Wait = 8, NewBuffer = 16 };
+    enum { Init = 0, Release = 5, MakePipeline = 6, Submit = 7, Wait = 8, BufferView = 15, NewBuffer = 16 };
     static std::atomic<U64> completion{}, errors{}, gpuNs{};
     struct {
         U64 abi, ok, completion, errors, gpuNs, maxBuffer, workingSet, unified, maxSamplers, flags, hostFlags;
@@ -128,15 +143,10 @@ void bridge(const char *path, const std::string &name, std::span<const uint8_t> 
                     pipeline.x,
                     pipeline.y,
                     pipeline.z};
-    for (bool fallback : {false, true}) {
-        // Exclude just the final padding word. Stock still has room for every actual store.
-        if (fallback)
-            entries[1].bytes -= 4;
-        auto dst = reinterpret_cast<void *>(output.cpu);
-        memcpy(dst, initial.data(), output.len);
+    auto submitAndCheck = [&](std::span<U64> batch, const std::string &route) {
         struct {
             U64 stream, words, ok, serial, bad;
-        } submit{uintptr_t(stream), std::size(stream), 0, 0, 0};
+        } submit{uintptr_t(batch.data()), batch.size(), 0, 0, 0};
         if (calls[Submit](&submit) || !submit.ok || !submit.serial)
             throw std::runtime_error("bridge submit failed at " + std::to_string(submit.bad));
         struct {
@@ -144,24 +154,158 @@ void bridge(const char *path, const std::string &name, std::span<const uint8_t> 
         } wait{submit.serial, 10000, 0};
         if (calls[Wait](&wait) || wait.done < submit.serial || errors.load())
             throw std::runtime_error("bridge GPU error or timeout");
-        if (memcmp(dst, expected.data(), output.len) ||
-            memcmp(reinterpret_cast<void *>(input.cpu), data.data(), input.len))
-            throw std::runtime_error(fallback ? "bridge stock mismatch" : "bridge native mismatch");
-        // Both shaders produce the same bytes. Verify which one the bridge actually selected.
         flush();
         std::ifstream profile(report);
-        auto route = name + (fallback ? "\twinmac:bounds" : "\tmartini") + "\t3x1x1\t64x1x1\t1\t";
         bool found = false;
         for (std::string row; std::getline(profile, row);)
             found |= row.starts_with(
                 route + (std::string_view(getenv("WINMAC_METAL4_CMD") ?: "") == "1" ? "1\t" : "0\t"));
         if (!found)
             throw std::runtime_error("missing bridge route: " + route);
+    };
+    for (bool fallback : {false, true}) {
+        // Exclude just the final padding word. Stock still has room for every actual store.
+        if (fallback)
+            entries[1].bytes -= 4;
+        auto dst = reinterpret_cast<void *>(output.cpu);
+        memcpy(dst, initial.data(), output.len);
+        submitAndCheck(stream, name + (fallback ? "\twinmac:bounds" : "\tmartini") + "\t3x1x1\t64x1x1\t1\t");
+        if (memcmp(dst, expected.data(), output.len) ||
+            memcmp(reinterpret_cast<void *>(input.cpu), data.data(), input.len))
+            throw std::runtime_error(fallback ? "bridge stock mismatch" : "bridge native mismatch");
     }
-    for (auto handle : {pipeline.handle, heap.handle, output.handle, input.handle})
+    if (calls[Release](&pipeline.handle))
+        throw std::runtime_error("raw pipeline release failed");
+
+    auto zero = native::read(containers / zeroName.substr(0, 2) / (zeroName + ".bin"));
+    dxil = stockDXIL(zero, true);
+    pipeline = {};
+    pipeline.dxil = uintptr_t(dxil.data());
+    pipeline.len = dxil.size() * 4;
+    pipeline.xbox = uintptr_t(zero.data());
+    pipeline.xboxLen = zero.size();
+    decodeHash(zeroName, pipeline.hash);
+    if (calls[MakePipeline](&pipeline) || pipeline.ok != 1 || !pipeline.handle)
+        throw std::runtime_error(std::string("typed bridge pipeline: ") + pipeline.err);
+    struct {
+        U64 buffer, offset, width, format, bytes, ok, handle, id;
+    } view{output.handle, 256, 256, MTLPixelFormatRGBA16Uint, 8, 0, 0, 0};
+    if (calls[BufferView](&view) || !view.ok || !view.id)
+        throw std::runtime_error("typed bridge view");
+    uint32_t zeroRoots[10] = {0, 0, 0, 0, roots[4], 3, 67, 0, uint32_t(input.gpu), uint32_t(input.gpu >> 32)};
+    reinterpret_cast<uint32_t *>(input.cpu)[roots[4] / 32] = 0x80000008u;
+    stream[5] = sizeof zeroRoots;
+    stream[1] = pipeline.handle;
+    stream[4] = uintptr_t(zeroRoots);
+    entries[0] = {output.gpu + view.offset, view.id, view.width * view.bytes};
+    auto reference = std::vector<uint32_t>(initial.begin(), initial.end());
+    std::fill_n(reference.begin() + view.offset / 4 + 12, 134, 0u);
+    // Shrink the descriptor bounds without changing any accessed bytes. The
+    // original typed texture stays usable, but Martini must reject the mismatch.
+    for (bool fallback : {false, true}) {
+        if (fallback)
+            entries[0].bytes -= 8;
+        auto dst = reinterpret_cast<void *>(output.cpu);
+        memcpy(dst, initial.data(), output.len);
+        submitAndCheck(stream,
+                       zeroName + (fallback ? "\twinmac:typed-view" : "\tmartini") + "\t3x1x1\t64x1x1\t1\t");
+        if (memcmp(dst, reference.data(), output.len))
+            throw std::runtime_error(fallback ? "typed stock mismatch" : "typed native mismatch");
+    }
+    // A GPU copy at the head of the stream replaces the old, still valid
+    // destination. Stock must use that new view, not the CPU-visible old one.
+    auto second = view;
+    second.offset = 2304;
+    second.ok = second.id = second.handle = 0;
+    if (calls[BufferView](&second) || !second.ok || !second.id)
+        throw std::runtime_error("replacement bridge view");
+    entries[0].bytes += 8;
+    Entry replacement{output.gpu + second.offset, second.id, second.width * second.bytes};
+    memcpy(reinterpret_cast<void *>(input.cpu + 64), &replacement, sizeof replacement);
+    constexpr U64 copy = 3 | (6 << 16);
+    std::vector<U64> batch{copy, input.handle, 64, heap.handle, roots[4] / 32 * sizeof(Entry), sizeof(Entry)};
+    stream[6] = 2;
+    batch.insert(batch.end(), std::begin(stream), std::end(stream));
+    reference.assign(initial.begin(), initial.end());
+    std::fill_n(reference.begin() + second.offset / 4 + 12, 134, 0u);
+    memcpy(reinterpret_cast<void *>(output.cpu), initial.data(), output.len);
+    submitAndCheck(batch, zeroName + "\twinmac:typed-view\t2x1x1\t64x1x1\t1\t");
+    if (memcmp(reinterpret_cast<void *>(output.cpu), reference.data(), output.len))
+        throw std::runtime_error("GPU descriptor replacement mismatch");
+    for (auto handle :
+         {second.handle, view.handle, pipeline.handle, heap.handle, output.handle, input.handle})
         if (calls[Release](&handle))
             throw std::runtime_error("bridge release failed");
     puts("WinMac ABI 41 K_DISPATCH native and stock passed");
+}
+
+void typedZero(const std::filesystem::path &containers, id<MTLDevice> device, id<MTLCommandQueue> queue,
+               id<MTLComputePipelineState> stock) {
+    const auto &name = zeroName;
+    auto original = native::read(containers / name.substr(0, 2) / (name + ".bin"));
+    uint8_t hash[32];
+    decodeHash(name, hash);
+    martini_pipeline(stock, original.data(), original.size(), hash);
+    auto output = [device newBufferWithLength:2048 options:MTLResourceStorageModeShared];
+    auto heap = [device newBufferWithLength:sizeof(Entry) options:MTLResourceStorageModeShared];
+    auto view = [&](MTLPixelFormat format, MTLTextureUsage usage) {
+        auto d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:format
+                                                                        width:128
+                                                              resourceOptions:MTLResourceStorageModeShared
+                                                                        usage:usage];
+        auto t = [output newTextureWithDescriptor:d offset:256 bytesPerRow:1024];
+        if (!t)
+            throw std::runtime_error("typed test view creation failed");
+        return t;
+    };
+    auto texture = view(MTLPixelFormatRGBA16Uint, MTLTextureUsageShaderWrite);
+    auto wrong = view(MTLPixelFormatRGBA16Float, MTLTextureUsageShaderWrite);
+    auto readOnly = view(MTLPixelFormatRGBA16Uint, MTLTextureUsageShaderRead);
+    auto &dst = *static_cast<Entry *>(heap.contents);
+    dst = {output.gpuAddress + 256, texture.gpuResourceID._impl, 1024};
+    uint32_t roots[] = {0, 0, 0, 0, 0, 3, 67};
+    auto check = [&](bool expected, size_t groups = 2) {
+        std::vector<uint8_t> reference(output.length, 0xa5);
+        memcpy(output.contents, reference.data(), output.length);
+        auto cb = [queue commandBuffer];
+        auto encoder = [cb computeCommandEncoder];
+        auto retain = [NSMutableArray array];
+        bool ran = martini_dispatch(encoder, stock, heap, roots, sizeof roots, MTLSizeMake(groups, 1, 1),
+                                    MTLSizeMake(64, 1, 1), retain, nullptr);
+        [encoder endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (expected)
+            std::fill_n(reference.begin() + 256 + roots[5] * 16, 8 * std::min(groups * 64, size_t(roots[6])),
+                        0);
+        if (ran != expected || cb.status != MTLCommandBufferStatusCompleted ||
+            memcmp(output.contents, reference.data(), output.length))
+            throw std::runtime_error("live D16 typed guard or padding failure");
+    };
+    martini_buffer(output, true);
+    check(false); // No registered typed view.
+    for (auto t : {wrong, readOnly}) {
+        martini_view(t, true);
+        dst.view = t.gpuResourceID._impl;
+        check(false);
+        martini_view(t, false);
+    }
+    martini_view(texture, true);
+    dst.view = texture.gpuResourceID._impl;
+    check(true);
+    check(true, 1);
+    dst.gpuAddress += 16;
+    check(false);
+    dst.gpuAddress -= 16;
+    dst.bytes -= 8;
+    check(false);
+    dst.bytes += 8;
+    roots[5] = UINT32_MAX;
+    check(false);
+    roots[5] = 3;
+    martini_view(texture, false);
+    check(false); // The heap still contains a released ID.
+    martini_buffer(output, false);
 }
 
 void test(const std::filesystem::path &containers, const char *path) {
@@ -171,10 +315,7 @@ void test(const std::filesystem::path &containers, const char *path) {
     if (native::digest(original) != "14fbdec23a3bde1c0b230ddda159f8633e2183ff5a2cd74ad22b079da153d45e")
         throw std::runtime_error("unexpected Xbox dispatch fixture");
     uint8_t hash[32];
-    for (size_t i = 0; i < sizeof hash; ++i) {
-        auto p = name.data() + 2 * i;
-        std::from_chars(p, p + 2, hash[i], 16);
-    }
+    decodeHash(name, hash);
 
     uint32_t roots[8]{};
     roots[4] = 3 * 32;
@@ -232,7 +373,7 @@ void test(const std::filesystem::path &containers, const char *path) {
     }
 
     if (path)
-        return bridge(path, name, original, hash, roots, data, initial, expected);
+        return bridge(containers, path, name, original, hash, roots, data, initial, expected);
     martini_buffer(input, true);
     martini_buffer(output, true);
     auto groups = MTLSizeMake(lanes / k.threads, 1, 1), threads = MTLSizeMake(k.threads, 1, 1);
@@ -285,6 +426,7 @@ void test(const std::filesystem::path &containers, const char *path) {
     martini_buffer(output, false);
 
     auto indirect = martini_indirect(stock, threads, 2);
+    typedZero(containers, device, queue, stock);
     if (!direct || !indirect || direct == indirect)
         throw std::runtime_error("missing or indistinguishable direct and indirect samples");
     martini_timing(indirect, 0);

@@ -1,6 +1,6 @@
 --- a/tools/metal/bridge/mtl4-cmd-submit.h
 +++ b/tools/metal/bridge/mtl4-cmd-submit.h
-@@ -757,42 +757,56 @@
+@@ -757,42 +757,57 @@
                      }
                      gt_cur->calls++;
                  }
@@ -9,7 +9,8 @@
 +                void *sample = NULL;
 +                if (martini_dispatch4(ce4, at_c, OBJ(o[0]), OBJ(o[1]), (const void *)(uintptr_t)o[3], o[4],
 +                                      MTLSizeMake(o[5], o[6], o[7]), MTLSizeMake(o[8], o[9], o[10]),
-+                                      cb_retain, &sample, &cb_post_done)) {
++                                      cb_retain, &sample, &cb_post_done,
++                                      (struct MartiniUpload){tlab_ptr, tlab_gpu, tlab_cap, &tlab_used})) {
 +                    M4_RESET_C();
 +                    // Restore the stock PSO so cur_cpipe still identifies the dispatch phase
 +                    // for pipeline barriers and indirect fences, without reusing native slots.
@@ -91,7 +92,15 @@
                  }
                  ce4_stages_dirty |= MTLStageDispatch;
                  compute_dirty = 1;
-@@ -1220,16 +1234,20 @@
+@@ -937,6 +952,7 @@
+                 __unsafe_unretained id<MTLBuffer> sb = OBJ(o[0]), db = OBJ(o[2]);
+                 M4_PREP_BLIT();
+                 if (!ok) break;
++                martini_copy(db, o[3], o[4], &cb_retain);
+                 u64 slo = sb.gpuAddress + o[1], shi = slo + o[4];
+                 u64 dlo = db.gpuAddress + o[3], dhi = dlo + o[4];
+                 if (!blit_coal || blit_untracked
+@@ -1220,16 +1236,20 @@
                          }
                      }
                      MTLSize tg = MTLSizeMake((NSUInteger)o[13], (NSUInteger)o[14], (NSUInteger)o[15]);
