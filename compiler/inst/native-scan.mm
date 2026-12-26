@@ -53,10 +53,16 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
         throw std::runtime_error("invalid container");
     if (k.route == native::Route::Mesh && device) {
         verifyGraphics(device, k);
-        printf("position-only mesh: use meshThreads (32 or 128), table 9 + %u/%u/%u, root SRV %u, root "
-               "word %u\n",
-               k.meshlets.offset, k.meshObject.offset, k.meshView.offset, k.meshVertexRoot,
-               k.meshConstantRoot);
+        printf("position-only mesh: use meshThreads (32 or 128), table 9 + %u/%u/%u, root SRV %u\n",
+               k.meshlets.offset, k.meshObject.offset, k.meshView.offset, k.meshVertexRoot);
+        if (k.meshSkin)
+            printf("  direct only; full single influence, palette user[8]+%u, bone base user[9]+%u\n",
+                   k.meshPalette.offset, k.meshBoneBase.offset);
+        else
+            printf("  root word %u%s\n", k.meshConstantRoot,
+                   k.meshIndirectSource.empty() ? ", direct only" : "");
+        if (k.meshLinear)
+            printf("  origin user[9]+%u at slot 4\n", k.meshOrigin.offset);
         puts(k.source.c_str());
         return 0;
     }
@@ -205,7 +211,7 @@ int main(int argc, char **argv) try {
         unsigned pixels = 0, pixelFallback = 0, uniforms = 0, parity = 0, radial = 0, alpha = 0,
                  materials = 0, depths = 0;
         std::string verifiedFragment, verifiedVertices[2];
-        bool verifiedMesh[3]{};
+        bool verifiedMesh[4]{};
         unsigned vertices = 0, attributes = 0, vertexFallback = 0, meshes = 0, meshCandidates = 0;
         fs::create_directories(".build/native");
         // Fixed offline specialization. Only root constants, not table addresses.
@@ -271,7 +277,8 @@ int main(int argc, char **argv) try {
                         label = "vertex";
                         break;
                     case native::Route::Mesh:
-                        label = k.meshLinear    ? "mesh-linear"
+                        label = k.meshSkin      ? "mesh-skin"
+                                : k.meshLinear  ? "mesh-linear"
                                 : k.meshCascade ? "mesh-cascade"
                                 : k.meshAffine  ? "mesh-affine"
                                                 : "mesh-position";
@@ -296,9 +303,9 @@ int main(int argc, char **argv) try {
                 }
                 switch (k.route) {
                 case native::Route::Mesh:
-                    if (!verifiedMesh[k.meshLinear ? 2 : k.meshAffine]) {
+                    if (!verifiedMesh[k.meshSkin ? 3 : k.meshLinear ? 2 : k.meshAffine]) {
                         verifyGraphics(device, k);
-                        verifiedMesh[k.meshLinear ? 2 : k.meshAffine] = true;
+                        verifiedMesh[k.meshSkin ? 3 : k.meshLinear ? 2 : k.meshAffine] = true;
                     }
                     ++meshCandidates;
                     continue;

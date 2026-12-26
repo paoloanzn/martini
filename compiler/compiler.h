@@ -64,9 +64,15 @@ struct MeshRemap {
     bool identityR32Uint = false;
     std::span<const uint32_t> words{};
 };
+struct SkinBindings {
+    std::span<const float> palette{}; // Three float4 rows per bone.
+    std::span<const uint32_t> base{};
+};
 struct Kernel {
     Route route;
     Binding meshlets{}, meshObject{}, meshView{}, meshOrigin{};
+    Binding meshPalette{}, meshBoneBase{};
+    bool meshSkin = false;
     bool meshAffine = false, meshCascade = false, meshLinear = false, meshNoUV = false;
     // For root bit 28 bind the remap starting at ((root >> 6) & 0x1ffff0) words at slot 4.
     std::string meshIndirectSource{};
@@ -75,7 +81,7 @@ struct Kernel {
     unsigned meshThreads(const MeshDraw &draw, std::span<const uint32_t> geometry,
                          std::span<const uint32_t> vertices, std::span<const float> object,
                          std::span<const float> view, MeshRemap remap = {},
-                         std::span<const uint32_t> origin = {}) const;
+                         std::span<const uint32_t> origin = {}, SkinBindings skin = {}) const;
     // Depth is a candidate only. Bindings describe the original immutable
     // SRV spans required by canLinkDepth, not Metal arguments.
     Binding depthFrame{}, depthThreshold{};

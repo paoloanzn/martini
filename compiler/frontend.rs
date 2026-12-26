@@ -235,7 +235,7 @@ impl Report {
     fn mesh(&mut self, n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
         use winmac_shader::structure::Bool;
         if self.emit.is_none()
-            && (!matches!(n.vgprs, 9 | 12 | 15 | 16) || !matches!(n.used.len(), 5 | 6))
+            && (!matches!(n.vgprs, 9 | 12 | 15 | 16 | 34) || !matches!(n.used.len(), 5 | 6))
         {
             return None;
         }

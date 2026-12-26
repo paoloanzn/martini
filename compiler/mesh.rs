@@ -1,6 +1,6 @@
 //! Position-only meshlets. Prove the decoded program, not a particular
-//! register table layout. This is a candidate: the direct path requires
-//! bit 28 clear in the frozen root constant and validated geometry spans at launch.
+//! register table layout. Validate geometry spans at launch. Where a root
+//! constant selects indirect indexing, direct draws require bit 28 clear.
 use super::Record;
 use super::pixel_ops::{load, s as scalar, sop, v, valu};
 use winmac_shader::gfx10::{Fields, Operand, Operand::Literal as lit, Sdwa, Valu};
@@ -69,6 +69,8 @@ fn exp(target: u8, src: [Option<Operand>; 4]) -> Fields {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Variant {
     Projective,
+    Skin,
+    CompactSkin,
     Affine,
     CompactAffine,
     Cascade,
@@ -78,7 +80,7 @@ enum Variant {
 }
 impl Variant {
     fn affine(self) -> bool {
-        self != Self::Projective
+        !matches!(self, Self::Projective | Self::Skin | Self::CompactSkin)
     }
     fn cascade(self) -> bool {
         matches!(self, Self::Cascade | Self::WideCascade)
@@ -103,13 +105,17 @@ impl Variant {
     }
 
     fn compact(self) -> bool {
-        matches!(self, Self::CompactAffine | Self::Cascade)
+        matches!(
+            self,
+            Self::CompactAffine | Self::Cascade | Self::CompactSkin
+        )
     }
     fn raw_user(self) -> u8 {
         if self.compact() { 10 } else { 11 }
     }
     fn meshlet_site(self) -> usize {
         match self {
+            Self::Skin | Self::CompactSkin => 12,
             Self::Linear | Self::WideCascade => 9,
             Self::Cascade | Self::Depth => 6,
             Self::CompactAffine => 4,
@@ -118,21 +124,23 @@ impl Variant {
     }
     fn meshlet_base(self) -> u8 {
         match self {
-            Self::Projective => 32,
+            Self::Projective | Self::Skin | Self::CompactSkin => 32,
             Self::Affine | Self::Linear | Self::Depth | Self::WideCascade => 16,
             Self::CompactAffine | Self::Cascade => 24,
         }
     }
     fn object_base(self) -> u8 {
         match self {
+            Self::Skin | Self::CompactSkin => 0,
             Self::Projective | Self::Linear | Self::Depth => 4,
             Self::Affine | Self::WideCascade => 20,
             Self::CompactAffine | Self::Cascade => 16,
         }
     }
-    // Each attribute format diamond adds three blocks before the transform.
+    // Shift of the final transform and the shared allocation/export suffix.
     fn extra(self) -> usize {
         match self {
+            Self::Skin | Self::CompactSkin => 4,
             Self::Linear => 3,
             Self::Cascade | Self::WideCascade => 6,
             _ => 0,
@@ -154,6 +162,14 @@ impl Variant {
             Self::Depth => [4, 9, 10, 11, 10],
             Self::Cascade | Self::WideCascade => [11, 12, 13, 14, 13],
             _ => [5, 6, 7, 8, 7],
+        }
+    }
+    fn count_regs(self) -> (u8, u8) {
+        match self {
+            Self::Linear | Self::Depth => (44, 48),
+            Self::Projective | Self::Skin | Self::CompactSkin => (36, 40),
+            Self::Affine | Self::WideCascade => (24, 28),
+            Self::CompactAffine | Self::Cascade => (20, 28),
         }
     }
     fn heap_offset(self) -> u8 {
@@ -185,27 +201,11 @@ fn code(p: &Program, variant: Variant, [geometry, object, view]: [i32; 3]) -> Op
     let table = pair(10);
     let meshlets = scalar(variant.meshlet_base(), 4);
     let vertices = scalar(0, 4);
-    let saved = match variant {
-        Variant::Linear | Variant::Depth => 44,
-        Variant::Projective => 36,
-        Variant::Affine | Variant::WideCascade => 24,
-        Variant::CompactAffine | Variant::Cascade => 20,
-    };
+    let (saved, triangles) = variant.count_regs();
     let vertex_count = s(saved + 2);
     let stream_base = s(saved + 3);
-    let depth = variant == Variant::Depth;
-    let triangles = match variant {
-        Variant::Linear | Variant::Depth => 48,
-        Variant::Projective => 40,
-        _ => 28,
-    };
     let triangle_count = s(triangles);
-    let limit =
-        if variant.cell_relative() || matches!(variant, Variant::Affine | Variant::WideCascade) {
-            s(6)
-        } else {
-            s(14)
-        };
+    let depth = variant == Variant::Depth;
     let flags = s(variant.raw_user() + 10);
     let lane = v(0);
     // Two Wave64 waves. v5 is the group base, s3[27:24] the wave index.
@@ -460,10 +460,29 @@ fn code(p: &Program, variant: Variant, [geometry, object, view]: [i32; 3]) -> Op
     } else {
         projective_transform(object, view)
     };
+    check_block(p, 6 + extra, &transforms)?;
+    allocation_exports(p, variant)
+}
+
+fn allocation_exports(p: &Program, variant: Variant) -> Option<()> {
+    let extra = variant.extra();
+    let exec = pair(126);
+    let vcc = pair(106);
+    let lane = v(0);
+    let (saved, triangles) = variant.count_regs();
+    let vertex_count = s(saved + 2);
+    let stream_base = s(saved + 3);
+    let triangle_count = s(triangles);
+    let depth = variant == Variant::Depth;
+    let limit =
+        if variant.cell_relative() || matches!(variant, Variant::Affine | Variant::WideCascade) {
+            s(6)
+        } else {
+            s(14)
+        };
     let block = |b: usize, ops: &[(&str, Fields)]| check_block(p, b + extra, ops);
     let packed = variant.primitive_regs()[0];
     let [tri, y, z, x, high] = variant.primitive_regs().map(v);
-    block(6, &transforms)?;
     block(
         7,
         &[
@@ -1164,19 +1183,476 @@ fn affine_transform(variant: Variant, object: i32, view: i32) -> Vec<(&'static s
     ops
 }
 
+// Direct-only skinned meshlets. Out-of-range groups select record zero;
+// there is no heap branch or root constant. Both index formats and the
+// entire four-influence path must match even for a rigid specialization.
+fn skin_code(
+    p: &Program,
+    variant: Variant,
+    [geometry, palette, base, object, view]: [i32; 5],
+) -> Option<()> {
+    let block = |b, ops: &[(&str, Fields)]| check_block(p, b, ops);
+    let setreg = |imm, value| {
+        (
+            "s_setreg_imm32_b32",
+            Fields::Sop {
+                dst: None,
+                src: vec![lit(value)],
+                imm: Some(imm),
+            },
+        )
+    };
+    let typed = |reg, addr, fmt| {
+        let mut op = buffer(reg, 4, addr, 0, false);
+        if let Fields::Buffer { format, .. } = &mut op {
+            *format = Some(fmt);
+        }
+        op
+    };
+    // The compact root leaves the raw pointer in s18:19 until block 1.
+    // s0:1 are free for the group index and stream offsets in block 0.
+    let mut remap = if variant.compact() {
+        block(
+            0,
+            &[
+                setreg(63508, 0),
+                setreg(63509, 1024),
+                ("s_mov_b32", sop(s(12), &[s(17)])),
+                ("s_mov_b64", sop(pair(126), &[ALL])),
+                ("v_mbcnt_lo_u32_b32", valu(v(0), &[ALL, k(0)])),
+                ("s_bfe_u32", sop(s(1), &[s(3), lit(0x40018)])),
+                ("s_mov_b32", sop(s(13), &[k(0)])),
+                ("v_readfirstlane_b32", valu(s(0), &[v(5)])),
+                ("s_mov_b64", sop(pair(36), &[pair(126)])),
+                ("v_mbcnt_hi_u32_b32", valu(v(0), &[ALL, v(0)])),
+                ("s_lshr_b32", sop(s(0), &[s(0), k(7)])),
+                ("v_lshl_add_u32", valu(v(0), &[s(1), k(6), v(0)])),
+                ("s_load_dwordx4", load(scalar(32, 4), pair(12), geometry)),
+                ("s_lshl_b32", sop(s(4), &[s(0), k(4)])),
+                ("s_or_b32", sop(s(4), &[s(4), k(12)])),
+                ("s_buffer_load_dword", load(s(1), scalar(32, 4), 0)),
+                ("s_buffer_load_dwordx2", load(pair(2), scalar(32, 4), 0)),
+                ("s_and_b32", sop(s(1), &[s(1), lit(0x1ffff)])),
+                ("s_cmp_gt_u32", cmp(s(1), s(0))),
+                ("s_mov_b32", sop(s(0), &[lit(1 << 16)])),
+                ("s_cselect_b32", sop(s(14), &[s(4), k(12)])),
+                (
+                    "s_buffer_load_dwordx2",
+                    indirect(pair(4), scalar(32, 4), 14),
+                ),
+                ("s_lshl_b32", sop(s(1), &[s(4), k(1)])),
+                ("s_and_b32", sop(s(38), &[s(4), lit(127)])),
+                ("s_and_b32", sop(s(42), &[s(1), s(0)])),
+                ("s_lshl_b32", sop(s(1), &[s(2), k(4)])),
+                ("s_add_i32", sop(s(38), &[s(38), k(1)])),
+                ("s_and_b32", sop(s(1), &[s(1), lit(0x1ffff0)])),
+                ("s_bfe_u32", sop(s(40), &[s(4), lit(0x70007)])),
+                ("s_lshr_b32", sop(s(41), &[s(5), k(16)])),
+                ("s_or_b32", sop(s(39), &[s(1), k(12)])),
+                ("v_cmpx_gt_u32", valu(pair(126), &[s(38), v(0)])),
+                ("s_cbranch_execz", control(275)),
+            ],
+        )?;
+        vec![
+            ("s_or_b32", sop(s(1), &[s(19), lit(1 << 16)])),
+            ("s_lshl_b32", sop(s(4), &[s(4), k(2)])),
+            ("s_and_b32", sop(s(2), &[s(5), lit(65535)])),
+            ("s_and_b32", sop(s(0), &[s(4), s(0)])),
+            ("s_or_b32", sop(s(0), &[s(0), s(2)])),
+            ("s_lshl_b32", sop(s(2), &[s(0), k(1)])),
+            ("s_lshl_b32", sop(s(0), &[s(3), k(2)])),
+            ("s_add_i32", sop(s(2), &[s(2), s(39)])),
+            ("s_mov_b32", sop(s(3), &[lit(285298604)])),
+            ("s_add_i32", sop(s(2), &[s(2), s(0)])),
+            ("s_mov_b32", sop(s(0), &[s(18)])),
+            ("v_lshl_add_u32", valu(v(1), &[v(0), k(1), s(2)])),
+            ("s_mov_b32", sop(s(2), &[ALL])),
+        ]
+    } else {
+        block(
+            0,
+            &[
+                setreg(63508, 0),
+                setreg(63509, 1024),
+                ("s_mov_b32", sop(s(1), &[s(20)])),
+                ("s_mov_b32", sop(s(0), &[s(19)])),
+                ("s_mov_b32", sop(s(12), &[s(17)])),
+                ("s_mov_b64", sop(pair(126), &[ALL])),
+                ("v_readfirstlane_b32", valu(s(2), &[v(5)])),
+                ("s_mov_b32", sop(s(13), &[k(0)])),
+                ("v_mbcnt_lo_u32_b32", valu(v(0), &[ALL, k(0)])),
+                ("s_bfe_u32", sop(s(3), &[s(3), lit(0x40018)])),
+                ("s_mov_b64", sop(pair(36), &[pair(126)])),
+                ("s_lshr_b32", sop(s(4), &[s(2), k(7)])),
+                ("s_load_dwordx4", load(scalar(32, 4), pair(12), geometry)),
+                ("v_mbcnt_hi_u32_b32", valu(v(0), &[ALL, v(0)])),
+                ("s_lshl_b32", sop(s(6), &[s(4), k(4)])),
+                ("s_or_b32", sop(s(6), &[s(6), k(12)])),
+                ("v_lshl_add_u32", valu(v(0), &[s(3), k(6), v(0)])),
+                ("s_buffer_load_dword", load(s(2), scalar(32, 4), 0)),
+                ("s_and_b32", sop(s(5), &[s(2), lit(0x1ffff)])),
+                ("s_buffer_load_dwordx2", load(pair(2), scalar(32, 4), 0)),
+                ("s_cmp_gt_u32", cmp(s(5), s(4))),
+                ("s_cselect_b32", sop(s(4), &[s(6), k(12)])),
+                ("s_mov_b32", sop(s(6), &[lit(1 << 16)])),
+                ("s_buffer_load_dwordx2", indirect(pair(4), scalar(32, 4), 4)),
+                ("s_lshl_b32", sop(s(2), &[s(2), k(4)])),
+                ("s_and_b32", sop(s(2), &[s(2), lit(0x1ffff0)])),
+                ("s_or_b32", sop(s(39), &[s(2), k(12)])),
+                ("s_and_b32", sop(s(38), &[s(4), lit(127)])),
+                ("s_lshl_b32", sop(s(7), &[s(4), k(1)])),
+                ("s_add_i32", sop(s(38), &[s(38), k(1)])),
+                ("s_bfe_u32", sop(s(40), &[s(4), lit(0x70007)])),
+                ("s_lshr_b32", sop(s(41), &[s(5), k(16)])),
+                ("s_and_b32", sop(s(42), &[s(7), s(6)])),
+                ("v_cmpx_gt_u32", valu(pair(126), &[s(38), v(0)])),
+                ("s_cbranch_execz", control(273)),
+            ],
+        )?;
+        vec![
+            ("s_bitset1_b32", sop(s(1), &[k(16)])),
+            ("s_lshl_b32", sop(s(4), &[s(4), k(2)])),
+            ("s_and_b32", sop(s(2), &[s(5), lit(65535)])),
+            ("s_and_b32", sop(s(4), &[s(4), s(6)])),
+            ("s_or_b32", sop(s(2), &[s(4), s(2)])),
+            ("s_lshl_b32", sop(s(4), &[s(2), k(1)])),
+            ("s_lshl_b32", sop(s(2), &[s(3), k(2)])),
+            ("s_add_i32", sop(s(3), &[s(4), s(39)])),
+            ("s_add_i32", sop(s(3), &[s(3), s(2)])),
+            ("s_mov_b32", sop(s(2), &[ALL])),
+            ("v_lshl_add_u32", valu(v(1), &[v(0), k(1), s(3)])),
+            ("s_mov_b32", sop(s(3), &[lit(285298604)])),
+        ]
+    };
+    // Masked dword read of the halfword remap, then the packed position.
+    remap.extend([
+        ("s_buffer_load_dword", load(s(8), scalar(0, 4), 0)),
+        (
+            "s_buffer_load_dwordx4",
+            load(scalar(4, 4), scalar(0, 4), 96),
+        ),
+        ("v_and_b32", valu(v(2), &[lit(0x7ffffffc), v(1)])),
+        ("v_lshrrev_b32", valu(v(1), &[k(1), v(1)])),
+        ("buffer_load_dword", buffer(2, 1, 2, 32, false)),
+        ("v_and_b32", valu(v(1), &[k(1), v(1)])),
+        ("v_cmp_eq_u32", valu(pair(106), &[k(1), v(1)])),
+        ("s_lshr_b32", sop(s(9), &[s(8), k(3)])),
+        ("s_lshr_b32", sop(s(10), &[s(8), k(7)])),
+        ("s_and_b32", sop(s(8), &[s(9), k(60)])),
+        ("s_and_b32", sop(s(9), &[s(10), lit(0x1fffffc)])),
+        ("s_cmp_eq_u32", cmp(s(7), k(0))),
+        ("v_lshrrev_b32", valu(v(3), &[k(16), v(2)])),
+        ("v_and_b32", valu(v(2), &[lit(65535), v(2)])),
+        ("v_cndmask_b32", valu(v(8), &[v(2), v(3), pair(106)])),
+        ("v_mad_u32_u24", valu(v(1), &[s(8), v(8), s(9)])),
+        (
+            "s_buffer_load_dwordx4",
+            load(scalar(8, 4), scalar(0, 4), 112),
+        ),
+        ("buffer_load_dwordx2", buffer(1, 2, 1, 0, false)),
+        ("v_lshlrev_b32", valu(v(3), &[k(8), v(2)])),
+        ("v_lshrrev_b32", valu(v(4), &[k(8), v(1)])),
+        (
+            "v_cvt_f32_u32",
+            Fields::Valu(Valu {
+                dst: Some(v(5)),
+                src: vec![v(2)],
+                sdwa: Some(Sdwa {
+                    dst_sel: 6,
+                    dst_unused: 0,
+                    src_sel: [5, 0],
+                    sext: 0,
+                }),
+                ..Valu::default()
+            }),
+        ),
+        ("v_perm_b32", valu(v(1), &[v(3), v(1), lit(201721088)])),
+        ("v_cvt_f32_u32", valu(v(3), &[v(4)])),
+        ("v_cvt_f32_u32", valu(v(4), &[v(1)])),
+        ("v_fma_f32", valu(v(1), &[v(3), s(8), s(4)])),
+        ("v_fma_f32", valu(v(3), &[v(5), s(10), s(6)])),
+        ("v_fma_f32", valu(v(2), &[v(4), s(9), s(5)])),
+        ("s_cbranch_scc1", control(9)),
+    ]);
+    block(1, &remap)?;
+    block(
+        2,
+        &[
+            ("s_cmp_eq_u32", cmp(s(7), k(1))),
+            ("s_cselect_b64", sop(pair(4), &[pair(126), k(0)])),
+            ("v_cndmask_b32", valu(v(4), &[v(1), v(2), pair(4)])),
+            ("v_cndmask_b32", valu(v(2), &[v(2), v(3), pair(4)])),
+            ("v_cndmask_b32", valu(v(1), &[v(3), v(1), pair(4)])),
+            ("v_mov_b32", valu(v(3), &[v(4)])),
+        ],
+    )?;
+    // Raw +24 locates UNORM8 weights. The low nibble at +32 selects
+    // UINT8x4 for 5 and a full 16-byte raw read otherwise.
+    block(
+        3,
+        &[
+            ("s_buffer_load_dword", load(s(5), scalar(0, 4), 24)),
+            ("s_buffer_load_dword", load(s(4), scalar(0, 4), 32)),
+            ("s_mov_b32", sop(s(17), &[k(0)])),
+            ("s_lshr_b32", sop(s(6), &[s(5), k(3)])),
+            ("s_lshr_b32", sop(s(7), &[s(5), k(7)])),
+            ("s_mov_b32", sop(s(5), &[lit(0x1fffffc)])),
+            ("s_and_b32", sop(s(6), &[s(6), k(60)])),
+            ("s_and_b32", sop(s(7), &[s(7), s(5)])),
+            ("v_mad_u32_u24", valu(v(4), &[s(6), v(8), s(7)])),
+            ("s_lshr_b32", sop(s(6), &[s(4), k(3)])),
+            ("s_lshr_b32", sop(s(7), &[s(4), k(7)])),
+            ("s_and_b32", sop(s(6), &[s(6), k(60)])),
+            ("s_and_b32", sop(s(5), &[s(7), s(5)])),
+            ("tbuffer_load_format_xyzw", typed(4, 4, 56)),
+            ("v_mad_u32_u24", valu(v(8), &[s(6), v(8), s(5)])),
+            ("s_and_b32", sop(s(4), &[s(4), k(15)])),
+            ("s_cmp_lg_u32", cmp(s(4), k(5))),
+            ("s_cbranch_scc1", control(3)),
+        ],
+    )?;
+    block(
+        4,
+        &[
+            ("tbuffer_load_format_xyzw", typed(18, 8, 60)),
+            ("s_branch", control(3)),
+        ],
+    )?;
+    block(5, &[("buffer_load_dwordx4", buffer(18, 4, 8, 0, false))])?;
+    skin_influences(p, palette, base)?;
+    // Restore the vertex mask. Apply the blended rows before the full
+    // projective object and view transforms (including object W).
+    let mut ops = vec![
+        ("s_mov_b64", sop(pair(126), &[pair(4)])),
+        ("s_load_dwordx4", load(scalar(0, 4), pair(12), object)),
+        ("s_load_dwordx4", load(scalar(16, 4), pair(12), view)),
+        ("v_mul_legacy_f32", valu(v(7), &[v(14), v(3)])),
+        ("v_fmac_f32", valu(v(7), &[v(12), v(2)])),
+        ("v_mul_legacy_f32", valu(v(12), &[v(16), v(3)])),
+        ("v_mul_legacy_f32", valu(v(3), &[v(18), v(3)])),
+        ("v_fmac_f32", valu(v(7), &[v(10), v(1)])),
+        ("v_fmac_f32", valu(v(12), &[v(15), v(2)])),
+        ("v_fmac_f32", valu(v(3), &[v(17), v(2)])),
+        ("v_add_f32", valu(v(2), &[v(7), v(8)])),
+        ("v_fmac_f32", valu(v(12), &[v(11), v(1)])),
+        ("v_fmac_f32", valu(v(3), &[v(13), v(1)])),
+        (
+            "s_buffer_load_dwordx16",
+            load(scalar(0, 16), scalar(0, 4), 0),
+        ),
+        (
+            "s_buffer_load_dwordx16",
+            load(scalar(16, 16), scalar(16, 4), 352),
+        ),
+        ("v_add_f32", valu(v(10), &[v(12), v(9)])),
+        ("v_add_f32", valu(v(6), &[v(3), v(4)])),
+    ];
+    let accum = [5, 3, 7, 8];
+    for (row, coord) in [(0, 2), (4, 10), (8, 6)] {
+        let op = if row == 0 {
+            "v_mul_legacy_f32"
+        } else {
+            "v_fmac_f32"
+        };
+        for (i, d) in accum.into_iter().enumerate() {
+            ops.push((op, valu(v(d), &[s(row + i as u8), v(coord)])));
+        }
+    }
+    for i in 0..3u8 {
+        ops.push((
+            "v_add_f32",
+            valu(v(4 + i), &[s(12 + i), v(accum[i as usize])]),
+        ));
+    }
+    for (row, coord) in [(16, 4), (20, 5), (24, 6), (28, 5)] {
+        if row == 24 {
+            ops.push(("v_add_f32", valu(v(5), &[s(15), v(8)])));
+        }
+        let op = if row == 16 {
+            "v_mul_legacy_f32"
+        } else {
+            "v_fmac_f32"
+        };
+        for i in 0..4 {
+            ops.push((op, valu(v(1 + i), &[s(row + i), v(coord)])));
+        }
+    }
+    block(10, &ops)?;
+    allocation_exports(p, variant)
+}
+
+// One unconditional palette fetch, then three nested conditional fetches.
+// Entries are 3x4 rows; component 3 of row zero is consumed early on
+// the first iteration because the multiply overwrites its source bank.
+const SKIN_ACC: [u8; 12] = [14, 12, 10, 8, 16, 15, 11, 9, 18, 17, 13, 4];
+const SKIN_LOAD: [usize; 4] = [6, 3, 3, 2];
+const SKIN_ROWS: [[u8; 3]; 4] = [[8, 22, 26], [22, 26, 30], [22, 26, 30], [19, 23, 27]];
+fn skin_influences(p: &Program, palette: i32, base: i32) -> Option<()> {
+    for k_bone in 0..4 {
+        let weight = 4 + k_bone as u8;
+        let addr = [12, 19, 5, 5][k_bone];
+        let mut ops = if k_bone == 0 {
+            vec![
+                ("s_load_dwordx4", load(scalar(0, 4), pair(16), palette)),
+                ("s_load_dwordx4", load(scalar(4, 4), pair(12), base)),
+                ("v_and_b32", valu(v(8), &[lit(4095), v(18)])),
+                ("s_buffer_load_dword", load(s(10), scalar(4, 4), 48)),
+                ("s_mov_b64", sop(pair(4), &[pair(126)])),
+                ("v_add_nc_u32", valu(v(addr), &[s(10), v(8)])),
+            ]
+        } else {
+            let mut prefix = vec![(
+                "v_and_b32",
+                valu(v(addr), &[lit(4095), v(18 + k_bone as u8)]),
+            )];
+            if k_bone < 3 {
+                prefix.push(("s_mov_b64", sop(pair(4 + 2 * k_bone as u8), &[pair(126)])));
+            }
+            prefix.push(("v_add_nc_u32", valu(v(addr), &[s(10), v(addr)])));
+            prefix
+        };
+        let rows = SKIN_ROWS[k_bone];
+        for (row, dst) in rows.into_iter().enumerate() {
+            let mut load = buffer(dst, 4, addr, 0, true);
+            if let Fields::Buffer { offset, .. } = &mut load {
+                *offset = (16 * row) as _;
+            }
+            ops.push(("buffer_load_dwordx4", load));
+        }
+        let mut order = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        if k_bone == 0 {
+            order.swap(2, 3);
+        }
+        for c in order {
+            let source = rows[c / 4] + (c % 4) as u8;
+            let op = if k_bone == 0 {
+                "v_mul_legacy_f32"
+            } else {
+                "v_fmac_f32"
+            };
+            ops.push((op, valu(v(SKIN_ACC[c]), &[v(source), v(weight)])));
+        }
+        if k_bone < 3 {
+            ops.push(("v_cmpx_lg_f32", valu(pair(126), &[k(0), v(weight + 1)])));
+            ops.push(("s_cbranch_execz", control([79, 52, 25][k_bone])));
+        }
+        check_block(p, 6 + k_bone, &ops)?;
+    }
+    Some(())
+}
+
+// Check the joins independently of the physical register numbers: v4
+// changes from weight X to a matrix component; v18 from index X to a row.
+fn skin_ssa(p: &Program, variant: Variant) -> Option<()> {
+    let inst = |b: usize, i: usize| &p.blocks[b].insts[i];
+    let phi = |b: usize, r| p.blocks[b].phis.iter().find(|f| f.reg == V(r));
+    if p.blocks[6].preds != [4, 5]
+        || p.blocks[10].preds != [6, 7, 8, 9]
+        || p.blocks[11].preds != [0, 10]
+    {
+        return None;
+    }
+    let shift = usize::from(variant.compact());
+    let id = inst(1, 26 + shift).write(V(8))?;
+    for (b, i) in [(1, 27 + shift), (3, 8), (3, 14)] {
+        if inst(b, i).read(V(8))? != id {
+            return None;
+        }
+    }
+    for reg in [126, 127] {
+        if inst(6, 4).read(S(reg))? != inst(0, p.blocks[0].insts.len() - 2).write(S(reg))?
+            || inst(10, 0).read(S(reg - 122))? != inst(6, 4).write(S(reg - 122))?
+        {
+            return None;
+        }
+    }
+    let base = inst(6, 3).write(S(10))?;
+    for (bone, load) in SKIN_LOAD.into_iter().enumerate() {
+        let b = 6 + bone;
+        let index = 18 + bone as u8;
+        let weight = 4 + bone as u8;
+        let joined = phi(6, index)?;
+        let mask = inst(b, if bone == 0 { 2 } else { 0 });
+        let add = inst(b, load - 1);
+        let addr = V([12, 19, 5, 5][bone]);
+        let masked = if bone == 0 { V(8) } else { addr };
+        if joined.args != [inst(4, 0).write(V(index))?, inst(5, 0).write(V(index))?]
+            || mask.read(V(index))? != joined.value
+            || add.read(S(10))? != base
+            || add.read(masked)? != mask.write(masked)?
+        {
+            return None;
+        }
+        let w = inst(3, 13).write(V(weight))?;
+        if bone > 0 && inst(b - 1, SKIN_LOAD[bone - 1] + 15).read(V(weight))? != w {
+            return None;
+        }
+        for row in 0..3 {
+            if inst(b, load + row).read(addr)? != add.write(addr)? {
+                return None;
+            }
+        }
+        for (c, &r) in SKIN_ACC.iter().enumerate() {
+            let index = if bone == 0 && (2..=3).contains(&c) {
+                5 - c
+            } else {
+                c
+            };
+            let math = inst(b, load + 3 + index);
+            let src = V(SKIN_ROWS[bone][c / 4] + (c % 4) as u8);
+            let acc = phi(10, r)?;
+            if acc.args.len() != 4
+                || acc.args[bone] != math.write(V(r))?
+                || math.read(V(weight))? != w
+                || math.read(src)? != inst(b, load + c / 4).write(src)?
+                || (bone > 0 && math.read(V(r))? != acc.args[bone - 1])
+                || inst(10, [3, 4, 7, 10, 5, 8, 11, 15, 6, 9, 12, 16][c]).read(V(r))? != acc.value
+            {
+                return None;
+            }
+        }
+        let clip = 1 + bone as u8;
+        let position = phi(11, clip)?;
+        if *position.args.get(1)? != inst(10, 45 + bone).write(V(clip))?
+            || inst(19, 0).read(V(clip))? != position.value
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
 fn flow(p: &Program, st: &Structured, variant: Variant) -> Option<()> {
     let (yes, no) = (Bool::TRUE, Bool::FALSE);
     use Exit::{End, Jump};
     let branch = |taken, not_taken| Exit::Branch { taken, not_taken };
     let d = variant.extra();
-    let mut exits = vec![
-        branch(2, 1),
-        Jump(3),
-        Jump(3),
-        branch(7 + d, 4),
-        branch(6, 5),
-        Jump(6),
-    ];
+    let skin = matches!(variant, Variant::Skin | Variant::CompactSkin);
+    let mut exits = if skin {
+        // Bypass vertices; permute XYZ; select packed vs raw indices;
+        // a zero Y/Z/W weight skips all remaining palette accesses.
+        vec![
+            branch(11, 1),
+            branch(3, 2),
+            Jump(3),
+            branch(5, 4),
+            Jump(6),
+            Jump(6),
+            branch(10, 7),
+            branch(10, 8),
+            branch(10, 9),
+            Jump(10),
+        ]
+    } else {
+        vec![
+            branch(2, 1),
+            Jump(3),
+            Jump(3),
+            branch(7 + d, 4),
+            branch(6, 5),
+            Jump(6),
+        ]
+    };
     if variant.has_uv() {
         exits.extend([branch(8, 7), Jump(9), Jump(9)]);
     }
@@ -1225,6 +1701,23 @@ fn flow(p: &Program, st: &Structured, variant: Variant) -> Option<()> {
                 let node = st.bools.node(when)?;
                 let shared = if b >= 6 + d { b - d } else { b };
                 let expected = match shared {
+                    0 | 6..=8 if skin && b < 10 => {
+                        let i = p.blocks[b].insts.len() - 2;
+                        (Atom::Lane(write(b, i, S(126))?), yes, no)
+                    }
+                    1 | 3 if skin => (
+                        Atom::Uniform(write(
+                            b,
+                            if b == 1 {
+                                23 + usize::from(variant.compact())
+                            } else {
+                                16
+                            },
+                            Reg::Scc,
+                        )?),
+                        no,
+                        yes,
+                    ),
                     0 => (
                         Atom::Uniform(write(
                             0,
@@ -1551,6 +2044,15 @@ fn provenance(
     if linear {
         bindings.push((Table, Cbv, 9, 1, object + 32, 0));
     }
+    check_bindings(n, words, bindings)
+}
+
+fn check_bindings(
+    n: &NativeProgram,
+    words: u8,
+    bindings: impl IntoIterator<Item = (RootType, ResourceType, u8, u8, u32, u32)>,
+) -> Option<()> {
+    use RootType::{Constants, Table};
     for (root, kind, user, slot, offset, stride) in bindings {
         let mut used = n.used.iter().filter(|u| {
             u.root == root
@@ -1584,6 +2086,188 @@ fn provenance(
     Some(())
 }
 
+// Static descriptor records in native order. Table 8 is independent of
+// table 9: in some root signatures the palette and object offsets coincide.
+// (site, table user word, SGPR base, stride, byte displacement)
+type DescriptorSite = (resource::Site, u8, u8, u32, u32);
+const SKIN_SITES: [DescriptorSite; 5] = [
+    ((0, 12), 9, 32, 1, 0),
+    ((6, 0), 8, 0, 48, 0),
+    ((6, 1), 9, 4, 128, 48),
+    ((10, 1), 9, 0, 64, 0),
+    ((10, 2), 9, 16, 0, 352),
+];
+
+fn skin_provenance(
+    n: &NativeProgram,
+    p: &Program,
+    st: &Structured,
+    variant: Variant,
+    offsets: [i32; 5],
+) -> Option<()> {
+    use ResourceType::{Cbv, Srv};
+    use RootType::{Descriptor, Table};
+    let res = resource::track(p, &n.layout, n.stage, Some(st)).ok()?;
+    if res.params.len() != 4 || res.scalar.len() != 5 {
+        return None;
+    }
+    let user = variant.raw_user();
+    let slot = user - 8;
+    let mut params = [0; 4];
+    for (i, (reg, kind, user, slot, size, word)) in [
+        (16, Table, 8, 0, 1, 0),
+        (17, Table, 9, 1, 1, 0),
+        (8 + user, Descriptor, user, slot, 2, 0),
+        (9 + user, Descriptor, user, slot, 2, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (id, index, w) = res.params[i];
+        let root = n.layout.get(index)?;
+        if (root.root, root.user_data, root.slot, root.sgprs, w) != (kind, user, slot, size, word)
+            || !p.inputs.contains(&(S(reg), id))
+        {
+            return None;
+        }
+        params[i] = index;
+    }
+    let [palette, table, raw, high] = params;
+    if raw != high {
+        return None;
+    }
+    let direct = |param, offset| Address {
+        param,
+        offset,
+        dynamic: None,
+    };
+    let mut bindings = vec![(Descriptor, Srv, user, slot, 0, 1)];
+    for (i, (site, user, _, stride, _)) in SKIN_SITES.into_iter().enumerate() {
+        let offset = offsets[i] as u32;
+        let param = if user == 8 { palette } else { table };
+        if res.scalar[i] != (site, direct(param, offset)) {
+            return None;
+        }
+        bindings.push((
+            Table,
+            if stride == 0 { Cbv } else { Srv },
+            user,
+            user - 8,
+            offset,
+            stride,
+        ));
+    }
+    check_bindings(n, 0, bindings)?;
+    let loaded = |load| Source::Loaded { load, first: 0 };
+    let built = Source::Built {
+        address: direct(raw, 0),
+        bits: 65536,
+        words: [u32::MAX, 285298604],
+    };
+    let mut accesses = vec![];
+    let meshlet_reads = if variant.compact() {
+        [15, 16, 21]
+    } else {
+        [17, 19, 23]
+    };
+    let shift = usize::from(variant.compact());
+    accesses.extend(meshlet_reads.map(|i| ((0, i), loaded((0, 12)))));
+    accesses.extend([12, 13].map(|i| ((1, i + shift), built.clone())));
+    accesses.push(((1, 16 + shift), loaded((0, 12))));
+    accesses.extend(
+        [
+            (1, 28 + shift),
+            (1, 29 + shift),
+            (3, 0),
+            (3, 1),
+            (3, 13),
+            (4, 0),
+            (5, 0),
+        ]
+        .map(|site| (site, built.clone())),
+    );
+    accesses.push(((6, 3), loaded((6, 1))));
+    for (bone, first) in SKIN_LOAD.into_iter().enumerate() {
+        accesses.extend((first..first + 3).map(|i| ((6 + bone, i), loaded((6, 0)))));
+    }
+    accesses.extend([
+        ((10, 13), loaded((10, 1))),
+        ((10, 14), loaded((10, 2))),
+        ((12, 2), loaded((0, 12))),
+    ]);
+    (res.descriptors.len() == accesses.len()
+        && res
+            .descriptors
+            .iter()
+            .zip(accesses)
+            .all(|(d, (site, src))| d.site == site && d.role == Role::Resource && d.source == src))
+    .then_some(())
+}
+
+// A mesh_skin record certifies the shader, not its weights. The initial
+// backend must still validate [255,0,0,0] for every active vertex, the
+// full original index read and each selected 48-byte palette entry.
+fn skin_export(
+    n: &NativeProgram,
+    p: &Program,
+    st: &Structured,
+    variant: Variant,
+) -> Option<Vec<Record>> {
+    let StageIo::Ms(ms) = &n.io else { return None };
+    if n.used.len() != 6 || !ms.outputs.is_empty() || p.blocks.len() != 21 {
+        return None;
+    }
+    let mut offsets = [0; 5];
+    for (i, ((b, j), table, _, _, _)) in SKIN_SITES.into_iter().enumerate() {
+        let Fields::Smem { offset, .. } = p.blocks[b].insts.get(j)?.fields else {
+            return None;
+        };
+        if offset < 0
+            || offset % 32 != 0
+            || (0..i).any(|k| SKIN_SITES[k].1 == table && offsets[k] == offset)
+        {
+            return None;
+        }
+        offsets[i] = offset;
+    }
+    skin_code(p, variant, offsets)?;
+    flow(p, st, variant)?;
+    skin_ssa(p, variant)?;
+    outputs(n, p, variant)?;
+    skin_provenance(n, p, st, variant, offsets)?;
+    let mut header = Record::new("mesh_skin")?;
+    header.width = 128;
+    header.table = variant.raw_user().into(); // raw descriptor, no flags word; header offset stays zero
+    descriptor_records(p, header, SKIN_SITES)
+}
+
+fn descriptor_records(
+    p: &Program,
+    header: Record,
+    sites: impl IntoIterator<Item = DescriptorSite>,
+) -> Option<Vec<Record>> {
+    let mut out = vec![header];
+    for ((b, j), table, base, stride, displacement) in sites {
+        let Fields::Smem { offset, .. } = p.blocks[b].insts[j].fields else {
+            return None;
+        };
+        let inst = &p.blocks[b].insts[j];
+        let mut r = Record::new(inst.name())?;
+        r.block = b as u32;
+        r.index = j as u32;
+        r.width = 4;
+        r.table = table.into();
+        r.stride = stride;
+        r.displacement = displacement;
+        r.offset = offset as u32;
+        for (i, id) in r.dst.iter_mut().enumerate() {
+            *id = inst.write(S(base + i as u8))?.0;
+        }
+        out.push(r);
+    }
+    Some(out)
+}
+
 /// Header (group width, raw SRV and constants user dwords), then static
 /// descriptor loads in program order. Displacement 1 selects affine math.
 /// Linear and Depth need four loads: meshlets, origin, object, camera/projection.
@@ -1609,6 +2293,8 @@ pub(super) fn export(n: &NativeProgram, p: &Program, st: &Structured) -> Option<
         n.vgprs,
         p.blocks.iter().map(|b| b.insts.len()).sum::<usize>(),
     ) {
+        (34, 304) => return skin_export(n, p, st, Variant::CompactSkin),
+        (34, 305) => return skin_export(n, p, st, Variant::Skin),
         (16, 205) => Variant::Projective,
         (9, 204) => Variant::Affine,
         (9, 202) => Variant::CompactAffine,
@@ -1671,7 +2357,6 @@ pub(super) fn export(n: &NativeProgram, p: &Program, st: &Structured) -> Option<
     header.table = variant.raw_user().into();
     header.offset = header.table + 2;
     header.displacement = u32::from(variant.affine());
-    let mut out = vec![header];
     let mut descriptors = vec![(0, meshlet_index, variant.meshlet_base(), 1, 0)];
     if linear {
         descriptors.extend([
@@ -1694,20 +2379,11 @@ pub(super) fn export(n: &NativeProgram, p: &Program, st: &Structured) -> Option<
             [object, view]
         });
     }
-    for (b, i, base, stride, displacement) in descriptors {
-        let inst = &p.blocks[b].insts[i];
-        let mut r = Record::new(inst.name())?;
-        r.block = b as u32;
-        r.index = i as u32;
-        r.width = 4;
-        r.table = 9;
-        r.offset = offset(b, i)? as u32;
-        r.stride = stride;
-        r.displacement = displacement;
-        for (j, id) in r.dst.iter_mut().enumerate() {
-            *id = inst.write(S(base + j as u8))?.0;
-        }
-        out.push(r);
-    }
-    Some(out)
+    descriptor_records(
+        p,
+        header,
+        descriptors
+            .into_iter()
+            .map(|(b, i, base, stride, displacement)| ((b, i), 9, base, stride, displacement)),
+    )
 }

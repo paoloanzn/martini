@@ -171,6 +171,84 @@ static void checkMesh(const native::Kernel &k, bool cascade = false) {
     assert(!k.meshThreads(draw, many, vertices, object, view, {}, origin));
 }
 
+static void checkSkin(const native::Kernel &k) {
+    assert(k.route == native::Route::Mesh && k.meshSkin && !k.meshAffine && !k.meshCascade && !k.meshLinear);
+    assert(k.meshVertexRoot == 11 && !k.meshConstantRoot && k.meshIndirectSource.empty());
+    native::MeshDraw draw{1, 0, true, true, true, true, true, true, true};
+    // Remap to IDs 0, 1, 3. ID 2 deliberately has invalid weights.
+    std::array<uint32_t, 10> geometry{1, 1, 0, 2, 0, 0, 0, (1u << 7) | (2u << 14), 1u << 16, 3};
+    std::array<uint32_t, 60> vertices{};
+    auto descriptor = [](unsigned word, unsigned stride) { return (word << 9) | (stride << 5); };
+    vertices[0] = descriptor(32, 2);
+    vertices[6] = descriptor(40, 1);
+    vertices[8] = descriptor(44, 1) | 5; // UINT8x4.
+    vertices[28] = vertices[29] = vertices[30] = std::bit_cast<uint32_t>(1.f);
+    vertices[39] = 2u << 16; // ID 3: Z=2 becomes X in mode zero.
+    vertices[40] = vertices[41] = vertices[43] = 255;
+    vertices[44] = 0xffffff00u;
+    vertices[45] = 0xffffff01u;
+    vertices[47] = 0xffffff02u; // Inactive influences need no palette entries.
+    std::array<float, 16> object{};
+    std::array<float, 104> view{};
+    for (unsigned j = 0; j < 16; j += 5)
+        object[j] = view[88 + j] = 1.f;
+    std::array<uint32_t, 13> base{};
+    base[12] = 1;
+    std::array<float, 48> palette{};
+    for (unsigned bone : {1u, 2u, 3u})
+        for (unsigned j : {0u, 5u, 10u})
+            palette[12 * bone + j] = 1.f;
+    native::SkinBindings skin{palette, base};
+    auto launch = [&](size_t words) {
+        return k.meshThreads(draw, geometry, std::span(vertices).first(words), object, view, {}, {}, skin);
+    };
+    assert(launch(48) == 32 && !launch(47));
+    assert(!k.meshThreads(draw, geometry, vertices, object, view));
+    draw.root = 1u << 28;
+    assert(!launch(48));
+    draw.root = 0;
+    for (unsigned id : {0u, 1u, 3u}) {
+        for (uint32_t bad : {0u, 254u, 0x1ffu, 0x100ffu, 0x10000ffu}) {
+            vertices[40 + id] = bad;
+            assert(!launch(48));
+        }
+        vertices[40 + id] = 255;
+    }
+    assert(
+        !k.meshThreads(draw, geometry, vertices, object, view, {}, {}, {palette, std::span(base).first(12)}));
+    assert(
+        !k.meshThreads(draw, geometry, vertices, object, view, {}, {}, {std::span(palette).first(47), base}));
+    vertices[44] = 1; // All indices nonzero: wrapping UINT32_MAX + index would look in bounds.
+    for (uint32_t bad : {2u, 0x10000000u, UINT32_MAX}) {
+        base[12] = bad;
+        assert(!launch(48));
+    }
+    base[12] = 1;
+    assert(launch(48) == 32);
+    palette[36] = std::numeric_limits<float>::max(); // Finite coefficient, overflowing bone transform.
+    assert(!launch(48));
+    palette[36] = 1.f;
+    object[3] = std::numeric_limits<float>::max(); // Projective W is not an implicit one.
+    assert(!launch(48));
+    object[3] = 0.f;
+    // Move each stream to the tail independently, keeping the other two in bounds.
+    vertices[6] = descriptor(48, 1);
+    vertices[48] = vertices[49] = vertices[51] = 255;
+    assert(launch(52) == 32 && !launch(51));
+    vertices[6] = descriptor(40, 1);
+    vertices[0] = descriptor(48, 2);
+    assert(launch(56) == 32 && !launch(55));
+    vertices[0] = descriptor(32, 2);
+    // Raw indices need four complete words even with only influence zero active.
+    vertices[8] = descriptor(44, 4);
+    vertices[44] = 0;
+    vertices[48] = 1;
+    vertices[56] = 0xfffff002u; // Mask the first word to 12 bits, not eight.
+    assert(launch(60) == 32 && !launch(59) && !launch(57));
+    vertices[56] = 0x102;
+    assert(!launch(60));
+}
+
 // Read-only corpus checks. The GPU validation drivers separately pin their inputs.
 int main(int argc, char **argv) {
     assert(argc == 2);
@@ -210,6 +288,26 @@ int main(int argc, char **argv) {
         assert(meshIR.validSSA() && meshIR.validSites());
         assert(native::compile(bytes, {}).source == affine.source && affine.source != directMesh.source);
         checkMesh(affine);
+    }
+    struct SkinCase {
+        const char *prefix;
+        unsigned geometry, palette, object, view;
+    };
+    constexpr SkinCase skinned[] = {
+        {"614c41c3a24d", 64, 128, 128, 160}, {"66db8bf803d8", 64, 160, 128, 160},
+        {"573dc0116b4e", 32, 64, 64, 96},    {"3b63ab89737e", 64, 128, 96, 128},
+        {"5ce6687ec381", 32, 160, 96, 128},  {"9b5022aa65ab", 32, 128, 96, 128},
+        {"b2fe774515ab", 32, 128, 64, 96},   {"061480ff6f58", 64, 128, 160, 192},
+        {"977b53d5319a", 64, 160, 160, 192}, {"dbed09233fa9", 64, 64, 96, 128},
+    };
+    for (auto [prefix, geometry, palette, object, view] : skinned) {
+        auto k = native::compile(load(prefix), {}, native::Reduction::Direct, &meshIR);
+        assert(meshIR.validSSA() && meshIR.validSites() && meshIR.blocks.size() == 21);
+        assert((
+            k.meshlets == native::Binding{9, geometry, 1} &&
+            k.meshPalette == native::Binding{8, palette, 48} && k.meshBoneBase == native::Binding{9, 0, 52} &&
+            k.meshObject == native::Binding{9, object, 64} && k.meshView == native::Binding{9, view, 416}));
+        checkSkin(k);
     }
     auto cascade = native::compile(load("32f670d4894b"), {}, native::Reduction::Direct, &meshIR);
     assert(cascade.meshAffine && cascade.meshIndirectSource.empty());
