@@ -2540,9 +2540,9 @@ float4 legacy(float4 a, float b) {
         k.output = {store.table, store.offset, 8};
         k.source = R"MSL(#include <metal_stdlib>
 using namespace metal;
-kernel void specialized(device uint2 *dst [[buffer(1)]], constant uint2 &range [[buffer(2)]],
-                        uint x [[thread_position_in_grid]]) {
-    if (x < range.y) dst[range.x + x] = uint2(0u);
+kernel void specialized(texture_buffer<uint, access::write> dst [[texture(0)]],
+                        constant uint2 &range [[buffer(2)]], uint x [[thread_position_in_grid]]) {
+    if (x < range.y) dst.write(uint4(0u), range.x + x);
 }
 )MSL";
         return k;
