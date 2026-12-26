@@ -1,30 +1,47 @@
 --- a/tools/metal/bridge/mtl4-cmd-submit.h
 +++ b/tools/metal/bridge/mtl4-cmd-submit.h
-@@ -187,6 +187,7 @@
+@@ -187,6 +187,9 @@
  static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0))
  {
      @autoreleasepool {
 +        u64 martini_entry_ns = now_ns();
++        u64 thread_start_ns = martini_start_cpu();
++        struct MartiniCPU host_times = {0};
          const u64 *w = (const u64 *)(uintptr_t)a->stream;
          pthread_mutex_lock(&submit_lock);
          if (fg_composite_target && fg_tail_target_write_op(fg_composite_target, w, 0, a->words)) fg_composite_target = nil;
-@@ -663,6 +664,7 @@
+@@ -661,8 +664,13 @@
+     uint32_t _mid_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed); \
+     MTL4CommitOptions *_mopts = [MTL4CommitOptions new]; \
      u64 _mid_commit_ns = now_ns(); \
++    if (thread_start_ns) { \
++        martini_encode_cpu(martini_entry_ns, _mid_commit_ns, thread_start_ns, &host_times); \
++        host_times = (struct MartiniCPU){0}; \
++    } \
      [_mopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { \
          atomic_fetch_sub(&cb_inflight, 1); \
 +        if (!fb.error) martini_interval("mid", martini_entry_ns, _mid_commit_ns, fb.GPUStartTime, fb.GPUEndTime); \
          mtl4_slow_note("mid", _mid_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime); \
          atomic_store(&cb_last_done_ns, now_ns()); \
          int _fb_ok = (fb.error == nil); \
-@@ -682,6 +684,7 @@
+@@ -682,6 +690,8 @@
      atomic_fetch_add(&cb_inflight, 1); \
      atomic_store(&cb_last_commit_ns, now_ns()); \
      [q4 commit:&cb4 count:1 options:_mopts]; \
 +    martini_entry_ns = now_ns(); \
++    if (thread_start_ns) thread_start_ns = martini_start_cpu(); \
      mid_committed = 1; \
      mtl4_last_on_m3 = 0; \
      if (wait_cpu) { \
-@@ -757,42 +760,57 @@
+@@ -727,6 +737,7 @@
+                 && (kind == K_DRAW || kind == K_DRAW_INDEXED || kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY))
+                 gt_cur->calls++;
+
++            u64 host_begin = thread_start_ns ? now_ns() : 0;
+             switch (kind) {
+             case K_DISPATCH: {
+                 if (len != 12) { ok = 0; break; }
+@@ -757,42 +768,57 @@
                      }
                      gt_cur->calls++;
                  }
@@ -116,7 +133,7 @@
                  }
                  ce4_stages_dirty |= MTLStageDispatch;
                  compute_dirty = 1;
-@@ -937,6 +955,7 @@
+@@ -937,6 +963,7 @@
                  __unsafe_unretained id<MTLBuffer> sb = OBJ(o[0]), db = OBJ(o[2]);
                  M4_PREP_BLIT();
                  if (!ok) break;
@@ -124,7 +141,7 @@
                  u64 slo = sb.gpuAddress + o[1], shi = slo + o[4];
                  u64 dlo = db.gpuAddress + o[3], dhi = dlo + o[4];
                  if (!blit_coal || blit_untracked
-@@ -1220,16 +1239,20 @@
+@@ -1220,16 +1247,20 @@
                          }
                      }
                      MTLSize tg = MTLSizeMake((NSUInteger)o[13], (NSUInteger)o[14], (NSUInteger)o[15]);
@@ -154,7 +171,7 @@
                      ce4_stages_dirty |= MTLStageDispatch;
                      compute_dirty = 1;
                      previous_indirect_buffer = direct ? ind_addr : 0;
-@@ -3098,6 +3121,7 @@
+@@ -3098,6 +3129,7 @@
                              u64 mfx_commit_ns = now_ns();
                              [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                  atomic_fetch_sub(&cb_inflight, 1);
@@ -162,8 +179,37 @@
                                  mtl4_slow_note(encoded_fsr4 ? "fsr4 on the Metal 3 queue" : "metalfx on the Metal 3 queue", mfx_commit_ns,
                                                 done.kernelStartTime, done.kernelEndTime, done.GPUStartTime, done.GPUEndTime);
                                  if (done.status == MTLCommandBufferStatusError) {
-@@ -3460,6 +3484,7 @@
+@@ -3384,6 +3416,25 @@
+                 ok = 0;
+             }
+             if (!ok) break;
++            if (thread_start_ns && host_begin >= martini_entry_ns) {
++                u64 elapsed = now_ns() - host_begin;
++                switch (kind) {
++                case K_DISPATCH: host_times.direct += elapsed; break;
++                case K_INDIRECT: host_times.indirect += elapsed; break;
++                case K_PASS: case K_END_PASS: host_times.passes += elapsed; break;
++                case K_BARRIER: host_times.barriers += elapsed; break;
++                case K_COPY: case K_COPY_TEXTURE: case K_FILL: case K_UPLOAD: case K_DOWNLOAD:
++                    host_times.copies += elapsed; break;
++                case K_DRAW: case K_DRAW_INDEXED: case K_DRAW_MESH: case K_DRAW_GEOMETRY:
++                case K_RENDER_PIPELINE: case K_ARGS: case K_VERTEX_BUFFERS: case K_RASTER:
++                case K_VIEWPORTS: case K_SCISSORS: case K_BLEND_COLOR: case K_STENCIL_REF:
++                    host_times.render += elapsed; break;
++                case K_BUILD_BOTTOM: case K_BUILD_TOP: case K_RT_COPY: case K_RT_SIZE:
++                case K_RT_VIEW: case K_RT_DECODE: case K_RT_POSITIONS:
++                    host_times.rays += elapsed; break;
++                default: host_times.other += elapsed; break;
++                }
++            }
+             at += len;
+         }
+
+@@ -3458,8 +3509,10 @@
+         uint32_t cb_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
+         MTL4CommitOptions *opts = [MTL4CommitOptions new];
          u64 end_commit_ns = now_ns();
++        if (thread_start_ns) martini_encode_cpu(martini_entry_ns, end_commit_ns, thread_start_ns, &host_times);
          [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
              atomic_fetch_sub(&cb_inflight, 1);
 +            if (!fb.error) martini_interval("submit", martini_entry_ns, end_commit_ns, fb.GPUStartTime, fb.GPUEndTime);

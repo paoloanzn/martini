@@ -13,6 +13,7 @@
 #include <objc/runtime.h>
 #include <string>
 #include <string_view>
+#include <time.h>
 #include <utility>
 #include <vector>
 
@@ -48,7 +49,7 @@ unsigned setting(const char *name) {
 
 struct Profile {
     NSString *path;
-    FILE *frames = nullptr, *commands = nullptr;
+    FILE *frames = nullptr, *commands = nullptr, *cpu = nullptr;
     uint64_t dispatches = 0, native = 0;
     unsigned warmup = setting("MARTINI_WARMUP");
     const bool frameOnly = setting("MARTINI_FRAME_ONLY") == 1;
@@ -139,6 +140,18 @@ Profile *profile() {
                 perror("martini: command timeline");
             }
         }
+        if (setting("MARTINI_CPU")) {
+            auto file = [state->path stringByAppendingString:@".cpu.tsv"];
+            state->cpu = fopen(file.fileSystemRepresentation, "w");
+            if (state->cpu) {
+                fputs("entry_ns\tcommit_"
+                      "ns\tdirect\tindirect\trender\tpasses\tbarriers\tcopies\trays\tother\tthread_ns\n",
+                      state->cpu);
+                fflush(state->cpu);
+            } else {
+                perror("martini: submission profile");
+            }
+        }
         std::atexit(martini_flush);
         return state;
     }();
@@ -190,8 +203,28 @@ void martini_flush() {
           state->snapshot(false);
           if (state->commands)
               fflush(state->commands);
+          if (state->cpu)
+              fflush(state->cpu);
         });
     }
+}
+
+uint64_t martini_start_cpu() {
+    auto *state = profile();
+    return state && state->cpu ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0;
+}
+
+void martini_encode_cpu(uint64_t entry, uint64_t commit, uint64_t threadStart, const MartiniCPU *cpu) {
+    auto *state = profile();
+    if (!state || !state->cpu || !cpu || commit <= entry)
+        return;
+    auto threadTime = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - threadStart;
+    auto row = *cpu;
+    dispatch_async(state->writer, ^{
+      fprintf(state->cpu, "%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\n", entry, commit,
+              row.direct, row.indirect, row.render, row.passes, row.barriers, row.copies, row.rays, row.other,
+              threadTime);
+    });
 }
 
 void martini_interval(const char *kind, uint64_t entry, uint64_t commit, double start, double end) {
@@ -228,6 +261,8 @@ void martini_present(id<MTLDrawable> drawable, uint64_t frame, uint64_t gpuNs, u
                 measured);
         if (state->commands)
             fflush(state->commands);
+        if (state->cpu)
+            fflush(state->cpu);
         fflush(state->frames);
       });
     }];

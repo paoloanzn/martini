@@ -32,6 +32,13 @@ void martini_measure4(id<MTLDevice> device, id<MTL4ComputeCommandEncoder> encode
                       NSMutableArray<void (^)(int)> *__strong *completions, void (^encode)(void))
     API_AVAILABLE(macos(26.0));
 #endif
+// Optional per-command host timings. Exclude commands spanning a mid-stream
+// flush; the residual also includes setup, lock acquisition and finalization.
+struct MartiniCPU {
+    uint64_t direct, indirect, render, passes, barriers, copies, rays, other;
+};
+uint64_t martini_start_cpu(void);
+void martini_encode_cpu(uint64_t entry, uint64_t commit, uint64_t threadStart, const struct MartiniCPU *cpu);
 // Host uptime in ns; Metal reports GPU intervals in seconds on the same clock.
 void martini_interval(const char *kind, uint64_t entry, uint64_t commit, double start, double end);
 void martini_present(id<MTLDrawable> drawable, uint64_t frame, uint64_t gpuNs, uint64_t errors,

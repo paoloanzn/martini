@@ -70,6 +70,27 @@ def command_times(rows, first, last):
     return times
 
 
+def cpu_times(rows, first, last):
+    # Include complete submissions only. Entry precedes acquisition of WinMac's
+    # submit lock; don't mistake total elapsed time for on-core CPU cycles.
+    totals = {}
+    for row in rows:
+        start, end = int(row['entry_ns']), int(row['commit_ns'])
+        if start < first or end > last:
+            continue
+        ns = end - start
+        if 'thread_ns' in row:
+            totals['thread_ns'] = totals.get('thread_ns', 0) + int(row['thread_ns'])
+        for key in ('direct', 'indirect', 'render', 'passes', 'barriers', 'copies', 'rays', 'other'):
+            elapsed = int(row[key])
+            if elapsed < 0 or elapsed > ns:
+                raise ValueError('Malformed CPU command profile')
+            totals[key] = totals.get(key, 0) + elapsed
+            ns -= elapsed
+        totals['residual'] = totals.get('residual', 0) + ns
+    return totals
+
+
 def summarize(rows, frames=None):
     ordered = sorted(rows, key=lambda row: int(row['frame']))
     measured = [row for row in ordered if row['measured'] == '1']
@@ -109,6 +130,17 @@ def summarize(rows, frames=None):
                       f'{other:.2f} ms without observed submission')
             else:
                 print('No Metal 4 command intervals in measured window')
+        cpu = frames.with_suffix('').with_suffix('.cpu.tsv')
+        if cpu.is_file():
+            with cpu.open() as stream:
+                costs = cpu_times(csv.DictReader(stream, delimiter='\t'), timestamps[0], timestamps[-1])
+            if costs:
+                if 'thread_ns' in costs:
+                    running = costs.pop('thread_ns') / 1e6 / len(delta)
+                    print(f'Submission thread: {running:.2f} ms CPU in '
+                          f'{sum(costs.values()) / 1e6 / len(delta):.2f} ms elapsed per interval')
+                print('Metal 4 bridge elapsed ms/interval: ' + ' '.join(
+                    f'{key}={costs[key]/1e6/len(delta):.2f}' for key in sorted(costs, key=costs.get, reverse=True)))
     return errors
 
 
@@ -129,7 +161,7 @@ def run(game, seconds, timeout):
         switches = ('WINMAC_METAL4_CMD', 'WINMAC_METAL_SERIAL_COMPUTE', 'WINMAC_MTL4_TBDR_PIPE',
                     'WINMAC_NATIVE_ATOMICS', 'WINMAC_METAL_SCOPED_BARRIERS', 'WINMAC_METAL_BARRIER_FILTER',
                     'WINMAC_UPLOAD_ASSIST', 'WINMAC_METAL_BARRIER_AFTER_PIPES', 'WINMAC_PACKET_WINDOW',
-                    'MARTINI_TIMELINE', 'MARTINI_FRAME_ONLY',
+                    'MARTINI_TIMELINE', 'MARTINI_CPU', 'MARTINI_FRAME_ONLY',
                     'WINMAC_UPSCALER', 'RAYS', 'MARTINI_WARMUP', 'MARTINI_SHADER', 'MARTINI_SAMPLE_EVERY')
         log.write(('Benchmark overrides: ' + ' '.join(f'{k}={env[k]}' for k in switches if k in env) + '\n').encode())
         log.flush()
