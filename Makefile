@@ -95,10 +95,10 @@ live-build: live-guest $(LIVE_BRIDGE)
 live-guest: $(LIVE_STAGE)/.staged
 	cd $(LIVE_STAGE) && $(LIVE_ENV) cargo build --offline --locked --release -p winmac --target arm64ec-pc-windows-msvc
 
-$(LIVE_BRIDGE): $(LIVE_STAGE)/.staged $(NATIVE) .build/inst-live.o .build/inst-profile.o compiler/live.h
+$(LIVE_BRIDGE): $(LIVE_STAGE)/.staged $(NATIVE) .build/inst-live.o .build/inst-profile.o .build/inst-graphics.o compiler/live.h
 	cd $(LIVE_STAGE) && MARTINI_ROOT="$(CURDIR)" WINMAC_BRIDGE_ARCH=arm64 \
 	    sh tools/macos/metal-bridge.sh target/metal-arm64 "$(LIVE_TOOLS)/llvm-mingw/bin/arm64ec-w64-mingw32-clang"
--include .build/inst-live.d .build/inst-profile.d .build/live-test.d .build/live-bridge-test.d
+-include .build/inst-live.d .build/inst-profile.d .build/inst-graphics.d .build/live-test.d .build/live-bridge-test.d
 
 .PHONY: live-bridge-test
 live-bridge-test: .build/live-bridge-test
@@ -113,8 +113,8 @@ live-bridge-test: .build/live-bridge-test
 .PHONY: live-test
 live-test: .build/live-test
 	@$< "$(CONTAINERS)"
-.build/live-test: tests/live.mm .build/inst-live.o .build/inst-profile.o $(NATIVE)
-	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -fobjc-arc -iquote compiler $< .build/inst-live.o .build/inst-profile.o $(NATIVE) -framework Foundation -framework Metal -o $@
+.build/live-test: tests/live.mm .build/inst-live.o .build/inst-profile.o .build/inst-graphics.o $(NATIVE)
+	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -fobjc-arc -iquote compiler $< .build/inst-live.o .build/inst-profile.o .build/inst-graphics.o $(NATIVE) -framework Foundation -framework Metal -o $@
 
 .PHONY: live live-profile live-game
 live-game:

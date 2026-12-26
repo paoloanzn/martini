@@ -6,7 +6,7 @@
  // Raised whenever an entry, an argument struct or a stream command changes.
 -#define ABI 40
 +#include "live.h"
-+#define ABI 41
++#define ABI 42
 
  static id<MTLDevice> device;
  static id<MTLCommandQueue> queue;
@@ -56,7 +56,93 @@
          const char *conc_list = getenv("WINMAC_METAL_CONCURRENT_PIPES");
          const char *shadow = a->len == 3860 && a->threads_x == 8 && a->threads_y == 8 &&
                               a->threads_z == 1 ? getenv("WINMAC_SHADOW_26") : NULL;
-@@ -6682,6 +6691,23 @@
+@@ -3888,7 +3897,17 @@
+     struct vertex_input input[16];
+     u64 ok, handle, threads[3], convert_us, build_us;
+     char err[256];
++    struct MartiniShader first_xbox, pixel_xbox;
+ };
++_Static_assert(sizeof(struct MartiniShader) == 48, "graphics shader ABI");
++_Static_assert(sizeof(struct graphics_args) == 1920, "graphics pipeline ABI");
++
++static void register_graphics(id<MTLRenderPipelineState> pipeline, struct graphics_args *a, int wire)
++{
++    martini_graphics(pipeline, a->kind, &a->first_xbox, &a->pixel_xbox, a->colors, a->blend,
++                     a->depth, a->stencil, a->samples, a->alpha_to_coverage, a->topology, a->inputs, wire);
++}
++
+ // Premultiplied RGBA over a loaded target: one, one minus source alpha,
+ // add, for both colour and alpha. This says nothing about the shader's identity.
+ static BOOL fg_composite_blend(const struct graphics_args *a)
+@@ -3950,6 +3969,7 @@
+                                                                         a->colors, a->blend, a->err, sizeof(a->err));
+             a->convert_us = (now_ns() - t) / 1000;
+             if (!pipeline) return 0;
++            register_graphics(pipeline, a, wire);
+             a->handle = hand_out(pipeline);
+             a->ok = 1;
+             return 0;
+@@ -4035,6 +4055,7 @@
+                         pipeline = mtl4_build_render_pipeline(ARCHIVE_KIND_RENDER, "render-mtl4", d4, &error);
+                         if (pipeline && prebuild_mode()) {
+                             a->build_us = (now_ns() - t) / 1000;
++                            register_graphics(pipeline, a, wire);
+                             a->handle = 0;
+                             a->ok = 1;
+                             return 0;
+@@ -4118,6 +4139,7 @@
+                         pipeline = mtl4_build_render_pipeline(ARCHIVE_KIND_MESH, "mesh-mtl4", d4, &error);
+                         if (pipeline && prebuild_mode()) {
+                             a->build_us = (now_ns() - t) / 1000;
++                            register_graphics(pipeline, a, wire);
+                             a->handle = 0;
+                             a->ok = 1;
+                             return 0;
+@@ -4203,6 +4225,7 @@
+                         pipeline = mtl4_build_render_pipeline(ARCHIVE_KIND_GEOM, "geom-mtl4", d4, &error);
+                         if (pipeline && prebuild_mode()) {
+                             a->build_us = (now_ns() - t) / 1000;
++                            register_graphics(pipeline, a, wire);
+                             a->handle = 0;
+                             a->ok = 1;
+                             return 0;
+@@ -4284,6 +4307,7 @@
+                 SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
+                 return 0;
+             }
++            register_graphics(pipeline, a, wire);
+             if (prebuild_mode()) {
+                 a->handle = 0;
+                 a->ok = 1;
+@@ -6180,6 +6204,19 @@
+         [encoder setBytes:bytes length:length atIndex:2];
+         *bound = 0;
+     }
++}
++
++// Only a direct, non-indexed triangle draw may temporarily override the cached PSO.
++static inline id<MTLRenderPipelineState> martini_direct_draw(u64 cur_rpipe, const u64 *o, bool noCull,
++                                                            NSMutableArray *__strong *cb_retain)
++{
++    bool triangles = o[0] == MTLPrimitiveTypeTriangle;
++    id<MTLRenderPipelineState> native = martini_draw(OBJ(cur_rpipe), K_DRAW, 1, o[1], o[2], o[3],
++                                                     triangles, noCull, false);
++    if (!native || !cur_rpipe || !triangles || !o[3] || !noCull) return nil;
++    if (!*cb_retain) *cb_retain = [NSMutableArray new];
++    [*cb_retain addObject:native];
++    return native;
+ }
+
+ #include "mtl4-cmd-state.h"
+@@ -6561,6 +6598,7 @@
+                 && (kind == K_DRAW || kind == K_DRAW_INDEXED || kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY))
+                 gt_cur->calls++;
+             if (kind != K_RT_DECODE && kind != K_RT_POSITIONS) rt_run.buffer = 0;
++            const bool noCull = cur_has_raster && cur_raster[0] == MTLCullModeNone;
+             switch (kind) {
+             case K_INDIRECT: {
+                 if (len != 17) { ok = 0; break; }
+@@ -6682,6 +6720,23 @@
                          if (profile_cpu) atomic_fetch_add(&bar_auto, 1);
                          compute_dirty = 0;
                      }
@@ -80,7 +166,29 @@
                      if (cur_cpipe != o[8]) {
                          if (enc_notes && enc_note.length < 512) [enc_note appendFormat:@" indirect=%#llx@%llu", o[8], at];
                          [compute setComputePipelineState:OBJ(o[8])];
-@@ -6793,6 +6819,15 @@
+@@ -6722,6 +6777,7 @@
+                         last_info = info;
+                         has_info = true;
+                     }
++                    martini_draw(OBJ(cur_rpipe), K_DRAW_GEOMETRY, records, 0, 0, 0, true, noCull, true);
+                     for (u64 r = 0; r < records; r++) {
+                         u64 rec = off + 32 * r;
+                         if (reuse_args && object_scratch) {
+@@ -6736,9 +6792,12 @@
+                     }
+                     break;
+                 }
++                bool nonindexed = o[0] == 0 || (o[0] == 1 && rect_expanded_next);
++                martini_draw(OBJ(cur_rpipe), nonindexed ? K_DRAW : o[0] == 1 ? K_DRAW_INDEXED : K_DRAW_MESH,
++                             records, 0, 0, 0, o[0] <= 1 && o[8] == MTLPrimitiveTypeTriangle, noCull, true);
+                 for (u64 r = 0; r < records; r++) {
+                     u64 rec = off + 20 * r;
+-                    if (o[0] == 0 || (o[0] == 1 && rect_expanded_next))
++                    if (nonindexed)
+                         [render drawPrimitives:(MTLPrimitiveType)o[8] indirectBuffer:scratch indirectBufferOffset:rec];
+                     else if (o[0] == 1)
+                         [render drawIndexedPrimitives:(MTLPrimitiveType)o[8] indexType:o[9] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
+@@ -6793,6 +6852,15 @@
                          gt_cur->tx = (uint32_t)o[8]; gt_cur->ty = (uint32_t)o[9]; gt_cur->tz = (uint32_t)o[10];
                          gt_cur->pipes = 1; gt_cur->last_pipe = o[0];
                      } else if (gt_cur->last_pipe != o[0]) { gt_cur->pipes++; gt_cur->last_pipe = o[0]; }
@@ -96,7 +204,7 @@
                  }
                  if (cur_cpipe != o[0]) {
                      if (enc_notes && enc_note.length < 512) [enc_note appendFormat:@" direct=%#llx@%llu", o[0], at];
-@@ -7375,6 +7410,7 @@
+@@ -7375,6 +7443,7 @@
                  if (len != 6) { ok = 0; break; }
                  FP_COUNT(o[2] | 1);
                  BLIT
@@ -104,7 +212,55 @@
                  gt_pre[0]++; gt_pre_bytes += o[4];
                  [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] toBuffer:OBJ(o[2]) destinationOffset:o[3] size:o[4]];
                  break;
-@@ -9066,6 +9102,7 @@
+@@ -7898,7 +7967,7 @@
+                 }
+                 break;
+             }
+-            case K_DRAW:
++            case K_DRAW: {
+                 if (len != 6 || !render) { ok = 0; break; }
+                 FLUSH_RENDER_BARRIER();
+                 if (fg_pass_desc) {
+@@ -7908,8 +7977,12 @@
+                 render_dirty = 1;
+                 FP_COUNT(fp_rp);
+                 FP_ADD(fp_rp, o[3]);
++                id<MTLRenderPipelineState> native = martini_direct_draw(cur_rpipe, o, noCull, &cb_retain);
++                if (native) [render setRenderPipelineState:native];
+                 [render drawPrimitives:(MTLPrimitiveType)o[0] vertexStart:o[1] vertexCount:o[2] instanceCount:o[3] baseInstance:o[4]];
++                if (native) [render setRenderPipelineState:OBJ(cur_rpipe)];
+                 break;
++            }
+             case K_DRAW_INDEXED:
+                 if (len != 9 || !render) { ok = 0; break; }
+                 FLUSH_RENDER_BARRIER();
+@@ -7920,6 +7993,8 @@
+                 render_dirty = 1;
+                 FP_COUNT(fp_rp);
+                 FP_ADD(fp_rp, o[5]);
++                martini_draw(OBJ(cur_rpipe), K_DRAW_INDEXED, 1, 0, 0, o[5],
++                             o[0] == MTLPrimitiveTypeTriangle, noCull, false);
+                 [render drawIndexedPrimitives:(MTLPrimitiveType)o[0] indexCount:o[1]
+                                     indexType:o[2] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
+                                   indexBuffer:OBJ(o[3]) indexBufferOffset:o[4]
+@@ -8073,6 +8148,8 @@
+                 }
+                 FLUSH_RENDER_BARRIER();
+                 render_dirty = 1;
++                martini_draw(OBJ(cur_rpipe), K_DRAW_GEOMETRY, 1, o[0] ? 0 : o[4], o[0] ? 0 : o[2],
++                             o[3], true, noCull, false);
+                 [render drawMeshThreadgroups:MTLSizeMake((count + vertices - 1) / vertices, instances, 1)
+                  threadsPerObjectThreadgroup:MTLSizeMake(vertices, 1, 1)
+                    threadsPerMeshThreadgroup:MTLSizeMake(prims, 1, 1)];
+@@ -8088,6 +8165,7 @@
+                 FP_ADD(fp_rp, o[0] * o[1] * o[2]);
+                 FLUSH_RENDER_BARRIER();
+                 render_dirty = 1;
++                martini_draw(OBJ(cur_rpipe), K_DRAW_MESH, 1, 0, 0, 0, false, noCull, false);
+                 [render drawMeshThreadgroups:MTLSizeMake(o[0], o[1], o[2])
+                  threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+                    threadsPerMeshThreadgroup:MTLSizeMake(o[3], o[4], o[5])];
+@@ -9066,6 +9144,7 @@
              t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];
          }
          if (!t) return 0;
@@ -112,7 +268,7 @@
          a->resource_id = t.gpuResourceID._impl;
          a->handle = hand_out(t);
          a->ok = 1;
-@@ -9160,6 +9197,7 @@
+@@ -9160,6 +9239,7 @@
              atomic_fetch_add(&mem_buf, (long long)a->len);
              if (!deferred) make_resident(b);
          }
@@ -120,13 +276,13 @@
          a->handle = hand_out(b);
          a->gpu = b.gpuAddress;
          a->cpu = (u64)(uintptr_t)b.contents;
-@@ -9417,6 +9455,11 @@
+@@ -9417,6 +9497,11 @@
      hdr_display,
  };
  OBJC
 +: "${MARTINI_ROOT:?build this bridge through make live-build}"
 +set -- "$@" -iquote "$MARTINI_ROOT/compiler" -x none \
-+    "$MARTINI_ROOT/.build/inst-live.o" "$MARTINI_ROOT/.build/inst-profile.o" \
++    "$MARTINI_ROOT/.build/inst-live.o" "$MARTINI_ROOT/.build/inst-profile.o" "$MARTINI_ROOT/.build/inst-graphics.o" \
 +    "$MARTINI_ROOT/.build/native-compiler.o" "$MARTINI_ROOT/.build/native-flow.o" \
 +    "$MARTINI_ROOT/.build/frontend.a" -lc++
  /usr/bin/clang -include "$out/winmac-family.h" -arch "$clang_arch" "$@" -O2 -g -fobjc-arc -fvisibility=hidden \

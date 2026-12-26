@@ -43,6 +43,28 @@ def snapshot(path):
         return list(csv.DictReader(stream, delimiter='\t'))
 
 
+def decisions(path, stock=False):
+    # These are routing decisions (including startup), not timed GPU work.
+    # A graphics draw can execute several stages, even when it emits no pixels.
+    if not path.is_file():
+        raise SystemExit(f'Missing aggressive-mode decisions: {path}')
+    rows = snapshot(path)
+    if not rows or (stock and any(row['route'] == 'martini' for row in rows)):
+        raise SystemExit(f'Empty or inconsistent decision snapshot: {path}')
+    print('Stage records including startup (GPU-owned counts may be zero work):')
+    for stage in sorted({r['stage'] for r in rows}):
+        observed = [r for r in rows if r['stage'] == stage]
+        total = sum(int(r['count']) for r in observed)
+        owned = sum(int(r['count']) for r in observed if r['route'] == 'martini')
+        rejections = {}
+        for row in observed:
+            if row['route'] == 'winmac':
+                why = row['reason']
+                rejections[why] = rejections.get(why, 0) + int(row['count'])
+        top = sorted(rejections, key=rejections.get, reverse=True)[:3]
+        print(f'  {stage}: {owned}/{total} native. ' + ', '.join(f'{why}={rejections[why]}' for why in top))
+
+
 def coverage(path, stock, sampled):
     rows = snapshot(path)
     native = [r for r in rows if r['route'] == 'martini']
@@ -203,7 +225,7 @@ def run(game, seconds, timeout, settings=None):
         switches = ('WINMAC_METAL4_CMD', 'WINMAC_METAL_SERIAL_COMPUTE', 'WINMAC_MTL4_TBDR_PIPE',
                     'WINMAC_NATIVE_ATOMICS', 'WINMAC_METAL_SCOPED_BARRIERS', 'WINMAC_METAL_BARRIER_FILTER',
                     'WINMAC_UPLOAD_ASSIST', 'WINMAC_METAL_BARRIER_AFTER_PIPES', 'WINMAC_PACKET_WINDOW',
-                    'MARTINI_NATIVE', 'MARTINI_TIMELINE', 'MARTINI_CPU', 'MARTINI_FRAME_ONLY',
+                    'MARTINI_AGGRESSIVE', 'MARTINI_NATIVE', 'MARTINI_TIMELINE', 'MARTINI_CPU', 'MARTINI_FRAME_ONLY',
                     'WINMAC_UPSCALER', 'RAYS', 'MARTINI_WARMUP', 'MARTINI_SHADER', 'MARTINI_SAMPLE_EVERY')
         log.write(('Benchmark overrides: ' + ' '.join(f'{k}={env[k]}' for k in switches if k in env) + '\n').encode())
         log.flush()
@@ -251,6 +273,8 @@ def run(game, seconds, timeout, settings=None):
     errors, fps = summarize(rows, frames)
     if errors:
         raise SystemExit('GPU errors invalidate this run')
+    if env.get('MARTINI_AGGRESSIVE') == '1':
+        decisions(folder / 'profile.tsv.decisions.tsv', stock=env.get('MARTINI_NATIVE') == '0')
     return profile, fps
 
 
@@ -294,11 +318,15 @@ def gpo(game, seconds, timeout, cycles):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('game', type=Path, nargs='?')
+    parser.add_argument('--decisions', type=Path, help='Summarize aggressive-mode decision counts')
     parser.add_argument('--hot', type=Path, help='Rank dispatches in a profile TSV')
     parser.add_argument('--report', type=Path, help='Read a saved .frames.tsv instead of launching')
     parser.add_argument('--seconds', type=int, default=45)
     parser.add_argument('--timeout', type=int, default=900)
     args = parser.parse_args()
+    if args.decisions:
+        decisions(args.decisions)
+        raise SystemExit(0)
     if args.hot:
         try:
             hot(snapshot(args.hot))

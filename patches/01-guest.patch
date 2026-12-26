@@ -1,17 +1,16 @@
 diff --git a/crates/winmac-gpu/src/metal/bridge.rs b/crates/winmac-gpu/src/metal/bridge.rs
-index 6714264..0917986 100644
 --- a/crates/winmac-gpu/src/metal/bridge.rs
 +++ b/crates/winmac-gpu/src/metal/bridge.rs
-@@ -21,7 +21,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
+@@ -21,7 +21,7 @@
 
  /// The library's version of the entries, structs and stream commands;
  /// raised with any change (tools/macos/metal-bridge.sh has the same).
 -pub(crate) const ABI: u64 = 40;
-+pub(crate) const ABI: u64 = 41;
++pub(crate) const ABI: u64 = 42;
 
  /// The library's entries, by their index in `__wine_unix_call_funcs`.
  #[derive(Clone, Copy, Debug)]
-@@ -411,6 +411,10 @@ pub(crate) struct PipelineArgs {
+@@ -411,6 +411,10 @@
      pub(crate) convert_us: u64,
      pub(crate) build_us: u64,
      pub(crate) err: [u8; 256],
@@ -22,6 +21,37 @@ index 6714264..0917986 100644
  }
 
  /// A render pipeline: `kind` 1, vertex and fragment programs; 2, mesh and
+@@ -436,6 +440,17 @@
+         VertexInput { name: [0; 40], format: 0, offset: 0, slot: 0, instanced: 0, step_rate: 0 }
+     }
+ }
++
++/// Original title stage. A hash without bytes identifies a non-routable variant.
++#[repr(C)]
++#[derive(Default)]
++pub(crate) struct XboxStage {
++    pub(crate) bytes: u64,
++    pub(crate) length: u64,
++    pub(crate) hash: [u8; 32],
++}
++
++const _: () = assert!(std::mem::size_of::<XboxStage>() == 48);
+
+ #[repr(C)]
+ pub(crate) struct GraphicsArgs {
+@@ -461,7 +476,11 @@
+     pub(crate) convert_us: u64,
+     pub(crate) build_us: u64,
+     pub(crate) err: [u8; 256],
+-}
++    pub(crate) first_xbox: XboxStage,
++    pub(crate) pixel_xbox: XboxStage,
++}
++
++const _: () = assert!(std::mem::size_of::<GraphicsArgs>() == 1920);
+
+ /// One render target's blend state as the library reads it: enabled,
+ /// source, destination and operation for colour, then for alpha
 diff --git a/crates/winmac-gpu/src/metal/mod.rs b/crates/winmac-gpu/src/metal/mod.rs
 --- a/crates/winmac-gpu/src/metal/mod.rs
 +++ b/crates/winmac-gpu/src/metal/mod.rs
@@ -68,7 +98,74 @@ diff --git a/crates/winmac-gpu/src/metal/mod.rs b/crates/winmac-gpu/src/metal/mo
          unsafe { self.bridge.call(Call::Pipeline, &mut a) };
          note_not_cached(a.ok);
          if a.ok != 1 {
-@@ -900,10 +919,9 @@
+@@ -629,6 +648,26 @@
+         targets: &RenderTargets,
+         inputs: &[VertexInput],
+     ) -> Result<RenderPipeline, String> {
++        self.render_pipeline_with_xbox(first, fragment, targets, inputs, Default::default())
++    }
++
++    pub(crate) fn render_pipeline_with_xbox(
++        &self,
++        first: Program<'_>,
++        fragment: Option<&[u8]>,
++        targets: &RenderTargets,
++        inputs: &[VertexInput],
++        xbox: [(Vec<u8>, [u8; 32]); 2],
++    ) -> Result<RenderPipeline, String> {
++        let [first_xbox, pixel_xbox] = xbox.each_ref().map(|(bytes, hash)| bridge::XboxStage {
++            bytes: if bytes.is_empty() {
++                0
++            } else {
++                bytes.as_ptr() as u64
++            },
++            length: bytes.len() as u64,
++            hash: *hash,
++        });
+         let mut input = [VertexInput::default(); 16];
+         for (to, from) in input.iter_mut().zip(inputs) {
+             *to = *from;
+@@ -662,8 +701,10 @@
+             convert_us: 0,
+             build_us: 0,
+             err: [0; 256],
++            first_xbox,
++            pixel_xbox,
+         };
+-        // SAFETY: the entry's struct; the containers outlive the call.
++        // SAFETY: the DXIL slices and both Xbox snapshots outlive the synchronous call.
+         unsafe { self.bridge.call(Call::Graphics, &mut a) };
+         note_not_cached(a.ok);
+         if a.ok != 1 {
+@@ -677,7 +718,13 @@
+     /// root signature) with the bridge's wire coverage fragment program (kind flag [`bridge::WIRE_OVERLAY`]):
+     /// an `R16Float` target with additive blending, an `R32Float` one that keeps the most, no depth.
+     #[cfg(windows)]
+-    pub(crate) fn wire_overlay_pipeline(&self, first: &[u8], mesh: bool, topology: u64) -> Result<Handle, String> {
++    pub(crate) fn wire_overlay_pipeline(
++        &self,
++        first: &[u8],
++        mesh: bool,
++        topology: u64,
++        first_hash: [u8; 32],
++    ) -> Result<Handle, String> {
+         let one = 1; // MTLBlendFactorOne
+         let mut colors = [0; 8];
+         colors[0] = format::mtl::R16_FLOAT;
+@@ -708,6 +755,12 @@
+             convert_us: 0,
+             build_us: 0,
+             err: [0; 256],
++            // Coverage uses the title's first stage but a synthetic fragment.
++            first_xbox: bridge::XboxStage {
++                hash: first_hash,
++                ..Default::default()
++            },
++            pixel_xbox: Default::default(),
+         };
+         // SAFETY: the entry's struct; the container outlives the call.
+         unsafe { self.bridge.call(Call::Graphics, &mut a) };
+@@ -900,10 +953,9 @@
      /// At the frame before: the guard lock's waits (us), and the bridge's
      /// submit, the GPU's busy and the uploads' time (ns), all since the start.
      clocks: [u64; 4],
@@ -82,7 +179,7 @@ diff --git a/crates/winmac-gpu/src/metal/mod.rs b/crates/winmac-gpu/src/metal/mo
      /// Frames since the last report done with `WINMAC_METAL_CLEAN_VERIFY`'s fast checks.
      fast_verify_frames: u64,
      /// Per-frame present intervals in the current reporting window (`WINMAC_METAL_STATS=1`).
-@@ -1171,12 +1189,10 @@
+@@ -1171,12 +1223,10 @@
                  let made = crate::pipeline::metal::made();
                  let wraps = memory::counts().1;
                  let gpu = GPU_NS.load(Ordering::Relaxed);
@@ -96,7 +193,7 @@ diff --git a/crates/winmac-gpu/src/metal/mod.rs b/crates/winmac-gpu/src/metal/mo
                      queue::upload_all_ns(),
                  ];
                  if took >= limit * 1_000_000 {
-@@ -1209,8 +1225,9 @@
+@@ -1209,8 +1259,9 @@
              let frames = p.frames.max(1) as f64;
              let seconds = elapsed.as_secs_f64();
              FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
@@ -109,19 +206,18 @@ diff --git a/crates/winmac-gpu/src/metal/mod.rs b/crates/winmac-gpu/src/metal/mo
                  p.budget.report(frames as u32, gpu_ms, frames / seconds);
              }
 diff --git a/crates/winmac-gpu/src/pipeline.rs b/crates/winmac-gpu/src/pipeline.rs
-index 86a1268..365cfde 100644
 --- a/crates/winmac-gpu/src/pipeline.rs
 +++ b/crates/winmac-gpu/src/pipeline.rs
-@@ -67,7 +67,7 @@ pub(crate) struct Shader {
+@@ -67,7 +67,7 @@
      full_hash: [u8; 32],
      /// The container's length, as logged once its bytes are gone.
      size: usize,
 -    /// Released after translation unless an experimental mesh/pixel pair may need it.
-+    /// Kept for Metal compute pipeline creation, mesh linking and glass variants.
++    /// Kept for Metal pipeline creation, including cache hits and target variants.
      #[cfg(any(windows, target_os = "macos", test))]
      container: Mutex<Vec<u8>>,
      /// Its full BLAKE3 once the container is on disk instead
-@@ -169,9 +169,9 @@ fn spill(shader: &Shader, full: &[u8; 32]) {
+@@ -169,9 +169,9 @@
  fn spill_to(dir: &std::path::Path, shader: &Shader, full: &[u8; 32]) {
      let path = spill_path(dir, full);
      let there = std::fs::File::open(&path).is_ok();
@@ -132,23 +228,31 @@ index 86a1268..365cfde 100644
          let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
          let ok = crate::make_dir(shard).is_ok()
              && std::fs::write(&tmp, &*container).is_ok()
-@@ -180,11 +180,10 @@ fn spill_to(dir: &std::path::Path, shader: &Shader, full: &[u8; 32]) {
+@@ -180,11 +180,10 @@
              let _ = std::fs::remove_file(&tmp);
              return;
          }
 -        *container = Vec::new();
 -    } else {
 -        *shader.container.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
-     }
+-    }
++    }
 +    // Publish the spill before another pipeline can observe an empty container.
      let _ = shader.spilled.set(*full);
 +    *container = Vec::new();
  }
 
  impl Shader {
-@@ -241,6 +240,16 @@ pub(crate) struct Translated {
+@@ -240,7 +239,23 @@
+ }
 
  #[cfg(any(windows, target_os = "macos"))]
++fn aggressive_graphics() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("MARTINI_AGGRESSIVE").as_deref() == Ok("1"))
++}
++
++#[cfg(any(windows, target_os = "macos"))]
  impl Shader {
 +    fn original_container(&self) -> std::sync::MutexGuard<'_, Vec<u8>> {
 +        let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
@@ -163,7 +267,7 @@ index 86a1268..365cfde 100644
      /// The translation, made on first use (or taken from the cache); a
      /// shader that does not translate is logged once.
      pub(crate) fn translated(&self) -> Option<&Translated> {
-@@ -248,12 +257,7 @@ impl Shader {
+@@ -248,12 +263,7 @@
              .get_or_init(|| {
                  let (started, cpu) = (std::time::Instant::now(), thread_cpu());
                  let (done, cached) = {
@@ -177,22 +281,133 @@ index 86a1268..365cfde 100644
                      let _ = winmac_shader::emit::code_table_loads();
                      let _ = winmac_shader::emit::halves_order_sites();
                      let options = self.options.or_else(|| lighting_options(self.stage, &self.hash));
-@@ -268,7 +272,9 @@ impl Shader {
+@@ -268,7 +278,12 @@
                                  && winmac_shader::emit::mesh_outputs(&t.host.dxil)
                                      .is_some_and(|o| o.bytes() > link_mesh_over()))
                      });
 -                    if !keep && !metal::keep_glass_source(self) {
 +                    // Metal needs the original program even when the DXIL came from cache.
-+                    let keep_compute = self.stage == "compute" && done.0.is_ok();
-+                    if !keep_compute && !keep && !metal::keep_glass_source(self) {
++                    let keep_metal = done.0.is_ok()
++                        && (self.stage == "compute"
++                            || (aggressive_graphics()
++                                && matches!(self.stage, "vertex" | "mesh" | "pixel")));
++                    if !keep_metal && !keep && !metal::keep_glass_source(self) {
                          *container = Vec::new();
                      }
                      done
+@@ -723,8 +738,8 @@
+         options,
+         merge_mesh_rows(),
+         || {
+-            let mesh_bytes = ms.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+-            let pixel_bytes = ps.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
++            let mesh_bytes = ms.original_container().clone();
++            let pixel_bytes = ps.map(|p| p.original_container().clone());
+             (mesh_bytes, pixel_bytes)
+         },
+     );
 diff --git a/crates/winmac-gpu/src/pipeline/metal.rs b/crates/winmac-gpu/src/pipeline/metal.rs
-index ebe635f..801b442 100644
 --- a/crates/winmac-gpu/src/pipeline/metal.rs
 +++ b/crates/winmac-gpu/src/pipeline/metal.rs
-@@ -684,7 +684,7 @@ impl MetalPipeline {
+@@ -166,8 +166,47 @@
+     volume_draw(r, t, vertex, inputs) && pixel.is_some_and(winmac_shader::emit::only_flat_inputs)
+ }
+
++/// Title stages before linking or replacement. Retain the shaders, never bridge pointers.
++struct XboxGraphics {
++    first: Arc<Shader>,
++    pixel: Option<Arc<Shader>>,
++}
++
++impl XboxGraphics {
++    fn snapshot(
++        &self,
++        stages: &[(Arc<Shader>, Visibility)],
++        glass: bool,
++    ) -> [(Vec<u8>, [u8; 32]); 2] {
++        // Linked and replaced shaders have the same hash but a different Arc. Take one
++        // lock at a time, even for shared shaders, and release both before calling Metal.
++        let stage = |original: &Arc<Shader>, index: usize| {
++            let plain = super::aggressive_graphics()
++                && !(glass && index == 1)
++                && original.options.is_none()
++                && stages
++                    .get(index)
++                    .is_some_and(|(s, _)| Arc::ptr_eq(s, original));
++            let bytes = if plain {
++                original.original_container().clone()
++            } else {
++                Vec::new()
++            };
++            (bytes, original.full_hash)
++        };
++        [
++            stage(&self.first, 0),
++            self.pixel
++                .as_ref()
++                .map(|ps| stage(ps, 1))
++                .unwrap_or_default(),
++        ]
++    }
++}
++
+ /// The parts of a render pipeline that is made again for other target formats.
+ struct VariantSource {
++    xbox: XboxGraphics,
+     containers: Vec<Vec<u8>>,
+     /// The pixel program `WINMAC_GLASS_LIMIT` swapped in, tried first, as when the title's pipeline was made.
+     glass: Option<Vec<u8>>,
+@@ -464,7 +503,10 @@
+             return None;
+         };
+         let started = std::time::Instant::now();
+-        let h = match crate::metal::metal().map(|m| m.wire_overlay_pipeline(&src.first, src.mesh, src.topology)) {
++        let first_hash = self.stages.first()?.0.full_hash;
++        let h = match crate::metal::metal()
++            .map(|m| m.wire_overlay_pipeline(&src.first, src.mesh, src.topology, first_hash))
++        {
+             Some(Ok(h)) => {
+                 tracing::info!(
+                     first = %self.stages.first().map_or("", |(s, _)| s.hash.as_str()),
+@@ -500,7 +542,13 @@
+                 tracing::warn!(blend = format_args!("{:#x}", src.targets.blend[0]), "WINMAC_RAIN_LAYER: drops that blend another way stay in the scene");
+                 return None;
+             };
+-            match crate::metal::metal()?.render_pipeline(Program::Vertex(&src.containers[0]), Some(&src.containers[1]), &targets, &[]) {
++            match crate::metal::metal()?.render_pipeline_with_xbox(
++                Program::Vertex(&src.containers[0]),
++                Some(&src.containers[1]),
++                &targets,
++                &[],
++                src.xbox.snapshot(&self.stages, false),
++            ) {
+                 Ok(p) => {
+                     tracing::info!(ms = started.elapsed().as_millis() as u64, "WINMAC_RAIN_LAYER: the drops' pipeline into the layer made");
+                     Some(p.handle)
+@@ -548,11 +596,18 @@
+         };
+         let fragment = (src.containers.len() > 1).then(|| src.containers[1].as_slice());
+         let targets = RenderTargets { colors: want, ..src.targets };
++        let render = |glass: Option<&[u8]>| {
++            m.render_pipeline_with_xbox(
++                first,
++                glass.or(fragment),
++                &targets,
++                &src.inputs,
++                src.xbox.snapshot(&self.stages, glass.is_some()),
++            )
++        };
+         let made_again = match src.glass.as_deref() {
+-            Some(bytes) => m
+-                .render_pipeline(first, Some(bytes), &targets, &src.inputs)
+-                .or_else(|_| m.render_pipeline(first, fragment, &targets, &src.inputs)),
+-            None => m.render_pipeline(first, fragment, &targets, &src.inputs),
++            Some(bytes) => render(Some(bytes)).or_else(|_| render(None)),
++            None => render(None),
+         };
+         let h = match made_again {
+             Ok(p) => {
+@@ -684,7 +739,7 @@
          let container = |shader: &winmac_shader::emit::HostShader, v: Visibility| {
              with_root_signature(&shader.dxil, &layout.root.for_stage(v).serialize())
          };
@@ -201,7 +416,7 @@ index ebe635f..801b442 100644
              let c = match container(host[0].0, Visibility::All) {
                  Ok(c) => c,
                  Err(e) => {
-@@ -694,7 +694,14 @@ impl MetalPipeline {
+@@ -694,7 +749,14 @@
              };
              let compute_samplers = vec![stage_samplers(Visibility::All)];
              dump_compute(&shaders[0].hash, &c, host[0].0);
@@ -217,6 +432,66 @@ index ebe635f..801b442 100644
                  Ok(p) => {
                      // With the bridge's GPU times: which program a pipeline it names is.
                      if names_handles() {
+@@ -806,7 +868,7 @@
+         {
+             let mut options = ps.options.unwrap_or_else(crate::shader_cache::runtime_options);
+             options.reflection_limit = Some(limit.to_bits());
+-            let bytes = ps.container.lock().unwrap_or_else(|error| error.into_inner()).clone();
++            let bytes = ps.original_container().clone();
+             let variant = super::translate("pixel", &bytes, Some(options)).0.ok()
+                 .filter(|changed| changed.host.dxil != host[1].0.dxil)
+                 .and_then(|changed| container(&changed.host, Visibility::Pixel).ok());
+@@ -816,17 +878,30 @@
+             None
+         };
+         let geometry_bytes = geometry.clone();
++        let xbox = XboxGraphics {
++            first: mesh.or_else(|| find("vertex"))?.clone(),
++            pixel: find("pixel").cloned(),
++        };
++        let render = |program: Program<'_>, glass: Option<&[u8]>| {
++            m.render_pipeline_with_xbox(
++                program,
++                glass.or(fragment),
++                &targets,
++                &inputs,
++                xbox.snapshot(&stages, glass.is_some()),
++            )
++        };
+         let result = match glass.as_deref() {
+-            Some(bytes) => m.render_pipeline(first, Some(bytes), &targets, &inputs).or_else(|error| {
++            Some(bytes) => render(first, Some(bytes)).or_else(|error| {
+                 // An early cache-only miss is retried at first use. The caller
+                 // discards any fallback built during that probe.
+                 if crate::metal::not_cached() {
+                     return Err(error);
+                 }
+                 tracing::warn!(%error, "WINMAC_GLASS_LIMIT: retrying the original pipeline");
+-                m.render_pipeline(first, fragment, &targets, &inputs)
++                render(first, None)
+             }),
+-            None => m.render_pipeline(first, fragment, &targets, &inputs),
++            None => render(first, None),
+         };
+         // The same pipeline without the grid's geometry shader: for draws that are no triangle lists, and in its
+         // place where Metal refuses it.
+@@ -834,7 +909,7 @@
+         let mut geometry = geometry;
+         let mut geometry_bytes = geometry_bytes;
+         let result = if grid && geometry.is_some() {
+-            match (result, m.render_pipeline(Program::Vertex(&containers[0]), fragment, &targets, &inputs)) {
++            match (result, render(Program::Vertex(&containers[0]), None)) {
+                 (Ok(p), Ok(plain)) => {
+                     grid_plain = Some(plain.handle);
+                     tracing::info!(?shaders, cull = raster.cull, "WINMAC_CONSERVATIVE_GRID: draws into every cell its volumes touch");
+@@ -902,6 +977,7 @@
+             rect_inputs,
+             static_samplers,
+             variant_src: Some(VariantSource {
++                xbox,
+                 containers: containers.clone(),
+                 glass: glass.clone(),
+                 geometry: geometry_bytes,
 diff --git a/crates/winmac-gpu/src/list/metal.rs b/crates/winmac-gpu/src/list/metal.rs
 --- a/crates/winmac-gpu/src/list/metal.rs
 +++ b/crates/winmac-gpu/src/list/metal.rs

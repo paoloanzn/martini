@@ -20,7 +20,21 @@ Both launches disable frame generation and optional GPU-deferred late entries. W
 
 At compute pipeline creation the guest passes the original Xbox program and its full BLAKE3 ID alongside the translated shader, including on cache hits. WinMac supplies the fallback pipeline, threadgroup size and resource layout. At submission Martini specializes against the actual root words and caches the most recent variant per pipeline. A supported dispatch binds the original Metal buffers at the view offsets and runs **once**, on the same queue as surrounding work. Compilation errors on this route abort with the shader ID. Both Metal 3 and Metal 4 retain the resources through completion.
 
-The first live contract covers one-dimensional direct raw buffer kernels, including fixed stores and integer atomics. It requires stable buffer descriptors, complete groups, enough bytes in every view and disjoint ranges. Guarded D16 clears and byte-offset copies can also use their original typed RGBA16Uint UAVs. The live bridge also accepts proven store-only integer control flow with up to four raw buffers. For indirect compute, Martini accepts single literal raw stores covering a complete lane-private record. Each GPU-clamped record uses the original argument buffer after the clamp fence. Generated Metal code checks global X against the view capacity and skips duplicate Y/Z planes. Partial trailing records, non-clamped arguments, other indirect programs, unproven flow graphs, other typed views and textures, custom builder variants and graphics still execute through WinMac. This is narrower than offline candidate coverage. There is no shadow execution.
+The first live contract covers one-dimensional direct raw buffer kernels, including fixed stores and integer atomics. It requires stable buffer descriptors, complete groups, enough bytes in every view and disjoint ranges. Guarded D16 clears and byte-offset copies can also use their original typed RGBA16Uint UAVs. The live bridge also accepts proven store-only integer control flow with up to four raw buffers. For indirect compute, Martini accepts single literal raw stores covering a complete lane-private record. Each GPU-clamped record uses the original argument buffer after the clamp fence. Generated Metal code checks global X against the view capacity and skips duplicate Y/Z planes. Partial trailing records, non-clamped arguments, other indirect programs, unproven flow graphs, other typed views and textures, custom builder variants and graphics normally execute through WinMac. This is narrower than offline candidate coverage. There is no shadow execution.
+
+### Aggressive live routing
+
+```sh
+MARTINI_AGGRESSIVE=1 ./play.sh freeroam
+MARTINI_AGGRESSIVE=1 MARTINI_CYCLES=1 ./play.sh bench
+python3 compiler/inst/benchmark.py --decisions .build/gpo-<run>/profile.tsv.decisions.tsv
+```
+
+`MARTINI_AGGRESSIVE=1` enables additional native contracts and an audit of every compute dispatch and graphics stage decision in both Metal paths. The first rejection of each stage, original shader ID and reason is printed immediately. Counts including repeats and startup are published once per second in `${MARTINI_PROFILE}.decisions.tsv` and on `martini_flush()`. With no profile file, counts go to stderr. Forced termination can lose the last partial second. Shader compilation or pipeline creation failures on a selected native route report the IDs and abort. An unsupported operation, binding, or draw state is logged and runs once through WinMac. `MARTINI_NATIVE=0` overrides native selection for comparison runs.
+
+The graphics bridge carries original vertex or mesh and optional pixel IDs through PSO variants. The first eligible live pair is a fullscreen triangle and a constant fragment program targeting a single R32Float or RGBA32Float attachment. The scissor and viewport remain the game's. Mesh, geometry emulation, unsupported vertex fetches and unproven links are still stock. Stage records count encoded draw or dispatch records, not actual GPU invocations. They cannot be added to compute snapshots or used as a pixel coverage metric.
+
+The additional compute contracts include matching identity R32Uint buffer views and exact same-view D16 copies. A single `read_write` texture argument replaces two conflicting bindings only when both descriptors resolve to the very same registered view. Byte offsets are loaded on the GPU. Other overlaps still reject.
 
 ### Profile-guided runs
 

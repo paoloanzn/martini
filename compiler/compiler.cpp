@@ -1858,8 +1858,13 @@ std::string_view Kernel::typedCopySource() const {
     // unsigned 32-bit wrap. Never hoist the shifts across GPU-produced offsets.
     return R"(#include <metal_stdlib>
 using namespace metal;
+#ifdef MARTINI_SHARED_VIEW
+#define src dst
+kernel void specialized(texture_buffer<uint, access::read_write> dst [[texture(0)]],
+#else
 kernel void specialized(texture_buffer<uint, access::read> src [[texture(0)]],
                         texture_buffer<uint, access::write> dst [[texture(1)]],
+#endif
                         constant uint *p [[buffer(2)]], uint x [[thread_position_in_grid]]) {
     uint offset = x << 2;
     if (offset >= p[2]) return;

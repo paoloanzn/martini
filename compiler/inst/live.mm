@@ -27,7 +27,7 @@ std::mutex bufferLock;
 char programKey;
 
 bool resolve(native::Binding b, std::span<const uint32_t> roots, id<MTLBuffer> heap, Buffer &result,
-             bool typed) {
+             bool typed, bool r32, bool write) {
     if (!b.step)
         return true;
     if (b.table >= roots.size() || roots[b.table] % 32 || b.offset % 32 ||
@@ -69,11 +69,15 @@ bool resolve(native::Binding b, std::span<const uint32_t> roots, id<MTLBuffer> h
             return false;
         auto t = view->second;
         // Stand-ins and alignment shadows do not refer to these original bytes.
-        if (t.buffer != object || t.bufferOffset != offset || t.width * 8 != entry.bytes ||
+        if (t.pixelFormat != (r32 ? MTLPixelFormatR32Uint : MTLPixelFormatRGBA16Uint) ||
+            !(t.usage & (write ? MTLTextureUsageShaderWrite : MTLTextureUsageShaderRead)) ||
+            t.buffer != object || t.bufferOffset != offset || t.width * (r32 ? 4 : 8) != entry.bytes ||
             load(source.view) != entry.view || load(source.address) != entry.address ||
             load(source.bytes) != size)
             return false;
-        result.texture = t;
+        // A proven identity R32Uint operation lowers to one aligned buffer word.
+        if (!r32)
+            result.texture = t;
     }
     return true;
 }
@@ -124,12 +128,12 @@ void martini_copy(id<MTLBuffer> destination, size_t offset, size_t bytes, NSMuta
 // buffers and PSOs are retained by the command buffer's completion handler.
 @interface MartiniProgram : NSObject {
   @public
-    std::string shader;
+    std::string shader, rejection;
     bool reportedGuard;
     std::vector<uint8_t> original;
     std::vector<std::pair<unsigned, uint32_t>> constants;
     std::optional<native::Kernel> kernel;
-    id<MTLComputePipelineState> pipeline, indirectPipeline;
+    id<MTLComputePipelineState> pipeline, indirectPipeline, inPlacePipeline;
 }
 @end
 @implementation MartiniProgram
@@ -148,8 +152,9 @@ void martini_buffer(id<MTLBuffer> buffer, bool add) {
 void martini_view(id<MTLTexture> view, bool add) {
     // Only the bridge's buffer-view constructor registers views, with the
     // default component mapping. Do not retain arbitrary textures or stand-ins.
-    if (view.textureType != MTLTextureTypeTextureBuffer || view.pixelFormat != MTLPixelFormatRGBA16Uint ||
-        !(view.usage & MTLTextureUsageShaderWrite) || !view.buffer || !view.gpuResourceID._impl)
+    if (view.textureType != MTLTextureTypeTextureBuffer ||
+        (view.pixelFormat != MTLPixelFormatRGBA16Uint && view.pixelFormat != MTLPixelFormatR32Uint) ||
+        !view.buffer || !view.gpuResourceID._impl)
         return;
     auto id = view.gpuResourceID._impl;
     std::lock_guard lock(bufferLock);
@@ -176,6 +181,7 @@ void martini_pipeline(id<MTLComputePipelineState> stock, const void *bytes, size
 
 void *martini_indirect(id<MTLComputePipelineState> stock, MTLSize threads, uint64_t count) {
     MartiniProgram *p = objc_getAssociatedObject(stock, &programKey);
+    martini_decision("compute", p ? p->shader.c_str() : "dxil", "winmac", "unclamped-indirect", count);
     return martini_use(p ? p->shader.c_str() : "dxil", "winmac:indirect", {}, threads, count);
 }
 
@@ -184,7 +190,15 @@ static bool dispatchProgram(id<MTLComputePipelineState> stock, id<MTLBuffer> hea
                             void **sample, const MartiniIndirect *batch, const auto &prepare,
                             const auto &encode) {
     MartiniProgram *p = objc_getAssociatedObject(stock, &programKey);
-    auto record = [&](const char *route) {
+    const bool aggressive = martini_aggressive();
+    auto record = [&](const char *route, const char *why = nullptr) {
+        if (aggressive) {
+            const bool native = !strcmp(route, "martini");
+            if (!why)
+                why = native ? (batch ? "indirect" : "direct") : route + strlen("winmac:");
+            martini_decision("compute", p ? p->shader.c_str() : "dxil", native ? "martini" : "winmac", why,
+                             batch ? batch->count : 1);
+        }
         if (batch && strcmp(route, "martini"))
             route = "winmac:indirect";
         auto token =
@@ -208,6 +222,12 @@ static bool dispatchProgram(id<MTLComputePipelineState> stock, id<MTLBuffer> hea
         p->kernel = native::compile(p->original, roots, native::Reduction::Direct, &ir);
         p->pipeline = nil;
         p->indirectPipeline = nil;
+        p->inPlacePipeline = nil;
+        p->rejection = ir.rejection;
+        if (aggressive && p->kernel->route != native::Route::Metal)
+            for (auto &[key, count] : ir.counts)
+                if (count && key.starts_with("flow.reject."))
+                    p->rejection += ":" + key;
         p->constants.clear();
         for (auto &r : ir.operations) {
             if (std::string_view(r.name) != "constant")
@@ -221,14 +241,31 @@ static bool dispatchProgram(id<MTLComputePipelineState> stock, id<MTLBuffer> hea
     }
     auto &k = *p->kernel;
     if (k.route != native::Route::Metal)
-        return record("winmac:compiler");
+        return record("winmac:compiler", p->rejection.empty() ? "compiler" : p->rejection.c_str());
+    if (batch && k.indirectSource.empty()) {
+        if (aggressive && !p->reportedGuard) {
+            p->reportedGuard = true;
+            fprintf(stderr,
+                    "martini: indirect layout shader=%s stride=%u input=%u uniform=%u rows=%u depth=%u\n",
+                    p->shader.c_str(), k.output.step, k.input.step, k.uniform.step, k.rows, k.depth);
+        }
+        return record("winmac:indirect", "indirect-layout");
+    }
     if (batch &&
-        (k.indirectSource.empty() || !batch->buffer || !batch->count || batch->offset % 4 ||
-         batch->offset > batch->buffer.length || batch->count > (batch->buffer.length - batch->offset) / 20))
+        (!batch->buffer || !batch->count || batch->offset % 4 || batch->offset > batch->buffer.length ||
+         batch->count > (batch->buffer.length - batch->offset) / 20))
         return record("winmac:indirect");
     bool typedCopy = k.d16Copy == 1;
-    if ((k.d16Copy && !typedCopy) || k.image || k.scatter || k.columns || k.tileFill || k.r32Input ||
-        k.r32Output)
+    bool sharedView = false;
+    if (k.d16Copy && !typedCopy)
+        return record("winmac:contract", "copy-variant");
+    if (k.image || k.scatter || k.columns || k.tileFill)
+        return record("winmac:contract", k.tileFill        ? "tile-fill"
+                                         : k.columns       ? "columns"
+                                         : k.scatter       ? "scatter"
+                                         : k.halfSize.step ? "mips"
+                                                           : "image");
+    if ((k.r32Input || k.r32Output) && !aggressive)
         return record("winmac:contract");
     if ((!batch && (!groups.width || groups.width > 65535 || groups.height != 1 || groups.depth != 1)) ||
         k.rows != 1 || k.depth != 1 || threads.width != k.threads || threads.height != 1 ||
@@ -239,27 +276,24 @@ static bool dispatchProgram(id<MTLComputePipelineState> stock, id<MTLBuffer> hea
     if (k.isFlow()) {
         if (k.flow.empty() || k.flow.size() > slots.size() || !k.flowTextures.empty() ||
             !std::ranges::all_of(k.flow, [](const auto &slot) { return slot.laneStride != 0; }))
-            return record("winmac:contract");
+            return record("winmac:contract", !k.flowTextures.empty()        ? "flow-texture"
+                                             : k.flow.size() > slots.size() ? "flow-slot-count"
+                                                                            : "flow-address");
         for (size_t i = 0; i < k.flow.size(); ++i)
             bindings[i] = k.flow[i].binding;
     }
     for (size_t i = 0; i < slots.size(); ++i) {
-        bool typed = (k.d16ZeroRoot && i == 1) || (typedCopy && i < 2);
-        if (!resolve(bindings[i], roots, heap, slots[i], typed))
+        bool r32 = (k.r32Input && i == 0) || (k.r32Output && i == 1);
+        bool typed = r32 || (k.d16ZeroRoot && i == 1) || (typedCopy && i < 2);
+        if (!resolve(bindings[i], roots, heap, slots[i], typed, r32, i == 1))
             return record(typed ? "winmac:typed-view" : "winmac:descriptor");
         for (size_t j = 0; j < i; ++j)
             if (slots[i].object && slots[j].object && overlaps(slots[i], slots[j])) {
-                if (typedCopy && !p->reportedGuard && getenv("MARTINI_TIMELINE")) {
-                    p->reportedGuard = true;
-                    auto &a = slots[j];
-                    auto &b = slots[i];
-                    fprintf(stderr,
-                            "martini: copy alias %s slots=%zu,%zu bytes=%zu,%zu same_buffer=%d same_view=%d "
-                            "same_start=%d\n",
-                            p->shader.c_str(), j, i, a.bytes, b.bytes, a.object == b.object,
-                            a.texture == b.texture,
-                            uintptr_t(a.object.contents) + a.offset ==
-                                uintptr_t(b.object.contents) + b.offset);
+                // The GPU produces both offsets. Only an exact identity view can be
+                // represented by a single read_write argument without aliasing.
+                if (aggressive && typedCopy && i == 1 && j == 0 && slots[0].texture == slots[1].texture) {
+                    sharedView = true;
+                    continue;
                 }
                 return record("winmac:alias");
             }
@@ -301,8 +335,9 @@ static bool dispatchProgram(id<MTLComputePipelineState> stock, id<MTLBuffer> hea
             return record("winmac:bounds");
         }
     } else if (typedCopy) {
-        if (!(slots[0].texture.usage & MTLTextureUsageShaderRead) || slots[0].object == slots[1].object ||
-            slots[2].bytes < k.uniform.step || slots[2].offset % 16 || roots.size() < 10)
+        if (!(slots[0].texture.usage & MTLTextureUsageShaderRead) ||
+            (!sharedView && slots[0].object == slots[1].object) || slots[2].bytes < k.uniform.step ||
+            slots[2].offset % 16 || roots.size() < 10)
             return record("winmac:bounds");
     } else if (k.d16ZeroRoot) {
         const auto &dst = slots[1];
@@ -313,14 +348,19 @@ static bool dispatchProgram(id<MTLComputePipelineState> stock, id<MTLBuffer> hea
             return record("winmac:bounds");
         if (!prepare(dst.texture, *range))
             return record("winmac:upload");
-    } else if (k.secondOutput.step ? lanes != 1 || !k.acceptsPair(slots[1].bytes, slots[3].bytes)
-                                   : !k.accepts(lanes, slots[0].bytes, slots[1].bytes, slots[2].bytes))
+    } else if (k.secondOutput.step
+                   ? lanes != 1 || !k.acceptsPair(slots[1].bytes, slots[3].bytes)
+                   : !k.accepts(lanes, slots[0].bytes, slots[1].bytes, slots[2].bytes, k.r32Output))
         return record("winmac:bounds");
-    auto &pipeline = batch ? p->indirectPipeline : p->pipeline;
+    if (sharedView)
+        slots[1] = {}; // The same texture is already retained and bound at slot zero.
+    auto &pipeline = batch ? p->indirectPipeline : sharedView ? p->inPlacePipeline : p->pipeline;
     if (!pipeline) {
         NSError *error = nil;
         auto options = [MTLCompileOptions new];
         options.mathMode = MTLMathModeSafe;
+        if (sharedView)
+            options.preprocessorMacros = @{@"MARTINI_SHARED_VIEW" : @1};
         const char *source = batch       ? k.indirectSource.c_str()
                              : typedCopy ? k.typedCopySource().data()
                                          : k.source.c_str();
@@ -342,7 +382,7 @@ static bool dispatchProgram(id<MTLComputePipelineState> stock, id<MTLBuffer> hea
         if (slot.texture)
             [retain addObject:slot.texture];
     }
-    record("martini");
+    record("martini", sharedView ? "copy-read-write" : nullptr);
     encode(pipeline, slots);
     return true;
 }
@@ -362,7 +402,8 @@ bool martini_dispatch(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelin
             [encoder setComputePipelineState:pipeline];
             if (slots[0].texture) {
                 [encoder setTexture:slots[0].texture atIndex:0];
-                [encoder setTexture:slots[1].texture atIndex:1];
+                if (slots[1].texture)
+                    [encoder setTexture:slots[1].texture atIndex:1];
             }
             for (size_t i = 0; i < slots.size(); ++i)
                 if (slots[i].object && !slots[i].texture)
@@ -403,7 +444,8 @@ bool martini_dispatch4(id<MTL4ComputeCommandEncoder> encoder, id<MTL4ArgumentTab
             [encoder setComputePipelineState:pipeline];
             if (slots[0].texture) {
                 [table setTexture:slots[0].texture.gpuResourceID atIndex:0];
-                [table setTexture:slots[1].texture.gpuResourceID atIndex:1];
+                if (slots[1].texture)
+                    [table setTexture:slots[1].texture.gpuResourceID atIndex:1];
             }
             for (size_t i = 0; i < slots.size(); ++i)
                 if (slots[i].object && !slots[i].texture)

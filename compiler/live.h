@@ -7,6 +7,22 @@ extern "C" {
 // Synchronous Wine bridge calls. The Xbox bytes and root block are borrowed.
 void martini_pipeline(id<MTLComputePipelineState> stock, const void *bytes, size_t length,
                       const uint8_t hash[32]);
+// Each original graphics stage is borrowed until this PSO registration returns.
+struct MartiniShader {
+    const void *bytes;
+    size_t length;
+    uint8_t hash[32];
+};
+bool martini_aggressive(void);
+void martini_decision(const char *stage, const char *shader, const char *route, const char *reason,
+                      uint64_t count);
+void martini_graphics(id<MTLRenderPipelineState> stock, uint64_t kind, const struct MartiniShader *first,
+                      const struct MartiniShader *pixel, const uint64_t *colors, const uint64_t *blend,
+                      uint64_t depth, uint64_t stencil, uint64_t samples, uint64_t alphaToCoverage,
+                      uint64_t topology, uint64_t inputs, bool wire);
+id<MTLRenderPipelineState> martini_draw(id<MTLRenderPipelineState> stock, uint64_t kind, uint64_t records,
+                                        uint64_t firstVertex, uint64_t vertexCount, uint64_t instances,
+                                        bool triangles, bool noCull, bool indirect);
 void martini_buffer(id<MTLBuffer> buffer, bool add);
 void martini_view(id<MTLTexture> view, bool add);
 // Keep pending GPU descriptor copies visible to dispatch guards through completion.

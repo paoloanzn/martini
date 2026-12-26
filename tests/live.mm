@@ -95,7 +95,7 @@ void bridge(const std::filesystem::path &containers, const char *path, const std
         U64 abi, ok, completion, errors, gpuNs, maxBuffer, workingSet, unified, maxSamplers, flags, hostFlags;
         char name[64], err[128], cache[512];
     } init{};
-    init.abi = 41;
+    init.abi = 42;
     init.completion = uintptr_t(&completion);
     init.errors = uintptr_t(&errors);
     init.gpuNs = uintptr_t(&gpuNs);
@@ -410,11 +410,36 @@ void bridge(const std::filesystem::path &containers, const char *path, const std
     std::fill_n(reference.begin() + second.offset / 4 + 4, 2, 0u);
     for (bool fallback : {true, false})
         copyCheck(fallback, 2);
+    if (martini_aggressive()) {
+        // Both views in the title may point at exactly the same texture. Keep
+        // the GPU-authored read and write ranges disjoint inside that view.
+        constexpr uint32_t within[] = {4, 4 * 112, 256, 0};
+        memcpy(reinterpret_cast<void *>(input.cpu + 64), within, sizeof within);
+        reference.assign(initial.begin(), initial.end());
+        std::copy_n(initial.begin() + second.offset / 4 + 224, 128,
+                    reference.begin() + second.offset / 4 + 2);
+        descriptors[1] = descriptors[0];
+        for (bool fallback : {true, false}) {
+            descriptors[1].bytes = descriptors[0].bytes - (fallback ? 8 : 0);
+            memset(reinterpret_cast<void *>(cbv.cpu), 0, cbv.len);
+            memcpy(reinterpret_cast<void *>(output.cpu), initial.data(), output.len);
+            submitAndCheck(
+                batch, copyName + (fallback ? "\twinmac:typed-view" : "\tmartini") + "\t2x1x1\t64x1x1\t3\t",
+                3);
+            if (memcmp(reinterpret_cast<void *>(output.cpu), reference.data(), output.len))
+                throw std::runtime_error("shared D16 view mismatch");
+        }
+        // The separate-view pipeline must still be cached and correctly bound.
+        descriptors[1] = {source.gpu + srcView.offset, srcView.id, srcView.width * srcView.bytes};
+        std::copy_n(data.begin() + srcView.offset / 4 + 224, 64, reference.begin() + second.offset / 4 + 2);
+        std::fill_n(reference.begin() + second.offset / 4 + 66, 64, 0u);
+        copyCheck(false, 4);
+    }
     for (auto handle : {srcView.handle, source.handle, cbv.handle, copyHeap.handle, second.handle,
                         view.handle, pipeline.handle, heap.handle, output.handle, input.handle})
         if (calls[Release](&handle))
             throw std::runtime_error("bridge release failed");
-    puts("WinMac ABI 41 K_DISPATCH and K_INDIRECT native and stock passed");
+    puts("WinMac ABI 42 K_DISPATCH and K_INDIRECT native and stock passed");
 }
 
 void typedZero(const std::filesystem::path &containers, id<MTLDevice> device, id<MTLCommandQueue> queue,
@@ -620,6 +645,84 @@ void rawFlow(const std::filesystem::path &containers, id<MTLDevice> device, id<M
         martini_buffer(buffer, false);
 }
 
+void fullscreen(const std::filesystem::path &containers, id<MTLDevice> device, id<MTLCommandQueue> queue) {
+    // A real title pair. The stock test PSO draws nothing, so a missing
+    // replacement or an accidental clear cannot produce the reference pixels.
+    const std::string vs = "189fa41b285c31aceae30272a3759bb7ef46dd33cee70fee3b58ac5d3f1e1e1e";
+    const std::string ps = "82ba4eb84558220fa9b6e020d53041aba68a1c111d9168b6be3ce8cf370aa6bd";
+    NSError *error = nil;
+    auto lib =
+        [device newLibraryWithSource:@"#include <metal_stdlib>\nvertex float4 stock() { return float4(0); }"
+                             options:nil
+                               error:&error];
+    auto desc = [MTLRenderPipelineDescriptor new];
+    desc.vertexFunction = [lib newFunctionWithName:@"stock"];
+    desc.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
+    auto stock = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+    if (!stock)
+        throw std::runtime_error(error.localizedDescription.UTF8String ?: "missing stock vertex");
+    auto publish = [&](uint64_t kind, bool blend) {
+        auto vertex = native::read(containers / "18" / (vs + ".bin"));
+        auto pixel = native::read(containers / "82" / (ps + ".bin"));
+        MartiniShader v{vertex.data(), vertex.size(), {}}, f{pixel.data(), pixel.size(), {}};
+        decodeHash(vs, v.hash);
+        decodeHash(ps, f.hash);
+        uint64_t colors[8] = {MTLPixelFormatR32Float};
+        uint64_t masks[8] = {(uint64_t(MTLColorWriteMaskRed) << 27) | uint64_t(blend)};
+        martini_graphics(stock, kind, &v, &f, colors, masks, 0, 0, 1, 0, MTLPrimitiveTopologyClassTriangle, 0,
+                         false);
+    };
+    auto draw = [&](bool noCull = true) { return martini_draw(stock, 14, 1, 0, 3, 1, true, noCull, false); };
+    publish(1, true);
+    if (draw())
+        throw std::runtime_error("unexpected native blend");
+    publish(1, false);
+    auto native = draw();
+    if (!native || native == stock || native != draw() || draw(false) ||
+        martini_draw(stock, 14, 5, 0, 3, 1, true, true, true))
+        throw std::runtime_error("fullscreen route or cache mismatch");
+    auto texture = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                      width:16
+                                                                     height:16
+                                                                  mipmapped:NO];
+    texture.usage = MTLTextureUsageRenderTarget;
+    texture.storageMode = MTLStorageModeShared;
+    auto target = [device newTextureWithDescriptor:texture];
+    auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0, 0, 0);
+    auto cb = [queue commandBuffer];
+    auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+    [enc setRenderPipelineState:native];
+    [enc setScissorRect:MTLScissorRect{2, 4, 8, 6}];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (!target || cb.status != MTLCommandBufferStatusCompleted)
+        throw std::runtime_error("fullscreen GPU error");
+    uint32_t pixels[16][16]{};
+    [target getBytes:pixels
+         bytesPerRow:sizeof pixels[0]
+          fromRegion:MTLRegionMake2D(0, 0, 16, 16)
+         mipmapLevel:0];
+    for (unsigned y = 0; y < 16; ++y)
+        for (unsigned x = 0; x < 16; ++x)
+            if (pixels[y][x] != ((x >= 2 && x < 10 && y >= 4 && y < 10) ? 0x3f800000u : 0x3e800000u))
+                throw std::runtime_error("fullscreen rendered bits mismatch");
+    martini_flush();
+    std::ifstream decisions(std::string(getenv("MARTINI_PROFILE")) + ".decisions.tsv");
+    std::string report((std::istreambuf_iterator<char>(decisions)), {});
+    for (const auto &id : {"vertex\t" + vs, "pixel\t" + ps})
+        for (auto suffix : {"\tmartini\tfullscreen\t2\n", "\twinmac\tcull\t1\n", "\twinmac\tindirect\t5\n",
+                            "\twinmac\tblend\t1\n"})
+            if (!report.contains(id + suffix))
+                throw std::runtime_error("missing graphics decision: " + id + suffix);
+    puts("native fullscreen pixels, scissor and rejection counts passed");
+}
+
 void test(const std::filesystem::path &containers, const char *path) {
     // WinMac uses the container name (BLAKE3) for profiling. Pin the payload independently.
     const std::string name = "d03e92d301ccb71e7a40d3c5d74d38b8c8d286684be2a89a0c1f6a6a965d1ec3";
@@ -742,6 +845,8 @@ void test(const std::filesystem::path &containers, const char *path) {
     typedZero(containers, device, queue, stock);
     rawFlow(containers, device, queue, stock);
     guardedFlow(device, queue);
+    if (martini_aggressive())
+        fullscreen(containers, device, queue);
     if (!direct || !indirect || direct == indirect)
         throw std::runtime_error("missing or indistinguishable direct and indirect samples");
     martini_timing(indirect, 0);

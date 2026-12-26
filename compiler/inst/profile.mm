@@ -47,6 +47,132 @@ unsigned setting(const char *name) {
     return parsed.ec == std::errc{} && parsed.ptr == end ? number : 0;
 }
 
+// Look up borrowed strings without allocating. Only a new decision owns copies.
+using DecisionKey = std::array<std::string, 4>;
+struct DecisionOrder {
+    using is_transparent = void;
+    bool operator()(const auto &a, const auto &b) const {
+        return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end());
+    }
+};
+
+struct Decisions {
+    struct Count {
+        uint64_t total = 0;
+        bool changed = false;
+    };
+    NSString *path = nil;
+    dispatch_queue_t writer = dispatch_queue_create("martini.decisions", DISPATCH_QUEUE_SERIAL);
+    std::mutex mutex;
+    std::map<DecisionKey, Count, DecisionOrder> entries;
+    bool dirty = false, scheduled = false;
+    bool retrying = false; // Writer only.
+
+    // Called with mutex held. A flush can run before the pending timer fires.
+    void changed() {
+        dirty = true;
+        if (scheduled)
+            return;
+        scheduled = true;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), writer, ^{
+          snapshot(true);
+        });
+    }
+
+    using Rows = std::vector<std::pair<const DecisionKey *, Count>>;
+    bool write(const Rows &rows) {
+        std::string tsv = "stage\tshader\troute\treason\tcount\n";
+        for (const auto &[key, count] : rows) {
+            for (const auto &field : *key) {
+                for (char c : field) {
+                    if (c == '\t')
+                        tsv += "\\t";
+                    else if (c == '\n')
+                        tsv += "\\n";
+                    else if (c == '\r')
+                        tsv += "\\r";
+                    else if (c == '\\')
+                        tsv += "\\\\";
+                    else
+                        tsv += c;
+                }
+                tsv += '\t';
+            }
+            tsv += std::to_string(count.total);
+            tsv += '\n';
+        }
+        @autoreleasepool {
+            NSError *error = nil;
+            NSData *data = [NSData dataWithBytes:tsv.data() length:tsv.size()];
+            if ([data writeToFile:path options:NSDataWritingAtomic error:&error])
+                return true;
+            if (!retrying)
+                fprintf(stderr, "martini: cannot write %s: %s; reporting decisions to stderr and retrying\n",
+                        path.UTF8String, error.localizedDescription.UTF8String ?: "I/O error");
+            return false;
+        }
+    }
+
+    void snapshot(bool periodic) {
+        // Keys are immutable and never erased, even while the writer is doing I/O.
+        Rows rows;
+        {
+            std::lock_guard lock(mutex);
+            if (periodic)
+                scheduled = false;
+            if (!dirty)
+                return;
+            dirty = false;
+            rows.reserve(entries.size());
+            for (auto &[key, count] : entries) {
+                if (path || count.changed)
+                    rows.emplace_back(&key, count);
+                count.changed = false;
+            }
+        }
+        if (path) {
+            if (write(rows)) {
+                retrying = false;
+                return;
+            }
+            // Retry even if no more decisions arrive. Only log changed counts on subsequent failures.
+            std::lock_guard lock(mutex);
+            changed();
+        }
+        for (const auto &[key, count] : rows) {
+            if (retrying && !count.changed)
+                continue;
+            const auto &[stage, shader, route, reason] = *key;
+            fprintf(stderr, "martini: decision stage=%s shader=%s route=%s reason=%s count=%llu\n",
+                    stage.c_str(), shader.c_str(), route.c_str(), reason.c_str(), count.total);
+        }
+        retrying = path != nil;
+    }
+
+    void flush() {
+        dispatch_sync(writer, ^{
+          snapshot(false);
+        });
+    }
+};
+
+Decisions *decisions() {
+    static Decisions *const instance = []() -> Decisions * {
+        if (setting("MARTINI_AGGRESSIVE") != 1)
+            return nullptr;
+        auto *state = new Decisions;
+        const char *path = std::getenv("MARTINI_PROFILE");
+        if (path && *path) {
+            state->path = [@(path) stringByAppendingString:@".decisions.tsv"];
+            if (!state->path)
+                fprintf(stderr, "martini: invalid MARTINI_PROFILE; reporting decisions to stderr\n");
+        }
+        std::atexit([] { decisions()->flush(); });
+        return state;
+    }();
+    return instance;
+}
+
 struct Profile {
     NSString *path;
     FILE *frames = nullptr, *commands = nullptr, *cpu = nullptr;
@@ -159,6 +285,35 @@ Profile *profile() {
 }
 } // namespace
 
+extern "C" bool martini_aggressive(void) { return decisions() != nullptr; }
+
+extern "C" void martini_decision(const char *stage, const char *shader, const char *route, const char *reason,
+                                 uint64_t count) {
+    auto *state = decisions();
+    if (!state || !count)
+        return;
+    stage = stage ?: "unknown";
+    shader = shader && *shader ? shader : "unattributed";
+    route = route ?: "winmac";
+    reason = reason ?: "unspecified";
+    std::array<std::string_view, 4> key{stage, shader, route, reason};
+    bool first;
+    {
+        std::lock_guard lock(state->mutex);
+        auto &entries = state->entries;
+        auto it = entries.lower_bound(key);
+        first = it == entries.end() || entries.key_comp()(key, it->first);
+        if (first)
+            it = entries.emplace_hint(it, DecisionKey{stage, shader, route, reason}, Decisions::Count{});
+        it->second.total += count;
+        it->second.changed = true;
+        state->changed();
+    }
+    if (first && key[2] == "winmac")
+        fprintf(stderr, "martini: rejected stage=%s shader=%s route=%s reason=%s count=%llu\n", stage, shader,
+                route, reason, count);
+}
+
 void *martini_use(const char *shader, const char *route, MTLSize groups, MTLSize threads, uint64_t count) {
     auto *state = profile();
     if (!state || !shader || !route || !count) {
@@ -198,6 +353,8 @@ void martini_timing(void *token, double nanoseconds) {
 }
 
 void martini_flush() {
+    if (auto *state = decisions())
+        state->flush();
     if (auto *state = profile()) {
         dispatch_sync(state->writer, ^{
           state->snapshot(false);
