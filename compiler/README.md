@@ -2,7 +2,27 @@
 
 ## Core concept
 
-We’re working on a native GPU compiler that takes Xbox shaders straight from the game files and produces Metal shaders optimized for Apple Silicon. We use WinMac to decode and analyze the shaders, then generate Metal code directly. For now, we’re testing the compiler offline.
+We’re working on a native GPU compiler that takes Xbox shaders straight from the game files and produces Metal shaders optimized for Apple Silicon. We use WinMac to decode and analyze the shaders, then generate Metal code directly. We can test shaders offline or run supported compute dispatches in WinMac.
+
+## Running in WinMac
+
+Use the existing ARM64 Wine, LLVM-MinGW and ARM64EC SDK from WinMac setup. `make live-build` applies `patches/*.patch` to an archive of the pinned WinMac submodule in `.build/live-winmac`. It builds the Windows guest and the Metal bridge together. Never apply the patches in `vendor/WinMac`.
+
+```sh
+make live GAME="/path/to/game.exe"
+make live-profile GAME="/path/to/game.exe"
+make hot
+```
+
+Both launches disable frame generation and GPU-deferred late entries. They use a separate Wine prefix under `.build` but WinMac shares saves by default. Set `WINMAC_SAVES_FOLDER=0` to keep saves in that prefix. `make run` and `make budget` still use stock WinMac.
+
+At compute pipeline creation the guest passes the original Xbox program and its full BLAKE3 ID alongside the translated shader, including on cache hits. WinMac supplies the fallback pipeline, threadgroup size and resource layout. At submission Martini specializes against the actual root words and caches the most recent variant per pipeline. A supported dispatch binds the original Metal buffers at the view offsets and runs **once**, on the same queue as surrounding work. Compilation errors on this route abort with the shader ID. Both Metal 3 and Metal 4 retain the resources through completion.
+
+The first live contract covers one-dimensional direct raw buffer kernels, including fixed stores and integer atomics. It requires stable buffer descriptors, complete groups, enough bytes in every view and disjoint ranges. Typed views, textures, general flow graphs, indirect dispatches, custom builder variants and graphics still execute through WinMac. This is narrower than offline candidate coverage. There is no shadow execution.
+
+`live-profile` periodically replaces `.build/profile.tsv` with cumulative rows for this run. Set `PROFILE=/absolute/path/run.tsv` on both `live-profile` and `hot` to keep a separate run. `hot` ranks shader/route pairs by measured GPU milliseconds across all grid sizes. Match the full ID in the TSV to `make coverage` output for the compiler blocker. `dxil` means no original container was supplied. Indirect groups appear as `0x0x0` because their values are GPU-owned. Dispatches count encoded work; timings count valid encoder timestamp pairs after completion. One indirect encoder may cover several records. Unsupported counters, clock calibration and sample limits can leave rows untimed. Isolating encoders adds fences and changes scheduling. Use the profile to prioritize work, not to predict frame rate.
+
+`make live-test` checks runtime guards and GPU output against a CPU reference. `make live-bridge-test` submits an Xbox fixture through the patched Wine ABI on both command paths. It checks Martini and a forced bounds fallback independently, including untouched bytes and the selected profile route. Both tests need the offline container cache; the bridge test also needs Metal Shader Converter.
 
 ## Performance goal
 

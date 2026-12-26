@@ -15,7 +15,7 @@ budget: export WINMAC_FRAME_BUDGET := observe
 budget: export WINMAC_METAL_STATS := 1
 budget: export WINMAC_LOG := info
 
-# Offline only. Keep the launcher independent of the local shader caches.
+# The live build shares compiler objects with the offline tools, not their shader caches.
 SAMPLES ?= 15
 OFFLINE_CXX := /usr/bin/clang++
 OFFLINE_FLAGS := -std=c++23 -O2 -Wall -Wextra -Werror -MMD -MP
@@ -55,6 +55,15 @@ $(WINMAC_LIB): vendor/WinMac/Cargo.lock vendor/WinMac/Cargo.toml $(WINMAC_SHADER
 -include .build/inst-native-scan.d .build/native-compiler.d
 
 # Reuse Wine and the cross tools, but keep build outputs and the prefix local to .build.
+PROFILE ?= $(CURDIR)/.build/profile.tsv
+.PHONY: hot
+hot:
+	@test -s "$(PROFILE)" || { echo 'No profile; run make live-profile first.' >&2; exit 1; }
+	@printf '%12s %12s %12s  %-16s %s\n' GPU_ms dispatches timings shader route
+	@awk -F '\t' 'NR>1 { k=$$1 FS $$2; d[k]+=$$5; t[k]+=$$6; ns[k]+=$$7 } \
+	    END {for(k in d) {split(k,a,FS); printf "%12.3f %12d %12d  %-16s %s\n", ns[k]/1e6,d[k],t[k],substr(a[1],1,16),a[2]}}' \
+	    "$(PROFILE)" | LC_ALL=C sort -rn
+
 LIVE_STAGE := .build/live-winmac
 LIVE_BRIDGE := $(LIVE_STAGE)/target/metal-arm64/aarch64-unix/winmac_metal.so
 LIVE_TOOLS := $(CURDIR)/vendor/WinMac/target
@@ -119,7 +128,7 @@ live live-profile: live-game live-build
 	unset WINMAC_METAL_DLL WINMAC_METAL_DYLIB WINEDLLPATH WINMAC_METAL; \
 	unset MARTINI_PROFILE WINMAC_METAL_GPU_TIMES; \
 	if test "$@" = live-profile; then \
-	    export MARTINI_PROFILE="$(CURDIR)/.build/profile.tsv" WINMAC_METAL_GPU_TIMES=2; \
+	    export MARTINI_PROFILE="$(abspath $(PROFILE))" WINMAC_METAL_GPU_TIMES=2; \
 	fi; \
 	export $(LIVE_ENV) WINMAC_WINE_ARM64=1 WINMAC_ARM64EC=1; \
 	export MARTINI_ROOT="$(CURDIR)" WINMAC_METAL_CC="$$WINMAC_LLVM_MINGW/bin/arm64ec-w64-mingw32-clang"; \
