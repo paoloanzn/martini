@@ -35,6 +35,29 @@ bool Kernel::acceptsFlow(const FlowDispatch &d, std::span<const FlowView> views,
     return true;
 }
 
+bool Kernel::acceptsRawFlow(FlowDispatch d, std::span<const FlowView> views) const {
+    if (flowLoop || flowFP32 || !flowTextures.empty() || flow.empty() || views.size() != flow.size() ||
+        !threads || threads > 1024 || rows != 1 || d.groups[1] != 1 || d.groups[2] != 1)
+        return false;
+    uint64_t lanes = uint64_t(d.groups[0]) * threads;
+    for (size_t i = 0; i < flow.size(); ++i) {
+        auto &slot = flow[i];
+        auto &view = views[i];
+        if (!slot.write || slot.typed || slot.binding.step != 1 || !slot.laneStride || slot.laneStride % 4 ||
+            slot.minimumBytes > slot.laneStride || view.identityR32Uint || view.offset % 4 ||
+            view.bytes > SIZE_MAX - view.offset)
+            return false;
+        auto count = std::min<uint64_t>(lanes, slot.laneLimit);
+        if (!count)
+            return false;
+        uint64_t end = (count - 1) * slot.laneStride + slot.minimumBytes;
+        if (end > (1ull << 32) || end > view.bytes)
+            return false;
+    }
+    d.immutableInputs = d.boundedAddresses = d.exclusiveWrites = true;
+    return acceptsFlow(d, views);
+}
+
 bool Kernel::acceptsFragment(const FlowRaster &d, std::span<const FlowView> views) const {
     if (route != Route::FlowFragment || !d.singleSample || !d.fullWrites || !d.noBlend || !d.noDepthStencil ||
         !d.noAlphaOverrides || !d.unobserved || !d.verifiedViews || !d.verifiedLink ||
@@ -596,6 +619,85 @@ struct Flow {
                ") {\n    Colors out;\n" + declarations + body + "    return out;\n}\n";
         return std::move(kernel);
     }
+    // Prove one raw store per slot. Track nonnegative coefficients of gid.x
+    // and tid.x only; unknowns (including phis) never become addresses.
+    void proveRawStores() {
+        if (kernel.flowLoop || kernel.flowFP32 || kernel.rows != 1 || !kernel.flowTextures.empty() ||
+            !std::ranges::all_of(
+                kernel.flow, [](const FlowBinding &b) { return b.write && !b.typed && b.binding.step == 1; }))
+            return;
+        struct Linear {
+            uint32_t group, local;
+        };
+        constexpr uint64_t zero = 1ull << 32; // Tagged literal, not SSA value zero.
+        std::map<uint64_t, Linear> values{{zero, {0, 0}}};
+        std::map<uint64_t, uint32_t> limits;
+        std::vector<const Record *> stores;
+        // Nonnegative shifts and sums cannot wrap on a writing lane if
+        // the final byte address fits. Check coefficient arithmetic separately.
+        for (auto &r : ir.operations) {
+            string_view op = r.name;
+            if (op == "group")
+                values[r.dst[0]] = {1, 0};
+            else if (op == "local")
+                values[r.dst[0]] = {0, 1};
+            else if (op.starts_with("buffer_store_"))
+                stores.push_back(&r);
+            else if (op == "v_cmpx_gt_u32" || op == "v_cmp_gt_u32") {
+                auto x = values.find(r.src[1]);
+                if (r.src[0] >> 32 == 1 && x != values.end() && x->second.group == kernel.threads &&
+                    x->second.local == 1)
+                    limits[r.dst[0]] = uint32_t(r.src[0]);
+            } else {
+                // (A << shift) + B, with zero terms for a plain shift or add.
+                uint64_t a = r.src[0], shift = zero, b = zero;
+                if (op == "v_lshl_add_u32") {
+                    shift = r.src[1];
+                    b = r.src[2];
+                } else if (op == "v_lshlrev_b32") {
+                    shift = r.src[0];
+                    a = r.src[1];
+                } else if (op == "v_add_nc_u32")
+                    b = r.src[1];
+                else if (op != "v_mov_b32")
+                    continue;
+                if (shift >> 32 != 1 || uint32_t(shift) >= 32 || !values.contains(a) || !values.contains(b))
+                    continue;
+                auto scale = 1ull << uint32_t(shift);
+                auto group = values[a].group * scale + values[b].group;
+                auto local = values[a].local * scale + values[b].local;
+                if (group <= UINT32_MAX && local <= UINT32_MAX)
+                    values[r.dst[0]] = {uint32_t(group), uint32_t(local)};
+            }
+        }
+        if (stores.size() != kernel.flow.size())
+            return;
+        for (auto *r : stores) {
+            auto address = values.find(r->src[0]);
+            if (address == values.end())
+                return;
+            auto [group, stride] = address->second;
+            if (group != uint64_t(kernel.threads) * stride)
+                return;
+            auto slot =
+                std::ranges::find(kernel.flow, Binding{r->table, r->offset, 1}, &FlowBinding::binding);
+            if (slot == kernel.flow.end())
+                return;
+            slot->laneStride = stride;
+            // Tighten the grid bound only on the unique edge requiring
+            // (limit > globalX). The decision node may invert the comparison.
+            auto &preds = ir.blocks[r->block].predecessors;
+            if (preds.size() != 1)
+                continue;
+            auto &pred = ir.blocks[preds.front()];
+            if (pred.successors.size() != 2 || pred.successors[0] == pred.successors[1])
+                continue;
+            auto &c = ir.conditions[pred.branch];
+            if (c.atom == Condition::Atom::Lane && c.low <= 1 && c.high <= 1 && c.low != c.high &&
+                pred.successors[c.high ? 0 : 1] == r->block && limits.contains(c.argument))
+                slot->laneLimit = limits.at(c.argument);
+        }
+    }
     Kernel run(std::span<const uint32_t> roots) {
         kernel.flowLoop = ir.operations[0].displacement == 1;
         kernel.flowFP32 = ir.operations[0].packedXY == 1;
@@ -620,6 +722,7 @@ struct Flow {
         check(std::ranges::all_of(live, [&](auto v) { return defined.contains(v); }) &&
               (std::ranges::any_of(kernel.flow, &FlowBinding::write) ||
                std::ranges::any_of(kernel.flowTextures, &FlowBinding::write)));
+        proveRawStores();
         if (kernel.flowFP32)
             kernel.source = "// native:math-safe\n";
         kernel.source += preamble() + "kernel void specialized(\n";

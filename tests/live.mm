@@ -308,6 +308,61 @@ void typedZero(const std::filesystem::path &containers, id<MTLDevice> device, id
     martini_buffer(output, false);
 }
 
+void rawFlow(const std::filesystem::path &containers, id<MTLDevice> device, id<MTLCommandQueue> queue,
+             id<MTLComputePipelineState> stock) {
+    const std::string name = "6a00f3f2f3518924d4edaf0fd90998cde96bbc521b7efbf618a8d63eb44f81e3";
+    auto original = native::read(containers / name.substr(0, 2) / (name + ".bin"));
+    uint8_t hash[32];
+    decodeHash(name, hash);
+    martini_pipeline(stock, original.data(), original.size(), hash);
+    uint32_t roots[8]{};
+    roots[5] = 32;
+    auto heap = [device newBufferWithLength:4 * sizeof(Entry) options:MTLResourceStorageModeShared];
+    auto entries = static_cast<Entry *>(heap.contents) + 1;
+    std::array<id<MTLBuffer>, 3> buffers;
+    for (size_t i = 0; i < 3; ++i) {
+        auto b = [device newBufferWithLength:1280 options:MTLResourceStorageModeShared];
+        if (!b)
+            throw std::runtime_error("flow buffer allocation failed");
+        buffers[i] = b;
+        martini_buffer(b, true);
+        entries[i] = {b.gpuAddress + 16, 0, i == 1 ? 44u : 1004u};
+    }
+    auto check = [&](bool expected) {
+        for (auto buffer : buffers)
+            memset(buffer.contents, 0xa5, buffer.length);
+        auto cb = [queue commandBuffer];
+        auto encoder = [cb computeCommandEncoder];
+        auto retain = [NSMutableArray array];
+        bool ran = martini_dispatch(encoder, stock, heap, roots, sizeof roots, MTLSizeMake(1, 1, 1),
+                                    MTLSizeMake(32, 1, 1), retain, nullptr);
+        [encoder endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (ran != expected || cb.status != MTLCommandBufferStatusCompleted)
+            throw std::runtime_error("wrong live flow route");
+        for (size_t i = 0; i < 3; ++i) {
+            std::vector<uint32_t> reference(320, 0xa5a5a5a5u);
+            for (size_t x = 0; expected && x < (i == 1 ? 2 : 32); ++x) {
+                reference[4 + x * 8] = 0;
+                reference[5 + x * 8] = reference[6 + x * 8] = 1;
+            }
+            if (memcmp(reference.data(), buffers[i].contents, buffers[i].length))
+                throw std::runtime_error("flow store or padding mismatch");
+        }
+    };
+    check(true);
+    entries[1].bytes--;
+    check(false);
+    entries[1].bytes++;
+    entries[2].gpuAddress = entries[0].gpuAddress;
+    check(false);
+    entries[2].gpuAddress = buffers[2].gpuAddress + 16;
+    check(true);
+    for (auto buffer : buffers)
+        martini_buffer(buffer, false);
+}
+
 void test(const std::filesystem::path &containers, const char *path) {
     // WinMac uses the container name (BLAKE3) for profiling. Pin the payload independently.
     const std::string name = "d03e92d301ccb71e7a40d3c5d74d38b8c8d286684be2a89a0c1f6a6a965d1ec3";
@@ -427,6 +482,7 @@ void test(const std::filesystem::path &containers, const char *path) {
 
     auto indirect = martini_indirect(stock, threads, 2);
     typedZero(containers, device, queue, stock);
+    rawFlow(containers, device, queue, stock);
     if (!direct || !indirect || direct == indirect)
         throw std::runtime_error("missing or indistinguishable direct and indirect samples");
     martini_timing(indirect, 0);

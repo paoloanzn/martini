@@ -83,11 +83,15 @@ struct FlowBinding {
     Binding binding;
     bool write, typed;
     uint32_t minimumBytes;
+    // Raw store proof: lane x owns [x * laneStride, (x + 1) * laneStride).
+    // A zero stride means unproven. laneLimit is an exclusive upper bound.
+    uint32_t laneStride = 0, laneLimit = UINT32_MAX;
 };
 struct FlowView {
-    uint64_t allocation;
+    uint64_t allocation; // Stable backing identity, not a view handle.
     size_t bytes;
     bool identityR32Uint;
+    size_t offset = 0; // Byte offset of the view in that allocation.
 };
 struct FlowTexture {
     uint64_t allocation;
@@ -136,6 +140,10 @@ struct Kernel {
     bool acceptsFragment(const FlowRaster &raster, std::span<const FlowView> views) const;
     bool acceptsFlow(const FlowDispatch &dispatch, std::span<const FlowView> views,
                      std::span<const FlowTexture> textures = {}) const;
+    // Direct 1D store-only dispatch. verifiedDescriptors certifies frozen roots,
+    // resident raw views and aligned allocation bases. Supply exact view offsets
+    // and lengths in flow slot order; no caller-supplied address proof is used.
+    bool acceptsRawFlow(FlowDispatch dispatch, std::span<const FlowView> views) const;
     bool isFlow() const { return route == Route::Metal && (!flow.empty() || !flowTextures.empty()); }
     Binding meshlets{}, meshObject{}, meshView{}, meshOrigin{};
     Binding meshPalette{}, meshBoneBase{}, meshOverrides{};

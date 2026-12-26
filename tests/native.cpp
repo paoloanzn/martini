@@ -77,6 +77,85 @@ static void checkFloatExpression() {
            "uint(as_type<float>((a) & 0x7fffffffu))");
 }
 
+// Exercise address analysis on altered SSA operands without changing the container.
+namespace native {
+Kernel lowerFlow(const ShaderIR &, std::span<const uint32_t>);
+}
+static void checkRawFlow(std::span<const uint8_t> program) {
+    native::Coverage ir;
+    auto k = native::compile(program, {}, native::Reduction::Direct, &ir);
+    native::FlowDispatch d{{1, 1, 1}, {32, 1, 1}, true};
+    // Two full outputs and one guarded by x < 2. The final 20 bytes of each
+    // last record are padding, not part of the three-dword store.
+    std::array views{native::FlowView{1, 1004, false, 4}, native::FlowView{2, 1004, false},
+                     native::FlowView{3, 44, false}};
+    auto launch = [&] { return k.acceptsRawFlow(d, views); };
+    assert(launch() && !k.acceptsFlow(d, views));
+    assert(!k.acceptsRawFlow(d, std::span(views).first(2)));
+    for (auto &view : views) {
+        --view.bytes;
+        assert(!launch());
+        ++view.bytes;
+    }
+    auto original = views[0];
+    for (auto invalid : {native::FlowView{0, 1004, false},
+                         {2, 1004, false},
+                         {1, 1004, false, 2},
+                         {1, 1004, true},
+                         {1, 1004, false, SIZE_MAX - 3}}) {
+        views[0] = invalid;
+        assert(!launch());
+    }
+    views[0] = original;
+    d.verifiedDescriptors = false;
+    assert(!launch());
+    d.verifiedDescriptors = true;
+    d.threads[0] = 16;
+    assert(!launch());
+    d.threads[0] = 32;
+    d.groups[1] = 2;
+    assert(!launch());
+    d.groups[1] = 1;
+    d.groups[0] = 2;
+    assert(!launch()); // The second guard uses a phi: conservatively cover every lane.
+    views[1].bytes = 2028;
+    assert(launch());
+    d.boundedAddresses = d.exclusiveWrites = d.immutableInputs = true;
+    auto altered = [&] {
+        auto candidate = native::lowerFlow(ir, {});
+        assert(candidate.isFlow());
+        return candidate.acceptsRawFlow(d, views);
+    };
+    auto &branch = ir.conditions.at(ir.blocks.at(4).branch);
+    std::swap(branch.low, branch.high);
+    assert(!altered()); // The short view is no longer on the x < 2 edge.
+    std::swap(branch.low, branch.high);
+    auto operation = [&](unsigned block, std::string_view name) -> native::Record & {
+        auto it = std::ranges::find_if(
+            ir.operations, [&](const native::Record &op) { return op.block == block && op.name == name; });
+        assert(it != ir.operations.end());
+        return *it;
+    };
+    auto &index = operation(0, "v_lshl_add_u32");
+    index.src[1]--; // Group stride is now half the thread count.
+    assert(!altered());
+    index.src[1]++;
+    auto &store = operation(3, "buffer_store_dwordx3");
+    store.displacement = 24; // Crosses into the next lane's record.
+    views[1].bytes = 1ull << 33;
+    assert(!altered());
+    store.displacement = 0;
+    auto &shift = operation(3, "v_lshlrev_b32");
+    shift.src[0] = shift.src[1]; // Unknown per-lane shift.
+    assert(!altered());
+    shift.src[0] = (1ull << 32) | 3; // Eight bytes cannot hold a twelve-byte store.
+    assert(!altered());
+    shift.src[0] = (1ull << 32) | 26;
+    assert(altered());
+    d.groups[0] = 3;
+    assert(!altered()); // The third group wraps the byte address.
+}
+
 static void checkFlow(const native::Kernel &k) {
     using D = native::FlowDispatch;
     D dispatch{{1, 1, 1}, {k.threads, k.rows, 1}, true, true, true, true};
@@ -89,6 +168,9 @@ static void checkFlow(const native::Kernel &k) {
         textures.push_back({views.size() + i + 1, 64, 32, true, true});
     auto launch = [&] { return k.acceptsFlow(dispatch, views, textures); };
     assert(k.isFlow());
+    if (k.flowLoop || k.flowFP32 || !textures.empty() ||
+        std::ranges::any_of(k.flow, [](auto &b) { return !b.write || b.typed; }))
+        assert(!k.acceptsRawFlow(dispatch, views));
     if (k.flowLoop) {
         assert(!launch());
         dispatch.terminates = true;
@@ -2122,6 +2204,7 @@ int main(int argc, char **argv) {
         assert(!ir.validSites());
     };
     // Slots follow first use, not descriptor offset. Repeated CBV loads and stores reuse their slots.
+    checkRawFlow(load("6a00f3f2f351"));
     flowCase("6a00f3f2f351", 32, 7,
              {{{5, 64, 1}, true, false, 12}, {{5, 0, 1}, true, false, 12}, {{5, 32, 1}, true, false, 12}});
     flowCase("1374616d0445", 1024, 7,

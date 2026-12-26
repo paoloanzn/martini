@@ -213,14 +213,20 @@ static bool dispatchProgram(id<MTLComputePipelineState> stock, id<MTLBuffer> hea
     auto &k = *p->kernel;
     if (k.route != native::Route::Metal)
         return record("winmac:compiler");
-    if (k.isFlow() || k.d16Copy || k.image || k.scatter || k.columns || k.tileFill || k.r32Input ||
-        k.r32Output)
+    if (k.d16Copy || k.image || k.scatter || k.columns || k.tileFill || k.r32Input || k.r32Output)
         return record("winmac:contract");
     if (!groups.width || groups.width > 65535 || groups.height != 1 || groups.depth != 1 || k.rows != 1 ||
         threads.width != k.threads || threads.height != 1 || threads.depth != 1)
         return record("winmac:grid");
     std::array<Buffer, 4> slots;
     std::array bindings{k.input, k.output, k.uniform, k.secondOutput};
+    if (k.isFlow()) {
+        if (k.flow.empty() || k.flow.size() > slots.size() || !k.flowTextures.empty() ||
+            !std::ranges::all_of(k.flow, [](const auto &slot) { return slot.laneStride != 0; }))
+            return record("winmac:contract");
+        for (size_t i = 0; i < k.flow.size(); ++i)
+            bindings[i] = k.flow[i].binding;
+    }
     for (size_t i = 0; i < slots.size(); ++i) {
         if (!resolve(bindings[i], roots, heap, slots[i], k.d16ZeroRoot && i == 1))
             return record(k.d16ZeroRoot ? "winmac:typed-view" : "winmac:descriptor");
@@ -234,7 +240,14 @@ static bool dispatchProgram(id<MTLComputePipelineState> stock, id<MTLBuffer> hea
         (slots[1].object.gpuAddress + slots[1].offset) % k.output.step)
         return record("winmac:alignment");
     size_t lanes = groups.width * threads.width;
-    if (k.d16ZeroRoot) {
+    if (k.isFlow()) {
+        std::array<native::FlowView, 4> views{};
+        for (size_t i = 0; i < k.flow.size(); ++i)
+            views[i] = {slots[i].object.gpuAddress, slots[i].bytes, false, slots[i].offset};
+        native::FlowDispatch launch{{unsigned(groups.width), 1, 1}, {k.threads, 1, 1}, true};
+        if (!k.acceptsRawFlow(launch, std::span(views).first(k.flow.size())))
+            return record("winmac:bounds");
+    } else if (k.d16ZeroRoot) {
         const auto &dst = slots[1];
         auto range =
             k.d16ZeroRange({unsigned(groups.width), 1, 1},
