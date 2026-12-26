@@ -8,6 +8,11 @@
 //! is source count; s_cmpk retains its opcode and has an extended literal RHS;
 //! compares define one boolean at dst[0], even for Wave64. v_cndmask_b32
 //! sources are false, true, condition; s_cselect_b32 is true, false, SCC.
+//! Header packed_xy=1 requires RNE, safe math, normal finite or signed-zero
+//! FP32 inputs/intermediates/results and in-range truncating conversions.
+//! Keep raw bits in SSA. For FP instructions apply table (abs) then offset
+//! (neg) by source bit. Preserve fused operations, legacy multiply's +0 on
+//! zero inputs, and the original source order (including reverse subtract).
 //! Memory width is dwords. Scalar reads use displacement bytes. Vector reads
 //! and writes address src[0]*stride + displacement bytes; store data starts
 //! at src[1], load results at dst[0]. Typed X loads / XYZW stores require
@@ -213,6 +218,7 @@ impl Loops {
 // are deliberately absent. They cannot escape through a phi or a data use.
 #[derive(Default)]
 struct Values {
+    fp32: bool,
     data: HashSet<Value>,
     tables: HashSet<Value>,
     // Low comparison SSA -> high SSA, if any. Require the exact pair at uses.
@@ -277,25 +283,62 @@ fn comparison(name: &str) -> bool {
 }
 
 fn vector(i: &Inst, v: &Valu, wave64: bool, values: &mut Values, r: &mut Record) -> Option<()> {
+    let name = i.name();
+    let test = name
+        .strip_prefix("v_cmp_")
+        .or_else(|| name.strip_prefix("v_cmpx_"));
+    // These opcodes consume raw SSA words, including SGPRs and inline
+    // constants. Only explicit floating-point inputs can take modifiers.
+    let fp = match name {
+        "v_cvt_f32_i32" | "v_cvt_f32_u32" => Some((1, 0)),
+        "v_cvt_i32_f32" | "v_cvt_u32_f32" => Some((1, 1)),
+        "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
+        | "v_fmac_f32" => Some((2, 3)),
+        "v_fma_f32" => Some((3, 7)),
+        _ if matches!(
+            test,
+            Some("eq_f32" | "lg_f32" | "lt_f32" | "le_f32" | "gt_f32" | "ge_f32")
+        ) =>
+        {
+            Some((2, 3))
+        }
+        _ => None,
+    };
+    let allowed = fp.map_or(0, |(_, mask)| mask);
     if *v
         != (Valu {
             dst: v.dst,
             src: v.src.clone(),
+            abs: v.abs & allowed,
+            neg: v.neg & allowed,
             ..Default::default()
         })
     {
         return None;
     }
-    let name = i.name();
+    if let Some((arity, _)) = fp {
+        values.fp32 = true;
+        r.table = v.abs.into();
+        r.offset = v.neg.into();
+        if test.is_none() {
+            let dst @ Reg::V(_) = reg(v.dst?)? else {
+                return None;
+            };
+            values.arguments(r, i, &v.src, arity)?;
+            if name == "v_fmac_f32" {
+                // The accumulator is a real input, not a masked-write dependency.
+                r.src[2] = values.operand(i, v.dst?)?;
+                r.width = 3;
+            }
+            return values.result(r, i, dst);
+        }
+    }
     let words = if wave64 { 2 } else { 1 };
-    if let Some(test) = name
-        .strip_prefix("v_cmp_")
-        .or_else(|| name.strip_prefix("v_cmpx_"))
-    {
+    if let Some(test) = test {
         let Operand::Scalar { code, dwords } = v.dst? else {
             return None;
         };
-        if !comparison(test)
+        if (fp.is_none() && !comparison(test))
             || dwords != words
             || (code == 126) != name.starts_with("v_cmpx_")
             || (code > 106 && code != 126)
@@ -847,6 +890,7 @@ pub(super) fn export(
         report.reason = "flow-phi";
         cfg.validate(p, &values)?;
     }
+    out[0].packed_xy = u32::from(values.fp32);
     report.reason = "flow-store";
     // Export in original site order even if PC and topological orders differ.
     let first = out.partition_point(|r| r.block == u32::MAX);

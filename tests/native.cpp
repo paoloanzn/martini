@@ -1,4 +1,5 @@
 #include "../compiler/compiler.h"
+#include "../compiler/floating.h"
 #include <algorithm>
 #include <bit>
 #include <cassert>
@@ -38,6 +39,44 @@ static void checkSSA() {
     assert(!graph.validSSA());
 }
 
+static void checkFloatExpression() {
+    using native::floatExpression;
+    const std::string args[]{"a", "b", "old", "extra"};
+    auto one = std::span(args).first(1), two = std::span(args).first(2), three = std::span(args).first(3);
+    const std::string missing[]{"a", ""};
+    assert(!floatExpression("v_add_f32", missing, 0, 0, 0, false));
+    assert(!floatExpression("v_cvt_u32_f32", {}, 0, 0, 0, false));
+    assert(!floatExpression("v_cvt_i32_f32", two, 0, 0, 0, false));
+    assert(!floatExpression("v_add_f32", one, 0, 0, 0, false));
+    assert(!floatExpression("v_add_f32", three, 0, 0, 0, false));
+    assert(!floatExpression("v_fmac_f32", two, 0, 0, 0, false));
+    assert(!floatExpression("v_fma_f32", args, 0, 0, 0, false));
+    assert(!floatExpression("v_add_f64", two, 0, 0, 0, false));
+    assert(!floatExpression("v_mul_f32", two, 0, 0, 0, true));
+    for (unsigned omod : {1u, 2u, 3u})
+        assert(!floatExpression("v_mul_f32", two, 0, 0, omod, false));
+    for (bool negate : {false, true}) {
+        unsigned abs = !negate, neg = negate;
+        assert(!floatExpression("v_add_f32", two, abs << 2, neg << 2, 0, false));
+        assert(!floatExpression("v_fmac_f32", three, abs << 2, neg << 2, 0, false));
+        for (auto op : {"v_fmaak_f32", "v_fmamk_f32"})
+            assert(!floatExpression(op, three, abs, neg, 0, false));
+        for (auto op : {"v_cvt_f32_i32", "v_cvt_f32_u32"})
+            assert(!floatExpression(op, one, abs, neg, 0, false));
+    }
+    // abs then negate must restore -0, and FMAC must use the unmodified old destination.
+    const std::string fmac[]{"0x80000000u", "b", "old"};
+    assert(floatExpression("v_fmac_f32", fmac, 1, 1, 0, false) ==
+           "as_type<uint>(fma(as_type<float>(((0x80000000u) & 0x7fffffffu) ^ 0x80000000u), "
+           "as_type<float>((b)), as_type<float>((old))))");
+    auto less = floatExpression("v_cmp_lt_f32", two, 0, 0, 0, false);
+    assert(less && less->contains("as_type<float>((a)) < as_type<float>((b))"));
+    assert(!floatExpression("v_cmp_lt_f32", three, 0, 0, 0, false));
+    assert(floatExpression("v_cvt_f32_i32", one, 0, 0, 0, false) == "as_type<uint>(float(as_type<int>(a)))");
+    assert(floatExpression("v_cvt_u32_f32", one, 1, 0, 0, false) ==
+           "uint(as_type<float>((a) & 0x7fffffffu))");
+}
+
 static void checkFlow(const native::Kernel &k) {
     using D = native::FlowDispatch;
     D dispatch{{1, 1, 1}, {k.threads, k.rows, 1}, true, true, true, true};
@@ -50,6 +89,13 @@ static void checkFlow(const native::Kernel &k) {
         dispatch.terminates = true;
     }
     assert(launch());
+    assert(!k.flowFP32 && !dispatch.verifiedFP32);
+    auto fpKernel = k;
+    fpKernel.flowFP32 = true;
+    assert(!fpKernel.acceptsFlow(dispatch, views));
+    auto verified = dispatch;
+    verified.verifiedFP32 = true;
+    assert(fpKernel.acceptsFlow(verified, views));
     assert(!k.accepts(k.threads * k.rows, SIZE_MAX, SIZE_MAX, SIZE_MAX, true));
     for (auto field :
          {&D::verifiedDescriptors, &D::immutableInputs, &D::boundedAddresses, &D::exclusiveWrites}) {
@@ -643,6 +689,7 @@ static void checkEntityMask(const native::Kernel &vertex, const native::Kernel &
 int main(int argc, char **argv) {
     assert(argc == 2);
     checkSSA();
+    checkFloatExpression();
     using native::Route;
     auto load = [&](std::string prefix) {
         for (auto &entry :

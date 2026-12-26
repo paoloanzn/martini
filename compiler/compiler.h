@@ -93,12 +93,13 @@ struct FlowDispatch {
     // Proof for this exact grid: all effective addresses are aligned, in the
     // corresponding view, without wrap, and no two lanes write the same word.
     bool boundedAddresses = false, exclusiveWrites = false;
-    bool terminates = false; // Independent proof for this dispatch, required for cyclic control flow.
+    bool verifiedFP32 = false; // RNE, normal or signed zero throughout and all conversions in range.
+    bool terminates = false;   // Independent proof for this dispatch, required for cyclic control flow.
 };
 struct Kernel {
     Route route;
     std::vector<FlowBinding> flow{};
-    bool flowLoop = false;
+    bool flowLoop = false, flowFP32 = false;
     bool acceptsFlow(const FlowDispatch &dispatch, std::span<const FlowView> views) const;
     Binding meshlets{}, meshObject{}, meshView{}, meshOrigin{};
     Binding meshPalette{}, meshBoneBase{}, meshOverrides{};

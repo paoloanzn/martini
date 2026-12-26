@@ -1,4 +1,5 @@
 #include "compiler.h"
+#include "floating.h"
 #include "integer.h"
 #include <algorithm>
 #include <set>
@@ -7,7 +8,8 @@ namespace native {
 bool Kernel::acceptsFlow(const FlowDispatch &d, std::span<const FlowView> views) const {
     if (route != Route::Metal || flow.empty() || flow.size() != views.size() ||
         d.threads != std::array{threads, rows, 1u} || !d.verifiedDescriptors || !d.immutableInputs ||
-        !d.boundedAddresses || !d.exclusiveWrites || (flowLoop && !d.terminates))
+        !d.boundedAddresses || !d.exclusiveWrites || (flowLoop && !d.terminates) ||
+        (flowFP32 && !d.verifiedFP32))
         return false;
     for (unsigned count : d.groups)
         if (!count || count > 65535)
@@ -149,7 +151,10 @@ struct Flow {
         check(r.width <= args.size());
         for (unsigned j = 0; j < r.width; ++j)
             args[j] = operand(r.src[j]);
-        auto expr = integerExpression(op, std::span(args).first(r.width));
+        auto operands = std::span(args).first(r.width);
+        auto expr = integerExpression(op, operands);
+        if (!expr && kernel.flowFP32)
+            expr = floatExpression(op, operands, r.table, r.offset, 0, false);
         check(expr.has_value());
         define(r.dst[0], *expr);
     }
@@ -267,6 +272,7 @@ struct Flow {
     }
     Kernel run(std::span<const uint32_t> roots) {
         kernel.flowLoop = ir.operations[0].displacement == 1;
+        kernel.flowFP32 = ir.operations[0].packedXY == 1;
         markLive();
         kernel.threads = ir.operations[0].width;
         kernel.rows = ir.operations[0].stride;
@@ -283,7 +289,9 @@ struct Flow {
             acyclic(records);
         check(std::ranges::all_of(live, [&](auto v) { return defined.contains(v); }) &&
               std::ranges::any_of(kernel.flow, &FlowBinding::write));
-        kernel.source = "#include <metal_stdlib>\nusing namespace metal;\nkernel void specialized(\n";
+        if (kernel.flowFP32)
+            kernel.source = "// native:math-safe\n";
+        kernel.source += "#include <metal_stdlib>\nusing namespace metal;\nkernel void specialized(\n";
         for (size_t i = 0; i < kernel.flow.size(); ++i) {
             string slot = to_string(i);
             kernel.source += string("    device ") + (kernel.flow[i].write ? "" : "const ") + "uint *buf" +

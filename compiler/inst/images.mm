@@ -1,7 +1,9 @@
 #include "archive.h"
 #include "compiler.h"
+#include "floating.h"
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <random>
 #include <vector>
 
@@ -3101,6 +3103,60 @@ void tileFills(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::files
         }
     printf("%zu tile fills matched exact colors, clipped edges and untouched cells\n", std::size(programs));
 }
+void floatExpressions(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+    // Runtime operands: the rounded product is 1, but fused subtraction retains -2^-26.
+    constexpr float a = 1.f + 0x1p-13f, b = 1.f - 0x1p-13f, x = -3.75f;
+    constexpr float product = a * b;
+    constexpr std::array inputs{a, b, -1.f, -0.f, x};
+    auto bits = [](float f) { return std::bit_cast<uint32_t>(f); };
+    auto expr = [](const char *op, std::initializer_list<std::string> args, unsigned abs = 0,
+                   unsigned neg = 0) {
+        auto value = native::floatExpression(op, args, abs, neg, 0, false);
+        if (!value)
+            throw std::runtime_error(std::string("missing float expression: ") + op);
+        return *value;
+    };
+    std::string source = R"(// native:math-safe
+#include <metal_stdlib>
+using namespace metal;
+kernel void specialized(constant uint *v [[buffer(0)]], device uint *out [[buffer(1)]]) {
+)";
+    std::vector<uint32_t> expected;
+    auto emit = [&](const std::string &value, uint32_t reference) {
+        source += "    out[" + std::to_string(expected.size()) + "] = " + value + ";\n";
+        expected.push_back(reference);
+    };
+    emit(expr("v_mul_legacy_f32", {"v[3]", "v[0]"}), bits(0.f));
+    emit(expr("v_mul_f32", {"v[3]", "v[0]"}), bits(-0.f));
+    emit(expr("v_add_f32", {"v[4]", "v[2]"}, 3, 1), bits(-std::abs(x) + 1.f));
+    emit(expr("v_fma_f32", {"v[0]", "v[1]", "v[2]"}), bits(std::fma(a, b, -1.f)));
+    emit(expr("v_add_f32", {expr("v_mul_f32", {"v[0]", "v[1]"}), "v[2]"}), bits(product - 1.f));
+    emit(expr("v_cmp_lt_f32", {"v[4]", "v[2]"}), x < -1.f);
+    emit(expr("v_cmp_lt_f32", {"v[2]", "v[4]"}), -1.f < x);
+    emit(expr("v_cvt_i32_f32", {"v[4]"}), std::bit_cast<uint32_t>(int32_t(x)));
+    auto pipeline = native::compileMetal(device, source + "}\n");
+    auto output = [device newBufferWithLength:std::span(expected).size_bytes()
+                                      options:MTLResourceStorageModeShared];
+    if (!output)
+        throw std::runtime_error("missing float expression buffer");
+    auto actual = static_cast<uint32_t *>(output.contents);
+    std::fill_n(actual, expected.size(), 0xdeadbeefu);
+    auto cb = [queue commandBuffer];
+    auto enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pipeline.state];
+    [enc setBytes:inputs.data() length:sizeof(inputs) atIndex:0];
+    [enc setBuffer:output offset:0 atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted)
+        throw std::runtime_error("float expression dispatch failed");
+    for (unsigned i = 0; i < expected.size(); ++i)
+        if (actual[i] != expected[i])
+            throw std::runtime_error("float expression mismatch at word " + std::to_string(i));
+    printf("%zu safe float expressions matched CPU bits\n", expected.size());
+}
 void computeFlow(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
     constexpr unsigned groups = 2;
     // Descriptor offsets in original memory-site order, not sorted by table position.
@@ -3237,6 +3293,7 @@ void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned sampl
     auto queue = [device newCommandQueue];
     if (!queue)
         throw std::runtime_error("no queue");
+    floatExpressions(device, queue);
     computeFlow(device, queue, root);
     meshDepth(device, queue, root);
     constantFragments(device, queue, root, samples);

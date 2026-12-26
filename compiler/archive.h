@@ -35,7 +35,14 @@ inline Compiled compileMetal(id<MTLDevice> device, const std::string &source) {
     NSURL *url = [NSURL fileURLWithPath:[base stringByAppendingPathExtension:@"archive"]];
     NSError *error = nil;
     NSString *text = @(source.c_str());
-    auto library = [device newLibraryWithSource:text options:nil error:&error];
+    // The marker is part of the archive key: never reuse a fast-math pipeline
+    // for a graph whose operation order and signed-zero behavior are observable.
+    MTLCompileOptions *options = nil;
+    if (source.starts_with("// native:math-safe\n")) {
+        options = [MTLCompileOptions new];
+        options.mathMode = MTLMathModeSafe;
+    }
+    auto library = [device newLibraryWithSource:text options:options error:&error];
     if (!library)
         throw std::runtime_error(error.localizedDescription.UTF8String);
     auto desc = [MTLComputePipelineDescriptor new];
