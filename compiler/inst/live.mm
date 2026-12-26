@@ -153,6 +153,11 @@ static bool dispatchProgram(id<MTLComputePipelineState> stock, id<MTLBuffer> hea
             if (slots[i].object && slots[j].object && overlaps(slots[i], slots[j]))
                 return record("winmac:alias");
     }
+    // Full 8- and 16-byte records may be vector stores. The view offset,
+    // not just the allocation, must preserve the vector's alignment.
+    if ((k.output.step == 8 || k.output.step == 16) &&
+        (slots[1].object.gpuAddress + slots[1].offset) % k.output.step)
+        return record("winmac:alignment");
     size_t lanes = groups.width * threads.width;
     if (k.secondOutput.step ? lanes != 1 || !k.acceptsPair(slots[1].bytes, slots[3].bytes)
                             : !k.accepts(lanes, slots[0].bytes, slots[1].bytes, slots[2].bytes))
