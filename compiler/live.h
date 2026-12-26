@@ -25,6 +25,7 @@ id<MTLRenderPipelineState> martini_draw(id<MTLRenderPipelineState> stock, uint64
                                         bool triangles, bool noCull, bool indirect);
 void martini_buffer(id<MTLBuffer> buffer, bool add);
 void martini_view(id<MTLTexture> view, bool add);
+void martini_image(id<MTLTexture> view, bool add);
 // Keep pending GPU descriptor copies visible to dispatch guards through completion.
 void martini_copy(id<MTLBuffer> destination, size_t offset, size_t bytes, NSMutableArray *__strong *retain);
 // After WinMac's clamp/fence, GPU-owned records are 20 bytes apart. A null

@@ -645,6 +645,135 @@ void rawFlow(const std::filesystem::path &containers, id<MTLDevice> device, id<M
         martini_buffer(buffer, false);
 }
 
+void boundFlow(const std::filesystem::path &containers, id<MTLDevice> device, id<MTLCommandQueue> queue,
+               id<MTLComputePipelineState> stock) {
+    auto publish = [&](const std::string &name) {
+        auto original = native::read(containers / name.substr(0, 2) / (name + ".bin"));
+        uint8_t hash[32];
+        decodeHash(name, hash);
+        martini_pipeline(stock, original.data(), original.size(), hash);
+    };
+    auto make = [&](size_t bytes) {
+        auto b = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!b)
+            throw std::runtime_error("flow resource allocation failed");
+        return b;
+    };
+    uint32_t roots[8] = {0, 0, 0, 0, 32, 96};
+    auto heap = make(10 * sizeof(Entry)), cbv = make(512);
+    auto entries = static_cast<Entry *>(heap.contents);
+    std::array<uint32_t, 128> params;
+    params.fill(0xccccccccu);
+    martini_buffer(cbv, true);
+    auto dispatch = [&](const char *label, MTLSize groups, MTLSize threads, bool expected) {
+        memcpy(cbv.contents, params.data(), cbv.length);
+        auto cb = [queue commandBuffer];
+        auto encoder = [cb computeCommandEncoder];
+        auto retain = [NSMutableArray array];
+        bool ran = martini_dispatch(encoder, stock, heap, roots, sizeof roots, groups, threads, retain,
+                                    nullptr, nullptr);
+        [encoder endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (ran != expected || cb.status != MTLCommandBufferStatusCompleted ||
+            memcmp(cbv.contents, params.data(), cbv.length))
+            throw std::runtime_error(std::string(label) + ": flow route, submission or CBV mismatch");
+    };
+
+    // user[4]: each 16x16 group fills one tile with the CBV word at byte 52.
+    publish("862232eb24a1ccfdf50be045abf17d1f14252ce1136f156b3c565f0866a51515");
+    auto image = entries + roots[4] / 32;
+    image[1] = {cbv.gpuAddress + 256, 0, 256};
+    constexpr size_t width = 53, height = 37;
+    auto makeImage = [&](MTLPixelFormat format) {
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                       width:width
+                                                                      height:height
+                                                                   mipmapped:NO];
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderWrite;
+        auto t = [device newTextureWithDescriptor:desc];
+        if (!t.gpuResourceID._impl)
+            throw std::runtime_error("missing flow image");
+        image[0] = {0, t.gpuResourceID._impl, 0};
+        martini_image(t, true);
+        return t;
+    };
+    auto target = makeImage(MTLPixelFormatR32Uint);
+    auto &fill = params[(256 + 52) / 4];
+    auto checkImage = [&](const char *label, bool expected, MTLSize groups,
+                          MTLSize threads = MTLSizeMake(16, 16, 1)) {
+        uint32_t pixels[height][width];
+        memset(pixels, 0xa5, sizeof pixels);
+        auto region = MTLRegionMake2D(0, 0, width, height);
+        [target replaceRegion:region mipmapLevel:0 withBytes:pixels bytesPerRow:sizeof pixels[0]];
+        dispatch(label, groups, threads, expected);
+        [target getBytes:pixels bytesPerRow:sizeof pixels[0] fromRegion:region mipmapLevel:0];
+        for (size_t y = 0; y < height; ++y)
+            for (size_t x = 0; x < width; ++x) {
+                bool written = expected && x < groups.width * 16 && y < groups.height * 16;
+                if (pixels[y][x] != (written ? fill : 0xa5a5a5a5u))
+                    throw std::runtime_error(std::string(label) + ": flow pixel mismatch");
+            }
+    };
+    fill = 0xffc12345u;
+    checkImage("partial coverage", true, MTLSizeMake(3, 2, 1));
+    fill = 0x81234567u;
+    checkImage("past right edge", true, MTLSizeMake(4, 2, 1));
+    checkImage("past bottom edge", true, MTLSizeMake(2, 3, 1));
+    checkImage("wrong group shape", false, MTLSizeMake(3, 2, 1), MTLSizeMake(32, 8, 1));
+    martini_image(target, false);
+    checkImage("released image ID", false, MTLSizeMake(3, 2, 1));
+    target = makeImage(MTLPixelFormatR32Float);
+    checkImage("wrong image format", false, MTLSizeMake(3, 2, 1));
+    martini_image(target, false);
+
+    // user[5]: six typed UAVs and one CBV. Counts at +48 govern UAVs 0, 2, 5, 1;
+    // only lane zero clears UAVs 3 and 4. Bound UAV 1 by its view and UAV 2 by the grid.
+    publish("6f3102255ddcda6360aff9822c970f85b632f4f349b914dff2d9a70f5ecd451d");
+    auto outputs = entries + roots[5] / 32;
+    outputs[6] = image[1];
+    constexpr uint32_t counts[] = {73, 133, 31, 91};
+    std::copy_n(counts, 4, params.begin() + (256 + 48) / 4);
+    constexpr size_t widths[] = {128, 64, 192, 64, 64, 128}, cleared[] = {73, 64, 128, 1, 1, 31};
+    std::array<id<MTLTexture>, 6> views;
+    for (size_t i = 0; i < views.size(); ++i) {
+        auto b = make(1280);
+        auto d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+                                                                        width:widths[i]
+                                                              resourceOptions:MTLResourceStorageModeShared
+                                                                        usage:MTLTextureUsageShaderWrite];
+        auto t = [b newTextureWithDescriptor:d offset:256 bytesPerRow:widths[i] * 4];
+        if (!t.gpuResourceID._impl)
+            throw std::runtime_error("missing flow buffer view");
+        views[i] = t;
+        martini_buffer(b, true);
+        martini_view(t, true);
+        outputs[i] = {b.gpuAddress + 256, t.gpuResourceID._impl, widths[i] * 4};
+    }
+    for (bool valid : {true, false}) {
+        if (!valid)
+            outputs[1].bytes -= 4; // Last Metal buffer slot no longer matches the registered view.
+        for (auto t : views)
+            memset(t.buffer.contents, 0xa5, t.buffer.length);
+        dispatch(valid ? "seven slots" : "wrong view size", MTLSizeMake(2, 1, 1), MTLSizeMake(64, 1, 1),
+                 valid);
+        for (size_t i = 0; i < views.size(); ++i) {
+            auto b = views[i].buffer;
+            std::vector<uint8_t> reference(b.length, 0xa5);
+            if (valid)
+                std::fill_n(reference.begin() + 256, cleared[i] * 4, 0);
+            if (memcmp(reference.data(), b.contents, b.length))
+                throw std::runtime_error("flow buffer or guard mismatch at UAV " + std::to_string(i));
+        }
+    }
+    for (auto t : views) {
+        martini_view(t, false);
+        martini_buffer(t.buffer, false);
+    }
+    martini_buffer(cbv, false);
+}
+
 void fullscreen(const std::filesystem::path &containers, id<MTLDevice> device, id<MTLCommandQueue> queue) {
     // A real title pair. The stock test PSO draws nothing, so a missing
     // replacement or an accidental clear cannot produce the reference pixels.
@@ -845,8 +974,10 @@ void test(const std::filesystem::path &containers, const char *path) {
     typedZero(containers, device, queue, stock);
     rawFlow(containers, device, queue, stock);
     guardedFlow(device, queue);
-    if (martini_aggressive())
+    if (martini_aggressive()) {
+        boundFlow(containers, device, queue, stock);
         fullscreen(containers, device, queue);
+    }
     if (!direct || !indirect || direct == indirect)
         throw std::runtime_error("missing or indistinguishable direct and indirect samples");
     martini_timing(indirect, 0);
