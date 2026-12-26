@@ -172,6 +172,91 @@ static void checkMesh(const native::Kernel &k, bool cascade = false) {
     assert(!k.meshThreads(draw, many, vertices, object, view, {}, origin));
 }
 
+static void checkSelectedMesh(const native::Kernel &k) {
+    assert(k.route == native::Route::Mesh && k.meshSelected && k.meshAffine);
+    assert(k.meshVertexRoot == 11 && k.meshConstantRoot == 13);
+    assert((k.meshlets == native::Binding{9, 96, 1} && k.meshObject == native::Binding{9, 64, 64} &&
+            k.meshObjectIDs == native::Binding{9, 160, 4} && k.meshVisibility == native::Binding{9, 192, 4} &&
+            k.meshView == native::Binding{9, 256, 416}));
+    // Two instances of one triangle. Only the masked instance selects object 32.
+    std::array<uint32_t, 10> geometry{1, 1, 0, 2, 0, 0, 0, (1u << 7) | (2u << 14), 1u << 16, 2};
+    std::array<uint32_t, 38> vertices{};
+    vertices[0] = (128u << 7) | (8u << 3);
+    vertices[3] = UINT32_MAX; // No UV fetch.
+    vertices[28] = vertices[29] = vertices[30] = std::bit_cast<uint32_t>(1.f);
+    vertices[35] = 2u << 16;
+    vertices[36] = 1;
+    std::array<float, 104> view{};
+    std::array<float, 33 * 16> object{};
+    for (unsigned j : {0u, 5u, 10u})
+        object[j] = object[32 * 16 + j] = view[88 + j] = 1.f;
+    view[103] = 1.f;
+    view[55] = std::bit_cast<float>(0xfffffffeu); // Signed cells (-2,-1), not a float.
+    object[32 * 16 + 3] = -64.f;
+    object[32 * 16 + 7] = -32.f;
+    std::array<uint32_t, 2> objectIDs{0, 0xffff0020u}, visibility{0, 1};
+    constexpr uint32_t root = 0x10000403u; // Descriptor byte 96, remap word 16.
+    native::MeshDraw draw{2, root, true, true, true, true, true, true, true};
+    std::array<uint32_t, 18> words{};
+    words.fill(UINT32_MAX);
+    words[16] = 0;
+    words[17] = 1u << 16;
+    native::MeshRemap remap{15, 96, 128, true, words};
+    native::MeshSelection selection{objectIDs, visibility};
+    auto launch = [&] {
+        return k.meshThreads(draw, geometry, vertices, object, view, remap, {}, {}, selection);
+    };
+    assert(launch() == 32);
+    assert(!k.meshThreads(draw, geometry, vertices, object, view, remap));
+    for (unsigned bit = 27; bit < 32; ++bit) {
+        draw.root = root ^ (1u << bit);
+        assert(!launch());
+    }
+    draw.root = root;
+    remap.heapRoot = 14;
+    assert(!launch());
+    remap.heapRoot = 15;
+    remap.descriptorOffset = 64;
+    assert(!launch());
+    remap.descriptorOffset = 96;
+    remap.identityR32Uint = false;
+    assert(!launch());
+    remap.identityR32Uint = true;
+    remap.heapBytes = 127;
+    assert(!launch());
+    remap.heapBytes = 128;
+    remap.words = std::span(words).first(17);
+    assert(!launch());
+    remap.words = words;
+    for (uint32_t bad : {0x80000000u, 1u, 2u << 16}) { // Divide path, bad meshlet, bad instance.
+        words[17] = bad;
+        assert(!launch());
+    }
+    words[17] = 1u << 16;
+    assert(launch() == 32);
+    // The mask overrides position only after fetching the transform and vertex inputs.
+    assert(!k.meshThreads(draw, geometry, vertices, object, view, remap, {}, {},
+                          {objectIDs, std::span(visibility).first(1)}));
+    assert(!k.meshThreads(draw, geometry, vertices, std::span(object).first(object.size() - 1), view, remap,
+                          {}, {}, selection));
+    visibility[0] = 1;
+    assert(!k.meshThreads(draw, geometry, std::span(vertices).first(37), object, view, remap, {}, {},
+                          selection));
+    assert(!k.meshThreads(draw, geometry, vertices, object, std::span(view).first(103), remap, {}, {},
+                          selection));
+    visibility[0] = visibility[1] = 0;
+    assert(launch() == 32);
+    object[32 * 16] = std::numeric_limits<float>::max(); // X=2 overflows only for instance one.
+    assert(!launch());
+    // Above the vertex reuse threshold a checked ID still needs its new transform.
+    draw.groups = 24576;
+    std::vector<uint32_t> repeated(16 + draw.groups);
+    remap.words = repeated;
+    assert(launch() == 32);
+    repeated.back() = 1u << 16;
+    assert(!launch());
+}
+
 static void checkSkin(const native::Kernel &k) {
     assert(k.route == native::Route::Mesh && k.meshSkin && !k.meshAffine && !k.meshCascade && !k.meshLinear);
     assert(k.meshVertexRoot == 11 && !k.meshConstantRoot && k.meshIndirectSource.empty());
@@ -310,6 +395,10 @@ int main(int argc, char **argv) {
             k.meshObject == native::Binding{9, object, 64} && k.meshView == native::Binding{9, view, 416}));
         checkSkin(k);
     }
+    auto selectedBytes = load("0385670703a4");
+    checkSelectedMesh(native::compile(selectedBytes, {}, native::Reduction::Direct, &meshIR));
+    assert(meshIR.validSSA() && meshIR.validSites() && meshIR.blocks.size() == 30);
+    assert(native::compile(selectedBytes, {}).meshSelected);
     auto cascade = native::compile(load("32f670d4894b"), {}, native::Reduction::Direct, &meshIR);
     assert(cascade.meshAffine && cascade.meshIndirectSource.empty());
     assert(meshIR.validSSA() && meshIR.validSites());

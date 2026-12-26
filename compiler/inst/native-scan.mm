@@ -57,7 +57,10 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
         verifyGraphics(device, k);
         printf("position-only mesh: use meshThreads (32 or 128), table 9 + %u/%u/%u, root SRV %u\n",
                k.meshlets.offset, k.meshObject.offset, k.meshView.offset, k.meshVertexRoot);
-        if (k.meshSkin)
+        if (k.meshSelected)
+            printf("  packed remap only; object IDs user[9]+%u visibility user[9]+%u\n",
+                   k.meshObjectIDs.offset, k.meshVisibility.offset);
+        else if (k.meshSkin)
             printf("  direct only; full single influence, palette user[8]+%u, bone base user[9]+%u\n",
                    k.meshPalette.offset, k.meshBoneBase.offset);
         else
@@ -223,7 +226,7 @@ int main(int argc, char **argv) try {
         unsigned pixels = 0, pixelFallback = 0, uniforms = 0, parity = 0, radial = 0, alpha = 0,
                  materials = 0, depths = 0;
         std::string verifiedFragment, verifiedVertices[2];
-        bool verifiedMesh[2][3]{};
+        bool verifiedMesh[2][4]{};
         unsigned vertices = 0, attributes = 0, tileVertices = 0, vertexFallback = 0, meshes = 0,
                  meshCandidates = 0;
         fs::create_directories(".build/native");
@@ -295,7 +298,8 @@ int main(int argc, char **argv) try {
                         label = "vertex";
                         break;
                     case native::Route::Mesh:
-                        label = k.meshSkin      ? "mesh-skin"
+                        label = k.meshSelected  ? "mesh-selected"
+                                : k.meshSkin    ? "mesh-skin"
                                 : k.meshLinear  ? "mesh-linear"
                                 : k.meshCascade ? "mesh-cascade"
                                 : k.meshAffine  ? "mesh-affine"
@@ -321,9 +325,9 @@ int main(int argc, char **argv) try {
                 }
                 switch (k.route) {
                 case native::Route::Mesh:
-                    if (!verifiedMesh[k.meshSkin][k.meshLinear ? 2 : k.meshAffine]) {
+                    if (!verifiedMesh[k.meshSkin][k.meshSelected ? 3 : k.meshLinear ? 2 : k.meshAffine]) {
                         verifyGraphics(device, k);
-                        verifiedMesh[k.meshSkin][k.meshLinear ? 2 : k.meshAffine] = true;
+                        verifiedMesh[k.meshSkin][k.meshSelected ? 3 : k.meshLinear ? 2 : k.meshAffine] = true;
                     }
                     ++meshCandidates;
                     continue;

@@ -79,6 +79,7 @@ fn exp(target: u8, src: [Option<Operand>; 4]) -> Fields {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Variant {
     Projective,
+    Selected,
     Skin,
     CompactSkin,
     SkinAffine,
@@ -150,13 +151,13 @@ impl Variant {
         match self {
             Self::Projective | Self::Skin | Self::CompactSkin => 32,
             Self::Affine | Self::Linear | Self::Depth | Self::WideCascade => 16,
-            Self::CompactAffine | Self::Cascade => 24,
+            Self::CompactAffine | Self::Cascade | Self::Selected => 24,
             Self::SkinAffine | Self::SkinLinear | Self::SkinCascade => 20,
         }
     }
     fn object_base(self) -> u8 {
         match self {
-            Self::Skin | Self::CompactSkin => 0,
+            Self::Skin | Self::CompactSkin | Self::Selected => 0,
             Self::Projective
             | Self::Linear
             | Self::Depth
@@ -171,6 +172,7 @@ impl Variant {
     fn extra(self) -> usize {
         match self {
             Self::Skin | Self::CompactSkin | Self::SkinAffine => 4,
+            Self::Selected => 13,
             Self::SkinLinear => 7,
             Self::SkinCascade => 10,
             Self::Linear => 3,
@@ -182,7 +184,7 @@ impl Variant {
         match self {
             Self::Linear | Self::SkinLinear => 9,
             Self::Cascade | Self::WideCascade | Self::SkinCascade => 7,
-            Self::Depth => 5,
+            Self::Depth | Self::Selected => 5,
             _ => 1,
         }
     }
@@ -191,6 +193,7 @@ impl Variant {
     fn primitive_regs(self) -> [u8; 5] {
         match self {
             Self::Linear | Self::SkinLinear => [3, 4, 8, 13, 14],
+            Self::Selected => [9, 1, 2, 3, 1],
             Self::Depth => [4, 9, 10, 11, 10],
             Self::Cascade | Self::WideCascade | Self::SkinCascade => [11, 12, 13, 14, 13],
             _ => [5, 6, 7, 8, 7],
@@ -198,6 +201,7 @@ impl Variant {
     }
     fn count_regs(self) -> (u8, u8) {
         match self {
+            Self::Selected => (20, 23),
             Self::Linear | Self::Depth | Self::SkinLinear => (44, 48),
             Self::Projective
             | Self::Skin
@@ -503,22 +507,13 @@ fn code(p: &Program, variant: Variant, [geometry, object, view]: [i32; 3]) -> Op
 fn allocation_exports(p: &Program, variant: Variant) -> Option<()> {
     let extra = variant.extra();
     let exec = pair(126);
-    let vcc = pair(106);
     let lane = v(0);
     let (saved, triangles) = variant.count_regs();
-    let vertex_count = s(saved + 2);
     let stream_base = s(saved + 3);
     let triangle_count = s(triangles);
-    let depth = variant == Variant::Depth;
-    let limit =
-        if variant.cell_relative() || matches!(variant, Variant::Affine | Variant::WideCascade) {
-            s(6)
-        } else {
-            s(14)
-        };
     let block = |b: usize, ops: &[(&str, Fields)]| check_block(p, b + extra, ops);
     let packed = variant.primitive_regs()[0];
-    let [tri, y, z, x, high] = variant.primitive_regs().map(v);
+    let [tri, y, z, _, high] = variant.primitive_regs().map(v);
     block(
         7,
         &[
@@ -548,8 +543,31 @@ fn allocation_exports(p: &Program, variant: Variant) -> Option<()> {
             ("v_or3_b32", valu(tri, &[tri, y, high])),
         ],
     )?;
-    // Both counts are in 1..=128 by construction. Check the otherwise
-    // unreachable invalid-count path as well as the group-lane-zero request.
+    count_exports(p, variant)
+}
+
+fn count_exports(p: &Program, variant: Variant) -> Option<()> {
+    let (saved, triangles) = variant.count_regs();
+    let vertex_count = s(saved + 2);
+    let triangle_count = s(triangles);
+    let exec = pair(126);
+    let vcc = pair(106);
+    let lane = v(0);
+    let block = |b: usize, ops: &[(&str, Fields)]| check_block(p, b + variant.extra(), ops);
+    let [tri, y, z, x, _] = variant.primitive_regs().map(v);
+    let result = if variant == Variant::Selected {
+        v(1)
+    } else {
+        tri
+    };
+    let depth = variant == Variant::Depth;
+    let limit =
+        if variant.cell_relative() || matches!(variant, Variant::Affine | Variant::WideCascade) {
+            s(6)
+        } else {
+            s(14)
+        };
+    // Check the invalid-count path as well as the group-lane-zero request.
     block(
         9,
         &[
@@ -632,8 +650,8 @@ fn allocation_exports(p: &Program, variant: Variant) -> Option<()> {
             ("v_cmp_le_u32", valu(pair(0), &[vertex_count, x])),
             ("s_or_b64", sop(pair(2), &[vcc, pair(2)])),
             ("s_or_b64", sop(pair(0), &[pair(0), pair(2)])),
-            ("v_cndmask_b32", valu(tri, &[tri, lit(1 << 31), pair(0)])),
-            ("exp", primitive(tri)),
+            ("v_cndmask_b32", valu(result, &[tri, lit(1 << 31), pair(0)])),
+            ("exp", primitive(result)),
         ],
     )?;
     block(
@@ -2288,7 +2306,30 @@ fn flow(p: &Program, st: &Structured, variant: Variant) -> Option<()> {
     let skin = variant.skinned();
     let transform = 6 + d;
     let influences = transform - 4;
-    let mut exits = if skin {
+    let selected = variant == Variant::Selected;
+    let mut exits = if selected {
+        vec![
+            branch(2, 1),
+            Jump(3),
+            Jump(3),
+            branch(11, 4),
+            branch(6, 5),
+            Jump(10),
+            branch(8, 7),
+            Jump(8),
+            branch(11, 9),
+            Jump(10),
+            Jump(11),
+            branch(13, 12),
+            Jump(13),
+            branch(15, 14),
+            Jump(16),
+            Jump(16),
+            branch(20, 17),
+            branch(19, 18),
+            Jump(19),
+        ]
+    } else if skin {
         vec![
             branch(transform + 1, 1),
             branch(3, 2),
@@ -2334,12 +2375,34 @@ fn flow(p: &Program, st: &Structured, variant: Variant) -> Option<()> {
         Jump(16 + d),
         End,
     ]);
+    // Only the two packed-result writes are predicated in block 11.
+    // Their lanes branch to 13; the complement computes div/rem in 12.
+    let unpack = if selected {
+        let LaneExit::Branch { when, .. } = *st.exits.get(11)? else {
+            return None;
+        };
+        Some(when)
+    } else {
+        None
+    };
     if !st.discards.is_empty()
         || st.exits.len() != exits.len()
         || st.guards.len() != exits.len()
-        || st.guards.iter().zip(&p.blocks).any(|(guards, block)| {
-            guards.len() != block.insts.len() || guards.iter().any(Option::is_some)
-        })
+        || st
+            .guards
+            .iter()
+            .zip(&p.blocks)
+            .enumerate()
+            .any(|(b, (guards, block))| {
+                guards.len() != block.insts.len()
+                    || guards.iter().enumerate().any(|(i, g)| {
+                        *g != if b == 11 && matches!(i, 2 | 3) {
+                            unpack
+                        } else {
+                            None
+                        }
+                    })
+            })
     {
         return None;
     }
@@ -2363,6 +2426,16 @@ fn flow(p: &Program, st: &Structured, variant: Variant) -> Option<()> {
                 let node = st.bools.node(when)?;
                 let shared = if b >= 6 + d { b - d } else { b };
                 let expected = match shared {
+                    _ if selected && b < transform => match b {
+                        0 | 6 | 13 => (Atom::Uniform(write(0, 15, Reg::Scc)?), no, yes),
+                        3 => (Atom::Uniform(write(3, 3, Reg::Scc)?), no, yes),
+                        4 => (Atom::Uniform(write(4, 1, Reg::Scc)?), yes, no),
+                        8 => (Atom::Uniform(write(8, 3, Reg::Scc)?), no, yes),
+                        11 => (Atom::Lane(write(11, 1, S(126))?), no, yes),
+                        16 => (Atom::Lane(write(16, 3, S(126))?), yes, no),
+                        17 => (Atom::Uniform(write(17, 12, Reg::Scc)?), no, yes),
+                        _ => return None,
+                    },
                     _ if skin && b < transform => {
                         if b == 0 || b >= influences {
                             (
@@ -2550,7 +2623,16 @@ fn outputs(n: &NativeProgram, p: &Program, variant: Variant) -> Option<()> {
     let mut expected = vec![
         export((11 + d, 2), Position(0), [None; 4]),
         primitive(11 + d, 1, 3, variant.primitive_regs()[1])?,
-        primitive(13 + d, 8, 9, variant.primitive_regs()[0])?,
+        primitive(
+            13 + d,
+            8,
+            9,
+            if variant == Variant::Selected {
+                1
+            } else {
+                variant.primitive_regs()[0]
+            },
+        )?,
         export((15 + d, 0), Position(0), position),
     ];
     if variant.parameter_count() != 0 {
@@ -3041,6 +3123,760 @@ fn descriptor_records(
     Some(out)
 }
 
+// Selected meshlets have two optional indirections and an object map.
+// Match even paths excluded by the direct-draw contract. The two heap
+// loads are dynamic and must never be reported as static bindings.
+fn selected_index(p: &Program, geometry: i32, lookup: i32, metadata: i32) -> Option<()> {
+    let block = |b, ops: &[(&str, Fields)]| check_block(p, b, ops);
+    // Group = v5 >> 7. The top three flag bits choose the packing exponent.
+    block(
+        0,
+        &[
+            ("s_mov_b32", sop(s(12), &[s(23)])),
+            ("s_mov_b32", sop(s(1), &[s(20)])),
+            ("s_mov_b32", sop(s(0), &[s(19)])),
+            ("s_mov_b32", sop(s(10), &[s(17)])),
+            ("s_mov_b64", sop(pair(126), &[ALL])),
+            ("s_mov_b32", sop(s(11), &[k(0)])),
+            ("v_mbcnt_lo_u32_b32", valu(v(0), &[ALL, k(0)])),
+            ("s_load_dwordx4", load(scalar(24, 4), pair(10), geometry)),
+            ("v_readfirstlane_b32", valu(s(2), &[v(5)])),
+            ("s_bfe_u32", sop(s(3), &[s(3), lit(0x40018)])),
+            ("v_mbcnt_hi_u32_b32", valu(v(0), &[ALL, v(0)])),
+            ("s_lshr_b32", sop(s(14), &[s(2), k(7)])),
+            ("s_or_b32", sop(s(1), &[s(20), lit(1 << 16)])),
+            ("s_lshr_b32", sop(s(15), &[s(21), k(29)])),
+            ("v_lshl_add_u32", valu(v(0), &[s(3), k(6), v(0)])),
+            ("s_cmp_eq_u32", cmp(s(15), k(0))),
+            ("s_mov_b32", sop(s(2), &[ALL])),
+            ("s_cselect_b64", sop(pair(8), &[pair(126), k(0)])),
+            ("s_mov_b32", sop(s(3), &[lit(285298604)])),
+            ("s_and_b64", sop(pair(106), &[pair(126), pair(8)])),
+            ("s_buffer_load_dword", load(s(4), scalar(24, 4), 0)),
+            ("s_cbranch_vccnz", control(58)),
+        ],
+    )?;
+    // Packed groups compute independent vertex and triangle quotients.
+    block(
+        1,
+        &[
+            ("s_buffer_load_dword", load(s(5), scalar(24, 4), 12)),
+            ("s_lshl_b32", sop(s(14), &[s(14), s(15)])),
+            ("s_and_b32", sop(s(13), &[s(5), lit(127)])),
+            ("s_bfe_u32", sop(s(6), &[s(5), lit(0x70007)])),
+            ("s_add_i32", sop(s(7), &[s(13), k(1)])),
+            ("s_not_b32", sop(s(13), &[s(13)])),
+            ("v_cvt_f32_ubyte0", valu(v(1), &[s(7)])),
+            ("s_add_i32", sop(s(5), &[s(6), k(1)])),
+            ("s_not_b32", sop(s(6), &[s(6)])),
+            ("v_rcp_iflag_f32", valu(v(1), &[v(1)])),
+            ("v_mul_legacy_f32", valu(v(1), &[lit(0x4f7f_fffe), v(1)])),
+            ("v_cvt_u32_f32", valu(v(1), &[v(1)])),
+            ("v_readfirstlane_b32", valu(s(17), &[v(1)])),
+            ("s_mul_i32", sop(s(13), &[s(13), s(17)])),
+            ("s_mul_hi_u32", sop(s(13), &[s(17), s(13)])),
+            ("s_add_i32", sop(s(17), &[s(17), s(13)])),
+            ("v_mul_hi_u32", valu(v(1), &[v(0), s(17)])),
+            ("v_mul_lo_u32", valu(v(2), &[v(1), s(7)])),
+            ("v_add_nc_u32", valu(v(3), &[k(1), v(1)])),
+            ("v_sub_nc_u32", valu(v(2), &[v(0), v(2)])),
+            ("v_cmp_le_u32", valu(pair(106), &[s(7), v(2)])),
+            ("v_cndmask_b32", valu(v(1), &[v(1), v(3), pair(106)])),
+            ("v_subrev_nc_u32", valu(v(3), &[s(7), v(2)])),
+            ("v_cndmask_b32", valu(v(2), &[v(2), v(3), pair(106)])),
+            ("v_cmp_le_u32", valu(pair(106), &[s(7), v(2)])),
+            ("v_add_nc_u32", valu(v(2), &[k(1), v(1)])),
+            ("v_cndmask_b32", valu(v(1), &[v(1), v(2), pair(106)])),
+            ("v_cvt_f32_ubyte0", valu(v(2), &[s(5)])),
+            ("v_rcp_iflag_f32", valu(v(2), &[v(2)])),
+            ("v_mul_legacy_f32", valu(v(2), &[lit(0x4f7f_fffe), v(2)])),
+            ("v_cvt_u32_f32", valu(v(2), &[v(2)])),
+            ("v_readfirstlane_b32", valu(s(7), &[v(2)])),
+            ("s_mul_i32", sop(s(6), &[s(6), s(7)])),
+            ("s_mul_hi_u32", sop(s(6), &[s(7), s(6)])),
+            ("s_add_i32", sop(s(7), &[s(7), s(6)])),
+            ("v_mul_hi_u32", valu(v(2), &[v(0), s(7)])),
+            ("v_mul_lo_u32", valu(v(3), &[v(2), s(5)])),
+            ("v_add_nc_u32", valu(v(4), &[k(1), v(2)])),
+            ("v_sub_nc_u32", valu(v(3), &[v(0), v(3)])),
+            ("v_cmp_le_u32", valu(pair(106), &[s(5), v(3)])),
+            ("v_cndmask_b32", valu(v(2), &[v(2), v(4), pair(106)])),
+            ("v_subrev_nc_u32", valu(v(4), &[s(5), v(3)])),
+            ("v_cndmask_b32", valu(v(3), &[v(3), v(4), pair(106)])),
+            ("v_cmp_le_u32", valu(pair(106), &[s(5), v(3)])),
+            ("v_add_nc_u32", valu(v(3), &[k(1), v(2)])),
+            ("v_cndmask_b32", valu(v(5), &[v(2), v(3), pair(106)])),
+            ("v_add_nc_u32", valu(v(2), &[s(14), v(1)])),
+            ("s_branch", control(4)),
+        ],
+    )?;
+    // Unpacked: one group index, no per-lane instance offset.
+    block(
+        2,
+        &[
+            ("v_mov_b32", valu(v(5), &[k(0)])),
+            ("v_mov_b32", valu(v(2), &[s(14)])),
+            ("v_mov_b32", valu(v(1), &[v(5)])),
+        ],
+    )?;
+    // Bit 28 clear keeps the -1 sentinel and skips both heap arms.
+    block(
+        3,
+        &[
+            ("v_mov_b32", valu(v(3), &[ALL])),
+            ("s_and_b32", sop(s(5), &[s(21), lit(1 << 28)])),
+            ("s_and_b32", sop(s(19), &[s(4), lit(0x1ffff)])),
+            ("s_cmp_eq_u32", cmp(s(5), k(0))),
+            ("s_mov_b32", sop(s(18), &[k(0)])),
+            ("s_mov_b32", sop(s(13), &[k(0)])),
+            ("s_mov_b32", sop(s(17), &[k(0)])),
+            ("s_cbranch_scc1", control(50)),
+        ],
+    )?;
+    // Bit 27 selects metadata indirection instead of the direct heap index.
+    block(
+        4,
+        &[
+            ("s_and_b32", sop(s(4), &[s(21), lit(1 << 27)])),
+            ("s_cmp_eq_u32", cmp(s(4), k(0))),
+            ("s_cbranch_scc0", control(10)),
+        ],
+    )?;
+    block(
+        5,
+        &[
+            ("s_and_b32", sop(s(4), &[s(21), lit(1023)])),
+            ("s_lshl_b32", sop(s(4), &[s(4), k(5)])),
+            ("s_load_dwordx4", indirect(scalar(4, 4), pair(12), 4)),
+            ("s_lshr_b32", sop(s(12), &[s(21), k(6)])),
+            ("s_and_b32", sop(s(12), &[s(12), lit(0x1ffff0)])),
+            ("v_add_nc_u32", valu(v(3), &[s(12), v(2)])),
+            ("s_branch", control(33)),
+        ],
+    )?;
+    block(
+        6,
+        &[
+            ("s_load_dwordx4", load(scalar(4, 4), pair(16), lookup)),
+            ("s_lshl_b32", sop(s(18), &[s(21), k(2)])),
+            ("v_mov_b32", valu(v(4), &[v(2)])),
+            ("s_and_b32", sop(s(18), &[s(18), lit(0x1fff_fffc)])),
+            ("s_and_b64", sop(pair(106), &[pair(126), pair(8)])),
+            ("s_buffer_load_dword", indirect(s(4), scalar(4, 4), 18)),
+            ("s_mov_b32", sop(s(18), &[k(0)])),
+            ("s_cbranch_vccnz", control(4)),
+        ],
+    )?;
+    block(
+        7,
+        &[
+            ("s_lshr_b32", sop(s(18), &[s(4), k(15)])),
+            ("s_add_i32", sop(s(5), &[s(18), ALL])),
+            ("v_min_u32", valu(v(4), &[s(5), v(2)])),
+        ],
+    )?;
+    // 0x7fff also produces the sentinel. Other keys index 16-entry lists.
+    block(
+        8,
+        &[
+            (
+                "s_movk_i32",
+                Fields::Sop {
+                    dst: Some(s(5)),
+                    src: vec![],
+                    imm: Some(32767),
+                },
+            ),
+            ("v_mov_b32", valu(v(3), &[ALL])),
+            ("s_and_b32", sop(s(30), &[s(4), s(5)])),
+            ("s_cmp_eq_u32", cmp(s(30), s(5))),
+            ("s_cbranch_scc1", control(14)),
+        ],
+    )?;
+    block(
+        9,
+        &[
+            ("s_load_dwordx4", load(scalar(4, 4), pair(16), metadata)),
+            ("v_lshl_add_u32", valu(v(3), &[s(30), k(4), v(4)])),
+            ("s_buffer_load_dword", load(s(4), scalar(4, 4), 2040)),
+            ("s_lshl_b32", sop(s(4), &[s(4), k(5)])),
+            ("s_load_dwordx4", indirect(scalar(4, 4), pair(12), 4)),
+        ],
+    )?;
+    block(10, &[("buffer_load_format_x", buffer(3, 1, 3, 4, true))])?;
+    // Nonnegative packed keys supply the object and record directly. Only
+    // the complementary lanes execute the corrected division below.
+    block(
+        11,
+        &[
+            ("s_mov_b64", sop(pair(4), &[pair(126)])),
+            ("v_cmpx_lt_i32", valu(pair(126), &[ALL, v(3)])),
+            ("v_lshrrev_b32", valu(v(9), &[k(16), v(3)])),
+            ("v_and_b32", valu(v(2), &[lit(65535), v(3)])),
+            ("s_andn2_b64", sop(pair(126), &[pair(4), pair(126)])),
+            ("s_cbranch_execz", control(25)),
+        ],
+    )?;
+    // Unsigned quotient -> v9 (object map); remainder -> v2 (meshlet).
+    block(
+        12,
+        &[
+            ("v_cvt_f32_u32", valu(v(3), &[s(19)])),
+            ("s_sub_i32", sop(s(7), &[k(0), s(19)])),
+            ("v_rcp_iflag_f32", valu(v(3), &[v(3)])),
+            ("v_mul_legacy_f32", valu(v(3), &[lit(0x4f7f_fffe), v(3)])),
+            ("v_cvt_u32_f32", valu(v(3), &[v(3)])),
+            ("v_readfirstlane_b32", valu(s(6), &[v(3)])),
+            ("s_mul_i32", sop(s(7), &[s(7), s(6)])),
+            ("s_mul_hi_u32", sop(s(7), &[s(6), s(7)])),
+            ("s_add_i32", sop(s(6), &[s(6), s(7)])),
+            ("v_mul_hi_u32", valu(v(3), &[v(2), s(6)])),
+            ("v_mul_lo_u32", valu(v(4), &[v(3), s(19)])),
+            ("v_add_nc_u32", valu(v(6), &[k(1), v(3)])),
+            ("v_sub_nc_u32", valu(v(2), &[v(2), v(4)])),
+            ("v_cmp_le_u32", valu(pair(106), &[s(19), v(2)])),
+            ("v_subrev_nc_u32", valu(v(4), &[s(19), v(2)])),
+            ("v_cndmask_b32", valu(v(3), &[v(3), v(6), pair(106)])),
+            ("v_cndmask_b32", valu(v(7), &[v(2), v(4), pair(106)])),
+            ("v_add_nc_u32", valu(v(4), &[k(1), v(3)])),
+            ("v_cmp_le_u32", valu(pair(106), &[s(19), v(7)])),
+            ("v_subrev_nc_u32", valu(v(6), &[s(19), v(7)])),
+            ("v_cndmask_b32", valu(v(9), &[v(3), v(4), pair(106)])),
+            ("v_cndmask_b32", valu(v(2), &[v(7), v(6), pair(106)])),
+        ],
+    )?;
+    Some(())
+}
+
+fn selected_geometry(p: &Program, object: i32, ids: i32, mask: i32, view: i32) -> Option<()> {
+    let block = |b, ops: &[(&str, Fields)]| check_block(p, b, ops);
+    let at = |mut fields: Fields, bytes| {
+        if let Fields::Buffer { offset, .. } = &mut fields {
+            *offset = bytes;
+        }
+        fields
+    };
+    // Header at 12 + 16 * record. Keep the two high stream-offset bits.
+    block(
+        13,
+        &[
+            ("s_mov_b64", sop(pair(126), &[pair(4)])),
+            ("v_lshlrev_b32", valu(v(2), &[k(4), v(2)])),
+            ("s_buffer_load_dwordx2", load(pair(4), scalar(24, 4), 0)),
+            ("s_and_b64", sop(pair(106), &[pair(126), pair(8)])),
+            ("buffer_load_dwordx2", at(buffer(2, 2, 2, 24, false), 12)),
+            ("s_lshl_b32", sop(s(4), &[s(4), k(4)])),
+            ("s_and_b32", sop(s(6), &[s(4), lit(0x1ffff0)])),
+            ("s_lshl_b32", sop(s(4), &[s(5), k(2)])),
+            ("s_or_b32", sop(s(28), &[s(6), k(12)])),
+            ("s_add_i32", sop(s(4), &[s(28), s(4)])),
+            ("v_and_b32", valu(v(4), &[lit(65535), v(3)])),
+            ("v_lshlrev_b32", valu(v(6), &[k(2), v(2)])),
+            ("v_and_b32", valu(v(7), &[lit(127), v(2)])),
+            ("v_bfe_u32", valu(v(8), &[v(2), k(7), k(7)])),
+            ("v_lshrrev_b32", valu(v(3), &[k(16), v(3)])),
+            ("v_lshlrev_b32", valu(v(2), &[k(1), v(2)])),
+            ("v_and_or_b32", valu(v(6), &[v(6), lit(1 << 16), v(4)])),
+            ("v_add_nc_u32", valu(v(11), &[k(1), v(7)])),
+            ("v_add_nc_u32", valu(v(4), &[k(1), v(8)])),
+            ("v_and_or_b32", valu(v(3), &[v(2), lit(1 << 16), v(3)])),
+            ("v_lshl_add_u32", valu(v(10), &[v(6), k(1), s(4)])),
+            ("v_mov_b32", valu(v(2), &[k(0)])),
+            ("s_cbranch_vccnz", control(17)),
+        ],
+    )?;
+    block(
+        14,
+        &[
+            ("v_mul_lo_u32", valu(v(1), &[v(11), v(1)])),
+            ("s_lshl_b32", sop(s(4), &[k(1), s(15)])),
+            ("v_mul_lo_u32", valu(v(2), &[v(11), v(5)])),
+            ("s_add_i32", sop(s(4), &[s(14), s(4)])),
+            ("s_min_u32", sop(s(4), &[s(4), s(18)])),
+            ("s_sub_i32", sop(s(4), &[s(4), s(14)])),
+            ("v_sub_nc_u32", valu(v(12), &[v(0), v(1)])),
+            ("v_mul_lo_u32", valu(v(1), &[v(4), v(5)])),
+            ("v_mul_lo_u32", valu(v(11), &[s(4), v(11)])),
+            ("v_mul_lo_u32", valu(v(4), &[s(4), v(4)])),
+            ("v_sub_nc_u32", valu(v(1), &[v(0), v(1)])),
+            ("s_branch", control(2)),
+        ],
+    )?;
+    block(
+        15,
+        &[
+            ("v_mov_b32", valu(v(1), &[v(0)])),
+            ("v_mov_b32", valu(v(12), &[v(0)])),
+        ],
+    )?;
+    // Unpacked counts are uniform across both Wave64 waves.
+    block(
+        16,
+        &[
+            ("v_readfirstlane_b32", valu(s(22), &[v(11)])),
+            ("v_readfirstlane_b32", valu(s(23), &[v(4)])),
+            ("s_mov_b64", sop(pair(20), &[pair(126)])),
+            ("v_cmpx_lt_u32", valu(pair(126), &[v(0), v(11)])),
+            ("s_cbranch_execz", control(161)),
+        ],
+    )?;
+    // 16-bit remap, packed XYZ and the exact three-way permutation.
+    block(
+        17,
+        &[
+            ("v_lshl_add_u32", valu(v(5), &[v(12), k(1), v(10)])),
+            ("s_buffer_load_dword", load(s(8), scalar(0, 4), 0)),
+            (
+                "s_buffer_load_dwordx4",
+                load(scalar(4, 4), scalar(0, 4), 96),
+            ),
+            ("v_and_b32", valu(v(6), &[lit(0x7ffffffc), v(5)])),
+            ("v_lshrrev_b32", valu(v(5), &[k(1), v(5)])),
+            ("buffer_load_dword", buffer(6, 1, 6, 24, false)),
+            ("v_and_b32", valu(v(5), &[k(1), v(5)])),
+            ("v_cmp_eq_u32", valu(pair(106), &[k(1), v(5)])),
+            ("s_lshr_b32", sop(s(9), &[s(8), k(7)])),
+            ("s_lshr_b32", sop(s(8), &[s(8), k(3)])),
+            ("s_and_b32", sop(s(9), &[s(9), lit(0x1fffffc)])),
+            ("s_and_b32", sop(s(8), &[s(8), k(60)])),
+            ("s_cmp_eq_u32", cmp(s(7), k(0))),
+            ("v_and_b32", valu(v(7), &[lit(65535), v(6)])),
+            ("v_lshrrev_b32", valu(v(6), &[k(16), v(6)])),
+            ("v_cndmask_b32", valu(v(5), &[v(7), v(6), pair(106)])),
+            ("v_mad_u32_u24", valu(v(5), &[s(8), v(5), s(9)])),
+            ("buffer_load_dwordx2", buffer(5, 2, 5, 0, false)),
+            (
+                "s_buffer_load_dwordx4",
+                load(scalar(0, 4), scalar(0, 4), 112),
+            ),
+            ("v_lshlrev_b32", valu(v(7), &[k(8), v(6)])),
+            (
+                "v_cvt_f32_u32",
+                Fields::Valu(Valu {
+                    dst: Some(v(6)),
+                    src: vec![v(6)],
+                    sdwa: Some(Sdwa {
+                        dst_sel: 6,
+                        dst_unused: 0,
+                        src_sel: [5, 0],
+                        sext: 0,
+                    }),
+                    ..Valu::default()
+                }),
+            ),
+            ("v_perm_b32", valu(v(7), &[v(7), v(5), lit(201721088)])),
+            ("v_lshrrev_b32", valu(v(5), &[k(8), v(5)])),
+            ("v_cvt_f32_u32", valu(v(8), &[v(7)])),
+            ("v_cvt_f32_u32", valu(v(5), &[v(5)])),
+            ("v_fma_f32", valu(v(7), &[v(6), s(2), s(6)])),
+            ("v_fma_f32", valu(v(6), &[v(8), s(1), s(5)])),
+            ("v_fma_f32", valu(v(5), &[v(5), s(0), s(4)])),
+            ("s_cbranch_scc1", control(9)),
+        ],
+    )?;
+    block(
+        18,
+        &[
+            ("s_cmp_eq_u32", cmp(s(7), k(1))),
+            ("s_cselect_b64", sop(pair(0), &[pair(126), k(0)])),
+            ("v_cndmask_b32", valu(v(8), &[v(5), v(6), pair(0)])),
+            ("v_cndmask_b32", valu(v(6), &[v(6), v(7), pair(0)])),
+            ("v_cndmask_b32", valu(v(5), &[v(7), v(5), pair(0)])),
+            ("v_mov_b32", valu(v(7), &[v(8)])),
+        ],
+    )?;
+    // Object map low 16 bits select three float4 rows and a visibility bit.
+    // Preserve cell translation rounding: t=trunc(row.w/32), then
+    // fma(32,t-cell,fma(-32,t,row.w-origin)). Z uses row.w-origin.
+    block(
+        19,
+        &[
+            ("s_load_dwordx4", load(scalar(0, 4), pair(10), object)),
+            ("s_load_dwordx4", load(scalar(4, 4), pair(10), ids)),
+            ("buffer_load_dword", buffer(20, 1, 9, 4, true)),
+            ("s_load_dwordx4", load(scalar(4, 4), pair(10), mask)),
+            ("v_and_b32", valu(v(16), &[lit(65535), v(20)])),
+            ("v_bfe_u32", valu(v(21), &[v(20), k(5), k(11)])),
+            ("buffer_load_dwordx4", buffer(8, 4, 16, 0, true)),
+            ("buffer_load_dwordx4", at(buffer(12, 4, 16, 0, true), 16)),
+            ("buffer_load_dwordx4", at(buffer(16, 4, 16, 0, true), 32)),
+            ("buffer_load_dword", buffer(21, 1, 21, 4, true)),
+            ("s_load_dwordx4", load(scalar(0, 4), pair(10), view)),
+            (
+                "s_buffer_load_dwordx4",
+                load(scalar(16, 4), scalar(0, 4), 208),
+            ),
+            (
+                "s_buffer_load_dwordx16",
+                load(scalar(0, 16), scalar(0, 4), 352),
+            ),
+            ("s_bfe_i32", sop(s(29), &[s(19), lit(0x100000)])),
+            ("v_cvt_f32_i32", valu(v(23), &[s(29)])),
+            ("v_mul_legacy_f32", valu(v(22), &[lit(0x3d00_0000), v(11)])),
+            ("v_mul_legacy_f32", valu(v(8), &[v(8), v(7)])),
+            ("v_subrev_f32", valu(v(11), &[s(16), v(11)])),
+            ("v_mul_legacy_f32", valu(v(24), &[lit(0x3d00_0000), v(15)])),
+            ("s_bfe_i32", sop(s(16), &[s(19), lit(0x100010)])),
+            ("v_trunc_f32", valu(v(22), &[v(22)])),
+            ("v_fmac_f32", valu(v(8), &[v(6), v(12)])),
+            ("v_mul_legacy_f32", valu(v(9), &[v(9), v(7)])),
+            ("v_subrev_f32", valu(v(12), &[s(17), v(15)])),
+            ("v_cvt_f32_i32", valu(v(25), &[s(16)])),
+            ("v_fmac_f32", valu(v(11), &[lit(0xc200_0000), v(22)])),
+            ("v_sub_f32", valu(v(15), &[v(22), v(23)])),
+            ("v_trunc_f32", valu(v(22), &[v(24)])),
+            ("v_mul_legacy_f32", valu(v(7), &[v(10), v(7)])),
+            ("v_fmac_f32", valu(v(9), &[v(6), v(13)])),
+            ("v_fmac_f32", valu(v(8), &[v(5), v(16)])),
+            ("v_fmac_f32", valu(v(11), &[lit(0x4200_0000), v(15)])),
+            ("v_fmac_f32", valu(v(12), &[lit(0xc200_0000), v(22)])),
+            ("v_sub_f32", valu(v(10), &[v(22), v(25)])),
+            ("v_fmac_f32", valu(v(7), &[v(6), v(14)])),
+            ("v_fmac_f32", valu(v(9), &[v(5), v(17)])),
+            ("v_add_f32", valu(v(6), &[v(11), v(8)])),
+            ("v_subrev_f32", valu(v(8), &[s(18), v(19)])),
+            ("v_fmac_f32", valu(v(12), &[lit(0x4200_0000), v(10)])),
+            ("v_fmac_f32", valu(v(7), &[v(5), v(18)])),
+            ("v_mul_legacy_f32", valu(v(10), &[s(2), v(6)])),
+            ("v_mul_legacy_f32", valu(v(11), &[s(1), v(6)])),
+            ("v_add_f32", valu(v(16), &[v(12), v(9)])),
+            ("v_mul_legacy_f32", valu(v(9), &[s(3), v(6)])),
+            ("v_mul_legacy_f32", valu(v(6), &[s(0), v(6)])),
+            // The shift is masked to five bits. A set bit selects (0,0,0,1).
+            ("v_lshlrev_b32", valu(v(12), &[v(20), k(1)])),
+            ("v_add_f32", valu(v(8), &[v(7), v(8)])),
+            ("v_fmac_f32", valu(v(11), &[s(5), v(16)])),
+            ("v_fmac_f32", valu(v(10), &[s(6), v(16)])),
+            ("v_fmac_f32", valu(v(6), &[s(4), v(16)])),
+            ("v_fmac_f32", valu(v(9), &[s(7), v(16)])),
+            ("v_and_b32", valu(v(5), &[v(21), v(12)])),
+            ("v_fmac_f32", valu(v(11), &[s(9), v(8)])),
+            ("v_fmac_f32", valu(v(10), &[s(10), v(8)])),
+            ("v_fmac_f32", valu(v(6), &[s(8), v(8)])),
+            ("v_fmac_f32", valu(v(9), &[s(11), v(8)])),
+            ("v_cmp_ne_u32", valu(pair(106), &[k(0), v(5)])),
+            ("v_add_f32", valu(v(7), &[s(14), v(10)])),
+            ("v_add_f32", valu(v(5), &[s(12), v(6)])),
+            ("v_add_f32", valu(v(6), &[s(13), v(11)])),
+            ("v_add_f32", valu(v(8), &[s(15), v(9)])),
+            ("v_cndmask_b32", valu(v(7), &[v(7), k(0), pair(106)])),
+            ("v_cndmask_b32", valu(v(5), &[v(5), k(0), pair(106)])),
+            ("v_cndmask_b32", valu(v(6), &[v(6), k(0), pair(106)])),
+            (
+                "v_cndmask_b32",
+                valu(v(8), &[v(8), Operand::Const(242), pair(106)]),
+            ),
+        ],
+    )?;
+    // The triangle mask is independent of the vertex mask.
+    block(
+        20,
+        &[
+            ("s_mov_b64", sop(pair(126), &[pair(20)])),
+            ("s_mov_b64", sop(pair(0), &[pair(126)])),
+            ("v_cmpx_lt_u32", valu(pair(126), &[v(0), v(4)])),
+            ("s_cbranch_execz", control(20)),
+        ],
+    )?;
+    block(
+        21,
+        &[
+            ("v_add_nc_u32", valu(v(1), &[v(1), v(3)])),
+            ("v_lshl_add_u32", valu(v(1), &[v(1), k(2), s(28)])),
+            ("buffer_load_dword", buffer(1, 1, 1, 24, false)),
+            ("v_and_b32", valu(v(3), &[lit(127), v(1)])),
+            ("v_bfe_u32", valu(v(4), &[v(1), k(7), k(7)])),
+            ("v_bfe_u32", valu(v(1), &[v(1), k(14), k(7)])),
+            ("v_add_nc_u32", valu(v(3), &[v(3), v(2)])),
+            ("v_add_lshl_u32", valu(v(4), &[v(4), v(2), k(10)])),
+            ("v_add_lshl_u32", valu(v(1), &[v(1), v(2), k(20)])),
+            ("v_or3_b32", valu(v(9), &[v(3), v(4), v(1)])),
+        ],
+    )?;
+    count_exports(p, Variant::Selected)
+}
+
+// The direct sentinel is -1. In block 11 the packed writes preserve the
+// previous v2 on negative lanes; those lanes alone execute block 12.
+fn selected_ssa(p: &Program) -> Option<()> {
+    let inst = |b: usize, i: usize| &p.blocks[b].insts[i];
+    let write = |b, i, r| inst(b, i).write(V(r));
+    let phi = |b: usize, r| p.blocks[b].phis.iter().find(|f| f.reg == V(r));
+    for (b, preds) in [
+        (3, &[1, 2][..]),
+        (10, &[5, 9]),
+        (11, &[3, 8, 10]),
+        (13, &[11, 12]),
+        (16, &[14, 15]),
+        (20, &[16, 19]),
+        (22, &[20, 21]),
+    ] {
+        if p.blocks[b].preds != preds {
+            return None;
+        }
+    }
+    let group = phi(3, 2)?;
+    let key = phi(11, 3)?;
+    let meshlet = phi(13, 2)?;
+    let instance = phi(13, 9)?;
+    if inst(2, 1).read(S(14))? != inst(0, 11).write(S(14))?
+        || group.args != [write(1, 46, 2)?, write(2, 1, 2)?]
+        || key.args != [write(3, 0, 3)?, write(8, 1, 3)?, write(10, 0, 3)?]
+        || inst(11, 3).read(V(2))? != group.value
+        || inst(12, 9).read(V(2))? != write(11, 3, 2)?
+        || meshlet.args != [write(11, 3, 2)?, write(12, 21, 2)?]
+        || instance.args != [write(11, 2, 9)?, write(12, 20, 9)?]
+        || inst(13, 1).read(V(2))? != meshlet.value
+        || inst(13, 4).read(V(2))? != write(13, 1, 2)?
+        || inst(19, 2).read(V(9))? != instance.value
+    {
+        return None;
+    }
+    for i in [1, 2, 3] {
+        if inst(11, i).read(V(3))? != key.value {
+            return None;
+        }
+    }
+    for r in [126, 127] {
+        if inst(11, 2).read(S(r))? != inst(11, 1).write(S(r))?
+            || inst(11, 3).read(S(r))? != inst(11, 1).write(S(r))?
+            || inst(12, 9).read(S(r))? != inst(11, 4).write(S(r))?
+            || inst(13, 0).read(S(r - 122))? != inst(11, 0).write(S(r - 122))?
+        {
+            return None;
+        }
+    }
+    // The unpacked path uses the original lane and adds no index bias.
+    for (r, packed, other, unpacked, b, i) in [
+        (1, 10, 15, 0, 21, 0),
+        (2, 2, 13, 21, 21, 6),
+        (4, 9, 13, 18, 16, 1),
+        (11, 8, 13, 17, 16, 0),
+        (12, 6, 15, 1, 17, 0),
+    ] {
+        let value = phi(16, r)?;
+        if value.args != [write(14, packed, r)?, write(other, unpacked, r)?]
+            || inst(b, i).read(V(r))? != value.value
+        {
+            return None;
+        }
+    }
+    if inst(16, 3).read(V(11))? != phi(16, 11)?.value
+        || inst(20, 2).read(V(4))? != phi(16, 4)?.value
+        || inst(17, 0).read(V(10))? != write(13, 20, 10)?
+        || inst(21, 0).read(V(3))? != write(13, 19, 3)?
+        || *phi(22, 9)?.args.get(1)? != write(21, 9, 9)?
+        || inst(26, 8).read(V(9))? != phi(22, 9)?.value
+    {
+        return None;
+    }
+    // Preserve the object index, visibility word, cell source and the
+    // per-channel replacement by (0,0,0,1) under the same VCC pair.
+    for i in [4, 5, 45] {
+        if inst(19, i).read(V(20))? != write(19, 2, 20)? {
+            return None;
+        }
+    }
+    for i in 6..=8 {
+        if inst(19, i).read(V(16))? != write(19, 4, 16)? {
+            return None;
+        }
+    }
+    for i in [13, 19] {
+        if inst(19, i).read(S(19))? != inst(19, 11).write(S(19))? {
+            return None;
+        }
+    }
+    for (i, r, source) in [(9, 21, 5), (51, 21, 9), (51, 12, 45), (56, 5, 51)] {
+        if inst(19, i).read(V(r))? != write(19, source, r)? {
+            return None;
+        }
+    }
+    for (r, i) in [(5, 62), (6, 63), (7, 61), (8, 64)] {
+        let value = phi(20, r)?;
+        if inst(19, i).read(V(r))? != write(19, i - 4, r)?
+            || *value.args.get(1)? != write(19, i, r)?
+            || inst(28, 0).read(V(r))? != value.value
+        {
+            return None;
+        }
+        for reg in [106, 107] {
+            if inst(19, i).read(S(reg))? != inst(19, 56).write(S(reg))? {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+// Static descriptor order: meshlets, selection lookup, selection metadata,
+// object rows, instance -> object map, visibility bits, origin/view.
+const SELECTED_SITES: [DescriptorSite; 7] = [
+    ((0, 7), 9, 24, 1, 0),
+    ((6, 0), 8, 4, 1, 0),
+    ((9, 0), 8, 4, 2044, 2040),
+    ((19, 0), 9, 0, 64, 0),
+    ((19, 1), 9, 4, 4, 0),
+    ((19, 3), 9, 4, 4, 0),
+    ((19, 10), 9, 0, 0, 352),
+];
+fn selected_provenance(
+    n: &NativeProgram,
+    p: &Program,
+    st: &Structured,
+    offsets: [i32; 7],
+) -> Option<()> {
+    use ResourceType::{Cbv, Srv};
+    use RootType::{Constants, Descriptor, ResourceHeap, Table};
+    let res = resource::track(p, &n.layout, n.stage, Some(st)).ok()?;
+    if res.params.len() != 6 || res.scalar.len() != 9 {
+        return None;
+    }
+    let mut params = [0; 6];
+    for (i, (reg, kind, user, slot, size, word)) in [
+        (16, Table, 8, 0, 1, 0),
+        (17, Table, 9, 1, 1, 0),
+        (19, Descriptor, 11, 3, 2, 0),
+        (20, Descriptor, 11, 3, 2, 1),
+        (21, Constants, 13, 4, 2, 0),
+        (23, ResourceHeap, 15, 0, 1, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (id, index, w) = res.params[i];
+        let root = n.layout.get(index)?;
+        if (root.root, root.user_data, root.slot, root.sgprs, w) != (kind, user, slot, size, word)
+            || !p.inputs.contains(&(S(reg), id))
+        {
+            return None;
+        }
+        params[i] = index;
+    }
+    let [metadata, table, raw, high, _, heap] = params;
+    if raw != high {
+        return None;
+    }
+    let mut bindings = vec![
+        (Descriptor, Srv, 11, 3, 0, 1),
+        (Constants, Cbv, 13, 4, 0, 0),
+    ];
+    let direct = |param, offset| Address {
+        param,
+        offset,
+        dynamic: None,
+    };
+    for (i, (site, user, _, stride, _)) in SELECTED_SITES.into_iter().enumerate() {
+        let offset = offsets[i] as u32;
+        let param = if user == 8 { metadata } else { table };
+        if res.scalar[[0, 2, 3, 5, 6, 7, 8][i]] != (site, direct(param, offset)) {
+            return None;
+        }
+        bindings.push((
+            Table,
+            if stride == 0 { Cbv } else { Srv },
+            user,
+            user - 8,
+            offset,
+            stride,
+        ));
+    }
+    check_bindings(n, 2, bindings)?;
+    for (i, b, j) in [(1, 5, 2), (4, 9, 4)] {
+        let dynamic = p.blocks[b].insts[j - 1].write(S(4))?;
+        if res.scalar[i]
+            != (
+                (b, j),
+                Address {
+                    param: heap,
+                    offset: 0,
+                    dynamic: Some(dynamic),
+                },
+            )
+        {
+            return None;
+        }
+    }
+    let loaded = |load| Source::Loaded { load, first: 0 };
+    let built = || Source::Built {
+        address: direct(raw, 0),
+        bits: 65536,
+        words: [u32::MAX, 285298604],
+    };
+    let geometry = || loaded((0, 7));
+    let accesses = [
+        ((0, 20), geometry()),
+        ((1, 0), geometry()),
+        ((6, 5), loaded((6, 0))),
+        ((9, 2), loaded((9, 0))),
+        (
+            (10, 0),
+            Source::Phi {
+                block: 10,
+                args: vec![loaded((5, 2)), loaded((9, 4))],
+            },
+        ),
+        ((13, 2), geometry()),
+        ((13, 4), geometry()),
+        ((17, 1), built()),
+        ((17, 2), built()),
+        ((17, 5), geometry()),
+        ((17, 17), built()),
+        ((17, 18), built()),
+        ((19, 2), loaded((19, 1))),
+        ((19, 6), loaded((19, 0))),
+        ((19, 7), loaded((19, 0))),
+        ((19, 8), loaded((19, 0))),
+        ((19, 9), loaded((19, 3))),
+        ((19, 11), loaded((19, 10))),
+        ((19, 12), loaded((19, 10))),
+        ((21, 2), geometry()),
+    ];
+    (res.descriptors.len() == accesses.len()
+        && res
+            .descriptors
+            .iter()
+            .zip(accesses)
+            .all(|(d, (site, src))| d.site == site && d.role == Role::Resource && d.source == src))
+    .then_some(())
+}
+
+// The backend specializes only the simple heap arm (bits 31:27 = 00010).
+// Require nonnegative packed entries so the corrected division is unreachable.
+// Validate the ID map, mask, object and origin/view reads even for hidden groups.
+fn selected_export(n: &NativeProgram, p: &Program, st: &Structured) -> Option<Vec<Record>> {
+    let StageIo::Ms(ms) = &n.io else { return None };
+    if n.used.len() != 9 || !ms.outputs.is_empty() || p.blocks.len() != 30 {
+        return None;
+    }
+    let mut offsets = [0; 7];
+    for (i, ((b, j), table, _, _, _)) in SELECTED_SITES.into_iter().enumerate() {
+        let Fields::Smem { offset, .. } = p.blocks[b].insts.get(j)?.fields else {
+            return None;
+        };
+        if offset < 0
+            || offset % 32 != 0
+            || (0..i).any(|k| SELECTED_SITES[k].1 == table && offsets[k] == offset)
+        {
+            return None;
+        }
+        offsets[i] = offset;
+    }
+    let [geo, lookup, metadata, object, ids, mask, view] = offsets;
+    selected_index(p, geo, lookup, metadata)?;
+    selected_geometry(p, object, ids, mask, view)?;
+    flow(p, st, Variant::Selected)?;
+    selected_ssa(p)?;
+    outputs(n, p, Variant::Selected)?;
+    selected_provenance(n, p, st, offsets)?;
+    let mut header = Record::new("mesh_selected")?;
+    header.width = 128;
+    header.table = 11;
+    header.offset = 13;
+    header.displacement = 1;
+    descriptor_records(p, header, SELECTED_SITES)
+}
+
 /// Header (group width, raw SRV and constants user dwords), then static
 /// descriptor loads in program order. Displacement 1 selects affine math.
 /// Linear and Depth need four loads: meshlets, origin, object, camera/projection.
@@ -3077,6 +3913,7 @@ pub(super) fn export(n: &NativeProgram, p: &Program, st: &Structured) -> Option<
         (40, 329) => return skin_export(n, p, st, Variant::SkinCascade),
         (34, 304) => return skin_export(n, p, st, Variant::CompactSkin),
         (34, 305) => return skin_export(n, p, st, Variant::Skin),
+        (26, 356) => return selected_export(n, p, st),
         (16, 205) => Variant::Projective,
         (9, 204) => Variant::Affine,
         (9, 202) => Variant::CompactAffine,

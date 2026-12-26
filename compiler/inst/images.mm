@@ -2032,7 +2032,7 @@ void checkMeshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const nativ
     const bool hasParameters = k.meshCascade || k.meshLinear;
     const bool directOnly = hasParameters || k.meshSkin;
     const bool testAlpha = k.meshCascade && !k.meshSkin;
-    auto remapped = directOnly ? nil : pipeline(k.meshIndirectSource);
+    auto remapped = directOnly || k.meshSelected ? nil : pipeline(k.meshIndirectSource);
     auto vd = [MTLRenderPipelineDescriptor new];
     vd.vertexFunction = function(@R"(#include <metal_stdlib>
 using namespace metal;
@@ -2109,11 +2109,30 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
     std::vector<uint32_t> origin(k.meshLinear ? 56 : 0);
     std::vector<float> view(k.meshLinear ? 132 : 104);
     std::array<float, 16> transform{1, 0.125f, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -0.03125f, 0, 0.12713f, 1};
+    // Selected records have three float4 columns with translations in their W lanes.
+    // Instance 1 hides object 63; instances 2 and 3 select visible objects in different mask words.
+    constexpr std::array<uint32_t, 4> objectIDs{0xffffu, 0x1234003fu, 0xabcd0025u, 0x76540003u};
+    constexpr std::array<uint32_t, 2> visibility{0, 1u << 31};
+    std::vector<float> objects;
+    if (k.meshSelected) {
+        objects.resize(64 * 16);
+        auto setObject = [&](unsigned id, float tx, float ty, float tz, float scale) {
+            std::array<float, 12> columns{1, 0, 0, tx, 0.0625f, 0.5f, 0.03457f, ty, 0, 0, scale, tz};
+            std::copy(columns.begin(), columns.end(), objects.begin() + 16 * id);
+        };
+        setObject(3, 65571.34375f, -99.641f, 64.5625f, 0.47351f);
+        setObject(37, 65571.234375f, -99.599f, 64.53125f, 0.41237f);
+        setObject(63, 65571.8125f, -99.5f, 64.625f, 0.375f);
+        std::copy(offset.begin(), offset.end(), view.begin() + 208 / 4);
+        view[220 / 4] = std::bit_cast<float>(uint16_t(cellX) | (uint32_t(uint16_t(cellY)) << 16));
+    }
     if (k.meshLinear) {
         std::copy(camera.begin(), camera.end(), view.begin() + 400 / 4);
         for (unsigned j = 0; j < 3; ++j)
             origin[208 / 4 + j] = std::bit_cast<uint32_t>(offset[j]);
         origin[220 / 4] = uint16_t(cellX) | (uint32_t(uint16_t(cellY)) << 16);
+    }
+    if (k.meshLinear || k.meshSelected) {
         // Make both relative axes visible in the exact depth comparison.
         transform[2] = 0.06371f;
         transform[6] = -0.03419f;
@@ -2162,7 +2181,20 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
                       rz = std::fma(w, 0.47351f, v * 0.03457f) + 0.5f;
                 // Keep varying object W in the buffer even when the shader must ignore it.
                 float rw = 1.f + u / 16;
-                if (k.meshLinear) {
+                if (k.meshSelected) {
+                    // Independent of the packed remap and instance lookup. Tile is derived from
+                    // translation, not camera, and the offset rounds before adding rotation.
+                    auto translation = [](float tr, float origin, int16_t cell) {
+                        float tile = std::trunc(tr * 0.03125f);
+                        return std::fma(32.f, tile - cell, std::fma(-32.f, tile, tr - origin));
+                    };
+                    auto columns = objects.data() + 16 * (group ? 37 : 3);
+                    float sx = translation(columns[3], offset[0], cellX) + std::fma(0.0625f, v, u);
+                    float sy = translation(columns[7], offset[1], cellY) + v * 0.5f;
+                    float sz = std::fma(w, columns[10], v * 0.03457f) + (columns[11] - offset[2]);
+                    float depth = std::fma(0.95213f, sz, std::fma(-0.03419f, sy, 0.06371f * sx));
+                    positions.push_back({sx - 0.03125f, sy + sx / 8, depth + 0.12713f, 1.f});
+                } else if (k.meshLinear) {
                     auto relative = [](float r, float origin, float cam, int16_t cell) {
                         float t = std::trunc(cam * 0.03125f);
                         float h = (origin + r) - cam;
@@ -2198,13 +2230,22 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
     auto badIndex = geometry;
     badIndex[base + triangles - 1] = 81; // First invalid local ID in group 1's last triangle.
     auto pos = buffer(positions), idx = buffer(indices);
-    auto m = buffer(geometry), a = buffer(object), b = buffer(view);
+    auto m = buffer(geometry), a = k.meshSelected ? buffer(objects) : buffer(object), b = buffer(view);
+    auto objectIDBuffer = k.meshSelected ? buffer(objectIDs) : nil;
+    auto visibilityBuffer = k.meshSelected ? buffer(visibility) : nil;
     // Word zero is a decoy. The two selected ranges map to [0,0] and [1,0], with high bits set.
     std::array<uint32_t, 130> words{};
     words[0] = words[1] = 1;
     words[64] = words[65] = 0xabc00000u;
     words[128] = 0xffff0001u;
     words[129] = 0x12340000u;
+    if (k.meshSelected) {
+        // [small, large, hidden small] and [hidden small, large]. The third group reuses
+        // geometry under another instance; the number of groups exceeds the record count.
+        words[64] = 3u << 16;
+        words[65] = words[129] = (2u << 16) | 1;
+        words[66] = words[128] = 1u << 16;
+    }
     auto ids = directOnly ? nil : buffer(words);
     auto originBuffer = k.meshLinear ? buffer(origin) : nil;
     auto repeated = draw, reversed = draw;
@@ -2231,7 +2272,7 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
         [enc setDepthStencilState:state];
         [enc setCullMode:MTLCullModeNone];
         if (vertices) {
-            [enc setRenderPipelineState:indirect ? remapped : mesh];
+            [enc setRenderPipelineState:indirect && !k.meshSelected ? remapped : mesh];
             [enc setMeshBuffer:m offset:0 atIndex:0];
             [enc setMeshBuffer:vertices offset:0 atIndex:1];
             [enc setMeshBuffer:a offset:0 atIndex:2];
@@ -2245,6 +2286,10 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
             else if (indirect) {
                 unsigned start = (grid.root >> 6) & 0x1ffff0u;
                 [enc setMeshBuffer:ids offset:start * sizeof(uint32_t) atIndex:4];
+                if (k.meshSelected) {
+                    [enc setMeshBuffer:objectIDBuffer offset:0 atIndex:5];
+                    [enc setMeshBuffer:visibilityBuffer offset:0 atIndex:6];
+                }
             }
             [enc drawMeshThreadgroups:MTLSizeMake(grid.groups, 1, 1)
                 threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
@@ -2315,6 +2360,43 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
             unsigned off = 32 + (count - 1 - i) * 3;
             vertices[off] = (x << 8) | (y & 255u);
             vertices[off + 1] = (y >> 8) | (z << 16);
+        }
+        if (k.meshSelected) {
+            vertices[1] = vertices[3] = UINT32_MAX; // No parameter reads.
+            const native::MeshSelection selection{objectIDs, visibility};
+            auto single = repeated, mixed = repeated, hidden = reversed;
+            single.groups = hidden.groups = 1;
+            mixed.groups = 3;
+            auto threads = [&](const native::MeshDraw &grid, const native::MeshRemap &mapping) {
+                return k.meshThreads(grid, geometry, vertices, objects, view, mapping, {}, {}, selection);
+            };
+            auto alternate = mixed, shifted = mixed;
+            alternate.root |= 1u << 27;
+            shifted.root |= 1u << 29;
+            auto negative = words;
+            negative[66] |= 1u << 31;
+            auto badRemap = remap;
+            badRemap.words = negative;
+            if (threads(draw, remap) || threads(alternate, remap) || threads(shifted, remap) ||
+                threads(mixed, badRemap) ||
+                k.meshThreads(mixed, geometry, vertices, objects, view, remap, {}, {},
+                              {std::span(objectIDs).first(3), visibility}) ||
+                k.meshThreads(hidden, geometry, vertices, objects, view, remap, {}, {},
+                              {objectIDs, std::span(visibility).first(1)}) ||
+                k.meshThreads(hidden, geometry, vertices, std::span(objects).first(63 * 16 + 11), view,
+                              remap, {}, {}, selection))
+                throw std::runtime_error("accepted unsafe selected mesh draw");
+            auto packed = buffer(vertices);
+            auto checkSelection = [&](const native::MeshDraw &grid, unsigned groupWidth, const auto &reference) {
+                auto n = threads(grid, remap);
+                if (n != groupWidth || render(grid, packed, n) != reference)
+                    throw std::runtime_error("selected mesh depth mismatch for mode " + std::to_string(mode));
+            };
+            checkSelection(single, 32, first);
+            checkSelection(mixed, 128, expected);
+            checkSelection(reversed, 128, second);
+            checkSelection(hidden, 32, std::vector<uint32_t>(width * height, 0x3f800000u));
+            continue;
         }
         auto checkInputs = [&](native::SkinBindings skin) {
             if (k.meshThreads(reversed, geometry, vertices, object, view, {}, origin, skin) ||
@@ -2472,7 +2554,7 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
     }
 }
 void meshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
-    enum class Layout { Projective, Affine, Cascade, LinearDepth, Depth };
+    enum class Layout { Projective, Affine, Cascade, LinearDepth, Depth, Selected };
     constexpr struct {
         const char *path, *sha;
         Layout layout;
@@ -2509,6 +2591,8 @@ void meshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::files
          64},
         {"68/6879167529f2f22692b092139316f48a8a2e83f6cd6c3983dc11b40a29fda71a.bin",
          "d1b3c505010239ee887594bff1467bc764b6340dbd397ceea125a59380dc5027", Layout::Cascade, 10, 64, 64, 96},
+        {"03/0385670703a43b567db158945626206edb88535aaaa4336c84ecd4f2246321ec.bin",
+         "efbcd389ff169f8598f7d0b9da000d17218a43b8c6dea19216e3ed0640ccfbff", Layout::Selected, 11, 96},
     };
     for (auto [path, sha, layout, vertexRoot, meshlets, skinPalette, skinObject] : programs)
         @autoreleasepool {
@@ -2521,21 +2605,25 @@ void meshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::files
             bool cascade = layout == Layout::Cascade;
             bool noUV = layout == Layout::Depth;
             bool linear = layout == Layout::LinearDepth || noUV;
-            unsigned object = skin ? skinObject : meshlets + (affine ? 32u : 64u);
+            bool selected = layout == Layout::Selected;
+            unsigned object = selected ? 64u : skin ? skinObject : meshlets + (affine ? 32u : 64u);
             if (k.route != native::Route::Mesh || k.meshAffine != affine || k.meshCascade != cascade ||
                 k.meshLinear != linear || k.meshNoUV != noUV || k.meshVertexRoot != vertexRoot ||
                 k.meshSkin != skin || k.meshConstantRoot != (skin ? 0u : vertexRoot + 2) ||
-                k.meshIndirectSource.empty() != (cascade || linear || skin) ||
+                k.meshSelected != selected || k.meshIndirectSource.empty() != (cascade || linear || skin || selected) ||
+                (selected && (k.meshObjectIDs != native::Binding{9, 160, 4} ||
+                              k.meshVisibility != native::Binding{9, 192, 4})) ||
                 (skin && (k.meshPalette != native::Binding{8, skinPalette, 48} ||
                           k.meshBoneBase != native::Binding{9, 0, 52})) ||
                 k.meshlets != native::Binding{9, meshlets, 1} ||
                 k.meshObject != native::Binding{9, object, 64} ||
-                k.meshView != native::Binding{9, object + 32, linear ? 528u : 416u} ||
+                k.meshView != native::Binding{9, selected ? 256u : object + 32, linear ? 528u : 416u} ||
                 (linear && k.meshOrigin != native::Binding{9, object + 64, 224}))
                 throw std::runtime_error(std::string("unexpected mesh specialization: ") + path);
             checkMeshDepth(device, queue, k, root);
             printf("%.12s: direct%s 32/128-thread draws matched indexed depth in all modes\n", path + 3,
-                   skin      ? " skinned (byte and raw indices)"
+                   selected  ? " selected (visible and masked)"
+                   : skin    ? " skinned (byte and raw indices)"
                    : cascade ? " and sampled alpha (922686a34c7b)"
                    : linear  ? " linear"
                              : " and remapped");
