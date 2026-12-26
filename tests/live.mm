@@ -153,7 +153,8 @@ void bridge(const char *path, const std::string &name, std::span<const uint8_t> 
         auto route = name + (fallback ? "\twinmac:bounds" : "\tmartini") + "\t3x1x1\t64x1x1\t1\t";
         bool found = false;
         for (std::string row; std::getline(profile, row);)
-            found |= row.starts_with(route);
+            found |= row.starts_with(
+                route + (std::string_view(getenv("WINMAC_METAL4_CMD") ?: "") == "1" ? "1\t" : "0\t"));
         if (!found)
             throw std::runtime_error("missing bridge route: " + route);
     }
@@ -286,12 +287,16 @@ void test(const std::filesystem::path &containers, const char *path) {
     auto indirect = martini_indirect(stock, threads, 2);
     if (!direct || !indirect || direct == indirect)
         throw std::runtime_error("missing or indistinguishable direct and indirect samples");
+    martini_timing(indirect, 0);
+    martini_timing(indirect, -1);
+    martini_timing(indirect, NAN);
+    martini_timing(indirect, INFINITY);
     martini_timing(indirect, 1234);
     martini_flush();
     std::ifstream profile(getenv("MARTINI_PROFILE"));
     bool found = false;
     for (std::string row; std::getline(profile, row);)
-        found |= row == name + "\twinmac:indirect\t0x0x0\t64x1x1\t2\t1\t1234";
+        found |= row == name + "\twinmac:indirect\t0x0x0\t64x1x1\t2\t1\t1234\t1\t1234";
     if (!found)
         throw std::runtime_error("missing indirect dispatch count or timing in profile");
 }

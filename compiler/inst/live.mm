@@ -181,8 +181,8 @@ static bool dispatchProgram(id<MTLComputePipelineState> stock, id<MTLBuffer> hea
     for (auto &slot : slots)
         if (slot.object)
             [retain addObject:slot.object];
-    encode(p->pipeline, slots);
     record("martini");
+    encode(p->pipeline, slots);
     return true;
 }
 
@@ -202,16 +202,18 @@ bool martini_dispatch(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelin
 #if __has_include(<Metal/MTL4Compiler.h>)
 bool martini_dispatch4(id<MTL4ComputeCommandEncoder> encoder, id<MTL4ArgumentTable> table,
                        id<MTLComputePipelineState> stock, id<MTLBuffer> heap, const void *arguments,
-                       size_t length, MTLSize groups, MTLSize threads, NSMutableArray *retain,
-                       void **sample) {
-    return dispatchProgram(stock, heap, arguments, length, groups, threads, retain, sample,
-                           [&](id<MTLComputePipelineState> pipeline, const auto &slots) {
-                               [encoder setComputePipelineState:pipeline];
-                               for (size_t i = 0; i < slots.size(); ++i)
-                                   if (slots[i].object)
-                                       [table setAddress:slots[i].object.gpuAddress + slots[i].offset
-                                                 atIndex:i];
-                               [encoder dispatchThreadgroups:groups threadsPerThreadgroup:threads];
-                           });
+                       size_t length, MTLSize groups, MTLSize threads, NSMutableArray *retain, void **sample,
+                       NSMutableArray<void (^)(int)> *__strong *completions) {
+    return dispatchProgram(
+        stock, heap, arguments, length, groups, threads, retain, sample,
+        [&](id<MTLComputePipelineState> pipeline, const auto &slots) {
+            [encoder setComputePipelineState:pipeline];
+            for (size_t i = 0; i < slots.size(); ++i)
+                if (slots[i].object)
+                    [table setAddress:slots[i].object.gpuAddress + slots[i].offset atIndex:i];
+            martini_measure4(pipeline.device, encoder, sample ? *sample : nullptr, completions, ^{
+              [encoder dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+            });
+        });
 }
 #endif

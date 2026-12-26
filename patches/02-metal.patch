@@ -10,7 +10,16 @@
 
  static id<MTLDevice> device;
  static id<MTLCommandQueue> queue;
-@@ -3034,6 +3035,7 @@
+@@ -2416,6 +2417,8 @@
+         // be committed in the order its fence waits were encoded, or one
+         // waits for an update committed after it and the queue stalls.
+         pthread_mutex_lock(&submit_lock);
++        martini_present(drawable, a->frame, gpu_word ? atomic_load(gpu_word) : 0,
++                        error_word ? atomic_load(error_word) : 0, picture_w, picture_h, target.width, target.height);
+         if (mtl4_cmd_active() && mtl4_fx_enabled()
+             && !replay_request(a->frame) && !frame_levels_on()) {
+             if (present_mtl4_body(a, drawable, drawable_interp, target, fit, viewport,
+@@ -3034,6 +3037,7 @@
          b.label = @"w";
          atomic_fetch_add(&mem_wrap, (long long)a->len);
          if (!deferred) make_resident(b);
@@ -18,7 +27,7 @@
          a->handle = hand_out(b);
          a->gpu = b.gpuAddress;
          a->ok = 1;
-@@ -3095,6 +3097,7 @@
+@@ -3095,6 +3099,7 @@
          // Heap-backed resources stay resident via their owning MTLHeap and are
          // never added to or removed from the residency set individually.
          int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
@@ -26,7 +35,7 @@
          int is_tex = [object conformsToProtocol:@protocol(MTLTexture)];
          // Texture views and typed buffer views inherit residency from their parent
          // resource and are never added to the residency set individually.
-@@ -3653,7 +3656,9 @@
+@@ -3653,7 +3658,9 @@
 
  // 6: a compute pipeline from a DXIL container that carries its root
  // signature; `threads` is its thread-group size.
@@ -37,7 +46,7 @@
  // The blit option that moves a combined depth-stencil texture's depth plane
  // to or from a buffer (Metal refuses such a blit without one); none for any
  // other texture (WINMAC_METAL_DEPTH_PLANE_COPY).
-@@ -3841,6 +3846,7 @@
+@@ -3841,6 +3848,7 @@
              return 0;
          }
          a->handle = hand_out(pipeline);
@@ -45,52 +54,15 @@
          const char *conc_list = getenv("WINMAC_METAL_CONCURRENT_PIPES");
          const char *shadow = a->len == 3860 && a->threads_x == 8 && a->threads_y == 8 &&
                               a->threads_z == 1 ? getenv("WINMAC_SHADOW_26") : NULL;
-@@ -5973,7 +5979,7 @@
- // groups and threads, a pass's size). For finding what the GPU time is spent
- // on; off by default (a counter sample buffer is made for every submission).
- #define GT_MAX 1024
--struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz; u64 pipe; uint32_t pipes; u64 last_pipe;
-+struct gt_rec { void *martini; uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz; u64 pipe; uint32_t pipes; u64 last_pipe;
-                 // What was encoded untimed since the encoder ahead: buffer copies, fills, texture copies (uploads, downloads), and the buffers' bytes.
-                 uint32_t pre_copies, pre_fills, pre_tex; u64 pre_bytes; };
- static int gt_env_level(void)
-@@ -6066,6 +6072,7 @@
-         for (int i = 0; i < n; i++) {
-             uint64_t a = t[2 * i], b = t[2 * i + 1];
-             if (a == ~0ull || b == ~0ull || b < a) continue;
-+            if (a && rec[i].martini) martini_timing(rec[i].martini, (double)(b - a) * ns_per_tick);
-             double ms = (double)(b - a) * ns_per_tick / 1e6;
-             int k = rec[i].kind;
-             gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
-@@ -6668,7 +6675,9 @@
-                     // to 4.6 ms a frame was read as CS_SortRayTiles', which takes 12 us.
+@@ -6669,6 +6677,7 @@
                      { static int gt_split = -1;
                        if (gt_split < 0) { const char *e = getenv("WINMAC_METAL_GPU_TIMES"); gt_split = e && atoi(e) >= 2; }
--                      if (gt_split && compute && gt_cur && gt_cur->calls > 0 && gt_cur->last_pipe != o[8]) { END_COMPUTE COMPUTE } }
-+                      if (gt_split && compute && gt_cur) { END_COMPUTE COMPUTE } }
-+                    void *indirect_sample = martini_indirect(OBJ(o[8]), MTLSizeMake(o[13], o[14], o[15]), records);
-+                    if (gt_cur) gt_cur->martini = indirect_sample;
+                       if (gt_split && compute && gt_cur && gt_cur->calls > 0 && gt_cur->last_pipe != o[8]) { END_COMPUTE COMPUTE } }
++                    martini_indirect(OBJ(o[8]), MTLSizeMake(o[13], o[14], o[15]), records);
                      if (gt_cur) {
                          if (gt_cur->calls == 0) {
                              gt_cur->pipe = o[8]; gt_cur->pipes = 1; gt_cur->last_pipe = o[8];
-@@ -6700,6 +6709,7 @@
-                     compute_dirty = 1;
-                     previous_indirect_buffer = direct ? ind_addr : 0;
-                     compute_wrote_since_enc = 1;
-+                    if (gt_cur && indirect_sample) { END_COMPUTE }
-                     break;
-                 }
-                 if (!render) { ok = 0; break; }
-@@ -6778,7 +6788,7 @@
-                 // its fence: the frame is slower with it and the sums are an upper bound, but they name the program.
-                 { static int gt_split = -1;
-                   if (gt_split < 0) { const char *e = getenv("WINMAC_METAL_GPU_TIMES"); gt_split = e && atoi(e) >= 2; }
--                  if (gt_split && compute && gt_cur && gt_cur->calls > 0 && gt_cur->last_pipe != o[0]) { END_COMPUTE } }
-+                  if (gt_split && compute && gt_cur) { END_COMPUTE } }
-                 COMPUTE
-                 want_conc = 0;
-                 FLUSH_COMPUTE_BARRIER();
-@@ -6793,6 +6803,15 @@
+@@ -6793,6 +6802,15 @@
                          gt_cur->tx = (uint32_t)o[8]; gt_cur->ty = (uint32_t)o[9]; gt_cur->tz = (uint32_t)o[10];
                          gt_cur->pipes = 1; gt_cur->last_pipe = o[0];
                      } else if (gt_cur->last_pipe != o[0]) { gt_cur->pipes++; gt_cur->last_pipe = o[0]; }
@@ -99,22 +71,14 @@
 +                if (!cb_retain) cb_retain = [NSMutableArray new];
 +                if (martini_dispatch(compute, OBJ(o[0]), OBJ(o[1]), (const void *)(uintptr_t)o[3], o[4],
 +                                     MTLSizeMake(o[5], o[6], o[7]), MTLSizeMake(o[8], o[9], o[10]),
-+                                     cb_retain, gt_cur ? &gt_cur->martini : NULL)) {
++                                     cb_retain, NULL)) {
 +                    compute_args = (struct bound_args){0};
 +                    END_COMPUTE
 +                    break;
                  }
                  if (cur_cpipe != o[0]) {
                      if (enc_notes && enc_note.length < 512) [enc_note appendFormat:@" direct=%#llx@%llu", o[0], at];
-@@ -6815,6 +6834,7 @@
-                 }
-                 [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
-                         threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
-+                if (gt_cur && gt_cur->martini) { END_COMPUTE }
-                 break;
-             case K_BARRIER:
-                 // Inside a compute encoder or a render pass, a memory barrier;
-@@ -9160,6 +9180,7 @@
+@@ -9160,6 +9178,7 @@
              atomic_fetch_add(&mem_buf, (long long)a->len);
              if (!deferred) make_resident(b);
          }
@@ -122,7 +86,7 @@
          a->handle = hand_out(b);
          a->gpu = b.gpuAddress;
          a->cpu = (u64)(uintptr_t)b.contents;
-@@ -9417,6 +9438,11 @@
+@@ -9417,6 +9436,11 @@
      hdr_display,
  };
  OBJC

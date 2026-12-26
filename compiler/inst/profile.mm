@@ -1,13 +1,18 @@
 #include "live.h"
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <dispatch/dispatch.h>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -20,6 +25,9 @@ struct Key {
 struct Totals {
     uint64_t dispatches = 0, timings = 0;
     double gpu_ns = 0;
+    bool eligible = false;
+    uint64_t batches = 0;
+    double peak_ns = 0;
 };
 
 struct Row {
@@ -27,8 +35,23 @@ struct Row {
     Totals totals;
 };
 
+unsigned setting(const char *name) {
+    const char *value = getenv(name);
+    if (!value)
+        return 0;
+    unsigned number{};
+    auto end = value + strlen(value);
+    auto parsed = std::from_chars(value, end, number);
+    return parsed.ec == std::errc{} && parsed.ptr == end ? number : 0;
+}
+
 struct Profile {
     NSString *path;
+    FILE *frames = nullptr;
+    uint64_t dispatches = 0, native = 0;
+    unsigned warmup = setting("MARTINI_WARMUP");
+    const unsigned period = setting("MARTINI_SAMPLE_EVERY");
+    const std::string filter = getenv("MARTINI_SHADER") ?: "";
     dispatch_queue_t writer = dispatch_queue_create("martini.profile", DISPATCH_QUEUE_SERIAL);
     std::mutex mutex;
     std::map<Key, Totals> entries;
@@ -68,12 +91,14 @@ struct Profile {
                          [](const Row &a, const Row &b) { return a.totals.gpu_ns > b.totals.gpu_ns; });
         @autoreleasepool {
             NSMutableString *tsv = [NSMutableString
-                stringWithString:@"shader\troute\tgroups\tthreads\tdispatches\ttimings\tgpu_ns\n"];
+                stringWithString:
+                    @"shader\troute\tgroups\tthreads\tdispatches\ttimings\tgpu_ns\tbatches\tpeak_ns\n"];
             for (const auto &[key, totals] : rows) {
                 const auto &[shader, route, g, t] = *key;
-                [tsv appendFormat:@"%s\t%s\t%lux%lux%lu\t%lux%lux%lu\t%llu\t%llu\t%.0f\n", shader.c_str(),
-                                  route.c_str(), g[0], g[1], g[2], t[0], t[1], t[2], totals.dispatches,
-                                  totals.timings, totals.gpu_ns];
+                [tsv appendFormat:@"%s\t%s\t%lux%lux%lu\t%lux%lux%lu\t%llu\t%llu\t%.0f\t%llu\t%.0f\n",
+                                  shader.c_str(), route.c_str(), g[0], g[1], g[2], t[0], t[1], t[2],
+                                  totals.dispatches, totals.timings, totals.gpu_ns, totals.batches,
+                                  totals.peak_ns];
             }
             if (![tsv writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
                 std::lock_guard lock(mutex);
@@ -92,6 +117,16 @@ Profile *profile() {
         }
         auto *state = new Profile;
         state->path = [[NSString alloc] initWithUTF8String:path];
+        auto file = [state->path stringByAppendingString:@".frames.tsv"];
+        state->frames = fopen(file.fileSystemRepresentation, "w");
+        if (state->frames) {
+            fputs("frame\tpresented_ns\tcompleted_gpu_"
+                  "ns\terrors\tdispatches\tnative\toutput\tdrawable\tmeasured\n",
+                  state->frames);
+            fflush(state->frames);
+        } else {
+            perror("martini: frame profile");
+        }
         std::atexit(martini_flush);
         return state;
     }();
@@ -109,14 +144,23 @@ void *martini_use(const char *shader, const char *route, MTLSize groups, MTLSize
             {groups.width, groups.height, groups.depth},
             {threads.width, threads.height, threads.depth}};
     std::lock_guard lock(state->mutex);
-    auto &totals = state->entries[std::move(key)];
+    state->dispatches += count;
+    if (key.route == "martini")
+        state->native += count;
+    if (state->warmup)
+        return nullptr;
+    auto [entry, inserted] = state->entries.try_emplace(std::move(key));
+    auto &totals = entry->second;
+    if (inserted)
+        totals.eligible = entry->first.shader.starts_with(state->filter);
     totals.dispatches += count;
+    ++totals.batches;
     state->changed();
     return &totals;
 }
 
 void martini_timing(void *token, double nanoseconds) {
-    if (!token || !std::isfinite(nanoseconds) || nanoseconds < 0) {
+    if (!token || !std::isfinite(nanoseconds) || nanoseconds <= 0) {
         return;
     }
     auto *state = profile();
@@ -124,6 +168,7 @@ void martini_timing(void *token, double nanoseconds) {
     auto &totals = *static_cast<Totals *>(token);
     ++totals.timings;
     totals.gpu_ns += nanoseconds;
+    totals.peak_ns = std::max(totals.peak_ns, nanoseconds);
     state->changed();
 }
 
@@ -134,3 +179,125 @@ void martini_flush() {
         });
     }
 }
+
+void martini_present(id<MTLDrawable> drawable, uint64_t frame, uint64_t gpuNs, uint64_t errors,
+                     NSUInteger width, NSUInteger height, NSUInteger drawableWidth,
+                     NSUInteger drawableHeight) {
+    auto *state = profile();
+    if (!state || !drawable)
+        return;
+    std::lock_guard lock(state->mutex);
+    auto count = std::exchange(state->dispatches, 0ull);
+    auto native = std::exchange(state->native, 0ull);
+    bool measured = !state->warmup;
+    // Benchmark opt-in: the menus have only a handful of compute dispatches.
+    if (!measured && count >= 512)
+        --state->warmup;
+    if (!state->frames)
+        return;
+    [drawable addPresentedHandler:^(id<MTLDrawable> done) {
+      double time = done.presentedTime;
+      dispatch_async(state->writer, ^{
+        fprintf(state->frames, "%llu\t%.0f\t%llu\t%llu\t%llu\t%llu\t%lux%lu\t%lux%lu\t%d\n", frame,
+                time * 1e9, gpuNs, errors, count, native, width, height, drawableWidth, drawableHeight,
+                measured);
+        fflush(state->frames);
+      });
+    }];
+}
+
+#if __has_include(<Metal/MTL4Compiler.h>)
+namespace {
+struct API_AVAILABLE(macos(26.0)) CounterPool {
+    struct Slot {
+        id<MTLDevice> device;
+        id<MTL4CounterHeap> heap;
+        uint64_t frequency;
+        Slot *next;
+
+        bool prepare(id<MTLDevice> target) {
+            if (device != target) {
+                heap = nil;
+                device = target;
+                frequency = [device queryTimestampFrequency];
+            }
+            if (!frequency)
+                return false;
+            if (!heap) {
+                auto descriptor = [MTL4CounterHeapDescriptor new];
+                descriptor.type = MTL4CounterHeapTypeTimestamp;
+                descriptor.count = 2;
+                heap = [device newCounterHeapWithDescriptor:descriptor error:nullptr];
+            }
+            return heap != nil;
+        }
+    };
+
+    std::mutex mutex;
+    std::array<Slot, 256> slots{};
+    size_t used = 0;
+    Slot *idle = nullptr;
+
+    // Only the free list is shared. Keep Metal calls outside the lock.
+    auto acquire() {
+        auto recycle = [this](Slot *slot) {
+            std::lock_guard lock(mutex);
+            slot->next = idle;
+            idle = slot;
+        };
+        std::lock_guard lock(mutex);
+        Slot *slot = idle;
+        if (slot)
+            idle = slot->next;
+        else if (used < slots.size())
+            slot = &slots[used++];
+        return std::unique_ptr<Slot, decltype(recycle)>(slot, recycle);
+    }
+};
+} // namespace
+
+void martini_measure4(id<MTLDevice> device, id<MTL4ComputeCommandEncoder> encoder, void *token,
+                      NSMutableArray<void (^)(int)> *__strong *completions, void (^encode)(void)) {
+    // Submission is serialized. Randomize the phase to avoid always measuring the
+    // same passes in the repeating command stream. No counters on ordinary runs.
+    auto *state = token ? profile() : nullptr;
+    static thread_local uint32_t random = 0x93d765ab;
+    if (!state || !state->period || !static_cast<Totals *>(token)->eligible) {
+        encode();
+        return;
+    }
+    random ^= random << 13;
+    random ^= random >> 17;
+    random ^= random << 5;
+    if (random % state->period || !completions || !device || !encoder) {
+        encode();
+        return;
+    }
+    // Like profile(), the pool outlives asynchronous feedback. If a submission is
+    // abandoned before commit, disposing the uncalled block returns its slot.
+    static auto *const pool = new CounterPool;
+    __block auto pending = pool->acquire();
+    if (!pending || !pending->prepare(device)) {
+        encode();
+        return;
+    }
+    auto heap = pending->heap;
+    [heap invalidateCounterRange:NSMakeRange(0, 2)];
+    [encoder writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:heap atIndex:0];
+    encode();
+    [encoder writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:heap atIndex:1];
+    if (!*completions)
+        *completions = [NSMutableArray new];
+    [*completions addObject:[^(int ok) {
+                    auto slot = std::move(pending);
+                    if (!ok || !slot)
+                        return;
+                    NSData *bytes = [slot->heap resolveCounterRange:NSMakeRange(0, 2)];
+                    if (bytes.length < 2 * sizeof(uint64_t))
+                        return;
+                    auto *ticks = static_cast<const uint64_t *>(bytes.bytes);
+                    if (ticks[0] && ticks[1] > ticks[0] && ticks[1] != UINT64_MAX)
+                        martini_timing(token, (ticks[1] - ticks[0]) * (1e9 / slot->frequency));
+                  } copy]];
+}
+#endif

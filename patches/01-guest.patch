@@ -23,10 +23,9 @@ index 6714264..0917986 100644
 
  /// A render pipeline: `kind` 1, vertex and fragment programs; 2, mesh and
 diff --git a/crates/winmac-gpu/src/metal/mod.rs b/crates/winmac-gpu/src/metal/mod.rs
-index 3b27794..44a55dd 100644
 --- a/crates/winmac-gpu/src/metal/mod.rs
 +++ b/crates/winmac-gpu/src/metal/mod.rs
-@@ -535,6 +535,9 @@ impl Metal {
+@@ -535,6 +535,9 @@
              convert_us: 0,
              build_us: 0,
              err: [0; 256],
@@ -36,7 +35,7 @@ index 3b27794..44a55dd 100644
          };
          // SAFETY: the entry's struct; `dxil` outlives the call.
          unsafe { self.bridge.call(Call::Pipeline, &mut a) };
-@@ -598,6 +601,14 @@ impl Metal {
+@@ -598,6 +601,14 @@
      /// A compute pipeline from a DXIL container that carries its root
      /// signature.
      pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
@@ -51,7 +50,7 @@ index 3b27794..44a55dd 100644
          let mut a = PipelineArgs {
              kind: cached_kind(),
              dxil: dxil.as_ptr() as u64,
-@@ -608,8 +619,16 @@ impl Metal {
+@@ -608,8 +619,16 @@
              convert_us: 0,
              build_us: 0,
              err: [0; 256],
@@ -69,6 +68,46 @@ index 3b27794..44a55dd 100644
          unsafe { self.bridge.call(Call::Pipeline, &mut a) };
          note_not_cached(a.ok);
          if a.ok != 1 {
+@@ -900,10 +919,9 @@
+     /// At the frame before: the guard lock's waits (us), and the bridge's
+     /// submit, the GPU's busy and the uploads' time (ns), all since the start.
+     clocks: [u64; 4],
+-    /// The GPU's busy time since the start, summed from [`GPU_NS`] (which
+-    /// the frame line resets), and what that showed at the frame before.
+-    gpu_all: u64,
+-    gpu_seen: u64,
++    /// GPU completion time at the previous report. The shared counter stays monotonic
++    /// so the presenter can measure arbitrary windows, including across reports.
++    gpu_reported: u64,
+     /// Frames since the last report done with `WINMAC_METAL_CLEAN_VERIFY`'s fast checks.
+     fast_verify_frames: u64,
+     /// Per-frame present intervals in the current reporting window (`WINMAC_METAL_STATS=1`).
+@@ -1171,12 +1189,10 @@
+                 let made = crate::pipeline::metal::made();
+                 let wraps = memory::counts().1;
+                 let gpu = GPU_NS.load(Ordering::Relaxed);
+-                p.gpu_all += if gpu >= p.gpu_seen { gpu - p.gpu_seen } else { gpu };
+-                p.gpu_seen = gpu;
+                 let clocks = [
+                     crate::watch::guard_waited_us() * 1000,
+                     SUBMIT_ALL_NS.load(Ordering::Relaxed),
+-                    p.gpu_all,
++                    gpu,
+                     queue::upload_all_ns(),
+                 ];
+                 if took >= limit * 1_000_000 {
+@@ -1209,8 +1225,9 @@
+             let frames = p.frames.max(1) as f64;
+             let seconds = elapsed.as_secs_f64();
+             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
+-            let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+-            p.gpu_seen = 0;
++            let gpu = GPU_NS.load(Ordering::Relaxed);
++            let gpu_ms = gpu.saturating_sub(p.gpu_reported) as f64 / 1e6 / frames;
++            p.gpu_reported = gpu;
+             if crate::frame_budget::enabled() {
+                 p.budget.report(frames as u32, gpu_ms, frames / seconds);
+             }
 diff --git a/crates/winmac-gpu/src/pipeline.rs b/crates/winmac-gpu/src/pipeline.rs
 index 86a1268..365cfde 100644
 --- a/crates/winmac-gpu/src/pipeline.rs
@@ -178,3 +217,42 @@ index ebe635f..801b442 100644
                  Ok(p) => {
                      // With the bridge's GPU times: which program a pipeline it names is.
                      if names_handles() {
+diff --git a/crates/winmac-gpu/src/list/metal.rs b/crates/winmac-gpu/src/list/metal.rs
+--- a/crates/winmac-gpu/src/list/metal.rs
++++ b/crates/winmac-gpu/src/list/metal.rs
+@@ -419,6 +419,7 @@
+     colors: Vec<Option<RtvRecord>>,
+     depth: Option<RtvRecord>,
+     viewports: Vec<[f32; 6]>,
++    render_size: crate::render_size::Tally,
+     scissors: Vec<[u32; 4]>,
+     topology: u32,
+     /// Whether a program drawn with in the open pass may write title memory.
+@@ -481,6 +482,7 @@
+             colors: Vec::new(),
+             depth: None,
+             viewports: Vec::new(),
++            render_size: Default::default(),
+             scissors: Vec::new(),
+             topology: 0,
+             pass_writes: false,
+@@ -1757,6 +1759,19 @@
+             }
+         }
+         let s = &mut self.current.stream;
++        // WinMac's existing tally was wired only to the non-Metal draw list.
++        if crate::render_size::on() {
++            let viewport = self.viewports.first().map_or((0, 0), |v| (v[2].round() as u32, v[3].round() as u32));
++            let [w, h] = self.pass_shape.size;
++            let pipeline = self.pipeline;
++            let upscaler = self.render_size.upscaler(pipeline, || {
++                crate::render_size::upscaler_of(crate::pipeline::shader_hashes(pipeline as This))
++            });
++            self.render_size.note(crate::queue::presented(), crate::render_size::Key {
++                viewport, target: (w, h), colour: self.colors.iter().any(Option::is_some),
++                depth: self.pass_shape.depth.is_some(), upscaler,
++            });
++        }
+         let rpipe = plain.unwrap_or_else(|| p.handle_for(&self.pass_formats));
+         if self.pass_rpipe != Some((rpipe, p.depth)) {
+             s.render_pipeline(rpipe, p.depth);

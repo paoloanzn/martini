@@ -2,12 +2,12 @@
 set -eu
 
 usage() {
-    printf 'Usage: %s [freeroam|post-prologue|story] ["/path/to/game.exe"]\n' "$0"
+    printf 'Usage: %s [freeroam|post-prologue|story|bench] ["/path/to/game.exe"]\n' "$0"
 }
 
 profile=freeroam
 case ${1:-} in
-    freeroam|post-prologue|story) profile=$1; shift ;;
+    freeroam|post-prologue|story|bench) profile=$1; shift ;;
     -h|--help) usage; exit 0 ;;
 esac
 if (( $# > 1 )); then
@@ -17,7 +17,7 @@ fi
 
 # Story leaves WinMac's normal save selection alone. Test profiles must never
 # fall back to personal saves or silently start an empty game.
-if [[ $profile != story ]]; then
+if [[ $profile != story && $profile != bench ]]; then
     data_dir="$HOME/Library/Application Support/Martini/profiles/$profile"
     if [[ ! -d "$data_dir/7952987A/saves" ]]; then
         printf 'Missing %s saves in %s. Use %s story for personal saves.\n' "$profile" "$data_dir" "$0" >&2
@@ -41,5 +41,8 @@ fi
 [[ $game = /* ]] || game="$PWD/$game"
 cd "$(dirname "$0")"
 export WINMAC_DUALSENSE=1 WINMAC_DUALSENSE_FEEDBACK=1 WINMAC_PROMPTS=playstation
+if [[ $profile == bench ]]; then
+    exec python3 compiler/inst/benchmark.py "$game"
+fi
 export WINMAC_KEYS='' # Let the controller handle the startup screens.
 exec make live-profile GAME="$game"

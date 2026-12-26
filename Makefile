@@ -59,10 +59,7 @@ PROFILE ?= $(CURDIR)/.build/profile.tsv
 .PHONY: hot
 hot:
 	@test -s "$(PROFILE)" || { echo 'No profile; run make live-profile first.' >&2; exit 1; }
-	@printf '%12s %12s %12s  %-16s %s\n' GPU_ms dispatches timings shader route
-	@awk -F '\t' 'NR>1 { k=$$1 FS $$2; d[k]+=$$5; t[k]+=$$6; ns[k]+=$$7 } \
-	    END {for(k in d) {split(k,a,FS); printf "%12.3f %12d %12d  %-16s %s\n", ns[k]/1e6,d[k],t[k],substr(a[1],1,16),a[2]}}' \
-	    "$(PROFILE)" | LC_ALL=C sort -rn
+	@python3 compiler/inst/benchmark.py --hot "$(PROFILE)"
 
 LIVE_STAGE := .build/live-winmac
 LIVE_BRIDGE := $(LIVE_STAGE)/target/metal-arm64/aarch64-unix/winmac_metal.so
@@ -105,7 +102,8 @@ $(LIVE_BRIDGE): $(LIVE_STAGE)/.staged $(NATIVE) .build/inst-live.o .build/inst-p
 .PHONY: live-bridge-test
 live-bridge-test: .build/live-bridge-test
 	@set -e; for queue in 0 1; do \
-	    WINMAC_METAL4_CMD=$$queue WINMAC_METAL_GPU_TIMES=2 WINMAC_MSC_LIB=/usr/local/lib/libmetalirconverter.dylib \
+	    WINMAC_METAL4_CMD=$$queue WINMAC_METAL_COMPLETION_EARLY=0 MARTINI_SAMPLE_EVERY=1 MARTINI_SHADER= MARTINI_WARMUP=0 \
+	        WINMAC_MSC_LIB=/usr/local/lib/libmetalirconverter.dylib \
 	        $< "$(CONTAINERS)" "$(LIVE_BRIDGE)"; \
 	done
 .build/live-bridge-test: tests/live.mm $(LIVE_BRIDGE) $(NATIVE)
@@ -151,7 +149,8 @@ live live-profile: live-game live-build
 	unset WINMAC_METAL_DLL WINMAC_METAL_DYLIB WINEDLLPATH WINMAC_METAL; \
 	unset MARTINI_PROFILE WINMAC_METAL_GPU_TIMES; \
 	if test "$@" = live-profile; then \
-	    export MARTINI_PROFILE="$(abspath $(PROFILE))" WINMAC_METAL_GPU_TIMES=2; \
+	    export MARTINI_PROFILE="$(abspath $(PROFILE))" WINMAC_FRAME_BUDGET=observe WINMAC_METAL_STATS=1; \
+	    export WINMAC_RENDER_SIZE_LOG=1 WINMAC_LOG="$${WINMAC_LOG:-info}"; \
 	fi; \
 	export $(LIVE_ENV) WINMAC_WINE_ARM64=1 WINMAC_ARM64EC=1; \
 	export MARTINI_ROOT="$(CURDIR)" WINMAC_METAL_CC="$$WINMAC_LLVM_MINGW/bin/arm64ec-w64-mingw32-clang"; \

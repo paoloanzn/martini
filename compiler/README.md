@@ -22,7 +22,23 @@ At compute pipeline creation the guest passes the original Xbox program and its 
 
 The first live contract covers one-dimensional direct raw buffer kernels, including fixed stores and integer atomics. It requires stable buffer descriptors, complete groups, enough bytes in every view and disjoint ranges. Typed views, textures, general flow graphs, indirect dispatches, custom builder variants and graphics still execute through WinMac. This is narrower than offline candidate coverage. There is no shadow execution.
 
-`live-profile` periodically replaces `.build/profile.tsv` with cumulative rows for this run. Set `PROFILE=/absolute/path/run.tsv` on both `live-profile` and `hot` to keep a separate run. `hot` ranks shader/route pairs by measured GPU milliseconds across all grid sizes. Match the full ID in the TSV to `make coverage` output for the compiler blocker. `dxil` means no original container was supplied. Indirect groups appear as `0x0x0` because their values are GPU-owned. Dispatches count encoded work; timings count valid encoder timestamp pairs after completion. One indirect encoder may cover several records. Unsupported counters, clock calibration and sample limits can leave rows untimed. Isolating encoders adds fences and changes scheduling. Use the profile to prioritize work, not to predict frame rate.
+### Profile-guided runs
+
+`live-profile` counts every compute dispatch and records real Metal drawable presentations without forcing encoder breaks or waiting for GPU samples. The cumulative shader snapshot is `.build/profile.tsv`; `.build/profile.tsv.frames.tsv` records the presentation timestamps, submitted dispatch counts, completed GPU work counter, GPU errors, output texture and drawable dimensions. The GPU counter includes previously completed command buffers and can overlap across queues. Use its change over many frames, not a row as one frame's GPU time. A zero presentation timestamp is not a displayed frame. Neither output dimension is the internal render resolution: inspect `WINMAC_RENDER_SIZE_LOG` in the session log.
+
+Use `./play.sh bench` for a bounded, stationary free-roam run. It copies the test save to a new `.build/gpo-*` folder, advances startup screens, skips loading and 120 frames with at least 512 compute dispatches, then measures for 45 seconds. It stops its own process group and retains the log and both TSVs. No personal saves are selected. Run one instance at a time. This is a repeatable scene, not a driving trace. Check the same scene with and without a single change; don't accept a run with GPU errors, missing work or rendering differences. The default 30 FPS limit and frame generation off apply in the benchmark.
+
+```sh
+./play.sh bench
+WINMAC_METAL4_CMD=1 MARTINI_SAMPLE_EVERY=128 ./play.sh bench
+WINMAC_METAL4_CMD=1 MARTINI_SHADER=e060e18427b8 MARTINI_SAMPLE_EVERY=1 ./play.sh bench
+make hot PROFILE=.build/gpo-<run>/profile.tsv
+python3 compiler/inst/benchmark.py --report .build/gpo-<run>/profile.tsv.frames.tsv
+```
+
+Metal 4 only: `MARTINI_SAMPLE_EVERY=N` randomly brackets about one in N qualifying batches **inside** the compute encoder. Leave unset for the performance baseline. `MARTINI_SHADER` filters samples by shader ID prefix, never dispatch counts. Use `1` only with a narrow filter: precise timestamps can drain prior work or cause the driver to split passes. Counter resolution is asynchronous; invalid pairs and failed command buffers are ignored. Metal 3 keeps counts and presentation data without attributing shared encoder time to shaders. No diagnostic dispatch is replayed.
+
+`make hot` ranks each shader/route/grid by sample mean × encoded batches with at least five timings, then by dispatches for unmeasured rows. These estimates are prioritization hints, not additive frame costs. Check peaks, rerun with a targeted filter and confirm performance using uninstrumented A/B runs. Match the full ID to `make coverage` for the first compiler blocker. `dxil` means no original container was supplied. Indirect batches can contain multiple dispatches; the GPU-owned group counts appear as `0x0x0`. Older encoder timings include synchronization and are ranked by frequency alone.
 
 `make live-test` checks runtime guards and GPU output against a CPU reference. `make live-bridge-test` submits an Xbox fixture through the patched Wine ABI on both command paths. It checks Martini and a forced bounds fallback independently, including untouched bytes and the selected profile route. Both tests need the offline container cache; the bridge test also needs Metal Shader Converter.
 

@@ -15,9 +15,16 @@ bool martini_dispatch(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelin
 #if __has_include(<Metal/MTL4Compiler.h>)
 bool martini_dispatch4(id<MTL4ComputeCommandEncoder> encoder, id<MTL4ArgumentTable> table,
                        id<MTLComputePipelineState> stock, id<MTLBuffer> heap, const void *arguments,
-                       size_t length, MTLSize groups, MTLSize threads, NSMutableArray *retain, void **sample)
+                       size_t length, MTLSize groups, MTLSize threads, NSMutableArray *retain, void **sample,
+                       NSMutableArray<void (^)(int)> *__strong *completions) API_AVAILABLE(macos(26.0));
+// The block always encodes exactly once, even when counters are unavailable.
+void martini_measure4(id<MTLDevice> device, id<MTL4ComputeCommandEncoder> encoder, void *token,
+                      NSMutableArray<void (^)(int)> *__strong *completions, void (^encode)(void))
     API_AVAILABLE(macos(26.0));
 #endif
+void martini_present(id<MTLDrawable> drawable, uint64_t frame, uint64_t gpuNs, uint64_t errors,
+                     NSUInteger width, NSUInteger height, NSUInteger drawableWidth,
+                     NSUInteger drawableHeight);
 void *martini_indirect(id<MTLComputePipelineState> stock, MTLSize threads, uint64_t count);
 // Profile tokens outlive the pipeline and submission, including asynchronous GPU completion.
 void *martini_use(const char *shader, const char *route, MTLSize groups, MTLSize threads, uint64_t count);
