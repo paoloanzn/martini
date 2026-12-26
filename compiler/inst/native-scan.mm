@@ -13,7 +13,8 @@ static bool writeDXIL(void *ctx, const uint8_t *bytes, size_t n) {
 static void verifyGraphics(id<MTLDevice> device, const native::Kernel &k) {
     NSError *error = nil;
     MTLCompileOptions *options = nil;
-    if (k.route == native::Route::Mesh || k.route == native::Route::TileVertex || k.attributeTransform) {
+    if (k.route == native::Route::EntityMask || k.route == native::Route::Mesh ||
+        k.route == native::Route::TileVertex || k.attributeTransform) {
         options = [MTLCompileOptions new];
         options.mathMode = MTLMathModeSafe;
     }
@@ -129,6 +130,14 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
         puts(k.source.c_str());
         return 0;
     }
+    if (k.route == native::Route::EntityMask && device) {
+        verifyGraphics(device, k);
+        printf(
+            "entityMask: ID and flags at table 9 + %u/%u; packed uint4 at buffer(0), masks at textures 0/1\n",
+            k.entityID.offset, k.entityFlags.offset);
+        puts(k.source.c_str());
+        return 0;
+    }
     if (k.route == native::Route::Parity && device) {
         verifyGraphics(device, k);
         printf("parity fragment: require parityMask from SRV user[%u]+%u; bind mask at fragment buffer(0)\n",
@@ -231,7 +240,7 @@ int main(int argc, char **argv) try {
         auto device = MTLCreateSystemDefaultDevice();
         unsigned compiled = 0, fallback = 0, invalid = 0;
         unsigned pixels = 0, pixelFallback = 0, uniforms = 0, parity = 0, radial = 0, alpha = 0,
-                 materials = 0, depths = 0;
+                 materials = 0, depths = 0, entities = 0;
         std::string verifiedFragment, verifiedVertices[2];
         bool verifiedMesh[2][5]{}, verifiedUniform[2]{};
         unsigned vertices = 0, attributes = 0, tileVertices = 0, vertexFallback = 0, meshes = 0,
@@ -280,6 +289,9 @@ int main(int argc, char **argv) try {
                         break;
                     case native::Route::Radial:
                         label = k.radialBypass ? "radial-bypass" : "radial-depth";
+                        break;
+                    case native::Route::EntityMask:
+                        label = "entity-mask";
                         break;
                     case native::Route::Parity:
                         label = "parity";
@@ -386,6 +398,11 @@ int main(int argc, char **argv) try {
                         verifyGraphics(device, k);
                     ++radial;
                     continue;
+                case native::Route::EntityMask:
+                    if (!entities)
+                        verifyGraphics(device, k);
+                    ++entities;
+                    continue;
                 case native::Route::Parity:
                     if (!parity)
                         verifyGraphics(device, k);
@@ -431,16 +448,17 @@ int main(int argc, char **argv) try {
         printf("%u position-only mesh candidates, %u mesh fallbacks\n", meshCandidates, meshes);
         printf("%u tile, %u fullscreen and %u attribute vertex candidates, %u vertex fallbacks\n",
                tileVertices, vertices, attributes, vertexFallback);
-        printf("%u literal, %u material, %u uniform color, %u parity, %u conditional alpha, %u conditional "
+        printf("%u literal, %u material, %u uniform color, %u parity, %u conditional entity mask, %u "
+               "conditional alpha, %u conditional "
                "radial and %u "
                "conditional depth "
                "candidates, %u pixel "
                "fallbacks\n",
-               pixels, materials, uniforms, parity, alpha, radial, depths, pixelFallback);
+               pixels, materials, uniforms, parity, entities, alpha, radial, depths, pixelFallback);
         printf("%u native compute candidates, %u compute fallbacks, %u invalid containers\n", compiled,
                fallback, invalid);
-        unsigned candidates = tileVertices + compiled + pixels + uniforms + parity + materials + alpha +
-                              radial + vertices + attributes + depths + meshCandidates;
+        unsigned candidates = tileVertices + compiled + pixels + uniforms + parity + materials + entities +
+                              alpha + radial + vertices + attributes + depths + meshCandidates;
         unsigned scanned = candidates + fallback + pixelFallback + vertexFallback + meshes;
         printf("%u/%u (%.2f%%) offline native candidates across supported stages\n", candidates, scanned,
                scanned ? 100.0 * candidates / scanned : 0.0);

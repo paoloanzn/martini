@@ -9,6 +9,7 @@ use winmac_shader::{
 };
 
 mod alpha_extra;
+mod entity;
 mod glare;
 mod mesh;
 mod vbatch;
@@ -6585,6 +6586,7 @@ pub unsafe extern "C" fn winmac_ssa(
                     .or_else(|| material::export(n, &mut report))
                     .or_else(|| parity_reject::export(n, &mut report))
                     .or_else(|| glare::export(n, &mut report))
+                    .or_else(|| entity::export(n, &mut report))
                 else {
                     return -2;
                 };

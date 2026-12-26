@@ -943,8 +943,10 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
         auto k = native::compile(bytes, {});
         if (k.route != route)
             throw std::runtime_error(std::string("unexpected fullscreen route: ") + path);
-        auto options =
-            route == native::Route::AttributeVertex || route == native::Route::TileVertex ? precise : nil;
+        auto options = route == native::Route::AttributeVertex || route == native::Route::TileVertex ||
+                               route == native::Route::EntityMask
+                           ? precise
+                           : nil;
         auto function =
             route == native::Route::AlphaDepth ? nil : metalFunction(k.source, entry, path, options);
         return Stage{path, std::move(k), function};
@@ -1417,6 +1419,145 @@ fragment float4 probeZ(float4 p [[position]]) { return float4(p.z); }
         return x >= scissor.x && x < scissor.x + scissor.width && y >= scissor.y &&
                y < scissor.y + scissor.height;
     };
+    @autoreleasepool {
+        auto fragment = compile("95/9563f2de8e846c9388941ccf4225491076180ad6047c91839c58d12a9eb0365f.bin",
+                                "19c0d50279a508ad14a4c11e61ee7d23da883418da27ab5f01c93f4deb33838f",
+                                native::Route::EntityMask, @"specialized");
+        const native::EntityDraw draw{.width = width,
+                                      .height = height,
+                                      .vertexCount = 3,
+                                      .nonIndexedTriangle = true,
+                                      .noCull = true,
+                                      .unobserved = true,
+                                      .unitViewport = true,
+                                      .singleSampleRGBA32RG32 = true,
+                                      .fullWrites = true,
+                                      .noBlend = true,
+                                      .noDepthStencil = true,
+                                      .noAlphaOverrides = true,
+                                      .preciseMath = true};
+        // WQM helpers reach the next even pixel. Pad both mask axes beyond the logical clamp.
+        constexpr unsigned quadW = (width + 1) & ~1u, quadH = (height + 1) & ~1u;
+        constexpr unsigned rows = (quadH + 15) / 16, maskW = 37, maskH = 2;
+        std::array<uint32_t, 6> ids{};
+        std::array<uint32_t, 28> flags{};
+        std::array<uint32_t, 36> indices{};
+        std::array<uint32_t, 32> records{};
+        std::array<uint32_t, 227> dimensions{};
+        ids[5] = 2;
+        flags[27] = 6;
+        indices[2 * 12 + 3] = 0x00030001;
+        records[3 * 8 + 4] = 0xffc97f03;
+        records[3 * 8] = 0xbafead35;
+        dimensions[225] = maskW;
+        dimensions[226] = maskH;
+        const native::EntityBindings bindings{.ids = ids,
+                                              .flags = flags,
+                                              .indices = indices,
+                                              .records = records,
+                                              .dimensions = dimensions,
+                                              .extents = {{{quadW, quadH}, {quadW, quadH}, {quadW, quadH},
+                                                           {quadW, rows}, {quadW, rows}}},
+                                              .verifiedViews = true,
+                                              .immutable = true,
+                                              .disjoint = true,
+                                              .depthAllZero = true};
+        auto maskDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+                                                                           width:quadW
+                                                                          height:rows
+                                                                       mipmapped:NO];
+        maskDesc.storageMode = MTLStorageModeShared;
+        maskDesc.usage = MTLTextureUsageShaderRead;
+        Texture masks[] = {[device newTextureWithDescriptor:maskDesc],
+                           [device newTextureWithDescriptor:maskDesc]};
+        MTLTextureDescriptor *rgDesc = [rgbaDesc copy];
+        rgDesc.pixelFormat = MTLPixelFormatRG32Float;
+        Texture targets[] = {rgbaTarget, [device newTextureWithDescriptor:rgDesc]};
+        if (!masks[0] || !masks[1] || !targets[1])
+            throw std::runtime_error("missing entity mask textures");
+        std::array<uint32_t, quadW * rows> a{}, b{};
+        for (unsigned i = 0; i < a.size(); ++i) {
+            a[i] = 0x9e3779b9u * (i + 1);
+            b[i] = 0x85ebca6bu * (i + 7);
+        }
+        for (unsigned t = 0; t < 2; ++t)
+            [masks[t] replaceRegion:MTLRegionMake2D(0, 0, quadW, rows)
+                        mipmapLevel:0
+                          withBytes:t ? b.data() : a.data()
+                        bytesPerRow:quadW * 4];
+        for (const auto &vertex : vertices) {
+            auto packed = native::entityMask(vertex.kernel, fragment.kernel, draw, bindings);
+            if (packed.has_value() != vertex.kernel.fullscreenUV)
+                throw std::runtime_error(std::string("unexpected entity mask link: ") + vertex.path);
+            if (!packed)
+                continue;
+            auto shortView = bindings;
+            shortView.extents[2][1] = height;
+            if (native::entityMask(vertex.kernel, fragment.kernel, draw, shortView))
+                throw std::runtime_error("accepted truncated entity WQM view");
+            auto pipeline = [MTLRenderPipelineDescriptor new];
+            pipeline.vertexFunction = vertex.function;
+            pipeline.fragmentFunction = fragment.function;
+            auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            for (unsigned t = 0; t < 2; ++t) {
+                pipeline.colorAttachments[t].pixelFormat = targets[t].pixelFormat;
+                auto color = pass.colorAttachments[t];
+                color.texture = targets[t];
+                color.loadAction = MTLLoadActionLoad;
+                color.storeAction = MTLStoreActionStore;
+            }
+            NSError *error = nil;
+            auto state = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
+            if (!state)
+                throw std::runtime_error(error.localizedDescription.UTF8String);
+            auto seed = [](unsigned t, unsigned i) { return 0x40000000u + (t << 20) + i; };
+            std::vector<uint32_t> pixels(width * height * 4);
+            for (bool full : {true, false}) {
+                for (unsigned t = 0; t < 2; ++t) {
+                    for (unsigned i = 0; i < pixels.size(); ++i)
+                        pixels[i] = seed(t, i);
+                    [targets[t] replaceRegion:region mipmapLevel:0 withBytes:pixels.data()
+                                  bytesPerRow:width * (t ? 8 : 16)];
+                }
+                auto cb = [queue commandBuffer];
+                auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+                [enc setRenderPipelineState:state];
+                [enc setCullMode:MTLCullModeNone];
+                if (!full)
+                    [enc setScissorRect:scissor];
+                [enc setFragmentBytes:packed->data() length:sizeof(*packed) atIndex:0];
+                for (unsigned t = 0; t < 2; ++t)
+                    [enc setFragmentTexture:masks[t] atIndex:t];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted)
+                    throw std::runtime_error("entity mask draw failed");
+                for (unsigned t = 0; t < 2; ++t) {
+                    unsigned channels = t ? 2 : 4;
+                    [targets[t] getBytes:pixels.data()
+                             bytesPerRow:width * channels * 4
+                              fromRegion:region
+                             mipmapLevel:0];
+                    for (unsigned i = 0; i < width * height * channels; ++i) {
+                        unsigned x = i / channels % width, y = i / channels / width;
+                        uint32_t expected = seed(t, i);
+                        if (full || inScissor(x, y)) {
+                            unsigned j = std::min(y / 16, maskH - 1) * quadW + std::min(x, maskW - 1);
+                            bool equal = ((a[j] ^ b[j]) & (1u << (y % 16))) == 0;
+                            uint8_t byte = records[3 * 8 + (t ? 0 : 4)] >> (8 * (i % channels));
+                            expected = equal ? std::bit_cast<uint32_t>(float(byte) * splat) : 0u;
+                        }
+                        if (pixels[i] != expected)
+                            throw std::runtime_error("entity mask MRT" + std::to_string(t) +
+                                                     " mismatch at word " + std::to_string(i));
+                    }
+                }
+            }
+        }
+        puts("Entity mask matched both targets byte-for-byte with clamping and partial scissor");
+    }
     constexpr struct {
         const char *path, *sha;
     } parityPrograms[] = {

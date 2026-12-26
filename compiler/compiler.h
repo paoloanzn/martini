@@ -30,7 +30,8 @@ enum class Route {
     AttributeVertex,
     TileVertex,
     AlphaDepth,
-    Material
+    Material,
+    EntityMask
 };
 // One non-aliasing linear buffer per role, bound at offset zero. Table
 // offsets are in bytes; step is the number of bytes reserved per grid lane.
@@ -92,6 +93,7 @@ struct Kernel {
     // Depth is a candidate only. Bindings describe the original immutable
     // SRV spans required by canLinkDepth, not Metal arguments.
     Binding depthFrame{}, depthThreshold{};
+    Binding entityID{}, entityFlags{};
     unsigned colorWords = 0;
     std::array<uint32_t, 4> colorBits{}; // Exact R32Float or RGBA32Float bits.
     std::array<unsigned, 4> attributeWidths{};
@@ -277,6 +279,23 @@ bool canLinkMaterial(const Kernel &vertex, const Kernel &fragment, const Materia
 bool canBlitMaterial(const Kernel &vertex, const Kernel &fragment, const MaterialDraw &draw,
                      std::span<const uint32_t> params, std::span<const MaterialSlot> slots,
                      const ClearPass &pass);
+// The five image extents are the original views in table 8 order
+// +1856 RGBA8Unorm, +1760 R8Unorm, +1792 R32Float, +1472/+1888 R32Uint.
+struct EntityBindings {
+    std::span<const uint32_t> ids{}, flags{}, indices{}, records{}, dimensions{};
+    std::array<std::array<unsigned, 2>, 5> extents{};
+    bool verifiedViews = false, immutable = false, disjoint = false, depthAllZero = false;
+};
+struct EntityDraw {
+    unsigned width = 0, height = 0, firstVertex = 0, vertexCount = 0;
+    bool nonIndexedTriangle = false, noCull = false, unobserved = false, unitViewport = false,
+         singleSampleRGBA32RG32 = false, fullWrites = false, noBlend = false, noDepthStencil = false,
+         noAlphaOverrides = false, preciseMath = false;
+};
+// Bind returned {RGBA bytes, RG bytes, mask width, mask height} at fragment
+// buffer(0) and the two frozen R32Uint masks at textures 0 and 1.
+std::optional<std::array<uint32_t, 4>> entityMask(const Kernel &vertex, const Kernel &fragment,
+                                                  const EntityDraw &draw, const EntityBindings &bindings);
 // Two distinct RGBA32Float targets; raster XY must address the same pixels
 // as the original draw. No target may alias the immutable SRV snapshot.
 struct ParityDraw {

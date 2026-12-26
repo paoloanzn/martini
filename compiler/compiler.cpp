@@ -1188,6 +1188,34 @@ bool canBlitMaterial(const Kernel &vertex, const Kernel &fragment, const Materia
            !std::ranges::contains(fragment.materialOffsets, 48u) &&
            canLinkMaterial(vertex, fragment, draw, params, slots);
 }
+std::optional<std::array<uint32_t, 4>> entityMask(const Kernel &vertex, const Kernel &fragment,
+                                                  const EntityDraw &draw, const EntityBindings &b) {
+    if (vertex.route != Route::Vertex || !vertex.fullscreenUV || fragment.route != Route::EntityMask ||
+        draw.firstVertex || draw.vertexCount != 3 || !draw.nonIndexedTriangle || !draw.noCull ||
+        !draw.unobserved || !draw.unitViewport || !draw.singleSampleRGBA32RG32 || !draw.fullWrites ||
+        !draw.noBlend || !draw.noDepthStencil || !draw.noAlphaOverrides || !draw.preciseMath ||
+        !b.verifiedViews || !b.immutable || !b.disjoint || !b.depthAllZero || b.ids.size() < 6 ||
+        b.flags.size() < 28 || b.dimensions.size() < 227 || (b.flags[27] & 3) != 2)
+        return {};
+    uint64_t index = 12ull * b.ids[5] + 3;
+    if (index > UINT32_MAX / 4 || index >= b.indices.size())
+        return {};
+    size_t base = (b.indices[index] >> 16) * 8;
+    if (base + 4 >= b.records.size() || (b.records[base + 1] & 0x00ff0000))
+        return {};
+    unsigned w = b.dimensions[225], h = b.dimensions[226];
+    for (unsigned dim : {draw.width, draw.height, w, h})
+        if (!dim || dim > 16384)
+            return {};
+    // The first three loads are in whole-quad mode, the last two are clamped after restoring EXEC.
+    for (size_t i = 0; i < b.extents.size(); ++i) {
+        auto [x, y] = b.extents[i];
+        if (x > 16384 || y > 16384 || x < (i < 3 ? (draw.width + 1) & ~1u : w) ||
+            y < (i < 3 ? (draw.height + 1) & ~1u : h))
+            return {};
+    }
+    return std::array{b.records[base + 4], b.records[base] & 65535u, w, h};
+}
 std::optional<uint32_t> parityMask(const Kernel &vertex, const Kernel &fragment, const ParityDraw &draw,
                                    std::span<const uint32_t> params) {
     if (vertex.route != Route::Vertex || fragment.route != Route::Parity || !draw.width || !draw.height ||
@@ -2005,10 +2033,10 @@ static bool skinStage(std::string_view stage) {
            stage == "mesh_skin_cascade";
 }
 static bool pixelStage(std::string_view stage) {
-    return stage == "pixel" || stage == "uniform_pixel" || stage == "glare_zero" || stage == "parity_pixel" ||
-           stage == "parity_reject" || stage == "raster_material" || stage == "material_pixel" ||
-           stage == "immediate_alpha" || stage == "alpha_depth" || stage == "alpha_extra" ||
-           stage == "radial_depth" || stage == "bypass_depth" || stage == "depth";
+    return stage == "pixel" || stage == "uniform_pixel" || stage == "entity_mask" || stage == "glare_zero" ||
+           stage == "parity_pixel" || stage == "parity_reject" || stage == "raster_material" ||
+           stage == "material_pixel" || stage == "immediate_alpha" || stage == "alpha_depth" ||
+           stage == "alpha_extra" || stage == "radial_depth" || stage == "bypass_depth" || stage == "depth";
 }
 bool ShaderIR::validSites() const {
     if (blocks.empty() || operations.empty() || operations.front().block != UINT32_MAX)
@@ -2801,6 +2829,48 @@ fragment Result specialized(float4 position [[position]], constant uint &mask [[
     uint index = (uint(position.x) & 1u) | ((uint(position.y) & 1u) << 1u);
     if ((mask & (1u << index)) == 0u) discard_fragment();
     return Result{float4(0.0f), float4(1.0f)};
+}
+)";
+        return k;
+    }
+    if (stage == "entity_mask") {
+        const auto &ops = ir.operations;
+        auto read = [&](unsigned i, std::string_view opcode, Binding binding, unsigned displacement,
+                        unsigned width) {
+            auto &r = ops[i];
+            return r.name == opcode && Binding{r.table, r.offset, r.stride} == binding &&
+                   r.displacement == displacement && r.width == width;
+        };
+        auto word = "s_buffer_load_dword";
+        auto pair = "s_buffer_load_dwordx2";
+        unsigned id = ops[1].offset;
+        unsigned flags = count > 2 ? ops[2].offset : UINT32_MAX;
+        if (count != 14 || mode != Reduction::Direct || ops[0].width != 2 ||
+            (ops[0].packedXY != 3 && ops[0].packedXY != 15) ||
+            !((flags == 0 || flags == 32) && (id == flags + 32 || id == flags + 64)) ||
+            !read(1, word, {9, id, 68}, 20, 1) || !read(2, word, {9, flags, 128}, 108, 1) ||
+            !read(3, word, {8, 1408, 48}, 0, 1) || !read(4, "image_load", {8, 1856, 4}, 0, 2) ||
+            !read(5, pair, {8, 288, 32}, 0, 2) || !read(6, "image_load", {8, 1760, 4}, 0, 1) ||
+            !read(7, "image_load", {8, 1792, 4}, 0, 1) || !read(8, pair, {8, 736, 2048}, 900, 2) ||
+            !read(9, word, {8, 288, 32}, 0, 1) || !read(10, "image_load", {8, 1472, 4}, 0, 1) ||
+            !read(11, "image_load", {8, 1888, 4}, 0, 1) || std::string_view(ops[12].name) != "exp" ||
+            std::string_view(ops[13].name) != "exp" || ops[12].width != 4 || ops[13].width != 2) {
+            ir.rejection = "lower:entity-mask";
+            return {Route::PixelFallback};
+        }
+        Kernel k{Route::EntityMask};
+        k.entityID = {9, id, 68};
+        k.entityFlags = {9, flags, 128};
+        k.source = R"(#include <metal_stdlib>
+using namespace metal;
+struct Result { float4 rgba [[color(0)]]; float2 rg [[color(1)]]; };
+fragment Result specialized(constant uint4 &data [[buffer(0)]], texture2d<uint,access::read> a [[texture(0)]],
+                            texture2d<uint,access::read> b [[texture(1)]], float4 pos [[position]]) {
+    uint2 xy = min(uint2(uint(pos.x), uint(pos.y) >> 4), data.zw - 1u);
+    uint bit = 1u << (uint(pos.y) & 15u);
+    if ((bit & (a.read(xy).x ^ b.read(xy).x)) != 0u) return Result{float4(0), float2(0)};
+    float scale = as_type<float>(0x3b808081u);
+    return Result{float4(as_type<uchar4>(data.x)) * scale, float2(as_type<uchar4>(data.y).xy) * scale};
 }
 )";
         return k;

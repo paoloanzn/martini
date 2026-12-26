@@ -335,6 +335,90 @@ static void checkSkin(const native::Kernel &k) {
     assert(!launch(60));
 }
 
+static void checkEntityMask(const native::Kernel &vertex, const native::Kernel &wrongUV,
+                            const native::Kernel &pixel) {
+    using D = native::EntityDraw;
+    using B = native::EntityBindings;
+    D draw{63, 35, 0, 3, true, true, true, true, true, true, true, true, true, true};
+    // Use the last readable word of each view. ID 2 selects record 3 via the high halfword.
+    uint32_t ids[6]{}, flags[28]{}, indices[28]{}, records[29]{}, dims[227]{};
+    ids[5] = 2;
+    flags[27] = 0xfffffffe;
+    indices[27] = 0x0003ffff;
+    records[24] = 0xabcd8123; // Only RG survives.
+    records[25] = 0xff00ffff; // Only byte 6 gates the draw.
+    records[28] = 0xfe7f3102;
+    dims[225] = 17;
+    dims[226] = 2;
+    B views{ids, flags, indices, records, dims, {{{64, 36}, {64, 36}, {64, 36}, {17, 2}, {17, 2}}},
+            true, true, true, true};
+    auto mask = [&] { return native::entityMask(vertex, pixel, draw, views); };
+    const std::array<uint32_t, 4> expected{0xfe7f3102, 0x8123, 17, 2};
+    assert(mask() == expected);
+    assert(!native::entityMask(vertex, vertex, draw, views));
+    assert(!native::entityMask(wrongUV, pixel, draw, views));
+    for (auto field : {&D::nonIndexedTriangle, &D::noCull, &D::unobserved, &D::unitViewport,
+                       &D::singleSampleRGBA32RG32, &D::fullWrites, &D::noBlend, &D::noDepthStencil,
+                       &D::noAlphaOverrides, &D::preciseMath}) {
+        auto invalid = draw;
+        invalid.*field = false;
+        assert(!native::entityMask(vertex, pixel, invalid, views));
+    }
+    for (auto field : {&D::firstVertex, &D::vertexCount}) {
+        auto invalid = draw;
+        ++(invalid.*field);
+        assert(!native::entityMask(vertex, pixel, invalid, views));
+    }
+    for (auto field : {&B::verifiedViews, &B::immutable, &B::disjoint, &B::depthAllZero}) {
+        auto invalid = views;
+        invalid.*field = false;
+        assert(!native::entityMask(vertex, pixel, draw, invalid));
+    }
+    for (auto field : {&B::ids, &B::flags, &B::indices, &B::records, &B::dimensions}) {
+        auto invalid = views;
+        invalid.*field = (views.*field).first((views.*field).size() - 1);
+        assert(!native::entityMask(vertex, pixel, draw, invalid));
+    }
+    for (unsigned i = 0; i < views.extents.size(); ++i)
+        for (auto &extent : views.extents[i]) {
+            --extent; // First three views must include helper lanes, last two the entire mask.
+            assert(!mask());
+            ++extent;
+        }
+    for (auto bits : {0u, 1u, 3u}) {
+        flags[27] = bits;
+        assert(!mask());
+    }
+    flags[27] = 2;
+    records[25] |= 1u << 16;
+    assert(!mask());
+    records[25] = 0;
+    indices[27] = 4u << 16;
+    assert(!mask());
+    indices[27] = 3u << 16;
+    for (auto id : {3u, 0x10000002u, UINT32_MAX}) { // A wrapped byte offset could select ID 2 again.
+        ids[5] = id;
+        assert(!mask());
+    }
+    ids[5] = 2;
+    draw.width = 64;
+    draw.height = 36;
+    assert(mask() == expected); // Even extents need no padding.
+    views.extents.fill({16384, 16384});
+    assert(mask() == expected);
+    for (auto *dim : {&draw.width, &draw.height, &dims[225], &dims[226]}) {
+        auto original = *dim;
+        for (auto value : {0u, 1u, 16384u, 16385u, UINT32_MAX}) {
+            *dim = value;
+            auto result = mask();
+            assert(result.has_value() == (value == 1 || value == 16384));
+            if (result)
+                assert((*result)[2] == dims[225] && (*result)[3] == dims[226]);
+        }
+        *dim = original;
+    }
+}
+
 // Read-only corpus checks. The GPU validation drivers separately pin their inputs.
 int main(int argc, char **argv) {
     assert(argc == 2);
@@ -639,6 +723,22 @@ int main(int argc, char **argv) {
         }
         params[7] = 0x7fc00000;
         assert(!native::parityMask(near, checker, pair, params));
+    }
+    struct EntityCase {
+        const char *prefix;
+        unsigned id, flags;
+    };
+    constexpr EntityCase entities[] = {{"0ccd13cc98a1", 32, 0}, {"9563f2de8e84", 64, 0},
+                                       {"8d7ed86ff01c", 64, 32}, {"e8f42f94de0b", 96, 32}};
+    assert(near.fullscreenUV && !far.fullscreenUV);
+    for (auto [prefix, id, flags] : entities) {
+        native::Coverage graph;
+        auto k = native::compile(load(prefix), {}, native::Reduction::Direct, &graph);
+        assert(k.route == Route::EntityMask && graph.validSSA() && graph.validSites());
+        assert(k.entityID.table == 9 && k.entityID.offset == id);
+        assert(k.entityFlags.table == 9 && k.entityFlags.offset == flags);
+        assert(!native::canLinkFullscreen(near, k, rgba));
+        checkEntityMask(near, far, k);
     }
     {
         auto producer = native::compile(load("61035531f438"), {});
