@@ -58,7 +58,12 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
         verifyGraphics(device, k);
         printf("position-only mesh: use meshThreads (32 or 128), table 9 + %u/%u/%u, root SRV %u\n",
                k.meshlets.offset, k.meshObject.offset, k.meshView.offset, k.meshVertexRoot);
-        if (k.meshSelected)
+        if (k.meshPackedSkin)
+            printf("  packed skin: root %u, palette user[8]+%u, base/IDs/visibility/overrides "
+                   "user[9]+%u/%u/%u/%u\n",
+                   k.meshConstantRoot, k.meshPalette.offset, k.meshBoneBase.offset, k.meshObjectIDs.offset,
+                   k.meshVisibility.offset, k.meshOverrides.offset);
+        else if (k.meshSelected)
             printf("  packed remap only; object IDs user[9]+%u visibility user[9]+%u\n",
                    k.meshObjectIDs.offset, k.meshVisibility.offset);
         else if (k.meshSkin)
@@ -69,9 +74,10 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
                    k.meshIndirectSource.empty() ? ", direct only" : "");
         if (k.meshLinear)
             printf("  origin user[9]+%u at slot %u\n", k.meshOrigin.offset,
-                   k.meshSelected ? 7u
-                   : k.meshSkin   ? 6u
-                                  : 4u);
+                   k.meshPackedSkin ? 9u
+                   : k.meshSelected ? 7u
+                   : k.meshSkin     ? 6u
+                                    : 4u);
         puts(k.source.c_str());
         return 0;
     }
@@ -343,17 +349,17 @@ int main(int argc, char **argv) try {
                         ++reasons[stats.rejection];
                 }
                 switch (k.route) {
-                case native::Route::Mesh:
-                    if (!verifiedMesh[k.meshSkin][k.meshSelected ? (k.meshLinear ? 4 : 3)
-                                                  : k.meshLinear ? 2
-                                                                 : k.meshAffine]) {
+                case native::Route::Mesh: {
+                    unsigned variant = (k.meshSelected || k.meshPackedSkin) ? (k.meshLinear ? 4 : 3)
+                                       : k.meshLinear                       ? 2
+                                                                            : k.meshAffine;
+                    if (!verifiedMesh[k.meshSkin][variant]) {
                         verifyGraphics(device, k);
-                        verifiedMesh[k.meshSkin][k.meshSelected ? (k.meshLinear ? 4 : 3)
-                                                 : k.meshLinear ? 2
-                                                                : k.meshAffine] = true;
+                        verifiedMesh[k.meshSkin][variant] = true;
                     }
                     ++meshCandidates;
                     continue;
+                }
                 case native::Route::MeshFallback:
                     ++meshes;
                     continue;

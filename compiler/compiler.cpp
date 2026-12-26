@@ -1535,7 +1535,8 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
                              std::span<const uint32_t> vertices, std::span<const float> object,
                              std::span<const float> view, MeshRemap mapping, std::span<const uint32_t> origin,
                              SkinBindings skin, MeshSelection selection) const {
-    if (route != Route::Mesh || ((meshCascade || meshLinear) && !draw.unobservedParameters) || !draw.groups ||
+    if (route != Route::Mesh ||
+        ((meshCascade || meshLinear || meshPackedSkin) && !draw.unobservedParameters) || !draw.groups ||
         draw.groups > 65535 || !draw.directGrid || !draw.verifiedBindings || !draw.immutable ||
         !draw.depthOnly || !draw.noFragment || !draw.matchingRaster || !draw.preciseMath ||
         geometry.size() < 3 || vertices.size() < 32 || object.size() < 16 ||
@@ -1543,13 +1544,19 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
         return 0;
     if (meshSelected && (draw.root & 0xf8000000u) != 0x10000000u)
         return 0;
-    if (meshSkin && (draw.root || skin.base.size() < 13 || skin.palette.size() < 12))
+    if (meshSkin && ((!meshPackedSkin && draw.root) || skin.base.size() < 13 || skin.palette.size() < 12))
         return 0;
     size_t records = geometry[0] & 0x1ffffu, base = 3 + 4 * records;
     if (!records || geometry.size() < base)
         return 0;
     std::span<const uint32_t> ids;
-    if (draw.root & (1u << 28)) {
+    // With no group expansion the optional limit is unreachable, even for bit 27.
+    // For N=2^k the corrected reciprocal quotient is exact after the two fixups.
+    if (meshPackedSkin) {
+        if ((draw.root >> 29) || !mapping.words.empty() || !skin.exactReciprocal ||
+            !std::has_single_bit(records))
+            return 0;
+    } else if (draw.root & (1u << 28)) {
         unsigned offset = (draw.root & 1023) * 32, first = (draw.root >> 6) & 0x1ffff0;
         if ((!meshSelected && meshIndirectSource.empty()) || !mapping.identityR32Uint ||
             mapping.heapRoot != meshConstantRoot + 2 || mapping.descriptorOffset != offset ||
@@ -1581,11 +1588,12 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
         if (!safe(camera[2] - shift[2]))
             return 0;
     }
+    const bool instanced = meshSelected || meshPackedSkin;
     auto scene = view;
-    if (meshSelected && !meshLinear && !std::ranges::all_of(scene.subspan(52, 3), safe))
+    if (instanced && !meshLinear && !std::ranges::all_of(scene.subspan(52, 3), safe))
         return 0;
     view = view.subspan(meshLinear ? 116 : 88, 16);
-    if ((!meshSelected && !std::ranges::all_of(object.first(16), safe)) || !std::ranges::all_of(view, safe))
+    if ((!instanced && !std::ranges::all_of(object.first(16), safe)) || !std::ranges::all_of(view, safe))
         return 0;
     std::array<float, 3> scale, bias;
     for (unsigned j = 0; j < 3; ++j) {
@@ -1616,9 +1624,11 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
     // draw. At 72K references at least 1/9 must repeat (16-bit ID space).
     // Below this measured crossover avoid initializing or touching the 8 KiB map.
     constexpr unsigned reuseThreshold = 72 * 1024;
-    auto groupIndex = [&](unsigned group) { return ids.empty() ? group : ids[group] & 65535; };
+    auto groupIndex = [&](unsigned group) {
+        return meshPackedSkin ? group & (unsigned(records) - 1) : ids.empty() ? group : ids[group] & 65535;
+    };
     unsigned references = 0;
-    if (!meshSelected && draw.groups >= reuseThreshold / 128) {
+    if (!instanced && draw.groups >= reuseThreshold / 128) {
         for (unsigned g = 0; g < draw.groups && references < reuseThreshold; ++g) {
             unsigned index = groupIndex(g);
             if (index >= records)
@@ -1640,13 +1650,20 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
         // A selected meshlet can repeat under different transforms. Do not cache
         // these positions by vertex ID alone, even for masked instances.
         std::array<float, 16> selected{};
-        if (meshSelected) {
-            uint32_t instance = ids[group] >> 16;
-            if (instance >= 32768 || instance >= selection.objectIDs.size())
+        uint32_t paletteBase = meshSkin ? skin.base[12] : 0;
+        if (instanced) {
+            uint32_t instance = meshPackedSkin ? group >> std::countr_zero(records) : ids[group] >> 16;
+            if ((meshSelected && instance >= 32768) || instance >= selection.objectIDs.size())
                 return 0;
             unsigned key = selection.objectIDs[instance] & 65535;
             if (key >= object.size() / 16 || key / 32 >= selection.visibility.size())
                 return 0;
+            if (meshPackedSkin) {
+                if (key >= skin.overrides.size())
+                    return 0;
+                if (skin.overrides[key] != UINT32_MAX)
+                    paletteBase = skin.overrides[key];
+            }
             auto rows = object.subspan(16 * key, 12);
             if (!std::ranges::all_of(rows, safe))
                 return 0;
@@ -1660,8 +1677,17 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
                     float d =
                         t - float(int16_t((meshLinear ? origin[55] : std::bit_cast<uint32_t>(scene[55])) >>
                                           (16 * j)));
-                    float adjusted = std::fma(-32.f, t, off);
-                    off = std::fma(32.f, d, adjusted);
+                    float adjusted;
+                    if (meshPackedSkin) {
+                        float tileOffset = 32.f * t, cellOffset = 32.f * d;
+                        if (!safe(tileOffset) || !safe(cellOffset))
+                            return 0;
+                        adjusted = off - tileOffset;
+                        off = adjusted + cellOffset;
+                    } else {
+                        adjusted = std::fma(-32.f, t, off);
+                        off = std::fma(32.f, d, adjusted);
+                    }
                     if (!safe(scaled) || !safe(t) || !safe(d) || !safe(adjusted) || !safe(off))
                         return 0;
                 }
@@ -1722,8 +1748,7 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
                 if (weights >= vertices.size() || vertices[weights] != 255 ||
                     indices + (packedIndices ? 1 : 4) > vertices.size())
                     return 0;
-                uint64_t bone =
-                    uint64_t(skin.base[12]) + (vertices[indices] & (packedIndices ? 255u : 4095u));
+                uint64_t bone = uint64_t(paletteBase) + (vertices[indices] & (packedIndices ? 255u : 4095u));
                 if (bone >= skin.palette.size() / 12 || bone >= (1ull << 32) / 48)
                     return 0;
                 auto input = v;
@@ -1739,7 +1764,7 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
                         return 0;
                 }
             }
-            if (!transform(meshSelected ? std::span<const float>(selected) : object, v, true))
+            if (!transform(instanced ? std::span<const float>(selected) : object, v, true))
                 return 0;
             if (meshLinear) {
                 for (unsigned j = 0; j < 2; ++j) {
@@ -2028,9 +2053,13 @@ std::vector<uint8_t> read(const std::filesystem::path &path) {
 static bool selectedStage(std::string_view stage) {
     return stage == "mesh_selected" || stage == "mesh_selected_linear" || stage == "mesh_selected_cascade";
 }
+static bool packedSkinStage(std::string_view stage) {
+    return stage == "mesh_packed_skin" || stage == "mesh_packed_skin_linear" ||
+           stage == "mesh_packed_skin_cascade";
+}
 static bool skinStage(std::string_view stage) {
     return stage == "mesh_skin" || stage == "mesh_skin_affine" || stage == "mesh_skin_linear" ||
-           stage == "mesh_skin_cascade";
+           stage == "mesh_skin_cascade" || packedSkinStage(stage);
 }
 static bool pixelStage(std::string_view stage) {
     return stage == "pixel" || stage == "uniform_pixel" || stage == "entity_mask" || stage == "glare_zero" ||
@@ -2201,11 +2230,12 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
     if (count == 1)
         return {Route::Fallback};
     std::string_view stage = ir.operations.front().name;
-    bool cascade =
-        stage == "mesh_cascade" || stage == "mesh_skin_cascade" || stage == "mesh_selected_cascade";
+    bool cascade = stage == "mesh_cascade" || stage == "mesh_skin_cascade" ||
+                   stage == "mesh_selected_cascade" || stage == "mesh_packed_skin_cascade";
     bool depthOnly = stage == "mesh_depth";
-    bool linear =
-        depthOnly || stage == "mesh_linear" || stage == "mesh_skin_linear" || stage == "mesh_selected_linear";
+    bool linear = depthOnly || stage == "mesh_linear" || stage == "mesh_skin_linear" ||
+                  stage == "mesh_selected_linear" || stage == "mesh_packed_skin_linear";
+    bool packedSkin = packedSkinStage(stage);
     bool skin = skinStage(stage);
     bool selected = selectedStage(stage);
     if (selected || skin || linear || cascade || stage == "mesh_position") {
@@ -2221,7 +2251,22 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         unsigned object = affine ? 3 : 2, view = linear ? 4 : affine ? 2 : 3;
         unsigned transform = cascade ? 12 : linear && !depthOnly ? 9 : 6;
         bool layout;
-        if (selected) {
+        if (packedSkin) {
+            object = 5;
+            view = linear ? 10 : 4;
+            unsigned b = linear ? 17 : cascade ? 20 : 14;
+            layout = count == (linear ? 11 : 10) && ir.blocks.size() == b + 15 && affine &&
+                     compact == cascade &&
+                     descriptor(1, 0,
+                                linear    ? 12
+                                : cascade ? 10
+                                          : 8,
+                                1, 0) &&
+                     descriptor(2, 4, 0, 1, 0, 8) && descriptor(3, b, 0, 4, 0) &&
+                     descriptor(4, b, 1, 0, 208) && descriptor(5, b, 4, 64, 0) && descriptor(6, b, 5, 4, 0) &&
+                     descriptor(7, b, 9, 48, 0, 8) && descriptor(8, b, 10, 128, 48) &&
+                     descriptor(9, b + 4, 1, 4, 0) && (!linear || descriptor(10, b + 4, 3, 0, 400));
+        } else if (selected) {
             object = linear ? 7 : 4;
             view = linear ? 6 : 7;
             unsigned block = linear ? 22 : cascade ? 25 : 19;
@@ -2266,34 +2311,40 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
                      descriptor(view, transform, view - 2, 0, 352);
         }
         if (mode != Reduction::Direct || !layout || h.width != 128 || h.displacement > 1 ||
-            (h.table != 11 && !(compact && (affine || skin))) || h.offset != (skin ? 0 : h.table + 2)) {
+            (h.table != 11 && !(compact && (affine || skin))) ||
+            h.offset != (skin && !packedSkin ? 0 : h.table + 2)) {
             ir.rejection = "lower:mesh-position";
             return {Route::MeshFallback};
         }
         Kernel k{Route::Mesh};
         k.threads = h.width;
         k.meshSelected = selected;
-        if (selected) {
+        k.meshPackedSkin = packedSkin;
+        if (packedSkin) {
+            k.meshObjectIDs = {9, ir.operations[3].offset, 4};
+            k.meshOverrides = {9, ir.operations[6].offset, 4};
+            k.meshVisibility = {9, ir.operations[9].offset, 4};
+        } else if (selected) {
             k.meshObjectIDs = {9, ir.operations[linear ? 8 : 5].offset, 4};
             k.meshVisibility = {9, ir.operations[linear ? 5 : 6].offset, 4};
         }
         k.meshSkin = skin;
         if (skin) {
-            k.meshPalette = {8, ir.operations[affine ? 3 : 2].offset, 48};
-            k.meshBoneBase = {9, ir.operations[affine ? 4 : 3].offset, 52};
+            k.meshPalette = {8, ir.operations[packedSkin ? 7 : affine ? 3 : 2].offset, 48};
+            k.meshBoneBase = {9, ir.operations[packedSkin ? 8 : affine ? 4 : 3].offset, 52};
         }
         k.meshAffine = affine;
         k.meshCascade = cascade;
         k.meshLinear = linear;
         k.meshNoUV = depthOnly;
         if (linear)
-            k.meshOrigin = {9, ir.operations[selected ? 4 : skin ? 6 : 2].offset, 224};
+            k.meshOrigin = {9, ir.operations[(selected || packedSkin) ? 4 : skin ? 6 : 2].offset, 224};
         k.meshVertexRoot = h.table;
         k.meshConstantRoot = h.offset;
         k.meshlets = {9, ir.operations[1].offset, 1};
         k.meshObject = {9, ir.operations[object].offset, 64};
         k.meshView = {9, ir.operations[view].offset, linear ? 528u : 416u};
-        auto emitMesh = [affine, linear, skin, selected](bool indirect) {
+        auto emitMesh = [affine, linear, skin, selected, packedSkin](bool indirect) {
             std::string source = R"MSL(#include <metal_stdlib>
 using namespace metal;
 struct Vertex { float4 position [[position]]; };
@@ -2309,16 +2360,32 @@ float4 legacy(float4 a, float b) {
                 source += "    device const float4 *palette [[buffer(4)]], constant uint *boneBase "
                           "[[buffer(5)]],\n";
             if (linear)
-                source += selected ? "    constant uint4 *origin [[buffer(7)]],\n"
-                          : skin   ? "    constant uint4 *origin [[buffer(6)]],\n"
-                                   : "    constant uint4 *origin [[buffer(4)]],\n";
+                source += packedSkin ? "    constant uint4 *origin [[buffer(9)]],\n"
+                          : selected ? "    constant uint4 *origin [[buffer(7)]],\n"
+                          : skin     ? "    constant uint4 *origin [[buffer(6)]],\n"
+                                     : "    constant uint4 *origin [[buffer(4)]],\n";
             if (selected)
                 source +=
                     "    device const uint *ids [[buffer(5)]], device const uint *mask [[buffer(6)]],\n";
+            if (packedSkin)
+                source += "    device const uint *ids [[buffer(6)]], device const uint *mask [[buffer(7)]],\n"
+                          "    device const uint *overrides [[buffer(8)]],\n";
             if (indirect)
                 source += "    device const uint *remap [[buffer(4)]],\n";
             source += "    uint3 group [[threadgroup_position_in_grid]]) {\n";
-            source += indirect ? "    uint index = remap[group.x] & 65535;" : "    uint index = group.x;";
+            if (packedSkin)
+                source += R"MSL(
+    uint records = m[0] & 0x1ffffu;
+    uint index = group.x & (records - 1);
+    uint key = ids[group.x >> ctz(records)] & 65535;
+    uint replacement = overrides[key];
+    uint firstBone = replacement == 0xffffffffu ? boneBase[12] : replacement;
+)MSL";
+            else {
+                source += indirect ? "    uint index = remap[group.x] & 65535;" : "    uint index = group.x;";
+                if (skin)
+                    source += "\n    uint firstBone = boneBase[12];";
+            }
             source += R"MSL(
     uint base = 3 + 4*(m[0] & 0x1ffffu);
     uint a = m[3+4*index], b = m[4+4*index];
@@ -2339,7 +2406,7 @@ float4 legacy(float4 a, float b) {
                 source += R"MSL(
         uint desc = v[8];
         uint indices = ((desc>>9)&0x7fffff) + id*((desc>>5)&15);
-        uint bone = boneBase[12] + (v[indices] & ((desc&15)==5 ? 255u : 4095u));
+        uint bone = firstBone + (v[indices] & ((desc&15)==5 ? 255u : 4095u));
         float3 input = t;
         for (uint j=0;j<3;j++) {
             float4 row = palette[3*bone+j];
@@ -2348,20 +2415,26 @@ float4 legacy(float4 a, float b) {
         }
 )MSL";
             if (selected)
+                source += "        uint key = ids[remap[group.x]>>16]&65535;\n";
+            if (selected || packedSkin) {
                 source += R"MSL(
-        uint key = ids[remap[group.x]>>16]&65535;
         bool hidden = (mask[key>>5] & (1u<<(key&31))) != 0;
         object += key*4;
         float3 tr = float3(object[0].w,object[1].w,object[2].w);
 )MSL";
-            if (selected) {
                 source += linear ? "        float4 scene = as_type<float4>(origin[13]);"
                                  : "        float4 scene = view[13];";
                 source += R"MSL(
         float3 off = tr-scene.xyz;
         float2 objectTile = trunc(tr.xy*0.03125f);
         float2 objectCell = float2(as_type<short2>(scene.w));
-        off.xy = fma(float2(32),objectTile-objectCell,fma(float2(-32),objectTile,off.xy));
+)MSL";
+                source +=
+                    packedSkin
+                        ? "        off.xy = (off.xy - 32.0f*objectTile) + 32.0f*(objectTile-objectCell);"
+                        : "        off.xy = "
+                          "fma(float2(32),objectTile-objectCell,fma(float2(-32),objectTile,off.xy));";
+                source += R"MSL(
         float4 r = fma(object[1],t.y,legacy(object[0],t.x));
         r.xyz = fma(object[2].xyz,t.z,r.xyz)+off;
 )MSL";
@@ -2385,7 +2458,7 @@ float4 legacy(float4 a, float b) {
         float4 pos = fma(view[23],r.y,legacy(view[22],r.x));
         pos = fma(view[24],r.z,pos);
 )MSL";
-            if (selected)
+            if (selected || packedSkin)
                 source += "        out.set_vertex(i,Vertex{hidden ? float4(0,0,0,1) : pos + view[25]});";
             else
                 source += affine ? "        out.set_vertex(i,Vertex{pos + view[25]});"

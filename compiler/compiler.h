@@ -72,16 +72,21 @@ struct MeshSelection {
 struct SkinBindings {
     std::span<const float> palette{}; // Three float4 rows per bone.
     std::span<const uint32_t> base{};
+    std::span<const uint32_t> overrides{}; // Indexed by object key; UINT32_MAX means base[12].
+    bool exactReciprocal = false;          // Original rcp_iflag of the meshlet count is correctly rounded.
 };
 struct Kernel {
     Route route;
     Binding meshlets{}, meshObject{}, meshView{}, meshOrigin{};
-    Binding meshPalette{}, meshBoneBase{};
+    Binding meshPalette{}, meshBoneBase{}, meshOverrides{};
+    bool meshPackedSkin = false;
     Binding meshObjectIDs{}, meshVisibility{};
     bool meshSelected = false;
     bool meshSkin = false;
     bool meshAffine = false, meshCascade = false, meshLinear = false, meshNoUV = false;
-    // For root bit 28 bind the remap starting at ((root >> 6) & 0x1ffff0) words at slot 4.
+    // For remapped meshes bind the bit-28 view at ((root >> 6) & 0x1ffff0) words at slot 4.
+    // Packed skin ignores bit 28: slots 4-8 are palette, base, IDs, visibility and overrides;
+    // slot 9 is the optional linear origin.
     std::string meshIndirectSource{};
     unsigned meshVertexRoot = 0, meshConstantRoot = 0;
     // Zero rejects the draw. Dispatch the returned width, never fewer threads.

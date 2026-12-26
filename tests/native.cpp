@@ -335,6 +335,138 @@ static void checkSkin(const native::Kernel &k) {
     assert(!launch(60));
 }
 
+static void checkPackedSkin(const native::Kernel &k) {
+    assert(k.route == native::Route::Mesh && k.meshPackedSkin && k.meshSkin && !k.meshSelected);
+    assert(k.meshAffine && !k.source.empty() && k.meshIndirectSource.empty());
+    // Two meshlets share a triangle but remap its last vertex to ID 2 or 3.
+    constexpr uint32_t triangle = (1u << 7) | (2u << 14);
+    std::vector<uint32_t> geometry{2, 1, 0, 2, 0, 0, 0, 2, 3, 0, 0, triangle, 1u << 16, 2, 1 | (3u << 16)};
+    std::array<uint32_t, 48> vertices{};
+    auto descriptor = [](unsigned word, unsigned stride) { return (word << 9) | (stride << 5); };
+    vertices[0] = descriptor(32, 2);
+    vertices[6] = descriptor(40, 1);
+    vertices[8] = descriptor(44, 1) | 5;
+    vertices[28] = vertices[29] = vertices[30] = std::bit_cast<uint32_t>(1.f);
+    vertices[39] = 2u << 16; // ID 3: X=2 after permutation.
+    std::fill_n(vertices.begin() + 40, 4, 255);
+    std::fill_n(vertices.begin() + 44, 3, 0xffffff01u);
+    vertices[47] = 0xffffff02u;
+
+    // Instance zero falls back to bones 2 and 3. Hidden instance one overrides
+    // the base, so only group three (instance 1, meshlet 1) reads bone 5.
+    std::array<uint32_t, 2> ids{2, 0xffff0020u}, visibility{0, 1};
+    std::array<uint32_t, 33> overrides{};
+    overrides.fill(UINT32_MAX - 1);
+    overrides[2] = UINT32_MAX;
+    overrides[32] = 3;
+    std::array<uint32_t, 13> base{};
+    base[12] = 1;
+    std::array<float, 6 * 12> palette{};
+    std::array<float, 33 * 16> object{};
+    unsigned projection = k.meshLinear ? 116 : 88;
+    std::vector<float> view(projection + 16);
+    std::vector<uint32_t> origin(k.meshLinear ? 56 : 0);
+    for (unsigned j : {0u, 5u, 10u}) {
+        object[2 * 16 + j] = object[32 * 16 + j] = view[projection + j] = 1.f;
+        for (unsigned bone = 2; bone <= 5; ++bone)
+            palette[12 * bone + j] = 1.f;
+    }
+    view.back() = 1.f;
+    native::MeshDraw draw{4, 0, true, true, true, true, true, true, true};
+    native::MeshSelection selection{ids, visibility};
+    native::SkinBindings skin{palette, base, overrides, true};
+    auto launch = [&] {
+        return k.meshThreads(draw, geometry, vertices, object, view, {}, origin, skin, selection);
+    };
+    assert(!launch());
+    draw.unobservedParameters = true;
+    assert(launch() == 32);
+    skin.exactReciprocal = false;
+    assert(!launch());
+    skin.exactReciprocal = true;
+    for (unsigned bit = 29; bit < 32; ++bit) {
+        draw.root = 1u << bit;
+        assert(!launch());
+    }
+    draw.root = 1u << 28; // Not a remap request for this family.
+    assert(launch() == 32);
+    std::array<uint32_t, 4> words{};
+    native::MeshRemap remap{k.meshConstantRoot + 2, 0, 32, true, words};
+    assert(!k.meshThreads(draw, geometry, vertices, object, view, remap, origin, skin, selection));
+    draw.root = 0;
+    geometry[0] |= 1u << 17; // Only the low 17 bits count.
+    assert(launch() == 32);
+    geometry[0] = 0;
+    assert(!launch());
+    geometry[0] = 3;
+    geometry.insert(geometry.begin() + 11, {2, 0, 0, 0}); // Valid third record, unsupported divisor.
+    assert(!launch());
+    geometry.erase(geometry.begin() + 11, geometry.begin() + 15);
+    geometry[0] = 2;
+
+    selection.objectIDs = std::span(ids).first(1);
+    draw.groups = 2;
+    assert(launch() == 32);
+    draw.groups = 3;
+    assert(!launch());
+    selection.objectIDs = ids;
+    skin.palette = std::span(palette).first(palette.size() - 1);
+    assert(launch() == 32);
+    draw.groups = 4;
+    assert(!launch());
+    skin.palette = palette;
+    assert(launch() == 32);
+    selection.visibility = std::span(visibility).first(1);
+    assert(!launch());
+    selection.visibility = visibility;
+    skin.overrides = std::span(overrides).first(32);
+    assert(!launch());
+    skin.overrides = overrides;
+    skin.base = std::span(base).first(12);
+    assert(!launch());
+    skin.base = base;
+    assert(!k.meshThreads(draw, geometry, vertices, std::span(object).first(object.size() - 1), view, {},
+                          origin, skin, selection));
+    base[12] = UINT32_MAX; // A wrapped addition would select bones 0 and 1.
+    assert(!launch());
+    overrides[2] = 1; // A real override must not use the invalid fallback.
+    assert(launch() == 32);
+    base[12] = 1;
+    overrides[2] = UINT32_MAX;
+    overrides[32] = 4;
+    assert(!launch());
+    overrides[32] = 3;
+    palette[5 * 12] = std::numeric_limits<float>::max(); // Overflow only on the hidden instance.
+    assert(!launch());
+    palette[5 * 12] = 1.f;
+    object[32 * 16] = std::numeric_limits<float>::max();
+    assert(!launch());
+    object[32 * 16] = 1.f;
+    for (uint32_t bad : {0u, 254u, 0x1ffu, 0x10000ffu}) {
+        vertices[43] = bad;
+        assert(!launch());
+    }
+    vertices[43] = 255;
+    if (k.meshLinear)
+        assert(!k.meshThreads(draw, geometry, vertices, object, view, {}, std::span(origin).first(55), skin,
+                              selection));
+    vertices[3] = descriptor(44, 1) | 2; // Float2 UV overruns by one word for ID 3.
+    assert(launch() == (k.meshLinear || k.meshCascade ? 0u : 32u));
+    vertices[3] = 0;
+    vertices[1] = descriptor(42, 1) | 14; // Only cascade fetches raw color.
+    assert(launch() == (k.meshCascade ? 0u : 32u));
+    vertices[1] = 0;
+    assert(launch() == 32);
+    // Even above the vertex reuse threshold, a repeated ID needs its new palette.
+    draw.groups = 24576;
+    std::vector<uint32_t> repeated(draw.groups / 2, ids[0]);
+    selection.objectIDs = repeated;
+    palette[5 * 12] = std::numeric_limits<float>::max();
+    assert(launch() == 32);
+    repeated.back() = ids[1];
+    assert(!launch());
+}
+
 static void checkEntityMask(const native::Kernel &vertex, const native::Kernel &wrongUV,
                             const native::Kernel &pixel) {
     using D = native::EntityDraw;
@@ -478,6 +610,39 @@ int main(int argc, char **argv) {
             k.meshPalette == native::Binding{8, palette, 48} && k.meshBoneBase == native::Binding{9, 0, 52} &&
             k.meshObject == native::Binding{9, object, 64} && k.meshView == native::Binding{9, view, 416}));
         checkSkin(k);
+    }
+    struct PackedSkinCase {
+        const char *prefix;
+        unsigned geometry, palette, object, overrides, ids, visibility, view, origin;
+        bool cascade;
+    };
+    constexpr PackedSkinCase packedSkin[] = {
+        {"9551fb365d56", 160, 64, 128, 224, 256, 288, 320, 0, false},
+        {"50f057b61a59", 64, 160, 32, 96, 128, 160, 224, 256, false},
+        {"03ffbde4886f", 96, 64, 64, 128, 160, 192, 224, 0, true},
+    };
+    for (auto [prefix, geometry, palette, object, overrides, ids, visibility, view, origin, cascade] :
+         packedSkin) {
+        auto bytes = load(prefix);
+        auto k = native::compile(bytes, {}, native::Reduction::Direct, &meshIR);
+        assert(meshIR.validSSA() && meshIR.validSites() &&
+               meshIR.blocks.size() == (cascade  ? 35
+                                        : origin ? 32
+                                                 : 29));
+        assert(k.meshCascade == cascade && k.meshLinear == (origin != 0));
+        assert(k.meshVertexRoot == (cascade ? 10u : 11u) && k.meshConstantRoot == k.meshVertexRoot + 2);
+        assert((k.meshlets == native::Binding{9, geometry, 1} &&
+                k.meshPalette == native::Binding{8, palette, 48} &&
+                k.meshBoneBase == native::Binding{9, 0, 52} &&
+                k.meshObject == native::Binding{9, object, 64} &&
+                k.meshOverrides == native::Binding{9, overrides, 4} &&
+                k.meshObjectIDs == native::Binding{9, ids, 4} &&
+                k.meshVisibility == native::Binding{9, visibility, 4} &&
+                k.meshView == native::Binding{9, view, origin ? 528u : 416u}));
+        if (origin)
+            assert((k.meshOrigin == native::Binding{9, origin, 224}));
+        checkPackedSkin(k);
+        assert(native::compile(bytes, {}).meshPackedSkin);
     }
     auto selectedBytes = load("0385670703a4");
     checkSelectedMesh(native::compile(selectedBytes, {}, native::Reduction::Direct, &meshIR));
