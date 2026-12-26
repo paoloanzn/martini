@@ -122,6 +122,29 @@ live-game:
 	@test -n "$$GAME" || { echo 'Usage: make live[-profile] GAME="/path/to/game.exe"' >&2; exit 2; }
 	@test -f "$$GAME" || { echo "Game executable not found: $$GAME" >&2; exit 1; }
 
+# Same fidelity baseline for play and profiling. Explicit launch overrides win.
+live live-profile: export WINMAC_CONSOLE ?= series-x
+live live-profile: export WINMAC_OUTPUT ?= 1920x1080
+live live-profile: export WINMAC_UPSCALER ?= own
+live live-profile: export WINMAC_UPSCALER_MODE ?= quality
+live live-profile: export WINMAC_CROWD_DENSITY ?= 1
+live live-profile: export WINMAC_TRAFFIC_DENSITY ?= 1
+live live-profile: export WINMAC_DRAW_SCALE ?= 1
+live live-profile: export WINMAC_METAL_TEX_MIP_DROP ?= 0
+live live-profile: export WINMAC_CONSERVATIVE_GRID ?= 1
+live live-profile: export RAYS ?= 1
+# Full-density Series X scenes can exceed WinMac's 256 MiB default on 16 GB Macs.
+live live-profile: export WINMAC_METAL_RT_POSITIONS_MB ?= 512
+live live-profile: export WINMAC_FAST_MATH ?= 0
+live live-profile: export WINMAC_FAST_FLUSH ?= 0
+live live-profile: export WINMAC_FAST_MINMAX ?= 0
+live live-profile: export WINMAC_FAST_LEGACY_MUL ?= 0
+live live-profile: export WINMAC_DXIL_FAST_MATH ?= 0
+live live-profile: export WINMAC_METAL_BARRIER_FILTER ?= 0
+live live-profile: export WINMAC_METAL_SCOPED_BARRIERS ?= 0
+live live-profile: export WINMAC_METAL_SERIAL_COMPUTE ?= 1
+live live-profile: export WINMAC_METAL_CONCURRENT_RUN ?= 0
+live live-profile: export WINMAC_LIVE_BUDGET ?= 0
 live live-profile: live-game live-build
 	@set -e; \
 	case "$$GAME" in /*) ;; *) GAME="$$PWD/$$GAME" ;; esac; \

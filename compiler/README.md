@@ -14,6 +14,8 @@ make live-profile GAME="/path/to/game.exe"
 make hot
 ```
 
+`live` and `live-profile` default to Series X, 1920×1080 output, the title’s own upscaler at its original render scale, full crowd and traffic density, full draw distance, all texture mips, hardware rays and conservative light-grid coverage. The ray-tracing position pool is 512 MiB to accommodate dense scenes. Both use stricter shader math, serial compute, unfiltered barriers and WinMac’s longer pipeline wait. These choices can increase GPU time, memory use and startup stutter. Override individual defaults for comparisons, e.g. `RAYS=0 make live GAME="/path/to/game.exe"`.
+
 Both launches disable frame generation and GPU-deferred late entries. They use a separate Wine prefix under `.build` but WinMac shares saves by default. Set `WINMAC_SAVES_FOLDER=0` to keep saves in that prefix. `make run` and `make budget` still use stock WinMac.
 
 At compute pipeline creation the guest passes the original Xbox program and its full BLAKE3 ID alongside the translated shader, including on cache hits. WinMac supplies the fallback pipeline, threadgroup size and resource layout. At submission Martini specializes against the actual root words and caches the most recent variant per pipeline. A supported dispatch binds the original Metal buffers at the view offsets and runs **once**, on the same queue as surrounding work. Compilation errors on this route abort with the shader ID. Both Metal 3 and Metal 4 retain the resources through completion.
