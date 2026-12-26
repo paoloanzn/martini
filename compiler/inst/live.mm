@@ -1,0 +1,212 @@
+#include "live.h"
+#include "compiler.h"
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <objc/runtime.h>
+
+namespace {
+// WinMac mirrors title buffer views into the resource heap as GPU addresses,
+// including FirstElement. A texture ID can be a stand-in even for a raw view.
+struct Entry {
+    uint64_t address, view, bytes;
+};
+struct Buffer {
+    id<MTLBuffer> object = nil;
+    size_t offset = 0, bytes = 0;
+};
+std::map<uint64_t, id<MTLBuffer>> buffers;
+std::mutex bufferLock;
+char programKey;
+
+bool resolve(native::Binding b, std::span<const uint32_t> roots, id<MTLBuffer> heap, Buffer &result) {
+    if (!b.step)
+        return true;
+    if (b.table >= roots.size() || roots[b.table] % 32 || b.offset % 32 ||
+        roots[b.table] > UINT32_MAX - b.offset)
+        return false;
+    auto index = (roots[b.table] + b.offset) / 32;
+    if (index >= heap.length / sizeof(Entry))
+        return false;
+    // Pair with descriptor::metal::write_entry. The writer clears bounds
+    // before replacing the address, then publishes the new bounds last.
+    auto &source = static_cast<Entry *>(heap.contents)[index];
+    auto load = [](uint64_t &word) { return std::atomic_ref(word).load(std::memory_order_acquire); };
+    auto size = load(source.bytes);
+    Entry entry{load(source.address), 0, load(source.bytes)};
+    if (size != entry.bytes || entry.address != load(source.address))
+        return false;
+    if (!entry.address || entry.address % 4 || !entry.bytes || entry.bytes > UINT32_MAX)
+        return false;
+    std::lock_guard lock(bufferLock);
+    auto it = buffers.upper_bound(entry.address);
+    if (it == buffers.begin())
+        return false;
+    --it;
+    size_t offset = entry.address - it->first;
+    auto object = it->second;
+    if (object == heap || offset >= object.length || entry.bytes > object.length - offset)
+        return false;
+    result = {object, offset, entry.bytes};
+    return true;
+}
+
+// Wrapped title allocations may overlap even with distinct Metal GPU addresses.
+bool overlaps(const Buffer &a, const Buffer &b) {
+    uintptr_t x = uintptr_t(a.object.contents) + a.offset, y = uintptr_t(b.object.contents) + b.offset;
+    return x <= y ? y - x < a.bytes : x - y < b.bytes;
+}
+} // namespace
+
+// Each stock pipeline owns its lazy specialization, including on WinMac cache hits.
+// Submission is serialized by the bridge. Only the last variant is kept; encoded
+// buffers and PSOs are retained by the command buffer's completion handler.
+@interface MartiniProgram : NSObject {
+  @public
+    std::string shader;
+    std::vector<uint8_t> original;
+    std::vector<std::pair<unsigned, uint32_t>> constants;
+    std::optional<native::Kernel> kernel;
+    id<MTLComputePipelineState> pipeline;
+}
+@end
+@implementation MartiniProgram
+@end
+
+void martini_buffer(id<MTLBuffer> buffer, bool add) {
+    if (buffer.storageMode != MTLStorageModeShared || !buffer.gpuAddress)
+        return;
+    std::lock_guard lock(bufferLock);
+    if (add)
+        buffers[buffer.gpuAddress] = buffer;
+    else if (auto it = buffers.find(buffer.gpuAddress); it != buffers.end() && it->second == buffer)
+        buffers.erase(it);
+}
+
+void martini_pipeline(id<MTLComputePipelineState> stock, const void *bytes, size_t length,
+                      const uint8_t hash[32]) {
+    if (!bytes || !length)
+        return;
+    auto program = [MartiniProgram new];
+    const auto *start = static_cast<const uint8_t *>(bytes);
+    program->original.assign(start, start + length);
+    constexpr char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < 32; ++i) {
+        program->shader += hex[hash[i] >> 4];
+        program->shader += hex[hash[i] & 15];
+    }
+    objc_setAssociatedObject(stock, &programKey, program, OBJC_ASSOCIATION_RETAIN);
+}
+
+void *martini_indirect(id<MTLComputePipelineState> stock, MTLSize threads, uint64_t count) {
+    MartiniProgram *p = objc_getAssociatedObject(stock, &programKey);
+    return martini_use(p ? p->shader.c_str() : "dxil", "winmac:indirect", {}, threads, count);
+}
+
+static bool dispatchProgram(id<MTLComputePipelineState> stock, id<MTLBuffer> heap, const void *arguments,
+                            size_t length, MTLSize groups, MTLSize threads, NSMutableArray *retain,
+                            void **sample, const auto &encode) {
+    MartiniProgram *p = objc_getAssociatedObject(stock, &programKey);
+    auto record = [&](const char *route) {
+        auto token = martini_use(p ? p->shader.c_str() : "dxil", route, groups, threads, 1);
+        if (sample)
+            *sample = token;
+        return false;
+    };
+    if (!p)
+        return record("winmac:dxil");
+    if (!arguments || length % 4 || !heap || heap.storageMode != MTLStorageModeShared)
+        return record("winmac:arguments");
+    std::span roots(static_cast<const uint32_t *>(arguments), length / 4);
+    if (!p->kernel || std::ranges::any_of(p->constants, [&](auto pair) {
+            return pair.first >= roots.size() || roots[pair.first] != pair.second;
+        })) {
+        native::Coverage ir;
+        p->kernel = native::compile(p->original, roots, native::Reduction::Direct, &ir);
+        p->pipeline = nil;
+        p->constants.clear();
+        for (auto &r : ir.operations) {
+            if (std::string_view(r.name) != "constant")
+                continue;
+            if (r.table >= roots.size()) {
+                p->kernel.reset();
+                return record("winmac:constants");
+            }
+            p->constants.emplace_back(r.table, roots[r.table]);
+        }
+    }
+    auto &k = *p->kernel;
+    if (k.route != native::Route::Metal)
+        return record("winmac:compiler");
+    if (k.isFlow() || k.d16Copy || k.image || k.scatter || k.columns || k.tileFill || k.r32Input ||
+        k.r32Output)
+        return record("winmac:contract");
+    if (!groups.width || groups.width > 65535 || groups.height != 1 || groups.depth != 1 || k.rows != 1 ||
+        threads.width != k.threads || threads.height != 1 || threads.depth != 1)
+        return record("winmac:grid");
+    std::array<Buffer, 4> slots;
+    std::array bindings{k.input, k.output, k.uniform, k.secondOutput};
+    for (size_t i = 0; i < slots.size(); ++i) {
+        if (!resolve(bindings[i], roots, heap, slots[i]))
+            return record("winmac:descriptor");
+        for (size_t j = 0; j < i; ++j)
+            if (slots[i].object && slots[j].object && overlaps(slots[i], slots[j]))
+                return record("winmac:alias");
+    }
+    size_t lanes = groups.width * threads.width;
+    if (k.secondOutput.step ? lanes != 1 || !k.acceptsPair(slots[1].bytes, slots[3].bytes)
+                            : !k.accepts(lanes, slots[0].bytes, slots[1].bytes, slots[2].bytes))
+        return record("winmac:bounds");
+    if (!p->pipeline) {
+        NSError *error = nil;
+        auto options = [MTLCompileOptions new];
+        options.mathMode = MTLMathModeSafe;
+        auto library = [stock.device newLibraryWithSource:@(k.source.c_str()) options:options error:&error];
+        auto function = [library newFunctionWithName:@"specialized"];
+        if (function)
+            p->pipeline = [stock.device newComputePipelineStateWithFunction:function error:&error];
+        if (!p->pipeline || k.threads > p->pipeline.maxTotalThreadsPerThreadgroup) {
+            fprintf(stderr, "martini: pipeline %s failed: %s\n", p->shader.c_str(),
+                    error.localizedDescription.UTF8String ?: "invalid function or grid");
+            abort();
+        }
+        fprintf(stderr, "martini: native compute %s\n", p->shader.c_str());
+    }
+    [retain addObject:p->pipeline];
+    for (auto &slot : slots)
+        if (slot.object)
+            [retain addObject:slot.object];
+    encode(p->pipeline, slots);
+    record("martini");
+    return true;
+}
+
+bool martini_dispatch(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> stock,
+                      id<MTLBuffer> heap, const void *arguments, size_t length, MTLSize groups,
+                      MTLSize threads, NSMutableArray *retain, void **sample) {
+    return dispatchProgram(stock, heap, arguments, length, groups, threads, retain, sample,
+                           [&](id<MTLComputePipelineState> pipeline, const auto &slots) {
+                               [encoder setComputePipelineState:pipeline];
+                               for (size_t i = 0; i < slots.size(); ++i)
+                                   if (slots[i].object)
+                                       [encoder setBuffer:slots[i].object offset:slots[i].offset atIndex:i];
+                               [encoder dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+                           });
+}
+
+#if __has_include(<Metal/MTL4Compiler.h>)
+bool martini_dispatch4(id<MTL4ComputeCommandEncoder> encoder, id<MTL4ArgumentTable> table,
+                       id<MTLComputePipelineState> stock, id<MTLBuffer> heap, const void *arguments,
+                       size_t length, MTLSize groups, MTLSize threads, NSMutableArray *retain,
+                       void **sample) {
+    return dispatchProgram(stock, heap, arguments, length, groups, threads, retain, sample,
+                           [&](id<MTLComputePipelineState> pipeline, const auto &slots) {
+                               [encoder setComputePipelineState:pipeline];
+                               for (size_t i = 0; i < slots.size(); ++i)
+                                   if (slots[i].object)
+                                       [table setAddress:slots[i].object.gpuAddress + slots[i].offset
+                                                 atIndex:i];
+                               [encoder dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+                           });
+}
+#endif

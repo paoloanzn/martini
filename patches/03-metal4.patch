@@ -1,0 +1,135 @@
+--- a/tools/metal/bridge/mtl4-cmd-submit.h
++++ b/tools/metal/bridge/mtl4-cmd-submit.h
+@@ -733,7 +733,8 @@
+                 if (cur_trail) { cur_trail->dispatches++; mtl4_trail_add_pipe(cur_trail, o[0]); }
+                 if (profile_cpu) atomic_fetch_add(&disp_n, 1);
+                 FP_COUNT(o[0]);
+-                M4_GT_OWN(o[0]);
++                // Even a zero-call encoder can contain blits. Time one dispatch per record.
++                if (gt_split && ce4 && gt_cur) M4_END_CE4();
+                 M4_PREP_DISPATCH();
+                 if (!ok) break;
+                 if (compute_dirty) {
+@@ -757,46 +758,61 @@
+                     }
+                     gt_cur->calls++;
+                 }
+-                if (cur_cpipe != o[0]) {
++                if (!cb_retain) cb_retain = [NSMutableArray new];
++                if (martini_dispatch4(ce4, at_c, OBJ(o[0]), OBJ(o[1]), (const void *)(uintptr_t)o[3], o[4],
++                                      MTLSizeMake(o[5], o[6], o[7]), MTLSizeMake(o[8], o[9], o[10]),
++                                      cb_retain, gt_cur ? &gt_cur->martini : NULL)) {
++                    M4_RESET_C();
++                    // Restore the stock PSO so cur_cpipe still identifies the dispatch phase
++                    // for pipeline barriers and indirect fences, without reusing native slots.
+                     [ce4 setComputePipelineState:OBJ(o[0])];
+                     cur_cpipe = o[0];
+-                }
+-                if (o[1] && cur_ch0 != o[1]) {
+-                    [at_c setAddress:((id<MTLBuffer>)OBJ(o[1])).gpuAddress atIndex:0];
+-                    cur_ch0 = o[1];
+-                }
+-                if (o[2] && cur_ch1 != o[2]) {
+-                    [at_c setAddress:((id<MTLBuffer>)OBJ(o[2])).gpuAddress atIndex:1];
+-                    cur_ch1 = o[2];
+-                }
+-                const void *cbytes = (const void *)(uintptr_t)o[3];
+-                if (!reuse_args || !cur_ctlab || !same_args(compute_args, cbytes, o[4], 1024)) {
+-                    uint64_t addr = M4_TLAB(cbytes, o[4]);
+-                    [at_c setAddress:addr atIndex:2];
+-                    if (reuse_args && o[4] <= 1024 && addr >= tlab_gpu && addr < tlab_gpu + tlab_cap) {
+-                        compute_args = (struct bound_args){ tlab_ptr + (addr - tlab_gpu), o[4] };
+-                        cur_ctlab = 1;
+-                    } else {
+-                        cur_ctlab = 0;
+-                    }
+-                }
+-                // Optional shadow-blur fast path (shadow-blur.h).
+-                int did_shadow = 0;
+-                if (o[0] && o[1] && o[8] == 8 && o[9] == 8 && o[5] == 32 && o[6] == 32) {
+-                    int sv = (o[0] == atomic_load(&shadowHandles[0])) ? 0 : ((o[0] == atomic_load(&shadowHandles[1])) ? 1 : -1);
+-                    if (sv >= 0 && shadowProbe((unsigned)sv) && shadowEligible(o, OBJ(o[1]))) {
+-                        did_shadow = mtl4_shadow_encode(ce4, at_c, OBJ(o[0]), OBJ(o[1]), (uint32_t)sv,
+-                                                        tlab_ptr, tlab_gpu, tlab_cap, &tlab_used,
+-                                                        &cb_retain, &unres_list, &cb_post_done);
+-                    }
+-                }
+-                if (!did_shadow) {
+-                    [ce4 dispatchThreadgroups:MTLSizeMake((NSUInteger)o[5], (NSUInteger)o[6], (NSUInteger)o[7])
+-                        threadsPerThreadgroup:MTLSizeMake((NSUInteger)o[8], (NSUInteger)o[9], (NSUInteger)o[10])];
++                } else {
++                    if (cur_cpipe != o[0]) {
++                        [ce4 setComputePipelineState:OBJ(o[0])];
++                        cur_cpipe = o[0];
++                    }
++                    if (o[1] && cur_ch0 != o[1]) {
++                        [at_c setAddress:((id<MTLBuffer>)OBJ(o[1])).gpuAddress atIndex:0];
++                        cur_ch0 = o[1];
++                    }
++                    if (o[2] && cur_ch1 != o[2]) {
++                        [at_c setAddress:((id<MTLBuffer>)OBJ(o[2])).gpuAddress atIndex:1];
++                        cur_ch1 = o[2];
++                    }
++                    const void *cbytes = (const void *)(uintptr_t)o[3];
++                    if (!reuse_args || !cur_ctlab || !same_args(compute_args, cbytes, o[4], 1024)) {
++                        uint64_t addr = M4_TLAB(cbytes, o[4]);
++                        [at_c setAddress:addr atIndex:2];
++                        if (reuse_args && o[4] <= 1024 && addr >= tlab_gpu && addr < tlab_gpu + tlab_cap) {
++                            compute_args = (struct bound_args){ tlab_ptr + (addr - tlab_gpu), o[4] };
++                            cur_ctlab = 1;
++                        } else {
++                            cur_ctlab = 0;
++                        }
++                    }
++                    // Optional shadow-blur fast path (shadow-blur.h).
++                    int did_shadow = 0;
++                    if (o[0] && o[1] && o[8] == 8 && o[9] == 8 && o[5] == 32 && o[6] == 32) {
++                        int sv = (o[0] == atomic_load(&shadowHandles[0])) ? 0 : ((o[0] == atomic_load(&shadowHandles[1])) ? 1 : -1);
++                        if (sv >= 0 && shadowProbe((unsigned)sv) && shadowEligible(o, OBJ(o[1]))) {
++                            did_shadow = mtl4_shadow_encode(ce4, at_c, OBJ(o[0]), OBJ(o[1]), (uint32_t)sv,
++                                                            tlab_ptr, tlab_gpu, tlab_cap, &tlab_used,
++                                                            &cb_retain, &unres_list, &cb_post_done);
++                        }
++                    }
++                    if (!did_shadow) {
++                        [ce4 dispatchThreadgroups:MTLSizeMake((NSUInteger)o[5], (NSUInteger)o[6], (NSUInteger)o[7])
++                            threadsPerThreadgroup:MTLSizeMake((NSUInteger)o[8], (NSUInteger)o[9], (NSUInteger)o[10])];
++                    }
+                 }
+                 ce4_stages_dirty |= MTLStageDispatch;
+                 compute_dirty = 1;
+                 compute_wrote_since_enc = 1;
++                if (gt_cur) {
++                    if (gt_split) M4_END_CE4();
++                    else gt_cur->martini = NULL; // A shared encoder time cannot identify this dispatch.
++                }
+                 break;
+             }
+             case K_BARRIER: {
+@@ -1084,7 +1100,7 @@
+                 if (!records) break;
+                 u64 off = ~0ull;
+                 if (o[0] == 2) {
+-                    M4_GT_OWN(o[8]);
++                    if (gt_split && ce4 && gt_cur) M4_END_CE4();
+                     M4_PREP_DISPATCH();
+                     if (!ok) break;
+                     int direct = direct_dispatch(o, direct_ind_c);
+@@ -1220,6 +1236,9 @@
+                         }
+                     }
+                     MTLSize tg = MTLSizeMake((NSUInteger)o[13], (NSUInteger)o[14], (NSUInteger)o[15]);
++                    // Clamp batches and any encoder restarts are complete. Count even without a heap.
++                    void *indirect_sample = martini_indirect(OBJ(o[8]), tg, records);
++                    if (gt_split && gt_cur) gt_cur->martini = indirect_sample;
+                     if (direct) {
+                         uint64_t iaddr = ((id<MTLBuffer>)OBJ(o[1])).gpuAddress + o[2];
+                         [ce4 dispatchThreadgroupsWithIndirectBuffer:iaddr threadsPerThreadgroup:tg];
+@@ -1234,6 +1253,7 @@
+                     compute_dirty = 1;
+                     previous_indirect_buffer = direct ? ind_addr : 0;
+                     compute_wrote_since_enc = 1;
++                    if (gt_split && gt_cur) M4_END_CE4();
+                     break;
+                 }
+                 // Render indirect draws (kinds 0, 1, 3, 4, 5).

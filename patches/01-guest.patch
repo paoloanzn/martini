@@ -1,0 +1,180 @@
+diff --git a/crates/winmac-gpu/src/metal/bridge.rs b/crates/winmac-gpu/src/metal/bridge.rs
+index 6714264..0917986 100644
+--- a/crates/winmac-gpu/src/metal/bridge.rs
++++ b/crates/winmac-gpu/src/metal/bridge.rs
+@@ -21,7 +21,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
+
+ /// The library's version of the entries, structs and stream commands;
+ /// raised with any change (tools/macos/metal-bridge.sh has the same).
+-pub(crate) const ABI: u64 = 40;
++pub(crate) const ABI: u64 = 41;
+
+ /// The library's entries, by their index in `__wine_unix_call_funcs`.
+ #[derive(Clone, Copy, Debug)]
+@@ -411,6 +411,10 @@ pub(crate) struct PipelineArgs {
+     pub(crate) convert_us: u64,
+     pub(crate) build_us: u64,
+     pub(crate) err: [u8; 256],
++    /// Original Xbox compute container, borrowed for this call only. Zero for DXIL-only calls.
++    pub(crate) xbox: u64,
++    pub(crate) xbox_len: u64,
++    pub(crate) xbox_hash: [u8; 32],
+ }
+
+ /// A render pipeline: `kind` 1, vertex and fragment programs; 2, mesh and
+diff --git a/crates/winmac-gpu/src/metal/mod.rs b/crates/winmac-gpu/src/metal/mod.rs
+index 3b27794..44a55dd 100644
+--- a/crates/winmac-gpu/src/metal/mod.rs
++++ b/crates/winmac-gpu/src/metal/mod.rs
+@@ -535,6 +535,9 @@ impl Metal {
+             convert_us: 0,
+             build_us: 0,
+             err: [0; 256],
++            xbox: 0,
++            xbox_len: 0,
++            xbox_hash: [0; 32],
+         };
+         // SAFETY: the entry's struct; `dxil` outlives the call.
+         unsafe { self.bridge.call(Call::Pipeline, &mut a) };
+@@ -598,6 +601,14 @@ impl Metal {
+     /// A compute pipeline from a DXIL container that carries its root
+     /// signature.
+     pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
++        self.compute_pipeline_with_xbox(dxil, None)
++    }
++
++    pub(crate) fn compute_pipeline_with_xbox(
++        &self,
++        dxil: &[u8],
++        xbox: Option<(&[u8], [u8; 32])>,
++    ) -> Result<ComputePipeline, String> {
+         let mut a = PipelineArgs {
+             kind: cached_kind(),
+             dxil: dxil.as_ptr() as u64,
+@@ -608,8 +619,16 @@ impl Metal {
+             convert_us: 0,
+             build_us: 0,
+             err: [0; 256],
++            xbox: 0,
++            xbox_len: 0,
++            xbox_hash: [0; 32],
+         };
+-        // SAFETY: the entry's struct; `dxil` outlives the call.
++        if let Some((bytes, hash)) = xbox && !bytes.is_empty() {
++            a.xbox = bytes.as_ptr() as u64;
++            a.xbox_len = bytes.len() as u64;
++            a.xbox_hash = hash;
++        }
++        // SAFETY: both slices outlive the synchronous bridge call.
+         unsafe { self.bridge.call(Call::Pipeline, &mut a) };
+         note_not_cached(a.ok);
+         if a.ok != 1 {
+diff --git a/crates/winmac-gpu/src/pipeline.rs b/crates/winmac-gpu/src/pipeline.rs
+index 86a1268..365cfde 100644
+--- a/crates/winmac-gpu/src/pipeline.rs
++++ b/crates/winmac-gpu/src/pipeline.rs
+@@ -67,7 +67,7 @@ pub(crate) struct Shader {
+     full_hash: [u8; 32],
+     /// The container's length, as logged once its bytes are gone.
+     size: usize,
+-    /// Released after translation unless an experimental mesh/pixel pair may need it.
++    /// Kept for Metal compute pipeline creation, mesh linking and glass variants.
+     #[cfg(any(windows, target_os = "macos", test))]
+     container: Mutex<Vec<u8>>,
+     /// Its full BLAKE3 once the container is on disk instead
+@@ -169,9 +169,9 @@ fn spill(shader: &Shader, full: &[u8; 32]) {
+ fn spill_to(dir: &std::path::Path, shader: &Shader, full: &[u8; 32]) {
+     let path = spill_path(dir, full);
+     let there = std::fs::File::open(&path).is_ok();
++    let mut container = shader.container.lock().unwrap_or_else(|e| e.into_inner());
+     if !there {
+         let Some(shard) = path.parent() else { return };
+-        let mut container = shader.container.lock().unwrap_or_else(|e| e.into_inner());
+         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+         let ok = crate::make_dir(shard).is_ok()
+             && std::fs::write(&tmp, &*container).is_ok()
+@@ -180,11 +180,10 @@ fn spill_to(dir: &std::path::Path, shader: &Shader, full: &[u8; 32]) {
+             let _ = std::fs::remove_file(&tmp);
+             return;
+         }
+-        *container = Vec::new();
+-    } else {
+-        *shader.container.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+     }
++    // Publish the spill before another pipeline can observe an empty container.
+     let _ = shader.spilled.set(*full);
++    *container = Vec::new();
+ }
+
+ impl Shader {
+@@ -241,6 +240,16 @@ pub(crate) struct Translated {
+
+ #[cfg(any(windows, target_os = "macos"))]
+ impl Shader {
++    fn original_container(&self) -> std::sync::MutexGuard<'_, Vec<u8>> {
++        let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
++        if container.is_empty()
++            && let (Some(full), Some(dir)) = (self.spilled.get(), SPILL_DIR.get())
++        {
++            *container = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
++        }
++        container
++    }
++
+     /// The translation, made on first use (or taken from the cache); a
+     /// shader that does not translate is logged once.
+     pub(crate) fn translated(&self) -> Option<&Translated> {
+@@ -248,12 +257,7 @@ impl Shader {
+             .get_or_init(|| {
+                 let (started, cpu) = (std::time::Instant::now(), thread_cpu());
+                 let (done, cached) = {
+-                    let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
+-                    if container.is_empty()
+-                        && let (Some(full), Some(dir)) = (self.spilled.get(), SPILL_DIR.get())
+-                    {
+-                        *container = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
+-                    }
++                    let mut container = self.original_container();
+                     let _ = winmac_shader::emit::code_table_loads();
+                     let _ = winmac_shader::emit::halves_order_sites();
+                     let options = self.options.or_else(|| lighting_options(self.stage, &self.hash));
+@@ -268,7 +272,9 @@ impl Shader {
+                                 && winmac_shader::emit::mesh_outputs(&t.host.dxil)
+                                     .is_some_and(|o| o.bytes() > link_mesh_over()))
+                     });
+-                    if !keep && !metal::keep_glass_source(self) {
++                    // Metal needs the original program even when the DXIL came from cache.
++                    let keep_compute = self.stage == "compute" && done.0.is_ok();
++                    if !keep_compute && !keep && !metal::keep_glass_source(self) {
+                         *container = Vec::new();
+                     }
+                     done
+diff --git a/crates/winmac-gpu/src/pipeline/metal.rs b/crates/winmac-gpu/src/pipeline/metal.rs
+index ebe635f..801b442 100644
+--- a/crates/winmac-gpu/src/pipeline/metal.rs
++++ b/crates/winmac-gpu/src/pipeline/metal.rs
+@@ -684,7 +684,7 @@ impl MetalPipeline {
+         let container = |shader: &winmac_shader::emit::HostShader, v: Visibility| {
+             with_root_signature(&shader.dxil, &layout.root.for_stage(v).serialize())
+         };
+-        if compute.is_some() {
++        if let Some(cs) = compute {
+             let c = match container(host[0].0, Visibility::All) {
+                 Ok(c) => c,
+                 Err(e) => {
+@@ -694,7 +694,14 @@ impl MetalPipeline {
+             };
+             let compute_samplers = vec![stage_samplers(Visibility::All)];
+             dump_compute(&shaders[0].hash, &c, host[0].0);
+-            return match m.compute_pipeline(&c) {
++            // A manual replacement keeps the original hash but must run its own DXIL.
++            let pipeline = if cs.options.is_none() && Arc::ptr_eq(cs, &stages[0].0) {
++                let bytes = cs.original_container();
++                m.compute_pipeline_with_xbox(&c, Some((&bytes, cs.full_hash)))
++            } else {
++                m.compute_pipeline(&c)
++            };
++            return match pipeline {
+                 Ok(p) => {
+                     // With the bridge's GPU times: which program a pipeline it names is.
+                     if names_handles() {

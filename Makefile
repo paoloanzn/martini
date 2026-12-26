@@ -54,6 +54,83 @@ $(WINMAC_LIB): vendor/WinMac/Cargo.lock vendor/WinMac/Cargo.toml $(WINMAC_SHADER
 	$(OFFLINE_CXX) $^ -framework Foundation -framework Metal -o $@
 -include .build/inst-native-scan.d .build/native-compiler.d
 
+# Reuse Wine and the cross tools, but keep build outputs and the prefix local to .build.
+LIVE_STAGE := .build/live-winmac
+LIVE_BRIDGE := $(LIVE_STAGE)/target/metal-arm64/aarch64-unix/winmac_metal.so
+LIVE_TOOLS := $(CURDIR)/vendor/WinMac/target
+LIVE_ENV := PATH="$(RUST_BIN):$$PATH" RUSTUP_TOOLCHAIN=1.98.1 \
+    WINMAC_LLVM_MINGW="$(LIVE_TOOLS)/llvm-mingw" \
+    WINMAC_ARM64EC_SDK="$(HOME)/Library/Caches/winmac-macos-arm64/arm64ec-sdk" \
+    CARGO_TARGET_DIR="$(CURDIR)/.build/live-target"
+
+# Recheck the patch list (including removals) without invalidating unchanged builds.
+.PHONY: live-check-stage
+$(LIVE_STAGE)/.staged: live-check-stage | .build
+	@set -e; \
+	pin=$$(git rev-parse HEAD:vendor/WinMac); \
+	test "$$(git -C vendor/WinMac rev-parse HEAD)" = "$$pin" || { echo 'Run git submodule update --init vendor/WinMac first.' >&2; exit 1; }; \
+	set -- patches/*.patch; \
+	test -f "$$1" || { echo 'Missing live patches in patches/' >&2; exit 1; }; \
+	inputs=$$(printf '%s\n' "$$pin"; shasum -a 256 "$$@"); \
+	if test -f $@ && test "$$(cat $@)" = "$$inputs"; then exit 0; fi; \
+	stage=$$(mktemp -d .build/live-stage.XXXXXX); \
+	trap 'rm -rf "$$stage"' EXIT; \
+	git -C vendor/WinMac archive "$$pin" > "$$stage/source.tar"; \
+	tar -xmf "$$stage/source.tar" -C "$$stage"; rm "$$stage/source.tar"; \
+	unset GIT_DIR GIT_WORK_TREE; \
+	export GIT_CEILING_DIRECTORIES="$$(cd .build && pwd -P)"; \
+	for patch in "$$@"; do git -C "$$stage" apply < "$$patch"; done; \
+	printf '%s\n' "$$inputs" > "$$stage/.staged"; \
+	rm -rf .build/live-winmac; mv "$$stage" .build/live-winmac
+
+.PHONY: live-build live-guest
+live-build: live-guest $(LIVE_BRIDGE)
+live-guest: $(LIVE_STAGE)/.staged
+	cd $(LIVE_STAGE) && $(LIVE_ENV) cargo build --offline --locked --release -p winmac --target arm64ec-pc-windows-msvc
+
+$(LIVE_BRIDGE): $(LIVE_STAGE)/.staged $(NATIVE) .build/inst-live.o .build/inst-profile.o compiler/live.h
+	cd $(LIVE_STAGE) && MARTINI_ROOT="$(CURDIR)" WINMAC_BRIDGE_ARCH=arm64 \
+	    sh tools/macos/metal-bridge.sh target/metal-arm64 "$(LIVE_TOOLS)/llvm-mingw/bin/arm64ec-w64-mingw32-clang"
+-include .build/inst-live.d .build/inst-profile.d .build/live-test.d .build/live-bridge-test.d
+
+.PHONY: live-bridge-test
+live-bridge-test: .build/live-bridge-test
+	@set -e; for queue in 0 1; do \
+	    WINMAC_METAL4_CMD=$$queue WINMAC_METAL_GPU_TIMES=2 WINMAC_MSC_LIB=/usr/local/lib/libmetalirconverter.dylib \
+	        $< "$(CONTAINERS)" "$(LIVE_BRIDGE)"; \
+	done
+.build/live-bridge-test: tests/live.mm $(LIVE_BRIDGE) $(NATIVE)
+	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -fobjc-arc -iquote compiler $< $(NATIVE) $(LIVE_BRIDGE) -Wl,-rpath,$(CURDIR)/$(dir $(LIVE_BRIDGE)) -framework Foundation -framework Metal -o $@
+
+.PHONY: live-test
+live-test: .build/live-test
+	@$< "$(CONTAINERS)"
+.build/live-test: tests/live.mm .build/inst-live.o .build/inst-profile.o $(NATIVE)
+	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -fobjc-arc -iquote compiler $< .build/inst-live.o .build/inst-profile.o $(NATIVE) -framework Foundation -framework Metal -o $@
+
+.PHONY: live live-profile live-game
+live-game:
+	@test -n "$$GAME" || { echo 'Usage: make live[-profile] GAME="/path/to/game.exe"' >&2; exit 2; }
+	@test -f "$$GAME" || { echo "Game executable not found: $$GAME" >&2; exit 1; }
+
+live live-profile: live-game live-build
+	@set -e; \
+	case "$$GAME" in /*) ;; *) GAME="$$PWD/$$GAME" ;; esac; \
+	unset WINMAC_METAL_DLL WINMAC_METAL_DYLIB WINEDLLPATH WINMAC_METAL; \
+	unset MARTINI_PROFILE WINMAC_METAL_GPU_TIMES; \
+	if test "$@" = live-profile; then \
+	    export MARTINI_PROFILE="$(CURDIR)/.build/profile.tsv" WINMAC_METAL_GPU_TIMES=2; \
+	fi; \
+	export $(LIVE_ENV) WINMAC_WINE_ARM64=1 WINMAC_ARM64EC=1; \
+	export MARTINI_ROOT="$(CURDIR)" WINMAC_METAL_CC="$$WINMAC_LLVM_MINGW/bin/arm64ec-w64-mingw32-clang"; \
+	export WINE="$(LIVE_TOOLS)/wine-arm64/bin/wine" WINEPREFIX="$(CURDIR)/.build/live-prefix"; \
+	export _WINMAC_WIN_BUILT=1 WINMAC_GPU=metal WINMAC_METAL_LATE_ENTRIES=0 WINMAC_METALFX_FG=0 BRIDGE_DIR=metal-arm64; \
+	if test ! -f "$$WINEPREFIX/.martini-configured"; then \
+	    WINEDEBUG=-all WINEMSYNC=1 LMISXH_AKMOCL_EFLAGS=0 WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d" "$$WINE" reg add 'HKLM\Software\Microsoft\Wow64\amd64' /ve /t REG_SZ /d xtajit64.dll /f; \
+	    touch "$$WINEPREFIX/.martini-configured"; \
+	fi; \
+	exec $(LIVE_STAGE)/tools/macos/repro-native.sh "$$GAME"
+
 # Whole-shader comparisons need Apple's Metal Shader Converter SDK.
 SHADERS ?= $(HOME)/Library/Caches/Martini/shaders
 .PHONY: replay
