@@ -1,6 +1,31 @@
 #!/bin/bash
 set -eu
 
+usage() {
+    printf 'Usage: %s [freeroam|post-prologue|story] ["/path/to/game.exe"]\n' "$0"
+}
+
+profile=freeroam
+case ${1:-} in
+    freeroam|post-prologue|story) profile=$1; shift ;;
+    -h|--help) usage; exit 0 ;;
+esac
+if (( $# > 1 )); then
+    usage >&2
+    exit 2
+fi
+
+# Story leaves WinMac's normal save selection alone. Test profiles must never
+# fall back to personal saves or silently start an empty game.
+if [[ $profile != story ]]; then
+    data_dir="$HOME/Library/Application Support/Martini/profiles/$profile"
+    if [[ ! -d "$data_dir/7952987A/saves" ]]; then
+        printf 'Missing %s saves in %s. Use %s story for personal saves.\n' "$profile" "$data_dir" "$0" >&2
+        exit 1
+    fi
+    export WINMAC_DATA_DIR="Z:${data_dir//\//\\}"
+fi
+
 game=${1:-${GAME:-${WINMAC_GAME_EXE:-}}}
 if [[ -z $game ]]; then
     shopt -s nullglob
