@@ -20,6 +20,9 @@
 //! and writes address src[0]*stride + displacement bytes; store data starts
 //! at src[1], load results at dst[0]. Typed X loads / XYZW stores require
 //! identity R32Uint views (retain all four store operands; only X is stored).
+//! Sampler-free 2D images take integer XY in src[0..2]. X loads define
+//! dst[0]; XYZW stores keep src[2..6]. The binding stride is metadata,
+//! not a multiplier for texel coordinates.
 //! Require original full groups, frozen tables/constants and immutable inputs,
 //! linear resident views, aligned in-bounds nonwrapping accesses and disjoint,
 //! race-free outputs. Unsupported bindings/operations must stay on fallback.
@@ -512,7 +515,7 @@ fn scalar(i: &Inst, values: &mut Values, r: &mut Record) -> Option<()> {
 }
 
 // A descriptor load is folded only at a static binding. Require the precise
-// four reaching definitions and an unambiguous layout entry for that SRV,
+// reaching definitions and an unambiguous layout entry for that SRV,
 // CBV or UAV. The whole-program check in export excludes read/write UAVs.
 fn descriptor(
     n: &NativeProgram,
@@ -524,15 +527,20 @@ fn descriptor(
     store: bool,
 ) -> Option<()> {
     let site = (r.block as usize, r.index as usize);
-    let Operand::Scalar { code, dwords: 4 } = base else {
+    let Operand::Scalar { code, dwords } = base else {
         return None;
+    };
+    let load_name = match (&i.fields, dwords) {
+        (Fields::Image { .. }, 8) => "s_load_dwordx8",
+        (Fields::Smem { .. } | Fields::Buffer { .. }, 4) => "s_load_dwordx4",
+        _ => return None,
     };
     let kind = if store {
         ResourceType::Uav
     } else {
         ResourceType::Srv
     };
-    binding(r, n, res, site, kind, 4)?;
+    binding(r, n, res, site, kind, dwords)?;
     let d = res
         .descriptors
         .iter()
@@ -541,10 +549,10 @@ fn descriptor(
         return None;
     };
     let producer = p.blocks.get(load.0)?.insts.get(load.1)?;
-    if producer.name() != "s_load_dwordx4" || producer.writes.len() != 4 {
+    if producer.name() != load_name || producer.writes.len() != usize::from(dwords) {
         return None;
     }
-    for j in 0..4 {
+    for j in 0..dwords {
         if i.read(Reg::S(code.checked_add(j)?))? != producer.writes[j as usize].1 {
             return None;
         }
@@ -629,6 +637,49 @@ fn memory(
                 r.dst[j as usize] = value.0;
             }
             Some(false)
+        }
+        Fields::Image {
+            data: Operand::Vector { reg, dwords },
+            addr,
+            rsrc,
+            sampler: None,
+            dmask,
+            dim: 1,
+            unorm: true,
+            r128: false,
+            a16: false,
+            d16: false,
+            tfe: false,
+            lwe: false,
+            cache,
+        } if *cache == Default::default() => {
+            let store = match (i.name(), *dmask, *dwords) {
+                ("image_load", 1, 1) => false,
+                ("image_store", 15, 4) if i.writes.is_empty() => true,
+                _ => return None,
+            };
+            descriptor(n, p, res, i, *rsrc, r, store)?;
+            // XY may be contiguous or two independent VGPR operands.
+            let (x, y) = match addr.as_slice() {
+                [Operand::Vector { reg: x, dwords: 2 }] => (*x, x.checked_add(1)?),
+                [
+                    Operand::Vector { reg: x, dwords: 1 },
+                    Operand::Vector { reg: y, dwords: 1 },
+                ] => (*x, *y),
+                _ => return None,
+            };
+            let source = |reg| values.operand(i, Operand::Vector { reg, dwords: 1 });
+            r.src[0] = source(x)?;
+            r.src[1] = source(y)?;
+            r.width = (*dwords).into();
+            if store {
+                for j in 0..4 {
+                    r.src[2 + usize::from(j)] = source(reg.checked_add(j)?)?;
+                }
+            } else {
+                values.result(r, i, Reg::V(*reg))?;
+            }
+            Some(store)
         }
         Fields::Buffer {
             data: Some(Operand::Vector { reg, dwords }),
@@ -821,7 +872,7 @@ pub(super) fn export(
                     continue;
                 }
                 Fields::Smem {
-                    data: Some(Operand::Scalar { dwords: 4, .. }),
+                    data: Some(Operand::Scalar { dwords: 4 | 8, .. }),
                     base: Operand::Scalar { dwords: 2, .. },
                     soffset:
                         Operand::Scalar {
@@ -830,7 +881,9 @@ pub(super) fn export(
                         },
                     cache,
                     ..
-                } if i.name() == "s_load_dwordx4" && *cache == Default::default() => {
+                } if matches!(i.name(), "s_load_dwordx4" | "s_load_dwordx8")
+                    && *cache == Default::default() =>
+                {
                     if !res.descriptors.iter().any(
                         |d| matches!(d.source,Source::Loaded{load,first:0} if load==(block,index)),
                     ) {
@@ -838,11 +891,12 @@ pub(super) fn export(
                     }
                     continue;
                 }
-                Fields::Smem { .. } | Fields::Buffer { .. } => {
+                Fields::Smem { .. } | Fields::Buffer { .. } | Fields::Image { .. } => {
                     let store = memory(n, p, res, i, &mut values, &mut r)?;
                     // Match backend view identity, not descriptor load site.
                     // Reject either access order, even on disjoint CFG arms.
-                    if *access.entry((r.table, r.offset)).or_insert(store) != store {
+                    let mode = (store, matches!(i.fields, Fields::Image { .. }));
+                    if *access.entry((r.table, r.offset)).or_insert(mode) != mode {
                         report.reason = "flow-read-write";
                         return None;
                     }
@@ -917,5 +971,5 @@ pub(super) fn export(
     // Export in original site order even if PC and topological orders differ.
     let first = out.partition_point(|r| r.block == u32::MAX);
     out[first..].sort_unstable_by_key(|r| (r.block, r.index));
-    access.values().any(|&store| store).then_some(out)
+    access.values().any(|&(store, _)| store).then_some(out)
 }

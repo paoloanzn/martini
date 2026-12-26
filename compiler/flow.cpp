@@ -5,10 +5,11 @@
 #include <set>
 
 namespace native {
-bool Kernel::acceptsFlow(const FlowDispatch &d, std::span<const FlowView> views) const {
-    if (route != Route::Metal || flow.empty() || flow.size() != views.size() ||
-        d.threads != std::array{threads, rows, 1u} || !d.verifiedDescriptors || !d.immutableInputs ||
-        !d.boundedAddresses || !d.exclusiveWrites || (flowLoop && !d.terminates) ||
+bool Kernel::acceptsFlow(const FlowDispatch &d, std::span<const FlowView> views,
+                         std::span<const FlowTexture> textures) const {
+    if (route != Route::Metal || !isFlow() || flowTextures.size() != textures.size() ||
+        flow.size() != views.size() || d.threads != std::array{threads, rows, 1u} || !d.verifiedDescriptors ||
+        !d.immutableInputs || !d.boundedAddresses || !d.exclusiveWrites || (flowLoop && !d.terminates) ||
         (flowFP32 && !d.verifiedFP32))
         return false;
     for (unsigned count : d.groups)
@@ -21,6 +22,14 @@ bool Kernel::acceptsFlow(const FlowDispatch &d, std::span<const FlowView> views)
         for (auto &previous : views.first(i))
             if (previous.allocation == v.allocation)
                 return false;
+    }
+    for (size_t i = 0; i < textures.size(); ++i) {
+        auto &tex = textures[i];
+        if (!tex.allocation || !tex.width || !tex.height || tex.width > 16384 || tex.height > 16384 ||
+            !tex.identityR32Uint || !tex.singleLevel2D ||
+            std::ranges::contains(views, tex.allocation, &FlowView::allocation) ||
+            std::ranges::contains(textures.first(i), tex.allocation, &FlowTexture::allocation))
+            return false;
     }
     return true;
 }
@@ -55,6 +64,10 @@ struct Flow {
             if (r.block == UINT32_MAX)
                 continue;
             string_view op = r.name;
+            if (op == "image_load" || op == "image_store") {
+                work.insert(work.end(), r.src, r.src + (op == "image_load" ? 2 : 3));
+                continue;
+            }
             if (op.starts_with("s_buffer_")) {
                 if (r.packedXY)
                     work.push_back(r.src[0]);
@@ -138,8 +151,30 @@ struct Flow {
                 define(r.dst[j], elem);
         }
     }
+    void image(const Record &r, bool store) {
+        check(r.stride == 4 && r.width == (store ? 4u : 1u));
+        Binding b{r.table, r.offset, r.stride};
+        auto &textures = kernel.flowTextures;
+        auto it = std::ranges::find(textures, b, &FlowBinding::binding);
+        size_t slot = it - textures.begin();
+        check(slot < 128);
+        if (it == textures.end())
+            textures.push_back({b, store, true, 0});
+        else
+            check(it->write == store);
+        string name = "tex" + to_string(slot);
+        string xy = "uint2(" + operand(r.src[0]) + ", " + operand(r.src[1]) + ")";
+        if (store)
+            body += "        " + name + ".write(uint4(" + operand(r.src[2]) + "), " + xy + ");\n";
+        else
+            define(r.dst[0], name + ".read(" + xy + ").x");
+    }
     void emit(const Record &r) {
         string op = r.name;
+        if (op == "image_load" || op == "image_store") {
+            image(r, op == "image_store");
+            return;
+        }
         if (op.starts_with("buffer_") || op.starts_with("s_buffer_")) {
             memory(r, op.starts_with("buffer_store_"), op.starts_with("s_"));
             return;
@@ -293,7 +328,8 @@ struct Flow {
         else
             acyclic(records);
         check(std::ranges::all_of(live, [&](auto v) { return defined.contains(v); }) &&
-              std::ranges::any_of(kernel.flow, &FlowBinding::write));
+              (std::ranges::any_of(kernel.flow, &FlowBinding::write) ||
+               std::ranges::any_of(kernel.flowTextures, &FlowBinding::write)));
         if (kernel.flowFP32)
             kernel.source = "// native:math-safe\n";
         kernel.source += "#include <metal_stdlib>\nusing namespace metal;\nkernel void specialized(\n";
@@ -301,6 +337,12 @@ struct Flow {
             string slot = to_string(i);
             kernel.source += string("    device ") + (kernel.flow[i].write ? "" : "const ") + "uint *buf" +
                              slot + " [[buffer(" + slot + ")]],\n";
+        }
+        for (size_t i = 0; i < kernel.flowTextures.size(); ++i) {
+            string slot = to_string(i);
+            string access = kernel.flowTextures[i].write ? "write" : "read";
+            kernel.source +=
+                "    texture2d<uint,access::" + access + "> tex" + slot + " [[texture(" + slot + ")]],\n";
         }
         kernel.source += "    uint3 tid [[thread_position_in_threadgroup]], uint3 gid "
                          "[[threadgroup_position_in_grid]]) {\n" +

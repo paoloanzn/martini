@@ -3311,12 +3311,139 @@ void computeFlow(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::fil
         {{{4, 0, 4}, cleared + 8, true, true}}, {cleared},
         [](auto &data, unsigned count) { std::fill_n(data[0].begin(), count, 0u); }, true);
 }
+void flowImages(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
+    enum class Op { Mask, Copy, Conditional };
+    constexpr struct {
+        const char *path, *sha;
+        Op op;
+    } programs[] = {
+        {"16/16a299aaa23d8bfb532304a55903af122902d234651024e751c99af8ed2c2aec.bin",
+         "f4841fc45b12a0d90670ea92a82ae4a825c4ed78ba1840fc192f2f2b6e7a2440", Op::Mask},
+        {"9d/9d31a7a37881cad773c48542c8b00b8410858e5e1cdeac54ae7acf82e7fc75c0.bin",
+         "0e2f29f91f610bb4d5e1c01b4caa948e0944be8df8c6a7c5920cbdfd825604e0", Op::Copy},
+        {"40/40652a3ede00185a48eed428e1f171dda4c7e838b92d82a5138924e8c938c7a8.bin",
+         "7c1b72a132a3843f71cf6711c9d5472dacfdb94e5ff22879a7ce1db9ff98d9ca", Op::Conditional},
+    };
+    for (auto [path, sha, op] : programs)
+        @autoreleasepool {
+            auto bytes = native::read(root / path);
+            if (native::digest(bytes) != sha)
+                throw std::runtime_error(std::string("unexpected image flow fixture: ") + path);
+            auto k = native::compile(bytes, {});
+            bool mask = op == Op::Mask, copy = op == Op::Copy, fp = op == Op::Conditional;
+            unsigned threads = copy ? 16 : 8, tile = copy ? 256 : 8;
+            if (k.route != native::Route::Metal || k.flowLoop != copy || k.flowFP32 != fp ||
+                k.threads != threads || k.rows != threads || k.flowTextures.size() != (mask ? 3u : 2u) ||
+                k.flow.size() != unsigned(fp))
+                throw std::runtime_error(std::string("unexpected image flow specialization: ") + path);
+            // Each copy lane owns 16x16 texels: B2/B4 advance X by 8 until 16, B5 advances
+            // Y by 2 until 16. Group bases are 256 apart. Pad both axes outside the grid.
+            constexpr unsigned gx = 3, gy = 2;
+            unsigned w = gx * tile, h = gy * tile, width = w + 3, height = h + 5;
+            native::FlowDispatch dispatch{.groups = {gx, gy, 1},
+                                          .threads = {threads, threads, 1},
+                                          .verifiedDescriptors = true,
+                                          .immutableInputs = true,
+                                          .boundedAddresses = true,
+                                          .exclusiveWrites = true,
+                                          .verifiedFP32 = fp,
+                                          .terminates = copy};
+            // FP coordinates truncate 64 * coord * (3/256). These products are exact and
+            // in range. The loaded bits are signed zero or finite normal, tested against zero.
+            constexpr std::array<uint32_t, 8> params{
+                std::bit_cast<uint32_t>(3.f / 256.f), 0, 0, 0, 0, 0, 0x1234abcdu, 0x87654321u};
+            id<MTLBuffer> cbv = nil;
+            std::vector<native::FlowView> views;
+            if (fp) {
+                if (k.flow[0].binding != native::Binding{4, 64, 0} || k.flow[0].write || k.flow[0].typed)
+                    throw std::runtime_error("unexpected image flow CBV");
+                cbv = [device newBufferWithBytes:params.data()
+                                          length:sizeof(params)
+                                         options:MTLResourceStorageModeShared];
+                if (!cbv)
+                    throw std::runtime_error("missing image flow CBV");
+                views.push_back({cbv.gpuAddress, cbv.length, false});
+            }
+            auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+                                                                           width:width
+                                                                          height:height
+                                                                       mipmapped:NO];
+            desc.storageMode = MTLStorageModeShared;
+            auto region = MTLRegionMake2D(0, 0, width, height);
+            Texture textures[3]{};
+            std::vector<native::FlowTexture> images;
+            std::vector<uint32_t> expected[3];
+            // The mask writes +64 before +32. Texture and buffer slots are independent.
+            const unsigned offsets[]{0, mask ? 64u : 32u, 32};
+            for (unsigned slot = 0; slot < k.flowTextures.size(); ++slot) {
+                auto &binding = k.flowTextures[slot];
+                if (binding.binding != native::Binding{mask ? 5u : 4u, offsets[slot], 4} ||
+                    binding.write != (slot != 0) || !binding.typed)
+                    throw std::runtime_error(std::string("unexpected flow texture binding: ") + path);
+                desc.usage = slot ? MTLTextureUsageShaderWrite : MTLTextureUsageShaderRead;
+                auto tex = textures[slot] = [device newTextureWithDescriptor:desc];
+                if (!tex)
+                    throw std::runtime_error("missing flow texture");
+                images.push_back({tex.gpuResourceID._impl, width, height, true, true});
+                auto &pixels = expected[slot];
+                pixels.resize(width * height);
+                for (unsigned i = 0; i < pixels.size(); ++i) {
+                    constexpr std::array<float, 5> samples{0.f, -0.f, -3.25f, 0.125f, 1.f};
+                    pixels[i] = slot ? 0xa0000000u | (slot << 24) | i
+                                : fp ? std::bit_cast<uint32_t>(samples[i % samples.size()])
+                                     : (i + 1) * 0x9e3779b9u;
+                }
+                [tex replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:width * 4];
+            }
+            if (!k.acceptsFlow(dispatch, views, images))
+                throw std::runtime_error(std::string("rejected image flow: ") + path);
+            auto pipeline = native::compileMetal(device, k.source);
+            if (threads * threads > pipeline.state.maxTotalThreadsPerThreadgroup)
+                throw std::runtime_error("insufficient image flow group capacity");
+            auto cb = [queue commandBuffer];
+            auto enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pipeline.state];
+            if (fp)
+                [enc setBuffer:cbv offset:0 atIndex:0];
+            for (unsigned i = 0; i < images.size(); ++i)
+                [enc setTexture:textures[i] atIndex:i];
+            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1)
+                threadsPerThreadgroup:MTLSizeMake(threads, threads, 1)];
+            [enc endEncoding];
+            [cb commit];
+            for (unsigned y = 0; y < h; ++y)
+                for (unsigned x = 0; x < w; ++x) {
+                    unsigned i = y * width + x;
+                    if (mask) {
+                        expected[1][i] = expected[0][i] & 2u;
+                        expected[2][i] = 0;
+                    } else if (copy)
+                        expected[1][i] = expected[0][i];
+                    else if (expected[0][(3 * y / 4) * width + 3 * x / 4] & 0x7fffffffu)
+                        expected[1][i] = params[6];
+                }
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted)
+                throw std::runtime_error(std::string("image flow dispatch failed: ") + path);
+            if (fp && !std::equal(params.begin(), params.end(), static_cast<const uint32_t *>(cbv.contents)))
+                throw std::runtime_error("modified image flow CBV");
+            std::vector<uint32_t> actual(width * height);
+            for (unsigned i = 0; i < images.size(); ++i) {
+                [textures[i] getBytes:actual.data() bytesPerRow:width * 4 fromRegion:region mipmapLevel:0];
+                if (actual != expected[i])
+                    throw std::runtime_error(std::string(path) + " image flow mismatch at slot " +
+                                             std::to_string(i));
+            }
+            printf("%.12s: image flow matched all texels, guards and inputs\n", path + 3);
+        }
+}
 void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned samples) {
     auto queue = [device newCommandQueue];
     if (!queue)
         throw std::runtime_error("no queue");
     floatExpressions(device, queue);
     computeFlow(device, queue, root);
+    flowImages(device, queue, root);
     meshDepth(device, queue, root);
     constantFragments(device, queue, root, samples);
     columns(device, queue, root, samples);

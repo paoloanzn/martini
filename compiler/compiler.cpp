@@ -2048,7 +2048,7 @@ bool Kernel::acceptsPreserved(size_t lanes, size_t inBytes, size_t outBytes, uin
 }
 bool Kernel::accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t uniformBytes,
                      bool identityR32Output) const {
-    if (!flow.empty() || d16Copy || secondOutput.step || (r32Output && !identityR32Output))
+    if (isFlow() || d16Copy || secondOutput.step || (r32Output && !identityR32Output))
         return false;
     auto fits = [&](unsigned step, size_t length) {
         return !step || (lanes <= UINT32_MAX / step && lanes <= length / step);
@@ -3087,9 +3087,12 @@ fragment float4 specialized(constant uint *params [[buffer(0)]]) {
     } catch (Unsupported &) {
         // A legacy pass can admit a shader and later fail an optimization
         // precondition. Do not lose that program if the general path works.
-        // For a straight-line shader the existing address/stride checks
-        // are authoritative; never bypass a failed specialization contract.
-        if (mode == Reduction::Direct && stage == "compute" && ir.blocks.size() > 1) {
+        // Keep legacy straight-line buffer stride checks authoritative.
+        // Image stores have an independent coordinate and view contract.
+        bool imageStore = std::ranges::any_of(ir.operations, [](const Record &r) {
+            return std::string_view(r.name) == "image_store";
+        });
+        if (mode == Reduction::Direct && stage == "compute" && (ir.blocks.size() > 1 || imageStore)) {
             Coverage general;
             if (recordsFor(container, general, coverage != nullptr, true) > 1 &&
                 std::string_view(general.operations.front().name) == "compute_flow") {

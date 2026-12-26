@@ -83,19 +83,28 @@ static void checkFlow(const native::Kernel &k) {
     std::vector<native::FlowView> views;
     for (auto &slot : k.flow)
         views.push_back({views.size() + 1, slot.minimumBytes, slot.typed});
-    auto launch = [&] { return k.acceptsFlow(dispatch, views); };
+    using T = native::FlowTexture;
+    std::vector<T> textures;
+    for (size_t i = 0; i < k.flowTextures.size(); ++i)
+        textures.push_back({views.size() + i + 1, 64, 32, true, true});
+    auto launch = [&] { return k.acceptsFlow(dispatch, views, textures); };
+    assert(k.isFlow());
     if (k.flowLoop) {
         assert(!launch());
         dispatch.terminates = true;
     }
+    if (k.flowFP32) {
+        assert(!launch());
+        dispatch.verifiedFP32 = true;
+    } else {
+        auto fpKernel = k;
+        fpKernel.flowFP32 = true;
+        assert(!fpKernel.acceptsFlow(dispatch, views, textures));
+        auto verified = dispatch;
+        verified.verifiedFP32 = true;
+        assert(fpKernel.acceptsFlow(verified, views, textures));
+    }
     assert(launch());
-    assert(!k.flowFP32 && !dispatch.verifiedFP32);
-    auto fpKernel = k;
-    fpKernel.flowFP32 = true;
-    assert(!fpKernel.acceptsFlow(dispatch, views));
-    auto verified = dispatch;
-    verified.verifiedFP32 = true;
-    assert(fpKernel.acceptsFlow(verified, views));
     assert(!k.accepts(k.threads * k.rows, SIZE_MAX, SIZE_MAX, SIZE_MAX, true));
     for (auto field :
          {&D::verifiedDescriptors, &D::immutableInputs, &D::boundedAddresses, &D::exclusiveWrites}) {
@@ -136,9 +145,39 @@ static void checkFlow(const native::Kernel &k) {
         }
         view.allocation = i + 1;
     }
+    for (auto &texture : textures) {
+        auto valid = texture;
+        for (auto dim : {&T::width, &T::height}) {
+            for (unsigned size : {0u, 1u, 16384u, 16385u, UINT32_MAX}) {
+                texture.*dim = size;
+                assert(launch() == (size == 1 || size == 16384));
+            }
+            texture = valid;
+        }
+        for (auto field : {&T::identityR32Uint, &T::singleLevel2D}) {
+            texture.*field = false;
+            assert(!launch());
+            texture = valid;
+        }
+        // IDs below this texture belong to all buffers and previously bound textures.
+        for (uint64_t id = 0; id < valid.allocation; ++id) {
+            texture.allocation = id;
+            assert(!launch());
+        }
+        texture = valid;
+    }
     assert(launch());
-    assert(!k.acceptsFlow(dispatch, std::span(views).first(views.size() - 1)));
-    views.push_back({views.size() + 1, 256, true});
+    if (!textures.empty()) {
+        assert(!k.acceptsFlow(dispatch, views));
+        assert(!k.acceptsFlow(dispatch, views, std::span(textures).first(textures.size() - 1)));
+    }
+    if (!views.empty())
+        assert(!k.acceptsFlow(dispatch, std::span(views).first(views.size() - 1), textures));
+    auto extra = views.size() + textures.size() + 1;
+    textures.push_back({extra, 64, 32, true, true});
+    assert(!launch());
+    textures.pop_back();
+    views.push_back({extra, 256, true});
     assert(!launch());
 }
 
@@ -1651,8 +1690,8 @@ int main(int argc, char **argv) {
         auto flow = native::compile(bytes, roots, native::Reduction::Direct, &ir);
         assert(ir.validSSA() && ir.validSites() && ir.blocks.size() == blocks);
         assert(flow.route == Route::Metal && flow.source.contains("specialized"));
-        assert(flow.flowLoop == loop && flow.threads == threads && flow.rows == 1 &&
-               flow.flow.size() == slots.size());
+        assert(flow.flowLoop == loop && !flow.flowFP32 && flow.threads == threads && flow.rows == 1);
+        assert(flow.flow.size() == slots.size() && flow.flowTextures.empty());
         if (loop)
             assert(ir.counts.at("dfs_back_edges") == 1);
         if (!offsetOp.empty()) {
@@ -1740,6 +1779,36 @@ int main(int argc, char **argv) {
         auto plain = native::compile(bytes, {});
         assert(plain.flowLoop && plain.source == cyclic.source && plain.source.contains("specialized"));
     }
+    auto textureFlow = [&](const char *prefix, bool fp32, unsigned table,
+                           std::initializer_list<std::pair<unsigned, bool>> textures) {
+        auto bytes = load(prefix);
+        native::Coverage ir;
+        auto k = native::compile(bytes, {}, native::Reduction::Direct, &ir);
+        assert(ir.validSSA() && ir.validSites() && ir.blocks.size() == (fp32 ? 3 : 1));
+        assert(k.route == Route::Metal && k.isFlow() && k.threads == 8 && k.rows == 8);
+        assert(!k.flowLoop && k.flowFP32 == fp32 && k.flowTextures.size() == textures.size());
+        assert(k.source.contains("specialized") && k.source == native::compile(bytes, {}).source);
+        if (fp32) {
+            // Two scalar loads share one CBV. The final pair at +24 requires 32 bytes.
+            assert(k.flow.size() == 1);
+            auto &cbv = k.flow.front();
+            assert((cbv.binding == native::Binding{4, 64, 0} && !cbv.write && !cbv.typed &&
+                    cbv.minimumBytes == 32));
+        } else {
+            assert(k.flow.empty());
+        }
+        size_t i = 0;
+        for (auto [offset, write] : textures) {
+            auto &slot = k.flowTextures[i++];
+            assert((slot.binding == native::Binding{table, offset, 4}));
+            assert(slot.write == write && slot.typed && slot.minimumBytes == 0);
+        }
+        checkFlow(k);
+    };
+    // Texture slots follow first use, independently of the buffer slot numbering.
+    textureFlow("16a299aaa23d", false, 5, {{0, false}, {64, true}, {32, true}});
+    textureFlow("f4ec8e2b4d24", false, 5, {{96, true}, {32, true}, {64, true}, {0, true}});
+    textureFlow("40652a3ede00", true, 4, {{0, false}, {32, true}});
     auto checkInitializer = [&](const char *id, unsigned lanes, unsigned bytes, unsigned params) {
         auto code = load(id);
         native::Coverage flow;

@@ -87,6 +87,11 @@ struct FlowView {
     size_t bytes;
     bool identityR32Uint;
 };
+struct FlowTexture {
+    uint64_t allocation;
+    unsigned width, height;
+    bool identityR32Uint, singleLevel2D;
+};
 struct FlowDispatch {
     std::array<unsigned, 3> groups{}, threads{};
     bool verifiedDescriptors = false, immutableInputs = false;
@@ -98,9 +103,11 @@ struct FlowDispatch {
 };
 struct Kernel {
     Route route;
-    std::vector<FlowBinding> flow{};
+    std::vector<FlowBinding> flow{}, flowTextures{};
     bool flowLoop = false, flowFP32 = false;
-    bool acceptsFlow(const FlowDispatch &dispatch, std::span<const FlowView> views) const;
+    bool acceptsFlow(const FlowDispatch &dispatch, std::span<const FlowView> views,
+                     std::span<const FlowTexture> textures = {}) const;
+    bool isFlow() const { return !flow.empty() || !flowTextures.empty(); }
     Binding meshlets{}, meshObject{}, meshView{}, meshOrigin{};
     Binding meshPalette{}, meshBoneBase{}, meshOverrides{};
     bool meshPackedSkin = false;

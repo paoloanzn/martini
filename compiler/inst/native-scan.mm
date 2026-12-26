@@ -173,19 +173,26 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
             printf("native %s, %ux%u %s: %s.metal\n",
                    k.halfSize.step
                        ? (k.mipChannels == 1 ? "R32Float Q10 mip chain" : "RGBA32Float Q10 mip chain")
-                   : !k.flow.empty() ? "control-flow buffers"
-                   : k.d16Copy       ? "RGBA16Uint packed buffer copy"
-                   : k.tileFill      ? "RGBA32Float tile fill"
-                   : k.scatter       ? "checked scatter"
-                   : k.columns       ? "R32Uint column sum"
-                   : k.sampled       ? (k.array ? "RGBA8Unorm array center" : "RGBA8Unorm center")
-                   : k.image         ? "RGBA16Uint"
-                                     : "linear buffers",
+                   : k.isFlow() ? "control-flow kernel"
+                   : k.d16Copy  ? "RGBA16Uint packed buffer copy"
+                   : k.tileFill ? "RGBA32Float tile fill"
+                   : k.scatter  ? "checked scatter"
+                   : k.columns  ? "R32Uint column sum"
+                   : k.sampled  ? (k.array ? "RGBA8Unorm array center" : "RGBA8Unorm center")
+                   : k.image    ? "RGBA16Uint"
+                                : "linear buffers",
                    k.threads, k.rows, m.hit ? "archive hit" : "compiled", m.path.c_str());
-            if (!k.flow.empty()) {
+            if (k.isFlow()) {
                 puts("  require acceptsFlow with verified access bounds and exclusive writes");
                 if (k.flowLoop)
                     puts("  require verified loop termination for the original dispatch");
+                if (k.flowFP32)
+                    puts("  require safe FP32 mode, operands and conversions");
+                for (size_t i = 0; i < k.flowTextures.size(); ++i) {
+                    auto &s = k.flowTextures[i];
+                    printf("  texture(%zu) %s user[%u]+%u R32Uint, mip zero\n", i, s.write ? "write" : "read",
+                           s.binding.table, s.binding.offset);
+                }
                 for (size_t i = 0; i < k.flow.size(); ++i) {
                     auto &s = k.flow[i];
                     printf("  buffer(%zu) %s user[%u]+%u stride %u minimum %u%s\n", i,
@@ -331,7 +338,7 @@ int main(int argc, char **argv) try {
                     const char *label = "fallback";
                     switch (k.route) {
                     case native::Route::Metal:
-                        label = k.flow.empty() ? "native" : "native-flow";
+                        label = k.isFlow() ? "native-flow" : "native";
                         break;
                     case native::Route::UniformFragment:
                         label = "uniform-fragment";
