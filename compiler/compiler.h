@@ -107,6 +107,7 @@ struct Kernel {
     Binding alphaIndices{}, alphaScale{}, alphaThreshold{}, alphaSampler{}, alphaTextures{};
     // A skip-only proof on an otherwise unsupported pixel program.
     bool parityReject = false;
+    bool glareZero = false;
     bool canSkipParity(std::span<const uint32_t> params, bool immutableIdentitySrv,
                        bool noExternalEffects) const;
     bool radialBypass = false;  // Require a uniform branch around all dynamic sampling.

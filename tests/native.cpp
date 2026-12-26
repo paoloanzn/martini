@@ -575,6 +575,39 @@ int main(int argc, char **argv) {
             assert(!native::uniformClear(near, cbv, rgba, pass, color));
         }
     }
+    // Glare reads a raw control word, not the first float4 or the end of the snapshot.
+    constexpr const char *glare[] = {"691ab0d539b9", "1fce7acf22f4", "09232bae5a0a", "33752667e35c",
+                                     "357225cb9dbd", "839fde69821e", "736a6cca2e05", "5760126ef26a"};
+    for (unsigned i = 0; i < std::size(glare); ++i) {
+        native::Coverage graph;
+        auto k = native::compile(load(glare[i]), {}, native::Reduction::Direct, &graph);
+        assert(k.route == Route::UniformFragment && k.glareZero && graph.validSSA() && graph.validSites());
+        const unsigned offset = 1308 + 32 * i;
+        assert((k.uniform == native::Binding{9, 64, offset + 4}));
+        assert(!native::canLinkFullscreen(near, k, rgba) && !native::canClearFullscreen(near, k, rgba, pass));
+        std::array<uint32_t, 400> params;
+        params.fill(0x3f800000u);
+        auto &control = params[offset / 4];
+        control = 0;
+        auto check = [&](std::span<const uint32_t> snapshot, bool expected) {
+            assert(native::canLinkUniform(near, k, rgba, snapshot) == expected);
+            auto color = native::uniformClear(near, k, rgba, pass, snapshot);
+            assert(color.has_value() == expected);
+            if (color)
+                for (double channel : *color)
+                    assert(std::bit_cast<uint64_t>(channel) == 0);
+        };
+        check(params, true);
+        check(std::span(params).first(offset / 4 + 1), true);
+        check(std::span(params).first(offset / 4), false);
+        auto partial = pass;
+        partial.fullScissor = false;
+        assert(!native::uniformClear(near, k, rgba, partial, params));
+        for (auto bits : {1u, 0x80000000u, 0x3f800000u}) {
+            control = bits;
+            check(params, false);
+        }
+    }
     {
         auto skip = native::compile(load("5a869132dd0e"), {});
         assert(skip.route == Route::PixelFallback && skip.parityReject);

@@ -67,7 +67,10 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
             printf("  root word %u%s\n", k.meshConstantRoot,
                    k.meshIndirectSource.empty() ? ", direct only" : "");
         if (k.meshLinear)
-            printf("  origin user[9]+%u at slot %u\n", k.meshOrigin.offset, k.meshSkin ? 6u : 4u);
+            printf("  origin user[9]+%u at slot %u\n", k.meshOrigin.offset,
+                   k.meshSelected ? 7u
+                   : k.meshSkin   ? 6u
+                                  : 4u);
         puts(k.source.c_str());
         return 0;
     }
@@ -96,8 +99,12 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
     }
     if (k.route == native::Route::UniformFragment && device) {
         verifyGraphics(device, k);
-        printf("uniform fragment: require canLinkUniform; CBV user[%u]+%u at fragment buffer(0)\n",
-               k.uniform.table, k.uniform.offset);
+        if (k.glareZero)
+            printf("glare: require raw zero at CBV user[9]+64 byte %u; no fragment arguments\n",
+                   k.uniform.step - 4);
+        else
+            printf("uniform fragment: require canLinkUniform; CBV user[%u]+%u at fragment buffer(0)\n",
+                   k.uniform.table, k.uniform.offset);
         puts(k.source.c_str());
         return 0;
     }
@@ -226,7 +233,7 @@ int main(int argc, char **argv) try {
         unsigned pixels = 0, pixelFallback = 0, uniforms = 0, parity = 0, radial = 0, alpha = 0,
                  materials = 0, depths = 0;
         std::string verifiedFragment, verifiedVertices[2];
-        bool verifiedMesh[2][4]{};
+        bool verifiedMesh[2][5]{}, verifiedUniform[2]{};
         unsigned vertices = 0, attributes = 0, tileVertices = 0, vertexFallback = 0, meshes = 0,
                  meshCandidates = 0;
         fs::create_directories(".build/native");
@@ -325,9 +332,13 @@ int main(int argc, char **argv) try {
                 }
                 switch (k.route) {
                 case native::Route::Mesh:
-                    if (!verifiedMesh[k.meshSkin][k.meshSelected ? 3 : k.meshLinear ? 2 : k.meshAffine]) {
+                    if (!verifiedMesh[k.meshSkin][k.meshSelected ? (k.meshLinear ? 4 : 3)
+                                                  : k.meshLinear ? 2
+                                                                 : k.meshAffine]) {
                         verifyGraphics(device, k);
-                        verifiedMesh[k.meshSkin][k.meshSelected ? 3 : k.meshLinear ? 2 : k.meshAffine] = true;
+                        verifiedMesh[k.meshSkin][k.meshSelected ? (k.meshLinear ? 4 : 3)
+                                                 : k.meshLinear ? 2
+                                                                : k.meshAffine] = true;
                     }
                     ++meshCandidates;
                     continue;
@@ -357,8 +368,10 @@ int main(int argc, char **argv) try {
                     ++pixelFallback;
                     continue;
                 case native::Route::UniformFragment:
-                    if (!uniforms)
+                    if (!verifiedUniform[k.glareZero]) {
                         verifyGraphics(device, k);
+                        verifiedUniform[k.glareZero] = true;
+                    }
                     ++uniforms;
                     continue;
                 case native::Route::Material:

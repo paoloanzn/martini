@@ -55,6 +55,19 @@ fn buffer(reg: u8, dwords: u8, addr: u8, base: u8, indexed: bool) -> Fields {
         cache: Default::default(),
     }
 }
+fn buffer_offset(mut fields: Fields, bytes: u16) -> Fields {
+    if let Fields::Buffer { offset, .. } = &mut fields {
+        *offset = bytes;
+    }
+    fields
+}
+fn typed_attribute(reg: u8, width: u8, fmt: u8) -> Fields {
+    let mut fields = buffer(reg, width, reg, 8, false);
+    if let Fields::Buffer { format, .. } = &mut fields {
+        *format = Some(fmt);
+    }
+    fields
+}
 fn indirect(data: Operand, base: Operand, offset: u8) -> Fields {
     Fields::Smem {
         data: Some(data),
@@ -80,6 +93,8 @@ fn exp(target: u8, src: [Option<Operand>; 4]) -> Fields {
 enum Variant {
     Projective,
     Selected,
+    SelectedLinear,
+    SelectedCascade,
     Skin,
     CompactSkin,
     SkinAffine,
@@ -96,6 +111,12 @@ impl Variant {
     fn affine(self) -> bool {
         !matches!(self, Self::Projective | Self::Skin | Self::CompactSkin)
     }
+    fn selected(self) -> bool {
+        matches!(
+            self,
+            Self::Selected | Self::SelectedLinear | Self::SelectedCascade
+        )
+    }
     fn skinned(self) -> bool {
         matches!(
             self,
@@ -107,13 +128,19 @@ impl Variant {
         )
     }
     fn cascade(self) -> bool {
-        matches!(self, Self::Cascade | Self::WideCascade | Self::SkinCascade)
+        matches!(
+            self,
+            Self::Cascade | Self::WideCascade | Self::SkinCascade | Self::SelectedCascade
+        )
     }
     fn cell_relative(self) -> bool {
-        matches!(self, Self::Linear | Self::Depth | Self::SkinLinear)
+        matches!(
+            self,
+            Self::Linear | Self::Depth | Self::SkinLinear | Self::SelectedLinear
+        )
     }
     fn has_uv(self) -> bool {
-        self.cascade() || matches!(self, Self::Linear | Self::SkinLinear)
+        self.cascade() || matches!(self, Self::Linear | Self::SkinLinear | Self::SelectedLinear)
     }
     fn parameter_count(self) -> usize {
         if self.has_uv() {
@@ -131,7 +158,11 @@ impl Variant {
     fn compact(self) -> bool {
         matches!(
             self,
-            Self::CompactAffine | Self::Cascade | Self::CompactSkin | Self::SkinCascade
+            Self::CompactAffine
+                | Self::Cascade
+                | Self::CompactSkin
+                | Self::SkinCascade
+                | Self::SelectedCascade
         )
     }
     fn raw_user(self) -> u8 {
@@ -140,7 +171,8 @@ impl Variant {
     fn meshlet_site(self) -> usize {
         match self {
             Self::Skin | Self::CompactSkin | Self::SkinLinear | Self::SkinAffine => 12,
-            Self::SkinCascade => 10,
+            Self::SkinCascade | Self::SelectedCascade => 10,
+            Self::SelectedLinear => 13,
             Self::Linear | Self::WideCascade => 9,
             Self::Cascade | Self::Depth => 6,
             Self::CompactAffine => 4,
@@ -151,13 +183,18 @@ impl Variant {
         match self {
             Self::Projective | Self::Skin | Self::CompactSkin => 32,
             Self::Affine | Self::Linear | Self::Depth | Self::WideCascade => 16,
-            Self::CompactAffine | Self::Cascade | Self::Selected => 24,
+            Self::CompactAffine
+            | Self::Cascade
+            | Self::Selected
+            | Self::SelectedLinear
+            | Self::SelectedCascade => 24,
             Self::SkinAffine | Self::SkinLinear | Self::SkinCascade => 20,
         }
     }
     fn object_base(self) -> u8 {
         match self {
-            Self::Skin | Self::CompactSkin | Self::Selected => 0,
+            Self::Skin | Self::CompactSkin | Self::Selected | Self::SelectedCascade => 0,
+            Self::SelectedLinear => 32,
             Self::Projective
             | Self::Linear
             | Self::Depth
@@ -173,6 +210,8 @@ impl Variant {
         match self {
             Self::Skin | Self::CompactSkin | Self::SkinAffine => 4,
             Self::Selected => 13,
+            Self::SelectedLinear => 16,
+            Self::SelectedCascade => 19,
             Self::SkinLinear => 7,
             Self::SkinCascade => 10,
             Self::Linear => 3,
@@ -185,6 +224,7 @@ impl Variant {
             Self::Linear | Self::SkinLinear => 9,
             Self::Cascade | Self::WideCascade | Self::SkinCascade => 7,
             Self::Depth | Self::Selected => 5,
+            Self::SelectedLinear | Self::SelectedCascade => 14,
             _ => 1,
         }
     }
@@ -194,6 +234,7 @@ impl Variant {
         match self {
             Self::Linear | Self::SkinLinear => [3, 4, 8, 13, 14],
             Self::Selected => [9, 1, 2, 3, 1],
+            Self::SelectedLinear | Self::SelectedCascade => [3, 4, 5, 6, 5],
             Self::Depth => [4, 9, 10, 11, 10],
             Self::Cascade | Self::WideCascade | Self::SkinCascade => [11, 12, 13, 14, 13],
             _ => [5, 6, 7, 8, 7],
@@ -201,7 +242,8 @@ impl Variant {
     }
     fn count_regs(self) -> (u8, u8) {
         match self {
-            Self::Selected => (20, 23),
+            Self::Selected | Self::SelectedCascade => (20, 23),
+            Self::SelectedLinear => (40, 43),
             Self::Linear | Self::Depth | Self::SkinLinear => (44, 48),
             Self::Projective
             | Self::Skin
@@ -692,7 +734,11 @@ fn count_exports(p: &Program, variant: Variant) -> Option<()> {
         if depth {
             block(15, &[position, param(32, [reg(1), reg(2), reg(3), None])])?;
         } else {
-            let [a, b] = if variant.cell_relative() {
+            let [a, b] = if variant == Variant::SelectedLinear {
+                [[reg(9), reg(10), reg(11), None], uv]
+            } else if variant == Variant::SelectedCascade {
+                [uv, [8, 9, 10, 11].map(reg)]
+            } else if variant.cell_relative() {
                 [[reg(5), reg(6), reg(7), None], uv]
             } else {
                 [uv, [3, 4, 5, 6].map(reg)]
@@ -711,13 +757,6 @@ fn parameter_inputs(p: &Program, variant: Variant, geometry: i32) -> Option<()> 
     let linear = variant == Variant::Linear;
     let block = |b, ops: &[(&str, Fields)]| check_block(p, b, ops);
     let raw = scalar(8, 4);
-    let typed = |reg, width, fmt| {
-        let mut op = buffer(reg, width, reg, 8, false);
-        if let Fields::Buffer { format, .. } = &mut op {
-            *format = Some(fmt);
-        }
-        op
-    };
     if !variant.compact() {
         block(
             0,
@@ -917,7 +956,7 @@ fn parameter_inputs(p: &Program, variant: Variant, geometry: i32) -> Option<()> 
     block(
         8,
         &[
-            ("tbuffer_load_format_xy", typed(1, 2, 24)),
+            ("tbuffer_load_format_xy", typed_attribute(1, 2, 24)),
             ("v_mul_legacy_f32", valu(v(1), &[s(7), v(1)])),
             ("v_mul_legacy_f32", valu(v(2), &[s(7), v(2)])),
         ],
@@ -941,7 +980,7 @@ fn parameter_inputs(p: &Program, variant: Variant, geometry: i32) -> Option<()> 
     block(
         10,
         &[
-            ("tbuffer_load_format_xyzw", typed(3, 4, 56)),
+            ("tbuffer_load_format_xyzw", typed_attribute(3, 4, 56)),
             ("s_branch", control(3)),
         ],
     )?;
@@ -2306,7 +2345,7 @@ fn flow(p: &Program, st: &Structured, variant: Variant) -> Option<()> {
     let skin = variant.skinned();
     let transform = 6 + d;
     let influences = transform - 4;
-    let selected = variant == Variant::Selected;
+    let selected = variant.selected();
     let mut exits = if selected {
         vec![
             branch(2, 1),
@@ -2325,7 +2364,7 @@ fn flow(p: &Program, st: &Structured, variant: Variant) -> Option<()> {
             branch(15, 14),
             Jump(16),
             Jump(16),
-            branch(20, 17),
+            branch(transform + 1, 17),
             branch(19, 18),
             Jump(19),
         ]
@@ -2348,11 +2387,12 @@ fn flow(p: &Program, st: &Structured, variant: Variant) -> Option<()> {
             Jump(6),
         ]
     };
+    let attr = if selected { 19 } else { 6 };
     if variant.has_uv() {
-        exits.extend([branch(8, 7), Jump(9), Jump(9)]);
+        exits.extend([branch(attr + 2, attr + 1), Jump(attr + 3), Jump(attr + 3)]);
     }
     if variant.cascade() {
-        exits.extend([branch(11, 10), Jump(12), Jump(12)]);
+        exits.extend([branch(attr + 5, attr + 4), Jump(attr + 6), Jump(attr + 6)]);
     }
     if skin {
         // Each nonzero weight admits one more influence. All early exits
@@ -2427,13 +2467,30 @@ fn flow(p: &Program, st: &Structured, variant: Variant) -> Option<()> {
                 let shared = if b >= 6 + d { b - d } else { b };
                 let expected = match shared {
                     _ if selected && b < transform => match b {
-                        0 | 6 | 13 => (Atom::Uniform(write(0, 15, Reg::Scc)?), no, yes),
+                        0 | 6 | 13 => (
+                            Atom::Uniform(write(
+                                0,
+                                if variant == Variant::SelectedLinear {
+                                    18
+                                } else {
+                                    15
+                                },
+                                Reg::Scc,
+                            )?),
+                            no,
+                            yes,
+                        ),
                         3 => (Atom::Uniform(write(3, 3, Reg::Scc)?), no, yes),
                         4 => (Atom::Uniform(write(4, 1, Reg::Scc)?), yes, no),
                         8 => (Atom::Uniform(write(8, 3, Reg::Scc)?), no, yes),
                         11 => (Atom::Lane(write(11, 1, S(126))?), no, yes),
                         16 => (Atom::Lane(write(16, 3, S(126))?), yes, no),
                         17 => (Atom::Uniform(write(17, 12, Reg::Scc)?), no, yes),
+                        19 | 22 => (
+                            Atom::Uniform(write(b, if b == 19 { 7 } else { 6 }, Reg::Scc)?),
+                            no,
+                            yes,
+                        ),
                         _ => return None,
                     },
                     _ if skin && b < transform => {
@@ -2506,9 +2563,12 @@ fn parameter_exports(p: &Program, variant: Variant) -> Option<Vec<io::Export>> {
     let export = transform + 9;
     let write = |b: usize, i: usize, r| p.blocks[b].insts[i].write(V(r));
     let join = |b: usize, r| p.blocks[b].phis.iter().find(|f| f.reg == V(r));
-    if (variant.has_uv() && p.blocks[9].preds != [7, 8])
-        || (!linear && p.blocks[12].preds != [10, 11])
-        || p.blocks[merge].preds != [3, transform]
+    let selected = variant.selected();
+    let (vertex, uv_block, vertex_guard) = if selected { (17, 19, 16) } else { (4, 6, 3) };
+    let color = uv_block + 3;
+    if (variant.has_uv() && p.blocks[color].preds != [uv_block + 1, uv_block + 2])
+        || (!linear && p.blocks[color + 3].preds != [color + 1, color + 2])
+        || p.blocks[merge].preds != [vertex_guard, transform]
     {
         return None;
     }
@@ -2530,21 +2590,32 @@ fn parameter_exports(p: &Program, variant: Variant) -> Option<Vec<io::Export>> {
             .then_some(phi.value)
     };
     if variant.has_uv() {
-        let reg = if linear { 1 } else { 3 };
-        let remap = write(4, 23, reg)?;
-        if p.blocks[4].insts[24].read(V(reg))? != remap
-            || p.blocks[6].insts[6].read(V(reg))? != remap
-            || (!linear && p.blocks[9].insts[4].read(V(reg))? != remap)
+        let reg = if linear {
+            1
+        } else if selected {
+            8
+        } else {
+            3
+        };
+        let (remap_site, scale) = if selected { (15, 2) } else { (23, 6) };
+        let remap = write(vertex, remap_site, reg)?;
+        if p.blocks[vertex].insts[remap_site + 1].read(V(reg))? != remap
+            || p.blocks[uv_block].insts[6].read(V(reg))? != remap
+            || (!linear && p.blocks[color].insts[4].read(V(reg))? != remap)
         {
             return None;
         }
         let uv = usize::from(linear);
         for r in 1..=2 {
-            let mul = &p.blocks[8].insts[r as usize];
-            let attr = join(9, r)?;
-            if mul.read(V(r))? != write(8, 0, r)?
-                || mul.read(S(7))? != p.blocks[4].insts[6].write(S(7))?
-                || attr.args != [write(7, 0, r)?, write(8, r as usize, r)?]
+            let mul = &p.blocks[uv_block + 2].insts[r as usize];
+            let attr = join(color, r)?;
+            if mul.read(V(r))? != write(uv_block + 2, 0, r)?
+                || mul.read(S(7))? != p.blocks[vertex].insts[scale].write(S(7))?
+                || attr.args
+                    != [
+                        write(uv_block + 1, 0, r)?,
+                        write(uv_block + 2, r as usize, r)?,
+                    ]
             {
                 return None;
             }
@@ -2552,30 +2623,41 @@ fn parameter_exports(p: &Program, variant: Variant) -> Option<Vec<io::Export>> {
         }
     }
     let clips = if linear {
-        let (first, sites, high) = if variant == Variant::Depth {
-            (1, [27, 43, 38], 33)
+        let (first, sites, cell_load, low, high) = if selected {
+            (9, [34, 54, 63], 7, 10, 38)
+        } else if variant == Variant::Depth {
+            (1, [27, 43, 38], 1, 2, 33)
         } else {
-            (5, [26, 38, 45], 30)
+            (5, [26, 38, 45], 1, 2, 30)
         };
         let ops = &p.blocks[transform].insts;
-        let cell = ops[1].write(S(23))?;
-        if ops[2].read(S(23))? != cell || ops[high].read(S(23))? != cell {
+        let cell = ops[cell_load].write(S(23))?;
+        if ops[low].read(S(23))? != cell || ops[high].read(S(23))? != cell {
             return None;
         }
         for (i, site) in sites.into_iter().enumerate() {
             let r = first + i as u8;
             params[0].values[i] = Some(output(r, 1, write(transform, site, r)?)?);
         }
-        [50, 48, 53, 57]
+        if selected {
+            [70, 73, 78, 82]
+        } else {
+            [50, 48, 53, 57]
+        }
     } else {
-        for r in 3..=6 {
-            let attr = join(12, r)?;
-            if attr.args != [write(10, 0, r)?, write(11, 0, r)?] {
+        let first = if selected { 8 } else { 3 };
+        for r in first..first + 4 {
+            let attr = join(color + 3, r)?;
+            if attr.args != [write(color + 1, 0, r)?, write(color + 2, 0, r)?] {
                 return None;
             }
-            params[1].values[(r - 3) as usize] = Some(output(r, 2, attr.value)?);
+            params[1].values[(r - first) as usize] = Some(output(r, 2, attr.value)?);
         }
-        [25, 33, 28, 34]
+        if selected {
+            [64, 63, 61, 62]
+        } else {
+            [25, 33, 28, 34]
+        }
     };
     for (i, site) in clips.into_iter().enumerate() {
         let r = variant.position_base() + i as u8;
@@ -3350,12 +3432,6 @@ fn selected_index(p: &Program, geometry: i32, lookup: i32, metadata: i32) -> Opt
 
 fn selected_geometry(p: &Program, object: i32, ids: i32, mask: i32, view: i32) -> Option<()> {
     let block = |b, ops: &[(&str, Fields)]| check_block(p, b, ops);
-    let at = |mut fields: Fields, bytes| {
-        if let Fields::Buffer { offset, .. } = &mut fields {
-            *offset = bytes;
-        }
-        fields
-    };
     // Header at 12 + 16 * record. Keep the two high stream-offset bits.
     block(
         13,
@@ -3364,7 +3440,10 @@ fn selected_geometry(p: &Program, object: i32, ids: i32, mask: i32, view: i32) -
             ("v_lshlrev_b32", valu(v(2), &[k(4), v(2)])),
             ("s_buffer_load_dwordx2", load(pair(4), scalar(24, 4), 0)),
             ("s_and_b64", sop(pair(106), &[pair(126), pair(8)])),
-            ("buffer_load_dwordx2", at(buffer(2, 2, 2, 24, false), 12)),
+            (
+                "buffer_load_dwordx2",
+                buffer_offset(buffer(2, 2, 2, 24, false), 12),
+            ),
             ("s_lshl_b32", sop(s(4), &[s(4), k(4)])),
             ("s_and_b32", sop(s(6), &[s(4), lit(0x1ffff0)])),
             ("s_lshl_b32", sop(s(4), &[s(5), k(2)])),
@@ -3498,8 +3577,14 @@ fn selected_geometry(p: &Program, object: i32, ids: i32, mask: i32, view: i32) -
             ("v_and_b32", valu(v(16), &[lit(65535), v(20)])),
             ("v_bfe_u32", valu(v(21), &[v(20), k(5), k(11)])),
             ("buffer_load_dwordx4", buffer(8, 4, 16, 0, true)),
-            ("buffer_load_dwordx4", at(buffer(12, 4, 16, 0, true), 16)),
-            ("buffer_load_dwordx4", at(buffer(16, 4, 16, 0, true), 32)),
+            (
+                "buffer_load_dwordx4",
+                buffer_offset(buffer(12, 4, 16, 0, true), 16),
+            ),
+            (
+                "buffer_load_dwordx4",
+                buffer_offset(buffer(16, 4, 16, 0, true), 32),
+            ),
             ("buffer_load_dword", buffer(21, 1, 21, 4, true)),
             ("s_load_dwordx4", load(scalar(0, 4), pair(10), view)),
             (
@@ -3596,44 +3681,783 @@ fn selected_geometry(p: &Program, object: i32, ids: i32, mask: i32, view: i32) -
     count_exports(p, Variant::Selected)
 }
 
+// UV-bearing selectors share the same packed key and division chain, but
+// the compact root keeps s22 alive for the heap instead of copying it.
+fn selected_attribute_index(
+    p: &Program,
+    variant: Variant,
+    geometry: i32,
+    lookup: i32,
+    metadata: i32,
+) -> Option<()> {
+    let block = |b, ops: &[(&str, Fields)]| check_block(p, b, ops);
+    let cascade = variant.cascade();
+    let (group, exponent, flags, heap, stream, triangle) = if cascade {
+        (s(6), s(7), s(20), pair(22), s(28), v(12))
+    } else {
+        (s(12), s(13), s(21), pair(6), s(44), v(8))
+    };
+    if cascade {
+        block(
+            0,
+            &[
+                setreg(63508, 0),
+                setreg(63509, 1024),
+                ("s_mov_b32", sop(s(12), &[s(17)])),
+                ("s_mov_b64", sop(pair(126), &[ALL])),
+                ("v_readfirstlane_b32", valu(s(0), &[v(5)])),
+                ("s_mov_b32", sop(s(13), &[k(0)])),
+                ("v_mbcnt_lo_u32_b32", valu(v(0), &[ALL, k(0)])),
+                ("s_bfe_u32", sop(s(1), &[s(3), lit(0x40018)])),
+                ("s_mov_b32", sop(s(8), &[s(18)])),
+                ("s_lshr_b32", sop(s(6), &[s(0), k(7)])),
+                ("s_load_dwordx4", load(scalar(24, 4), pair(12), geometry)),
+                ("v_mbcnt_hi_u32_b32", valu(v(0), &[ALL, v(0)])),
+                ("s_or_b32", sop(s(9), &[s(19), lit(1 << 16)])),
+                ("s_lshr_b32", sop(s(7), &[s(20), k(29)])),
+                ("s_mov_b32", sop(s(10), &[ALL])),
+                ("s_cmp_eq_u32", cmp(s(7), k(0))),
+                ("v_lshl_add_u32", valu(v(0), &[s(1), k(6), v(0)])),
+                ("s_cselect_b64", sop(pair(4), &[pair(126), k(0)])),
+                ("s_mov_b32", sop(s(11), &[lit(285298604)])),
+                ("s_and_b64", sop(pair(106), &[pair(126), pair(4)])),
+                ("s_buffer_load_dword", load(s(0), scalar(24, 4), 0)),
+                ("s_cbranch_vccnz", control(58)),
+            ],
+        )?;
+    } else {
+        block(
+            0,
+            &[
+                setreg(63508, 0),
+                setreg(63509, 1024),
+                ("s_mov_b32", sop(s(6), &[s(23)])),
+                ("s_mov_b32", sop(s(36), &[s(17)])),
+                ("s_mov_b32", sop(s(1), &[s(20)])),
+                ("s_mov_b32", sop(s(0), &[s(19)])),
+                ("s_mov_b64", sop(pair(126), &[ALL])),
+                ("v_readfirstlane_b32", valu(s(2), &[v(5)])),
+                ("s_mov_b32", sop(s(37), &[k(0)])),
+                ("v_mbcnt_lo_u32_b32", valu(v(0), &[ALL, k(0)])),
+                ("s_bfe_u32", sop(s(3), &[s(3), lit(0x40018)])),
+                ("s_mov_b32", sop(s(8), &[s(19)])),
+                ("s_lshr_b32", sop(s(12), &[s(2), k(7)])),
+                ("s_load_dwordx4", load(scalar(24, 4), pair(36), geometry)),
+                ("v_mbcnt_hi_u32_b32", valu(v(0), &[ALL, v(0)])),
+                ("s_or_b32", sop(s(9), &[s(20), lit(1 << 16)])),
+                ("s_lshr_b32", sop(s(13), &[s(21), k(29)])),
+                ("s_mov_b32", sop(s(10), &[ALL])),
+                ("s_cmp_eq_u32", cmp(s(13), k(0))),
+                ("v_lshl_add_u32", valu(v(0), &[s(3), k(6), v(0)])),
+                ("s_cselect_b64", sop(pair(4), &[pair(126), k(0)])),
+                ("s_mov_b32", sop(s(11), &[lit(285298604)])),
+                ("s_and_b64", sop(pair(106), &[pair(126), pair(4)])),
+                ("s_buffer_load_dword", load(s(2), scalar(24, 4), 0)),
+                ("s_cbranch_vccnz", control(58)),
+            ],
+        )?;
+    }
+    // Both corrected lane quotients are computed only for packed groups.
+    let (header, inv_v, inv_t, mul) = if cascade {
+        (s(1), s(14), s(2), s(15))
+    } else {
+        (s(0), s(7), s(1), s(14))
+    };
+    block(
+        1,
+        &[
+            ("s_buffer_load_dword", load(header, scalar(24, 4), 12)),
+            ("s_lshl_b32", sop(group, &[group, exponent])),
+            ("s_and_b32", sop(inv_v, &[header, lit(127)])),
+            ("s_bfe_u32", sop(inv_t, &[header, lit(0x70007)])),
+            ("s_add_i32", sop(s(3), &[inv_v, k(1)])),
+            ("s_not_b32", sop(inv_v, &[inv_v])),
+            ("v_cvt_f32_ubyte0", valu(v(1), &[s(3)])),
+            ("s_add_i32", sop(header, &[inv_t, k(1)])),
+            ("s_not_b32", sop(inv_t, &[inv_t])),
+            ("v_rcp_iflag_f32", valu(v(1), &[v(1)])),
+            ("v_mul_legacy_f32", valu(v(1), &[lit(0x4f7f_fffe), v(1)])),
+            ("v_cvt_u32_f32", valu(v(1), &[v(1)])),
+            ("v_readfirstlane_b32", valu(mul, &[v(1)])),
+            ("s_mul_i32", sop(inv_v, &[inv_v, mul])),
+            ("s_mul_hi_u32", sop(inv_v, &[mul, inv_v])),
+            ("s_add_i32", sop(mul, &[mul, inv_v])),
+            ("v_mul_hi_u32", valu(v(1), &[v(0), mul])),
+            ("v_mul_lo_u32", valu(v(2), &[v(1), s(3)])),
+            ("v_add_nc_u32", valu(v(3), &[k(1), v(1)])),
+            ("v_sub_nc_u32", valu(v(2), &[v(0), v(2)])),
+            ("v_cmp_le_u32", valu(pair(106), &[s(3), v(2)])),
+            ("v_cndmask_b32", valu(v(1), &[v(1), v(3), pair(106)])),
+            ("v_subrev_nc_u32", valu(v(3), &[s(3), v(2)])),
+            ("v_cndmask_b32", valu(v(2), &[v(2), v(3), pair(106)])),
+            ("v_cmp_le_u32", valu(pair(106), &[s(3), v(2)])),
+            ("v_add_nc_u32", valu(v(2), &[k(1), v(1)])),
+            ("v_cndmask_b32", valu(v(1), &[v(1), v(2), pair(106)])),
+            ("v_cvt_f32_ubyte0", valu(v(2), &[header])),
+            ("v_rcp_iflag_f32", valu(v(2), &[v(2)])),
+            ("v_mul_legacy_f32", valu(v(2), &[lit(0x4f7f_fffe), v(2)])),
+            ("v_cvt_u32_f32", valu(v(2), &[v(2)])),
+            ("v_readfirstlane_b32", valu(s(3), &[v(2)])),
+            ("s_mul_i32", sop(inv_t, &[inv_t, s(3)])),
+            ("s_mul_hi_u32", sop(inv_t, &[s(3), inv_t])),
+            ("s_add_i32", sop(s(3), &[s(3), inv_t])),
+            ("v_mul_hi_u32", valu(v(2), &[v(0), s(3)])),
+            ("v_mul_lo_u32", valu(v(3), &[v(2), header])),
+            ("v_add_nc_u32", valu(v(4), &[k(1), v(2)])),
+            ("v_sub_nc_u32", valu(v(3), &[v(0), v(3)])),
+            ("v_cmp_le_u32", valu(pair(106), &[header, v(3)])),
+            ("v_cndmask_b32", valu(v(2), &[v(2), v(4), pair(106)])),
+            ("v_subrev_nc_u32", valu(v(4), &[header, v(3)])),
+            ("v_cndmask_b32", valu(v(3), &[v(3), v(4), pair(106)])),
+            ("v_cmp_le_u32", valu(pair(106), &[header, v(3)])),
+            ("v_add_nc_u32", valu(v(3), &[k(1), v(2)])),
+            ("v_cndmask_b32", valu(v(2), &[v(2), v(3), pair(106)])),
+            ("v_add_nc_u32", valu(v(3), &[group, v(1)])),
+            ("s_branch", control(if cascade { 4 } else { 3 })),
+        ],
+    )?;
+    block(
+        2,
+        &[
+            ("v_mov_b32", valu(v(2), &[k(0)])),
+            ("v_mov_b32", valu(v(3), &[group])),
+            ("v_mov_b32", valu(v(1), &[v(2)])),
+        ],
+    )?;
+    let test = if cascade { s(1) } else { s(0) };
+    block(
+        3,
+        &[
+            ("v_mov_b32", valu(v(4), &[ALL])),
+            ("s_and_b32", sop(test, &[flags, lit(1 << 28)])),
+            (
+                "s_and_b32",
+                sop(s(15), &[if cascade { s(0) } else { s(2) }, lit(0x1ffff)]),
+            ),
+            ("s_cmp_eq_u32", cmp(test, k(0))),
+            ("s_mov_b32", sop(s(14), &[k(0)])),
+            (
+                "s_mov_b32",
+                sop(if cascade { s(23) } else { s(7) }, &[k(0)]),
+            ),
+            ("s_mov_b32", sop(s(17), &[k(0)])),
+            ("s_cbranch_scc1", control(50)),
+        ],
+    )?;
+    block(
+        4,
+        &[
+            ("s_and_b32", sop(s(0), &[flags, lit(1 << 27)])),
+            ("s_cmp_eq_u32", cmp(s(0), k(0))),
+            ("s_cbranch_scc0", control(10)),
+        ],
+    )?;
+    if cascade {
+        block(
+            5,
+            &[
+                ("s_and_b32", sop(s(0), &[s(20), lit(1023)])),
+                ("s_lshr_b32", sop(s(16), &[s(20), k(6)])),
+                ("s_lshl_b32", sop(s(0), &[s(0), k(5)])),
+                ("s_and_b32", sop(s(16), &[s(16), lit(0x1ffff0)])),
+                ("s_load_dwordx4", indirect(scalar(0, 4), pair(22), 0)),
+                ("v_add_nc_u32", valu(v(4), &[s(16), v(3)])),
+                ("s_branch", control(33)),
+            ],
+        )?;
+    } else {
+        block(
+            5,
+            &[
+                ("s_and_b32", sop(s(0), &[s(21), lit(1023)])),
+                ("s_lshl_b32", sop(s(0), &[s(0), k(5)])),
+                ("s_load_dwordx4", indirect(scalar(0, 4), pair(6), 0)),
+                ("s_lshr_b32", sop(s(6), &[s(21), k(6)])),
+                ("s_and_b32", sop(s(6), &[s(6), lit(0x1ffff0)])),
+                ("v_add_nc_u32", valu(v(4), &[s(6), v(3)])),
+                ("s_branch", control(33)),
+            ],
+        )?;
+    }
+    block(
+        6,
+        &[
+            ("s_load_dwordx4", load(scalar(0, 4), pair(16), lookup)),
+            ("s_lshl_b32", sop(s(14), &[flags, k(2)])),
+            ("v_mov_b32", valu(v(5), &[v(3)])),
+            ("s_and_b32", sop(s(14), &[s(14), lit(0x1fff_fffc)])),
+            ("s_and_b64", sop(pair(106), &[pair(126), pair(4)])),
+            ("s_buffer_load_dword", indirect(s(0), scalar(0, 4), 14)),
+            ("s_mov_b32", sop(s(14), &[k(0)])),
+            ("s_cbranch_vccnz", control(4)),
+        ],
+    )?;
+    block(
+        7,
+        &[
+            ("s_lshr_b32", sop(s(14), &[s(0), k(15)])),
+            ("s_add_i32", sop(s(1), &[s(14), ALL])),
+            ("v_min_u32", valu(v(5), &[s(1), v(3)])),
+        ],
+    )?;
+    block(
+        8,
+        &[
+            (
+                "s_movk_i32",
+                Fields::Sop {
+                    dst: Some(s(1)),
+                    src: vec![],
+                    imm: Some(32767),
+                },
+            ),
+            ("v_mov_b32", valu(v(4), &[ALL])),
+            ("s_and_b32", sop(s(18), &[s(0), s(1)])),
+            ("s_cmp_eq_u32", cmp(s(18), s(1))),
+            ("s_cbranch_scc1", control(14)),
+        ],
+    )?;
+    block(
+        9,
+        &[
+            ("s_load_dwordx4", load(scalar(0, 4), pair(16), metadata)),
+            ("v_lshl_add_u32", valu(v(4), &[s(18), k(4), v(5)])),
+            ("s_buffer_load_dword", load(s(0), scalar(0, 4), 2040)),
+            ("s_lshl_b32", sop(s(0), &[s(0), k(5)])),
+            ("s_load_dwordx4", indirect(scalar(0, 4), heap, 0)),
+        ],
+    )?;
+    block(10, &[("buffer_load_format_x", buffer(4, 1, 4, 0, true))])?;
+    // Only the two packed writes in 11 are guarded. The negative-key
+    // complement computes quotient v13 and remainder v3 instead.
+    block(
+        11,
+        &[
+            ("s_mov_b64", sop(pair(0), &[pair(126)])),
+            ("v_cmpx_lt_i32", valu(pair(126), &[ALL, v(4)])),
+            ("v_lshrrev_b32", valu(v(13), &[k(16), v(4)])),
+            ("v_and_b32", valu(v(3), &[lit(65535), v(4)])),
+            ("s_andn2_b64", sop(pair(126), &[pair(0), pair(126)])),
+            ("s_cbranch_execz", control(25)),
+        ],
+    )?;
+    block(
+        12,
+        &[
+            ("v_cvt_f32_u32", valu(v(4), &[s(15)])),
+            ("s_sub_i32", sop(s(3), &[k(0), s(15)])),
+            ("v_rcp_iflag_f32", valu(v(4), &[v(4)])),
+            ("v_mul_legacy_f32", valu(v(4), &[lit(0x4f7f_fffe), v(4)])),
+            ("v_cvt_u32_f32", valu(v(4), &[v(4)])),
+            ("v_readfirstlane_b32", valu(s(2), &[v(4)])),
+            ("s_mul_i32", sop(s(3), &[s(3), s(2)])),
+            ("s_mul_hi_u32", sop(s(3), &[s(2), s(3)])),
+            ("s_add_i32", sop(s(2), &[s(2), s(3)])),
+            ("v_mul_hi_u32", valu(v(4), &[v(3), s(2)])),
+            ("v_mul_lo_u32", valu(v(5), &[v(4), s(15)])),
+            ("v_add_nc_u32", valu(v(6), &[k(1), v(4)])),
+            ("v_sub_nc_u32", valu(v(3), &[v(3), v(5)])),
+            ("v_cmp_le_u32", valu(pair(106), &[s(15), v(3)])),
+            ("v_subrev_nc_u32", valu(v(5), &[s(15), v(3)])),
+            ("v_cndmask_b32", valu(v(4), &[v(4), v(6), pair(106)])),
+            ("v_cndmask_b32", valu(v(3), &[v(3), v(5), pair(106)])),
+            ("v_add_nc_u32", valu(v(5), &[k(1), v(4)])),
+            ("v_cmp_le_u32", valu(pair(106), &[s(15), v(3)])),
+            ("v_subrev_nc_u32", valu(v(6), &[s(15), v(3)])),
+            ("v_cndmask_b32", valu(v(13), &[v(4), v(5), pair(106)])),
+            ("v_cndmask_b32", valu(v(3), &[v(3), v(6), pair(106)])),
+        ],
+    )?;
+    block(
+        13,
+        &[
+            ("s_mov_b64", sop(pair(126), &[pair(0)])),
+            ("v_lshlrev_b32", valu(v(3), &[k(4), v(3)])),
+            ("s_buffer_load_dwordx2", load(pair(0), scalar(24, 4), 0)),
+            ("s_and_b64", sop(pair(106), &[pair(126), pair(4)])),
+            (
+                "buffer_load_dwordx2",
+                buffer_offset(buffer(3, 2, 3, 24, false), 12),
+            ),
+            ("s_lshl_b32", sop(s(0), &[s(0), k(4)])),
+            ("s_and_b32", sop(s(2), &[s(0), lit(0x1ffff0)])),
+            ("s_lshl_b32", sop(s(0), &[s(1), k(2)])),
+            ("s_or_b32", sop(stream, &[s(2), k(12)])),
+            ("s_add_i32", sop(s(0), &[stream, s(0)])),
+            ("v_and_b32", valu(v(5), &[lit(65535), v(4)])),
+            ("v_lshlrev_b32", valu(v(6), &[k(2), v(3)])),
+            ("v_and_b32", valu(v(7), &[lit(127), v(3)])),
+            ("v_bfe_u32", valu(v(8), &[v(3), k(7), k(7)])),
+            ("v_lshrrev_b32", valu(v(4), &[k(16), v(4)])),
+            ("v_lshlrev_b32", valu(v(3), &[k(1), v(3)])),
+            ("v_and_or_b32", valu(v(5), &[v(6), lit(1 << 16), v(5)])),
+            ("v_add_nc_u32", valu(v(19), &[k(1), v(7)])),
+            ("v_add_nc_u32", valu(v(7), &[k(1), v(8)])),
+            ("v_and_or_b32", valu(v(6), &[v(3), lit(1 << 16), v(4)])),
+            ("v_lshl_add_u32", valu(v(18), &[v(5), k(1), s(0)])),
+            ("v_mov_b32", valu(v(5), &[k(0)])),
+            ("s_cbranch_vccnz", control(17)),
+        ],
+    )?;
+    block(
+        14,
+        &[
+            ("v_mul_lo_u32", valu(v(1), &[v(19), v(1)])),
+            ("s_lshl_b32", sop(s(0), &[k(1), exponent])),
+            ("v_mul_lo_u32", valu(v(5), &[v(19), v(2)])),
+            ("s_add_i32", sop(s(0), &[group, s(0)])),
+            ("s_min_u32", sop(s(0), &[s(0), s(14)])),
+            ("s_sub_i32", sop(s(0), &[s(0), group])),
+            ("v_sub_nc_u32", valu(v(20), &[v(0), v(1)])),
+            ("v_mul_lo_u32", valu(v(1), &[v(7), v(2)])),
+            ("v_mul_lo_u32", valu(v(19), &[s(0), v(19)])),
+            ("v_mul_lo_u32", valu(v(7), &[s(0), v(7)])),
+            ("v_sub_nc_u32", valu(triangle, &[v(0), v(1)])),
+            ("s_branch", control(2)),
+        ],
+    )?;
+    block(
+        15,
+        &[
+            ("v_mov_b32", valu(triangle, &[v(0)])),
+            ("v_mov_b32", valu(v(20), &[v(0)])),
+        ],
+    )?;
+    let (save, counts) = variant.count_regs();
+    block(
+        16,
+        &[
+            ("v_readfirstlane_b32", valu(s(save + 2), &[v(19)])),
+            ("v_readfirstlane_b32", valu(s(counts), &[v(7)])),
+            ("s_mov_b64", sop(pair(save), &[pair(126)])),
+            ("v_cmpx_lt_u32", valu(pair(126), &[v(0), v(19)])),
+            ("s_cbranch_execz", control(if cascade { 195 } else { 205 })),
+        ],
+    )
+}
+
+fn selected_attributes(p: &Program, variant: Variant) -> Option<()> {
+    let block = |b, ops: &[(&str, Fields)]| check_block(p, b, ops);
+    let cascade = variant.cascade();
+    let (stride, base, id, low, high, tmp, z) = if cascade {
+        (s(14), s(16), v(8), v(1), v(2), v(3), v(14))
+    } else {
+        (s(12), s(13), v(1), v(2), v(3), v(4), v(11))
+    };
+    block(
+        17,
+        &[
+            ("v_lshl_add_u32", valu(v(1), &[v(20), k(1), v(18)])),
+            if cascade {
+                ("s_buffer_load_dwordx2", load(pair(14), scalar(8, 4), 0))
+            } else {
+                ("s_buffer_load_dword", load(s(12), scalar(8, 4), 0))
+            },
+            (
+                "s_buffer_load_dwordx8",
+                load(scalar(0, 8), scalar(8, 4), 96),
+            ),
+            ("v_and_b32", valu(v(2), &[lit(0x7ffffffc), v(1)])),
+            ("v_lshrrev_b32", valu(v(1), &[k(1), v(1)])),
+            ("buffer_load_dword", buffer(2, 1, 2, 24, false)),
+            ("v_and_b32", valu(v(1), &[k(1), v(1)])),
+            ("v_cmp_eq_u32", valu(pair(106), &[k(1), v(1)])),
+            ("s_lshr_b32", sop(base, &[stride, k(7)])),
+            ("s_lshr_b32", sop(stride, &[stride, k(3)])),
+            ("s_and_b32", sop(base, &[base, lit(0x1fffffc)])),
+            ("s_and_b32", sop(stride, &[stride, k(60)])),
+            ("s_cmp_eq_u32", cmp(s(3), k(0))),
+            ("v_and_b32", valu(v(3), &[lit(65535), v(2)])),
+            ("v_lshrrev_b32", valu(v(2), &[k(16), v(2)])),
+            ("v_cndmask_b32", valu(id, &[v(3), v(2), pair(106)])),
+            ("v_mad_u32_u24", valu(low, &[stride, id, base])),
+            if cascade {
+                ("buffer_load_dwordx2", buffer(1, 2, 1, 8, false))
+            } else {
+                ("buffer_load_dwordx2", buffer(2, 2, 2, 8, false))
+            },
+            ("v_lshlrev_b32", valu(tmp, &[k(8), high])),
+            (
+                "v_cvt_f32_u32",
+                Fields::Valu(Valu {
+                    dst: Some(high),
+                    src: vec![high],
+                    sdwa: Some(Sdwa {
+                        dst_sel: 6,
+                        dst_unused: 0,
+                        src_sel: [5, 0],
+                        sext: 0,
+                    }),
+                    ..Valu::default()
+                }),
+            ),
+            ("v_perm_b32", valu(tmp, &[tmp, low, lit(201721088)])),
+            ("v_lshrrev_b32", valu(low, &[k(8), low])),
+            ("v_fma_f32", valu(z, &[high, s(6), s(2)])),
+            ("v_cvt_f32_u32", valu(v(4), &[tmp])),
+            ("v_cvt_f32_u32", valu(low, &[low])),
+            ("v_fma_f32", valu(v(4), &[v(4), s(5), s(1)])),
+            ("v_fma_f32", valu(v(3), &[low, s(4), s(0)])),
+            ("s_cbranch_scc1", control(9)),
+        ],
+    )?;
+    block(
+        18,
+        &[
+            ("s_cmp_eq_u32", cmp(s(3), k(1))),
+            ("s_cselect_b64", sop(pair(0), &[pair(126), k(0)])),
+            ("v_cndmask_b32", valu(low, &[v(3), v(4), pair(0)])),
+            ("v_cndmask_b32", valu(v(4), &[v(4), z, pair(0)])),
+            ("v_cndmask_b32", valu(v(3), &[z, v(3), pair(0)])),
+            ("v_mov_b32", valu(z, &[low])),
+        ],
+    )?;
+    // UV: raw float2 for nibble 2, otherwise signed normalized 16x2
+    // times the packed scale. Cascade also selects UNORM8x4 vs raw color.
+    block(
+        19,
+        &[
+            ("s_buffer_load_dword", load(s(0), scalar(8, 4), 12)),
+            ("s_lshr_b32", sop(s(1), &[s(0), k(3)])),
+            ("s_lshr_b32", sop(s(2), &[s(0), k(7)])),
+            ("s_and_b32", sop(s(1), &[s(1), k(60)])),
+            ("s_and_b32", sop(s(2), &[s(2), lit(0x1fffffc)])),
+            ("s_and_b32", sop(s(0), &[s(0), k(15)])),
+            ("v_mad_u32_u24", valu(v(1), &[s(1), id, s(2)])),
+            ("s_cmp_lg_u32", cmp(s(0), k(2))),
+            ("s_cbranch_scc1", control(3)),
+        ],
+    )?;
+    block(
+        20,
+        &[
+            ("buffer_load_dwordx2", buffer(1, 2, 1, 8, false)),
+            ("s_branch", control(6)),
+        ],
+    )?;
+    block(
+        21,
+        &[
+            ("tbuffer_load_format_xy", typed_attribute(1, 2, 24)),
+            ("v_mul_legacy_f32", valu(v(1), &[s(7), v(1)])),
+            ("v_mul_legacy_f32", valu(v(2), &[s(7), v(2)])),
+        ],
+    )?;
+    if cascade {
+        block(
+            22,
+            &[
+                ("s_lshr_b32", sop(s(0), &[s(15), k(3)])),
+                ("s_lshr_b32", sop(s(1), &[s(15), k(7)])),
+                ("s_and_b32", sop(s(0), &[s(0), k(60)])),
+                ("s_and_b32", sop(s(1), &[s(1), lit(0x1fffffc)])),
+                ("v_mad_u32_u24", valu(v(8), &[s(0), v(8), s(1)])),
+                ("s_and_b32", sop(s(0), &[s(15), k(15)])),
+                ("s_cmp_lg_u32", cmp(s(0), k(6))),
+                ("s_cbranch_scc1", control(3)),
+            ],
+        )?;
+        block(
+            23,
+            &[
+                ("tbuffer_load_format_xyzw", typed_attribute(8, 4, 56)),
+                ("s_branch", control(3)),
+            ],
+        )?;
+        block(24, &[("buffer_load_dwordx4", buffer(8, 4, 8, 8, false))])?;
+    }
+    Some(())
+}
+
+// Linear keeps origin and camera in separate CBVs. Object row W is
+// first rebased against origin; only then apply the camera cell correction.
+// The visibility mask applies to clip position, not the XYZ parameter.
+fn selected_linear(p: &Program, [origin, mask, view, object, ids]: [i32; 5]) -> Option<()> {
+    check_block(
+        p,
+        22,
+        &[
+            ("s_load_dwordx4", load(scalar(20, 4), pair(36), origin)),
+            ("s_load_dwordx4", load(scalar(28, 4), pair(36), mask)),
+            ("s_load_dwordx4", load(scalar(0, 4), pair(36), view)),
+            (
+                "s_buffer_load_dwordx4",
+                load(scalar(16, 4), scalar(0, 4), 400),
+            ),
+            (
+                "s_buffer_load_dwordx16",
+                load(scalar(0, 16), scalar(0, 4), 464),
+            ),
+            ("s_load_dwordx4", load(scalar(32, 4), pair(36), object)),
+            ("s_load_dwordx4", load(scalar(36, 4), pair(36), ids)),
+            (
+                "s_buffer_load_dwordx4",
+                load(scalar(20, 4), scalar(20, 4), 208),
+            ),
+            ("v_mul_legacy_f32", valu(v(9), &[lit(0x3d00_0000), s(16)])),
+            ("buffer_load_dword", buffer(24, 1, 13, 36, true)),
+            ("s_bfe_i32", sop(s(19), &[s(23), lit(0x100000)])),
+            ("v_trunc_f32", valu(v(10), &[v(9)])),
+            ("v_and_b32", valu(v(9), &[lit(65535), v(24)])),
+            ("buffer_load_dwordx4", buffer(12, 4, 9, 32, true)),
+            (
+                "buffer_load_dwordx4",
+                buffer_offset(buffer(16, 4, 9, 32, true), 16),
+            ),
+            ("v_mul_legacy_f32", valu(v(12), &[v(12), v(11)])),
+            ("v_fmac_f32", valu(v(12), &[v(4), v(16)])),
+            ("v_bfe_u32", valu(v(16), &[v(24), k(5), k(11)])),
+            (
+                "buffer_load_dwordx4",
+                buffer_offset(buffer(20, 4, 9, 32, true), 32),
+            ),
+            ("buffer_load_dword", buffer(16, 1, 16, 28, true)),
+            ("v_mul_legacy_f32", valu(v(9), &[lit(0x3d00_0000), v(15)])),
+            ("v_subrev_f32", valu(v(15), &[s(20), v(15)])),
+            ("v_trunc_f32", valu(v(9), &[v(9)])),
+            ("v_fmac_f32", valu(v(15), &[lit(0xc200_0000), v(9)])),
+            ("v_fmac_f32", valu(v(12), &[v(3), v(20)])),
+            ("v_cvt_f32_i32", valu(v(20), &[s(19)])),
+            ("v_sub_f32", valu(v(9), &[v(9), v(20)])),
+            ("v_fmac_f32", valu(v(15), &[lit(0x4200_0000), v(9)])),
+            ("v_add_f32", valu(v(9), &[v(15), v(12)])),
+            ("v_subrev_f32", valu(v(15), &[s(21), v(19)])),
+            ("v_add_f32", valu(v(9), &[s(20), v(9)])),
+            ("v_subrev_f32", valu(v(9), &[s(16), v(9)])),
+            ("v_fmac_f32", valu(v(9), &[lit(0x4200_0000), v(10)])),
+            ("v_sub_f32", valu(v(10), &[v(10), v(20)])),
+            ("v_fmac_f32", valu(v(9), &[lit(0xc200_0000), v(10)])),
+            ("v_mul_legacy_f32", valu(v(10), &[v(13), v(11)])),
+            ("v_mul_legacy_f32", valu(v(13), &[lit(0x3d00_0000), v(19)])),
+            ("v_mul_legacy_f32", valu(v(12), &[s(0), v(9)])),
+            ("s_bfe_i32", sop(s(0), &[s(23), lit(0x100010)])),
+            ("v_trunc_f32", valu(v(13), &[v(13)])),
+            ("v_cvt_f32_i32", valu(v(19), &[s(0)])),
+            ("v_fmac_f32", valu(v(10), &[v(4), v(17)])),
+            ("v_fmac_f32", valu(v(15), &[lit(0xc200_0000), v(13)])),
+            ("v_sub_f32", valu(v(13), &[v(13), v(19)])),
+            ("v_fmac_f32", valu(v(10), &[v(3), v(21)])),
+            ("v_fmac_f32", valu(v(15), &[lit(0x4200_0000), v(13)])),
+            ("v_mul_legacy_f32", valu(v(13), &[lit(0x3d00_0000), s(17)])),
+            ("v_add_f32", valu(v(10), &[v(15), v(10)])),
+            ("v_trunc_f32", valu(v(13), &[v(13)])),
+            ("v_add_f32", valu(v(10), &[s(21), v(10)])),
+            ("v_sub_f32", valu(v(15), &[v(13), v(19)])),
+            ("v_subrev_f32", valu(v(10), &[s(17), v(10)])),
+            ("v_fmac_f32", valu(v(10), &[lit(0x4200_0000), v(13)])),
+            ("v_mul_legacy_f32", valu(v(13), &[v(14), v(11)])),
+            ("v_fmac_f32", valu(v(10), &[lit(0xc200_0000), v(15)])),
+            ("v_fmac_f32", valu(v(13), &[v(4), v(18)])),
+            ("v_sub_f32", valu(v(4), &[s(18), s(22)])),
+            ("v_lshlrev_b32", valu(v(15), &[v(24), k(1)])),
+            ("v_fmac_f32", valu(v(12), &[s(4), v(10)])),
+            ("v_fmac_f32", valu(v(13), &[v(3), v(22)])),
+            ("v_subrev_f32", valu(v(3), &[s(22), v(23)])),
+            ("v_add_f32", valu(v(3), &[v(3), v(13)])),
+            ("v_mul_legacy_f32", valu(v(13), &[s(1), v(9)])),
+            ("v_sub_f32", valu(v(11), &[v(3), v(4)])),
+            ("v_fmac_f32", valu(v(13), &[s(5), v(10)])),
+            ("v_and_b32", valu(v(4), &[v(16), v(15)])),
+            ("v_fmac_f32", valu(v(12), &[s(8), v(11)])),
+            ("v_fmac_f32", valu(v(13), &[s(9), v(11)])),
+            ("v_cmp_ne_u32", valu(pair(106), &[k(0), v(4)])),
+            ("v_add_f32", valu(v(3), &[s(12), v(12)])),
+            ("v_cndmask_b32", valu(v(14), &[v(3), k(0), pair(106)])),
+            ("v_add_f32", valu(v(3), &[s(13), v(13)])),
+            ("v_mul_legacy_f32", valu(v(13), &[s(2), v(9)])),
+            ("v_cndmask_b32", valu(v(15), &[v(3), k(0), pair(106)])),
+            ("v_fmac_f32", valu(v(13), &[s(6), v(10)])),
+            ("v_fmac_f32", valu(v(13), &[s(10), v(11)])),
+            ("v_add_f32", valu(v(3), &[s(14), v(13)])),
+            ("v_mul_legacy_f32", valu(v(13), &[s(3), v(9)])),
+            ("v_cndmask_b32", valu(v(16), &[v(3), k(0), pair(106)])),
+            ("v_fmac_f32", valu(v(13), &[s(7), v(10)])),
+            ("v_fmac_f32", valu(v(13), &[s(11), v(11)])),
+            ("v_add_f32", valu(v(3), &[s(15), v(13)])),
+            (
+                "v_cndmask_b32",
+                valu(v(17), &[v(3), Operand::Const(242), pair(106)]),
+            ),
+        ],
+    )
+}
+
+fn selected_cascade(p: &Program, [object, ids, mask, view]: [i32; 4]) -> Option<()> {
+    check_block(
+        p,
+        25,
+        &[
+            ("s_load_dwordx4", load(scalar(0, 4), pair(12), object)),
+            ("s_load_dwordx4", load(scalar(4, 4), pair(12), ids)),
+            ("buffer_load_dword", buffer(13, 1, 13, 4, true)),
+            ("s_load_dwordx4", load(scalar(4, 4), pair(12), mask)),
+            ("v_and_b32", valu(v(23), &[lit(65535), v(13)])),
+            ("v_bfe_u32", valu(v(27), &[v(13), k(5), k(11)])),
+            ("v_lshlrev_b32", valu(v(13), &[v(13), k(1)])),
+            ("buffer_load_dwordx4", buffer(15, 4, 23, 0, true)),
+            (
+                "buffer_load_dwordx4",
+                buffer_offset(buffer(19, 4, 23, 0, true), 16),
+            ),
+            (
+                "buffer_load_dwordx4",
+                buffer_offset(buffer(23, 4, 23, 0, true), 32),
+            ),
+            ("buffer_load_dword", buffer(27, 1, 27, 4, true)),
+            ("s_load_dwordx4", load(scalar(0, 4), pair(12), view)),
+            (
+                "s_buffer_load_dwordx4",
+                load(scalar(16, 4), scalar(0, 4), 208),
+            ),
+            (
+                "s_buffer_load_dwordx16",
+                load(scalar(0, 16), scalar(0, 4), 352),
+            ),
+            ("s_bfe_i32", sop(s(29), &[s(19), lit(0x100000)])),
+            ("v_cvt_f32_i32", valu(v(29), &[s(29)])),
+            ("v_mul_legacy_f32", valu(v(28), &[lit(0x3d00_0000), v(18)])),
+            ("v_mul_legacy_f32", valu(v(15), &[v(15), v(14)])),
+            ("v_subrev_f32", valu(v(18), &[s(16), v(18)])),
+            ("v_mul_legacy_f32", valu(v(30), &[lit(0x3d00_0000), v(22)])),
+            ("s_bfe_i32", sop(s(16), &[s(19), lit(0x100010)])),
+            ("v_trunc_f32", valu(v(28), &[v(28)])),
+            ("v_fmac_f32", valu(v(15), &[v(4), v(19)])),
+            ("v_mul_legacy_f32", valu(v(16), &[v(16), v(14)])),
+            ("v_subrev_f32", valu(v(19), &[s(17), v(22)])),
+            ("v_cvt_f32_i32", valu(v(31), &[s(16)])),
+            ("v_fmac_f32", valu(v(18), &[lit(0xc200_0000), v(28)])),
+            ("v_sub_f32", valu(v(22), &[v(28), v(29)])),
+            ("v_trunc_f32", valu(v(28), &[v(30)])),
+            ("v_mul_legacy_f32", valu(v(14), &[v(17), v(14)])),
+            ("v_fmac_f32", valu(v(16), &[v(4), v(20)])),
+            ("v_fmac_f32", valu(v(15), &[v(3), v(23)])),
+            ("v_fmac_f32", valu(v(18), &[lit(0x4200_0000), v(22)])),
+            ("v_fmac_f32", valu(v(19), &[lit(0xc200_0000), v(28)])),
+            ("v_sub_f32", valu(v(17), &[v(28), v(31)])),
+            ("v_fmac_f32", valu(v(14), &[v(4), v(21)])),
+            ("v_fmac_f32", valu(v(16), &[v(3), v(24)])),
+            ("v_add_f32", valu(v(4), &[v(18), v(15)])),
+            ("v_subrev_f32", valu(v(15), &[s(18), v(26)])),
+            ("v_fmac_f32", valu(v(19), &[lit(0x4200_0000), v(17)])),
+            ("v_fmac_f32", valu(v(14), &[v(3), v(25)])),
+            ("v_mul_legacy_f32", valu(v(17), &[s(2), v(4)])),
+            ("v_mul_legacy_f32", valu(v(18), &[s(1), v(4)])),
+            ("v_add_f32", valu(v(3), &[v(19), v(16)])),
+            ("v_mul_legacy_f32", valu(v(16), &[s(3), v(4)])),
+            ("v_mul_legacy_f32", valu(v(4), &[s(0), v(4)])),
+            ("v_add_f32", valu(v(15), &[v(14), v(15)])),
+            ("v_fmac_f32", valu(v(18), &[s(5), v(3)])),
+            ("v_fmac_f32", valu(v(17), &[s(6), v(3)])),
+            ("v_fmac_f32", valu(v(4), &[s(4), v(3)])),
+            ("v_fmac_f32", valu(v(16), &[s(7), v(3)])),
+            ("v_and_b32", valu(v(3), &[v(27), v(13)])),
+            ("v_fmac_f32", valu(v(18), &[s(9), v(15)])),
+            ("v_fmac_f32", valu(v(17), &[s(10), v(15)])),
+            ("v_fmac_f32", valu(v(4), &[s(8), v(15)])),
+            ("v_fmac_f32", valu(v(16), &[s(11), v(15)])),
+            ("v_cmp_ne_u32", valu(pair(106), &[k(0), v(3)])),
+            ("v_add_f32", valu(v(13), &[s(14), v(17)])),
+            ("v_add_f32", valu(v(3), &[s(12), v(4)])),
+            ("v_add_f32", valu(v(14), &[s(15), v(16)])),
+            ("v_add_f32", valu(v(4), &[s(13), v(18)])),
+            ("v_cndmask_b32", valu(v(16), &[v(13), k(0), pair(106)])),
+            (
+                "v_cndmask_b32",
+                valu(v(17), &[v(14), Operand::Const(242), pair(106)]),
+            ),
+            ("v_cndmask_b32", valu(v(15), &[v(4), k(0), pair(106)])),
+            ("v_cndmask_b32", valu(v(14), &[v(3), k(0), pair(106)])),
+        ],
+    )
+}
+
+fn selected_triangles(p: &Program, variant: Variant) -> Option<()> {
+    let t = 6 + variant.extra();
+    let (saved, stream, triangle) = if variant.cascade() {
+        (pair(20), s(28), v(12))
+    } else {
+        (pair(40), s(44), v(8))
+    };
+    check_block(
+        p,
+        t + 1,
+        &[
+            ("s_mov_b64", sop(pair(126), &[saved])),
+            ("s_mov_b64", sop(pair(0), &[pair(126)])),
+            ("v_cmpx_lt_u32", valu(pair(126), &[v(0), v(7)])),
+            ("s_cbranch_execz", control(20)),
+        ],
+    )?;
+    check_block(
+        p,
+        t + 2,
+        &[
+            ("v_add_nc_u32", valu(v(3), &[triangle, v(6)])),
+            ("v_lshl_add_u32", valu(v(3), &[v(3), k(2), stream])),
+            ("buffer_load_dword", buffer(3, 1, 3, 24, false)),
+            ("v_and_b32", valu(v(4), &[lit(127), v(3)])),
+            ("v_bfe_u32", valu(v(6), &[v(3), k(7), k(7)])),
+            ("v_bfe_u32", valu(v(3), &[v(3), k(14), k(7)])),
+            ("v_add_nc_u32", valu(v(4), &[v(4), v(5)])),
+            ("v_add_lshl_u32", valu(v(6), &[v(6), v(5), k(10)])),
+            ("v_add_lshl_u32", valu(v(3), &[v(3), v(5), k(20)])),
+            ("v_or3_b32", valu(v(3), &[v(4), v(6), v(3)])),
+        ],
+    )?;
+    count_exports(p, variant)
+}
+
 // The direct sentinel is -1. In block 11 the packed writes preserve the
 // previous v2 on negative lanes; those lanes alone execute block 12.
-fn selected_ssa(p: &Program) -> Option<()> {
+fn selected_ssa(p: &Program, variant: Variant) -> Option<()> {
     let inst = |b: usize, i: usize| &p.blocks[b].insts[i];
     let write = |b, i, r| inst(b, i).write(V(r));
     let phi = |b: usize, r| p.blocks[b].phis.iter().find(|f| f.reg == V(r));
+    let t = 6 + variant.extra();
+    let (reg, source, group_r, key_r, instance_r, exec_base) = match variant {
+        Variant::Selected => (14, 11, 2, 3, 9, 4),
+        Variant::SelectedLinear => (12, 12, 3, 4, 13, 0),
+        Variant::SelectedCascade => (6, 9, 3, 4, 13, 0),
+        _ => return None,
+    };
     for (b, preds) in [
         (3, &[1, 2][..]),
         (10, &[5, 9]),
         (11, &[3, 8, 10]),
         (13, &[11, 12]),
         (16, &[14, 15]),
-        (20, &[16, 19]),
-        (22, &[20, 21]),
+        (t + 1, &[16, t]),
+        (t + 3, &[t + 1, t + 2]),
     ] {
         if p.blocks[b].preds != preds {
             return None;
         }
     }
-    let group = phi(3, 2)?;
-    let key = phi(11, 3)?;
-    let meshlet = phi(13, 2)?;
-    let instance = phi(13, 9)?;
-    if inst(2, 1).read(S(14))? != inst(0, 11).write(S(14))?
-        || group.args != [write(1, 46, 2)?, write(2, 1, 2)?]
-        || key.args != [write(3, 0, 3)?, write(8, 1, 3)?, write(10, 0, 3)?]
-        || inst(11, 3).read(V(2))? != group.value
-        || inst(12, 9).read(V(2))? != write(11, 3, 2)?
-        || meshlet.args != [write(11, 3, 2)?, write(12, 21, 2)?]
-        || instance.args != [write(11, 2, 9)?, write(12, 20, 9)?]
-        || inst(13, 1).read(V(2))? != meshlet.value
-        || inst(13, 4).read(V(2))? != write(13, 1, 2)?
-        || inst(19, 2).read(V(9))? != instance.value
+    let group = phi(3, group_r)?;
+    let key = phi(11, key_r)?;
+    let meshlet = phi(13, group_r)?;
+    let instance = phi(13, instance_r)?;
+    if inst(2, 1).read(S(reg))? != inst(0, source).write(S(reg))?
+        || group.args != [write(1, 46, group_r)?, write(2, 1, group_r)?]
+        || key.args
+            != [
+                write(3, 0, key_r)?,
+                write(8, 1, key_r)?,
+                write(10, 0, key_r)?,
+            ]
+        || inst(11, 3).read(V(group_r))? != group.value
+        || inst(12, 9).read(V(group_r))? != write(11, 3, group_r)?
+        || meshlet.args != [write(11, 3, group_r)?, write(12, 21, group_r)?]
+        || instance.args != [write(11, 2, instance_r)?, write(12, 20, instance_r)?]
+        || inst(13, 1).read(V(group_r))? != meshlet.value
+        || inst(13, 4).read(V(group_r))? != write(13, 1, group_r)?
+        || inst(t, if variant.cell_relative() { 9 } else { 2 }).read(V(instance_r))?
+            != instance.value
     {
         return None;
     }
     for i in [1, 2, 3] {
-        if inst(11, i).read(V(3))? != key.value {
+        if inst(11, i).read(V(key_r))? != key.value {
             return None;
         }
     }
@@ -3641,10 +4465,14 @@ fn selected_ssa(p: &Program) -> Option<()> {
         if inst(11, 2).read(S(r))? != inst(11, 1).write(S(r))?
             || inst(11, 3).read(S(r))? != inst(11, 1).write(S(r))?
             || inst(12, 9).read(S(r))? != inst(11, 4).write(S(r))?
-            || inst(13, 0).read(S(r - 122))? != inst(11, 0).write(S(r - 122))?
+            || inst(13, 0).read(S(r - 126 + exec_base))?
+                != inst(11, 0).write(S(r - 126 + exec_base))?
         {
             return None;
         }
+    }
+    if variant.has_uv() {
+        return selected_attribute_ssa(p, variant);
     }
     // The unpacked path uses the original lane and adds no index bias.
     for (r, packed, other, unpacked, b, i) in [
@@ -3709,6 +4537,77 @@ fn selected_ssa(p: &Program) -> Option<()> {
     Some(())
 }
 
+fn selected_attribute_ssa(p: &Program, variant: Variant) -> Option<()> {
+    let t = 6 + variant.extra();
+    let inst = |b: usize, i: usize| &p.blocks[b].insts[i];
+    let write = |b, i, r| inst(b, i).write(V(r));
+    let phi = |b: usize, r| p.blocks[b].phis.iter().find(|f| f.reg == V(r));
+    let triangle = if variant.cascade() { 12 } else { 8 };
+    for (r, packed, other, unpacked, b, i) in [
+        (triangle, 10, 15, 0, t + 2, 0),
+        (5, 2, 13, 21, t + 2, 6),
+        (7, 9, 13, 18, 16, 1),
+        (19, 8, 13, 17, 16, 0),
+        (20, 6, 15, 1, 17, 0),
+    ] {
+        let value = phi(16, r)?;
+        if value.args != [write(14, packed, r)?, write(other, unpacked, r)?]
+            || inst(b, i).read(V(r))? != value.value
+        {
+            return None;
+        }
+    }
+    if inst(16, 3).read(V(19))? != phi(16, 19)?.value
+        || inst(t + 1, 2).read(V(7))? != phi(16, 7)?.value
+        || inst(17, 0).read(V(18))? != write(13, 20, 18)?
+        || inst(t + 2, 0).read(V(6))? != write(13, 19, 6)?
+        || *phi(t + 3, 3)?.args.get(1)? != write(t + 2, 9, 3)?
+        || inst(t + 7, 8).read(V(3))? != phi(t + 3, 3)?.value
+    {
+        return None;
+    }
+    // The same lookup supplies the low 16-bit object ID, word and bit.
+    let (lookup, id, word, bit, rows, mask, test, compare) = if variant.cascade() {
+        ((2, 13), (4, 23), (5, 27), (6, 13), [7, 8, 9], 10, 51, 56)
+    } else {
+        (
+            (9, 24),
+            (12, 9),
+            (17, 16),
+            (57, 15),
+            [13, 14, 18],
+            19,
+            65,
+            68,
+        )
+    };
+    let from = |i, (j, r)| (inst(t, i).read(V(r))? == write(t, j, r)?).then_some(());
+    for i in [id.0, word.0, bit.0] {
+        from(i, lookup)?;
+    }
+    for i in rows {
+        from(i, id)?;
+    }
+    from(mask, word)?;
+    from(test, (mask, word.1))?;
+    from(test, bit)?;
+    from(compare, (test, if variant.cascade() { 3 } else { 4 }))?;
+    let (clips, inputs) = if variant.cascade() {
+        ([64, 63, 61, 62], [(58, 3), (60, 4), (57, 13), (59, 14)])
+    } else {
+        ([70, 73, 78, 82], [(69, 3), (71, 3), (76, 3), (81, 3)])
+    };
+    for (i, input) in clips.into_iter().zip(inputs) {
+        from(i, input)?;
+        for r in [106, 107] {
+            if inst(t, i).read(S(r))? != inst(t, compare).write(S(r))? {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
 // Static descriptor order: meshlets, selection lookup, selection metadata,
 // object rows, instance -> object map, visibility bits, origin/view.
 const SELECTED_SITES: [DescriptorSite; 7] = [
@@ -3720,26 +4619,52 @@ const SELECTED_SITES: [DescriptorSite; 7] = [
     ((19, 3), 9, 4, 4, 0),
     ((19, 10), 9, 0, 0, 352),
 ];
+// Linear: origin, visibility, camera/projection, object, IDs after selection.
+const SELECTED_LINEAR_SITES: [DescriptorSite; 8] = [
+    ((0, 13), 9, 24, 1, 0),
+    ((6, 0), 8, 0, 1, 0),
+    ((9, 0), 8, 0, 2044, 2040),
+    ((22, 0), 9, 20, 0, 208),
+    ((22, 1), 9, 28, 4, 0),
+    ((22, 2), 9, 0, 0, 400),
+    ((22, 5), 9, 32, 64, 0),
+    ((22, 6), 9, 36, 4, 0),
+];
+// Cascade uses the original selected order, with a combined origin/view CBV.
+const SELECTED_CASCADE_SITES: [DescriptorSite; 7] = [
+    ((0, 10), 9, 24, 1, 0),
+    ((6, 0), 8, 0, 1, 0),
+    ((9, 0), 8, 0, 2044, 2040),
+    ((25, 0), 9, 0, 64, 0),
+    ((25, 1), 9, 4, 4, 0),
+    ((25, 3), 9, 4, 4, 0),
+    ((25, 11), 9, 0, 0, 352),
+];
 fn selected_provenance(
     n: &NativeProgram,
     p: &Program,
     st: &Structured,
-    offsets: [i32; 7],
+    variant: Variant,
+    sites: &[DescriptorSite],
+    offsets: &[i32],
 ) -> Option<()> {
     use ResourceType::{Cbv, Srv};
     use RootType::{Constants, Descriptor, ResourceHeap, Table};
     let res = resource::track(p, &n.layout, n.stage, Some(st)).ok()?;
-    if res.params.len() != 6 || res.scalar.len() != 9 {
+    if res.params.len() != 6 || res.scalar.len() != sites.len() + 2 {
         return None;
     }
+    let user = variant.raw_user();
+    let slot = user - 8;
+    let reg = user + 8;
     let mut params = [0; 6];
     for (i, (reg, kind, user, slot, size, word)) in [
         (16, Table, 8, 0, 1, 0),
         (17, Table, 9, 1, 1, 0),
-        (19, Descriptor, 11, 3, 2, 0),
-        (20, Descriptor, 11, 3, 2, 1),
-        (21, Constants, 13, 4, 2, 0),
-        (23, ResourceHeap, 15, 0, 1, 0),
+        (reg, Descriptor, user, slot, 2, 0),
+        (reg + 1, Descriptor, user, slot, 2, 1),
+        (reg + 2, Constants, user + 2, slot + 1, 2, 0),
+        (reg + 4, ResourceHeap, user + 4, 0, 1, 0),
     ]
     .into_iter()
     .enumerate()
@@ -3758,18 +4683,18 @@ fn selected_provenance(
         return None;
     }
     let mut bindings = vec![
-        (Descriptor, Srv, 11, 3, 0, 1),
-        (Constants, Cbv, 13, 4, 0, 0),
+        (Descriptor, Srv, user, slot, 0, 1),
+        (Constants, Cbv, user + 2, slot + 1, 0, 0),
     ];
     let direct = |param, offset| Address {
         param,
         offset,
         dynamic: None,
     };
-    for (i, (site, user, _, stride, _)) in SELECTED_SITES.into_iter().enumerate() {
+    for (i, (site, user, _, stride, _)) in sites.iter().copied().enumerate() {
         let offset = offsets[i] as u32;
         let param = if user == 8 { metadata } else { table };
-        if res.scalar[[0, 2, 3, 5, 6, 7, 8][i]] != (site, direct(param, offset)) {
+        if res.scalar[[0, 2, 3, 5, 6, 7, 8, 9][i]] != (site, direct(param, offset)) {
             return None;
         }
         bindings.push((
@@ -3782,8 +4707,9 @@ fn selected_provenance(
         ));
     }
     check_bindings(n, 2, bindings)?;
-    for (i, b, j) in [(1, 5, 2), (4, 9, 4)] {
-        let dynamic = p.blocks[b].insts[j - 1].write(S(4))?;
+    let (heap_load, shift) = if variant.cascade() { (4, 2) } else { (2, 1) };
+    for (i, b, j, source) in [(1, 5, heap_load, shift), (4, 9, 4, 3)] {
+        let dynamic = p.blocks[b].insts[source].write(S(if variant.has_uv() { 0 } else { 4 }))?;
         if res.scalar[i]
             != (
                 (b, j),
@@ -3803,9 +4729,12 @@ fn selected_provenance(
         bits: 65536,
         words: [u32::MAX, 285298604],
     };
-    let geometry = || loaded((0, 7));
-    let accesses = [
-        ((0, 20), geometry()),
+    let geometry = || loaded(sites[0].0);
+    let mut accesses = vec![
+        (
+            (0, if variant.cell_relative() { 23 } else { 20 }),
+            geometry(),
+        ),
         ((1, 0), geometry()),
         ((6, 5), loaded((6, 0))),
         ((9, 2), loaded((9, 0))),
@@ -3813,7 +4742,7 @@ fn selected_provenance(
             (10, 0),
             Source::Phi {
                 block: 10,
-                args: vec![loaded((5, 2)), loaded((9, 4))],
+                args: vec![loaded((5, heap_load)), loaded((9, 4))],
             },
         ),
         ((13, 2), geometry()),
@@ -3822,16 +4751,33 @@ fn selected_provenance(
         ((17, 2), built()),
         ((17, 5), geometry()),
         ((17, 17), built()),
-        ((17, 18), built()),
-        ((19, 2), loaded((19, 1))),
-        ((19, 6), loaded((19, 0))),
-        ((19, 7), loaded((19, 0))),
-        ((19, 8), loaded((19, 0))),
-        ((19, 9), loaded((19, 3))),
-        ((19, 11), loaded((19, 10))),
-        ((19, 12), loaded((19, 10))),
-        ((21, 2), geometry()),
     ];
+    if variant.has_uv() {
+        accesses.extend([19, 20, 21].map(|b| ((b, 0), built())));
+        if variant.cascade() {
+            accesses.extend([23, 24].map(|b| ((b, 0), built())));
+        }
+    } else {
+        accesses.push(((17, 18), built()));
+    }
+    let t = 6 + variant.extra();
+    let reads: &[(usize, usize)] = match variant {
+        Variant::Selected => &[(2, 1), (6, 0), (7, 0), (8, 0), (9, 3), (11, 10), (12, 10)],
+        Variant::SelectedLinear => &[
+            (3, 2),
+            (4, 2),
+            (7, 0),
+            (9, 6),
+            (13, 5),
+            (14, 5),
+            (18, 5),
+            (19, 1),
+        ],
+        Variant::SelectedCascade => &[(2, 1), (7, 0), (8, 0), (9, 0), (10, 3), (12, 11), (13, 11)],
+        _ => return None,
+    };
+    accesses.extend(reads.iter().map(|&(i, j)| ((t, i), loaded((t, j)))));
+    accesses.push(((t + 2, 2), geometry()));
     (res.descriptors.len() == accesses.len()
         && res
             .descriptors
@@ -3844,37 +4790,74 @@ fn selected_provenance(
 // The backend specializes only the simple heap arm (bits 31:27 = 00010).
 // Require nonnegative packed entries so the corrected division is unreachable.
 // Validate the ID map, mask, object and origin/view reads even for hidden groups.
-fn selected_export(n: &NativeProgram, p: &Program, st: &Structured) -> Option<Vec<Record>> {
+fn selected_export(
+    n: &NativeProgram,
+    p: &Program,
+    st: &Structured,
+    variant: Variant,
+) -> Option<Vec<Record>> {
     let StageIo::Ms(ms) = &n.io else { return None };
-    if n.used.len() != 9 || !ms.outputs.is_empty() || p.blocks.len() != 30 {
+    let (name, sites): (&str, &[DescriptorSite]) = match variant {
+        Variant::Selected => ("mesh_selected", &SELECTED_SITES),
+        Variant::SelectedLinear => ("mesh_selected_linear", &SELECTED_LINEAR_SITES),
+        Variant::SelectedCascade => ("mesh_selected_cascade", &SELECTED_CASCADE_SITES),
+        _ => return None,
+    };
+    let signature = [0, 1].map(|param| winmac_shader::native::VsOutput {
+        usage: winmac_shader::native::Usage::Generic,
+        row: param + 1,
+        param,
+        fp16: false,
+        pack2: false,
+    });
+    if n.used.len() != sites.len() + 2
+        || ms.outputs != signature[..variant.parameter_count()]
+        || p.blocks.len() != 17 + variant.extra()
+    {
         return None;
     }
-    let mut offsets = [0; 7];
-    for (i, ((b, j), table, _, _, _)) in SELECTED_SITES.into_iter().enumerate() {
+    let mut offsets = vec![0; sites.len()];
+    for (i, ((b, j), table, _, _, _)) in sites.iter().copied().enumerate() {
         let Fields::Smem { offset, .. } = p.blocks[b].insts.get(j)?.fields else {
             return None;
         };
         if offset < 0
             || offset % 32 != 0
-            || (0..i).any(|k| SELECTED_SITES[k].1 == table && offsets[k] == offset)
+            || (0..i).any(|k| sites[k].1 == table && offsets[k] == offset)
         {
             return None;
         }
         offsets[i] = offset;
     }
-    let [geo, lookup, metadata, object, ids, mask, view] = offsets;
-    selected_index(p, geo, lookup, metadata)?;
-    selected_geometry(p, object, ids, mask, view)?;
-    flow(p, st, Variant::Selected)?;
-    selected_ssa(p)?;
-    outputs(n, p, Variant::Selected)?;
-    selected_provenance(n, p, st, offsets)?;
-    let mut header = Record::new("mesh_selected")?;
+    let [geo, lookup, metadata, rest @ ..] = offsets.as_slice() else {
+        return None;
+    };
+    if variant.has_uv() {
+        selected_attribute_index(p, variant, *geo, *lookup, *metadata)?;
+        selected_attributes(p, variant)?;
+        if variant.cascade() {
+            selected_cascade(p, rest.try_into().ok()?)?;
+        } else {
+            selected_linear(p, rest.try_into().ok()?)?;
+        }
+        selected_triangles(p, variant)?;
+    } else {
+        let &[object, ids, mask, view] = rest else {
+            return None;
+        };
+        selected_index(p, *geo, *lookup, *metadata)?;
+        selected_geometry(p, object, ids, mask, view)?;
+    }
+    flow(p, st, variant)?;
+    selected_ssa(p, variant)?;
+    outputs(n, p, variant)?;
+    selected_provenance(n, p, st, variant, sites, &offsets)?;
+    let mut header = Record::new(name)?;
     header.width = 128;
-    header.table = 11;
-    header.offset = 13;
+    header.table = variant.raw_user().into();
+    header.offset = header.table + 2;
     header.displacement = 1;
-    descriptor_records(p, header, SELECTED_SITES)
+    descriptor_records(p, header, sites.iter().copied())
 }
 
 /// Header (group width, raw SRV and constants user dwords), then static
@@ -3913,7 +4896,9 @@ pub(super) fn export(n: &NativeProgram, p: &Program, st: &Structured) -> Option<
         (40, 329) => return skin_export(n, p, st, Variant::SkinCascade),
         (34, 304) => return skin_export(n, p, st, Variant::CompactSkin),
         (34, 305) => return skin_export(n, p, st, Variant::Skin),
-        (26, 356) => return selected_export(n, p, st),
+        (25, 392) => return selected_export(n, p, st, Variant::SelectedLinear),
+        (32, 382) => return selected_export(n, p, st, Variant::SelectedCascade),
+        (26, 356) => return selected_export(n, p, st, Variant::Selected),
         (16, 205) => Variant::Projective,
         (9, 204) => Variant::Affine,
         (9, 202) => Variant::CompactAffine,

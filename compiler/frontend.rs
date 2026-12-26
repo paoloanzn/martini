@@ -9,6 +9,7 @@ use winmac_shader::{
 };
 
 mod alpha_extra;
+mod glare;
 mod mesh;
 mod vbatch;
 
@@ -236,8 +237,8 @@ impl Report {
     fn mesh(&mut self, n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
         use winmac_shader::structure::Bool;
         if self.emit.is_none()
-            && (!matches!(n.vgprs, 9 | 12 | 15 | 16 | 26 | 34 | 36 | 40)
-                || !matches!(n.used.len(), 5..=7 | 9))
+            && (!matches!(n.vgprs, 9 | 12 | 15 | 16 | 25 | 26 | 32 | 34 | 36 | 40)
+                || !matches!(n.used.len(), 5..=7 | 9 | 10))
         {
             return None;
         }
@@ -6583,6 +6584,7 @@ pub unsafe extern "C" fn winmac_ssa(
                     .or_else(|| alpha_extra::export(n, &mut report))
                     .or_else(|| material::export(n, &mut report))
                     .or_else(|| parity_reject::export(n, &mut report))
+                    .or_else(|| glare::export(n, &mut report))
                 else {
                     return -2;
                 };

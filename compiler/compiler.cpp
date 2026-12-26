@@ -1475,6 +1475,10 @@ bool canLinkUniform(const Kernel &vertex, const Kernel &fragment, const Fullscre
     if (fragment.route != Route::UniformFragment || !compatibleColor(vertex, fragment, draw) ||
         params.size() < 4)
         return false;
+    if (fragment.glareZero) {
+        auto bytes = fragment.uniform.step;
+        return bytes >= 4 && bytes % 4 == 0 && params.size_bytes() >= bytes && params[bytes / 4 - 1] == 0;
+    }
     return std::ranges::all_of(params.first(4), [](uint32_t bits) {
         return bits == 0 || std::isnormal(std::bit_cast<float>(bits));
     });
@@ -1489,6 +1493,8 @@ std::optional<std::array<double, 4>> uniformClear(const Kernel &vertex, const Ke
     if (!pass.fullOverwrite() || !canLinkUniform(vertex, fragment, draw, params))
         return std::nullopt;
     std::array<double, 4> color{};
+    if (fragment.glareZero)
+        return color;
     std::ranges::transform(params.first(4), color.begin(),
                            [](uint32_t bits) { return std::bit_cast<float>(bits); });
     return color;
@@ -1548,7 +1554,7 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
             return 0;
     }
     auto scene = view;
-    if (meshSelected && !std::ranges::all_of(scene.subspan(52, 3), safe))
+    if (meshSelected && !meshLinear && !std::ranges::all_of(scene.subspan(52, 3), safe))
         return 0;
     view = view.subspan(meshLinear ? 116 : 88, 16);
     if ((!meshSelected && !std::ranges::all_of(object.first(16), safe)) || !std::ranges::all_of(view, safe))
@@ -1618,12 +1624,14 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
                 return 0;
             std::ranges::copy(rows, selected.begin());
             for (unsigned j = 0; j < 3; ++j) {
-                float tr = rows[4 * j + 3], off = tr - scene[52 + j];
+                float tr = rows[4 * j + 3], off = tr - (meshLinear ? shift[j] : scene[52 + j]);
                 if (!safe(off))
                     return 0;
                 if (j < 2) {
                     float scaled = tr / 32.f, t = std::trunc(scaled);
-                    float d = t - float(int16_t(std::bit_cast<uint32_t>(scene[55]) >> (16 * j)));
+                    float d =
+                        t - float(int16_t((meshLinear ? origin[55] : std::bit_cast<uint32_t>(scene[55])) >>
+                                          (16 * j)));
                     float adjusted = std::fma(-32.f, t, off);
                     off = std::fma(32.f, d, adjusted);
                     if (!safe(scaled) || !safe(t) || !safe(d) || !safe(adjusted) || !safe(off))
@@ -1989,12 +1997,15 @@ std::vector<uint8_t> read(const std::filesystem::path &path) {
         throw std::runtime_error("cannot read " + path.string());
     return bytes;
 }
+static bool selectedStage(std::string_view stage) {
+    return stage == "mesh_selected" || stage == "mesh_selected_linear" || stage == "mesh_selected_cascade";
+}
 static bool skinStage(std::string_view stage) {
     return stage == "mesh_skin" || stage == "mesh_skin_affine" || stage == "mesh_skin_linear" ||
            stage == "mesh_skin_cascade";
 }
 static bool pixelStage(std::string_view stage) {
-    return stage == "pixel" || stage == "uniform_pixel" || stage == "parity_pixel" ||
+    return stage == "pixel" || stage == "uniform_pixel" || stage == "glare_zero" || stage == "parity_pixel" ||
            stage == "parity_reject" || stage == "raster_material" || stage == "material_pixel" ||
            stage == "immediate_alpha" || stage == "alpha_depth" || stage == "alpha_extra" ||
            stage == "radial_depth" || stage == "bypass_depth" || stage == "depth";
@@ -2016,9 +2027,8 @@ bool ShaderIR::validSites() const {
             if (&r == &operations.front()
                     ? (op != "compute" && op != "tile_fill" && op != "d16_copy" && op != "mesh_position" &&
                        op != "mesh_cascade" && op != "mesh_linear" && op != "mesh_depth" &&
-                       op != "mesh_selected" && !skinStage(op) && op != "vertex" &&
-                       op != "attribute_vertex" && op != "attribute_affine" && op != "tile_vertex" &&
-                       op != "vbatch" && !pixelStage(op))
+                       !selectedStage(op) && !skinStage(op) && op != "vertex" && op != "attribute_vertex" &&
+                       op != "attribute_affine" && op != "tile_vertex" && op != "vbatch" && !pixelStage(op))
                     : !input)
                 return false;
             continue;
@@ -2054,7 +2064,7 @@ static int recordsFor(std::span<const uint8_t> container, Coverage &ir, bool dia
         ir.rejection = "lower:sites";
         std::string_view stage = ir.operations.front().name;
         if (stage == "mesh_position" || stage == "mesh_cascade" || stage == "mesh_linear" ||
-            stage == "mesh_depth" || stage == "mesh_selected" || skinStage(stage))
+            stage == "mesh_depth" || selectedStage(stage) || skinStage(stage))
             return -4;
         return (stage == "vertex" || stage == "attribute_vertex" || stage == "attribute_affine" ||
                 stage == "tile_vertex" || stage == "vbatch")
@@ -2163,11 +2173,13 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
     if (count == 1)
         return {Route::Fallback};
     std::string_view stage = ir.operations.front().name;
-    bool cascade = stage == "mesh_cascade" || stage == "mesh_skin_cascade";
+    bool cascade =
+        stage == "mesh_cascade" || stage == "mesh_skin_cascade" || stage == "mesh_selected_cascade";
     bool depthOnly = stage == "mesh_depth";
-    bool linear = depthOnly || stage == "mesh_linear" || stage == "mesh_skin_linear";
+    bool linear =
+        depthOnly || stage == "mesh_linear" || stage == "mesh_skin_linear" || stage == "mesh_selected_linear";
     bool skin = skinStage(stage);
-    bool selected = stage == "mesh_selected";
+    bool selected = selectedStage(stage);
     if (selected || skin || linear || cascade || stage == "mesh_position") {
         auto &h = ir.operations.front();
         auto descriptor = [&](unsigned i, unsigned block, unsigned index, unsigned stride,
@@ -2182,13 +2194,24 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         unsigned transform = cascade ? 12 : linear && !depthOnly ? 9 : 6;
         bool layout;
         if (selected) {
-            object = 4;
-            view = 7;
-            layout = count == 8 && ir.blocks.size() == 30 && affine && !compact &&
-                     descriptor(1, 0, 7, 1, 0) && descriptor(2, 6, 0, 1, 0, 8) &&
-                     descriptor(3, 9, 0, 2044, 2040, 8) && descriptor(4, 19, 0, 64, 0) &&
-                     descriptor(5, 19, 1, 4, 0) && descriptor(6, 19, 3, 4, 0) &&
-                     descriptor(7, 19, 10, 0, 352);
+            object = linear ? 7 : 4;
+            view = linear ? 6 : 7;
+            unsigned block = linear ? 22 : cascade ? 25 : 19;
+            layout = count == (linear ? 9 : 8) && ir.blocks.size() == block + 11 && affine &&
+                     compact == cascade &&
+                     descriptor(1, 0,
+                                linear    ? 13
+                                : cascade ? 10
+                                          : 7,
+                                1, 0) &&
+                     descriptor(2, 6, 0, 1, 0, 8) && descriptor(3, 9, 0, 2044, 2040, 8);
+            if (linear)
+                layout = layout && descriptor(4, 22, 0, 0, 208) && descriptor(5, 22, 1, 4, 0) &&
+                         descriptor(6, 22, 2, 0, 400) && descriptor(7, 22, 5, 64, 0) &&
+                         descriptor(8, 22, 6, 4, 0);
+            else
+                layout = layout && descriptor(4, block, 0, 64, 0) && descriptor(5, block, 1, 4, 0) &&
+                         descriptor(6, block, 3, 4, 0) && descriptor(7, block, cascade ? 11 : 10, 0, 352);
         } else if (skin && stage != "mesh_skin") {
             object = 2;
             view = 5;
@@ -2223,8 +2246,8 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         k.threads = h.width;
         k.meshSelected = selected;
         if (selected) {
-            k.meshObjectIDs = {9, ir.operations[5].offset, 4};
-            k.meshVisibility = {9, ir.operations[6].offset, 4};
+            k.meshObjectIDs = {9, ir.operations[linear ? 8 : 5].offset, 4};
+            k.meshVisibility = {9, ir.operations[linear ? 5 : 6].offset, 4};
         }
         k.meshSkin = skin;
         if (skin) {
@@ -2236,7 +2259,7 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         k.meshLinear = linear;
         k.meshNoUV = depthOnly;
         if (linear)
-            k.meshOrigin = {9, ir.operations[skin ? 6 : 2].offset, 224};
+            k.meshOrigin = {9, ir.operations[selected ? 4 : skin ? 6 : 2].offset, 224};
         k.meshVertexRoot = h.table;
         k.meshConstantRoot = h.offset;
         k.meshlets = {9, ir.operations[1].offset, 1};
@@ -2258,8 +2281,9 @@ float4 legacy(float4 a, float b) {
                 source += "    device const float4 *palette [[buffer(4)]], constant uint *boneBase "
                           "[[buffer(5)]],\n";
             if (linear)
-                source += skin ? "    constant uint4 *origin [[buffer(6)]],\n"
-                               : "    constant uint4 *origin [[buffer(4)]],\n";
+                source += selected ? "    constant uint4 *origin [[buffer(7)]],\n"
+                          : skin   ? "    constant uint4 *origin [[buffer(6)]],\n"
+                                   : "    constant uint4 *origin [[buffer(4)]],\n";
             if (selected)
                 source +=
                     "    device const uint *ids [[buffer(5)]], device const uint *mask [[buffer(6)]],\n";
@@ -2301,14 +2325,19 @@ float4 legacy(float4 a, float b) {
         bool hidden = (mask[key>>5] & (1u<<(key&31))) != 0;
         object += key*4;
         float3 tr = float3(object[0].w,object[1].w,object[2].w);
-        float3 off = tr-view[13].xyz;
-        float2 tile = trunc(tr.xy*0.03125f);
-        float2 cell = float2(as_type<short2>(view[13].w));
-        off.xy = fma(float2(32),tile-cell,fma(float2(-32),tile,off.xy));
+)MSL";
+            if (selected) {
+                source += linear ? "        float4 scene = as_type<float4>(origin[13]);"
+                                 : "        float4 scene = view[13];";
+                source += R"MSL(
+        float3 off = tr-scene.xyz;
+        float2 objectTile = trunc(tr.xy*0.03125f);
+        float2 objectCell = float2(as_type<short2>(scene.w));
+        off.xy = fma(float2(32),objectTile-objectCell,fma(float2(-32),objectTile,off.xy));
         float4 r = fma(object[1],t.y,legacy(object[0],t.x));
         r.xyz = fma(object[2].xyz,t.z,r.xyz)+off;
 )MSL";
-            else
+            } else
                 source += R"MSL(
         float4 r = fma(object[1],t.y,legacy(object[0],t.x));
         r = fma(object[2],t.z,r) + object[3];
@@ -2774,6 +2803,24 @@ fragment Result specialized(float4 position [[position]], constant uint &mask [[
     return Result{float4(0.0f), float4(1.0f)};
 }
 )";
+        return k;
+    }
+    if (stage == "glare_zero") {
+        const auto &cbv = ir.operations[1], &color = ir.operations.back();
+        if (count != 3 || mode != Reduction::Direct || ir.blocks.size() != 15 ||
+            ir.operations[0].width != 4 || std::string_view(cbv.name) != "s_buffer_load_dword" || cbv.block ||
+            cbv.index != 3 || cbv.width != 1 || cbv.table != 9 || cbv.offset != 64 || cbv.stride ||
+            cbv.displacement < 1308 || cbv.displacement > 1532 || (cbv.displacement - 1308) % 32 ||
+            std::string_view(color.name) != "exp" || color.block != 14 || color.index || color.width != 4) {
+            ir.rejection = "lower:glare-zero";
+            return {Route::PixelFallback};
+        }
+        Kernel k{Route::UniformFragment};
+        k.glareZero = true;
+        k.colorWords = 4;
+        k.uniform = {9, 64, cbv.displacement + 4};
+        k.source = "#include <metal_stdlib>\nusing namespace metal;\nfragment float4 specialized(){ return "
+                   "float4(0.0f); }\n";
         return k;
     }
     if (std::string_view(ir.operations.front().name) == "uniform_pixel") {
