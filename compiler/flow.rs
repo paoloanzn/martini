@@ -586,6 +586,23 @@ fn descriptor(
     Some(())
 }
 
+// XY can be contiguous or two independent VGPR operands. Resolve both
+// before defining any result: a sample can overwrite its own coordinates.
+fn image_xy(addr: &[Operand], i: &Inst, values: &Values, r: &mut Record) -> Option<()> {
+    let (x, y) = match addr {
+        [Operand::Vector { reg: x, dwords: 2 }] => (*x, x.checked_add(1)?),
+        [
+            Operand::Vector { reg: x, dwords: 1 },
+            Operand::Vector { reg: y, dwords: 1 },
+        ] => (*x, *y),
+        _ => return None,
+    };
+    for (axis, reg) in [x, y].into_iter().enumerate() {
+        r.src[axis] = values.operand(i, Operand::Vector { reg, dwords: 1 })?;
+    }
+    Some(())
+}
+
 fn memory(
     n: &NativeProgram,
     p: &Program,
@@ -673,20 +690,10 @@ fn memory(
                 _ => return None,
             };
             descriptor(n, p, res, i, *rsrc, r, store)?;
-            // XY may be contiguous or two independent VGPR operands.
-            let (x, y) = match addr.as_slice() {
-                [Operand::Vector { reg: x, dwords: 2 }] => (*x, x.checked_add(1)?),
-                [
-                    Operand::Vector { reg: x, dwords: 1 },
-                    Operand::Vector { reg: y, dwords: 1 },
-                ] => (*x, *y),
-                _ => return None,
-            };
-            let source = |reg| values.operand(i, Operand::Vector { reg, dwords: 1 });
-            r.src[0] = source(x)?;
-            r.src[1] = source(y)?;
+            image_xy(addr, i, values, r)?;
             r.width = (*dwords).into();
             if store {
+                let source = |reg| values.operand(i, Operand::Vector { reg, dwords: 1 });
                 for j in 0..4 {
                     r.src[2 + usize::from(j)] = source(reg.checked_add(j)?)?;
                 }
@@ -1147,7 +1154,7 @@ fn graphics_op(
         Fields::Sop { .. } => scalar(i, values, r)?,
         Fields::Valu(v) => vector(i, v, n.wave64, values, r)?,
         Fields::Smem {
-            data: Some(Operand::Scalar { dwords: 4, .. }),
+            data: Some(Operand::Scalar { dwords, .. }),
             base: Operand::Scalar { dwords: 2, .. },
             soffset:
                 Operand::Scalar {
@@ -1156,10 +1163,16 @@ fn graphics_op(
                 },
             cache,
             ..
-        } if i.name() == "s_load_dwordx4" && *cache == Default::default() => {
-            if !res.descriptors.iter().any(
-                |d| matches!(d.source,Source::Loaded{load,first:0} if load==(0,r.index as usize)),
-            ) {
+        } if *cache == Default::default()
+            && matches!(
+                (n.stage, i.name(), *dwords),
+                (_, "s_load_dwordx4", 4) | (HwStage::Ps, "s_load_dwordx8", 8)
+            ) =>
+        {
+            if !res.descriptors.iter().any(|d| {
+                d.role == Role::Resource
+                    && matches!(d.source,Source::Loaded{load,first:0} if load==(0,r.index as usize))
+            }) {
                 return None;
             }
             return Some(false);
@@ -1197,6 +1210,97 @@ fn export_channels(
     Some(())
 }
 
+// An immediate sampler has no table address. Check the declaration against
+// its root, but use the actual reaching words at each site for its behavior.
+fn pixel_samplers(n: &NativeProgram) -> Option<usize> {
+    let mut slots = HashSet::new();
+    for u in &n.used {
+        match u.kind {
+            ResourceType::Srv | ResourceType::Cbv => continue,
+            ResourceType::Sampler if u.root == RootType::ImmediateSampler => {}
+            _ => return None,
+        }
+        let mut roots = n
+            .layout
+            .iter()
+            .filter(|l| l.root == RootType::ImmediateSampler && l.slot == u.slot);
+        let root = roots.next()?;
+        if !slots.insert(u.slot)
+            || roots.next().is_some()
+            || (u.dwords, u.stride, u.user_data, u.table_offset_dwords) != (4, 0, 0, 0)
+            || (root.sgprs, root.user_data, root.table_offset_dwords) != (0, 0, 0)
+            || root.base_register != u.lower_bound
+        {
+            return None;
+        }
+    }
+    Some(slots.len())
+}
+
+// Candidate only: certify immutable, resident, identity single-level RGBA32Float
+// views disjoint from all targets and exact in-bounds centers for every final
+// normalized XY. LOD zero does not by itself make a bilinear sample a read.
+fn pixel_sample(
+    n: &NativeProgram,
+    p: &Program,
+    res: &Resources,
+    i: &Inst,
+    values: &mut Values,
+    r: &mut Record,
+) -> Option<()> {
+    let Fields::Image {
+        data: Operand::Vector { reg, dwords },
+        addr,
+        rsrc,
+        sampler: Some(Operand::Scalar {
+            code: 0..=102,
+            dwords: 4,
+        }),
+        dmask: mask @ (1 | 7 | 15),
+        dim: 1,
+        unorm: false,
+        r128: false,
+        a16: false,
+        d16: false,
+        tfe: false,
+        lwe: false,
+        cache,
+    } = &i.fields
+    else {
+        return None;
+    };
+    if i.name() != "image_sample_lz"
+        || *cache != Default::default()
+        || mask.count_ones() != u32::from(*dwords)
+        || i.writes.len() != usize::from(*dwords)
+        || u16::from(*reg) + u16::from(*dwords) > n.vgprs
+    {
+        return None;
+    }
+    descriptor(n, p, res, i, *rsrc, r, false)?;
+    let sampler = res
+        .descriptors
+        .iter()
+        .find(|d| d.site == (0, r.index as usize) && d.role == Role::Sampler)?;
+    let Source::Constant(words) = &sampler.source else {
+        return None;
+    };
+    r.packed_xy = match words.as_slice() {
+        [146, 12582912, 340787200, 0] => 1, // clamp to edge, point mip
+        [438, 12582912, 407896064, 0] => 2, // transparent black border, linear mip
+        _ => return None,
+    };
+    image_xy(addr, i, values, r)?;
+    values.fp32 = true;
+    r.width = u32::from(*dwords);
+    for j in 0..*dwords {
+        let value = i.write(Reg::V(reg.checked_add(j)?))?;
+        values.data.insert(value);
+        r.dst[usize::from(j)] = value.0;
+    }
+    Some(())
+}
+
 // Header width counts contiguous full-format color targets. Input records
 // carry (row, channel, flat) in (table, offset, stride). The draw must link
 // those exact channels, including the provoking vertex for flat inputs.
@@ -1216,12 +1320,11 @@ pub(super) fn pixel(n: &NativeProgram, report: &mut Report) -> Option<Vec<Record
             .iter()
             .enumerate()
             .any(|(j, patch)| usize::from(patch.mrt) != j)
-        || n.used
-            .iter()
-            .any(|u| !matches!(u.kind, ResourceType::Srv | ResourceType::Cbv))
     {
         return None;
     }
+    let samplers = pixel_samplers(n)?;
+    let mut modes = 0u32;
     let (p, st) = range::build(&n.patched_code(), n.wave64, n.vgprs).ok()?;
     let st = st.ok()?;
     let [block] = p.blocks.as_slice() else {
@@ -1264,6 +1367,10 @@ pub(super) fn pixel(n: &NativeProgram, report: &mut Report) -> Option<Vec<Record
                 dst: Some(Operand::Scalar { code: 124, .. }),
                 ..
             } if i.name() == "s_mov_b32" => continue, // M0 verified by pixel_inputs
+            Fields::Image { .. } => {
+                pixel_sample(n, &p, &res, i, &mut values, &mut r)?;
+                modes |= r.packed_xy;
+            }
             Fields::Exp {
                 target,
                 src,
@@ -1298,7 +1405,7 @@ pub(super) fn pixel(n: &NativeProgram, report: &mut Report) -> Option<Vec<Record
         }
         out.push(r);
     }
-    if colors != patches.len() || !interps.is_empty() {
+    if colors != patches.len() || !interps.is_empty() || modes.count_ones() as usize != samplers {
         return None;
     }
     out[0].width = colors as u32;

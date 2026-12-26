@@ -1053,7 +1053,7 @@ fragment float4 probe(Link v [[stage_in]], constant uint &row [[buffer(0)]]) {
 }
 void flowFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const auto &compile,
                    id<MTLFunction> vertex) {
-    enum class Output { Zero, Premultiply, UV };
+    enum class Output { Zero, Premultiply, UV, Sample };
     const struct {
         const char *path, *sha;
         Output output;
@@ -1071,31 +1071,75 @@ void flowFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const auto &
          "bd46a82dc80d9c114188f7b3c14dea964c8de73df1bb60dd8d1ed4716608629d",
          Output::UV,
          {4, 4}},
+        {"67/67f588b19deb97a17f4d2a984bc846c0b7bc1e41e757ecac715270e60eab6ab1.bin",
+         "d3c945007d931f9cafe95e883ce2b9c114cffbb8b916a456fb960187c812484f",
+         Output::Sample,
+         {4}},
     };
-    constexpr unsigned width = 64, height = 32;
+    constexpr MTLScissorRect scissor{1, 1, 5, 6};
     constexpr std::array color{-1.375f, 0.7123f, -0.f, 0.357f};
     for (const auto &[path, sha, output, widths] : programs)
         @autoreleasepool {
             auto fragment = compile(path, sha, native::Route::FlowFragment, @"specialized");
             const auto &k = fragment.kernel;
-            bool uniform = output == Output::Premultiply;
+            bool uniform = output == Output::Premultiply, sampled = output == Output::Sample;
+            const unsigned width = sampled ? 8 : 64, height = sampled ? 8 : 32;
             std::array<unsigned, 32> inputs{};
-            if (output == Output::UV)
-                inputs[1] = 15;
-            if (k.flowColors != widths || k.flowInputs != inputs || k.flowFlat || !k.flowTextures.empty() ||
-                k.flowLoop || k.flowFP32 != uniform || k.flow.size() != unsigned(uniform) ||
-                (uniform &&
-                 (k.flow[0].binding != native::Binding{8, 32, 0} || k.flow[0].write || k.flow[0].typed)))
+            inputs[1] = sampled ? 3 : output == Output::UV ? 15 : 0;
+            if (k.flowColors != widths || k.flowInputs != inputs || k.flowFlat || k.flowLoop ||
+                k.flowFP32 != (uniform || sampled) || k.flowTextures.size() != unsigned(sampled) ||
+                k.flow.size() != (sampled ? 2u : unsigned(uniform)))
                 throw std::runtime_error(std::string("unexpected fragment flow layout: ") + path);
-            id<MTLBuffer> cbv = nil;
+            id<MTLBuffer> buffers[2]{};
             std::vector<native::FlowView> views;
-            if (uniform) {
-                cbv = [device newBufferWithBytes:color.data()
-                                          length:sizeof(color)
-                                         options:MTLResourceStorageModeShared];
-                if (!cbv)
-                    throw std::runtime_error("missing fragment flow CBV");
-                views.push_back({cbv.gpuAddress, cbv.length, false});
+            auto bind = [&](native::Binding binding, const auto &data) {
+                auto slot = views.size();
+                auto &b = k.flow.at(slot);
+                if (b.binding != binding || b.write || b.typed || b.minimumBytes != sizeof(data))
+                    throw std::runtime_error(std::string("unexpected fragment buffer: ") + path);
+                auto buffer = [device newBufferWithBytes:data.data()
+                                                  length:sizeof(data)
+                                                 options:MTLResourceStorageModeShared];
+                if (!buffer)
+                    throw std::runtime_error("missing fragment flow buffer");
+                buffers[slot] = buffer;
+                views.push_back({buffer.gpuAddress, buffer.length, false});
+            };
+            if (uniform)
+                bind({8, 32, 0}, color);
+            Texture texture = nil;
+            std::vector<native::FlowSample> samples;
+            std::array<std::array<float, 4>, 64> texels{};
+            if (sampled) {
+                const auto &image = k.flowTextures[0];
+                if (image.binding != native::Binding{9, 64, 4} || image.write || !image.typed)
+                    throw std::runtime_error("unexpected sample_lz texture");
+                // CBV loads first. SRV bytes 72..79 give V' = .5 - .5*(2*V) + .5 = 1 - V.
+                bind({9, 96, 0}, std::array{.125f, 0.f});
+                std::array<float, 20> params{};
+                params[18] = 2.f;
+                params[19] = -.5f;
+                bind({9, 0, 288}, params);
+                auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+                                                                               width:width
+                                                                              height:height
+                                                                           mipmapped:NO];
+                desc.storageMode = MTLStorageModeShared;
+                desc.usage = MTLTextureUsageShaderRead;
+                texture = [device newTextureWithDescriptor:desc];
+                if (!texture)
+                    throw std::runtime_error("missing sample_lz texture");
+                for (unsigned y = 0; y < height; ++y)
+                    for (unsigned x = 0; x < width; ++x)
+                        texels[y * width + x] = {x / 8.f, y / 8.f, (x + 2 * y + 2) / 16.f,
+                                                 1.f - (x ^ y) / 8.f};
+                [texture replaceRegion:MTLRegionMake2D(0, 0, width, height)
+                           mipmapLevel:0
+                             withBytes:texels.data()
+                           bytesPerRow:width * sizeof(texels[0])];
+                // Exact dyadic centers (2x+1, 2y+1)/16 map to texels (x+1, 7-y).
+                // The scissor restricts x to 1..5 and y to 1..6, entirely in bounds.
+                samples.push_back({texture.gpuResourceID._impl, width, height, true, true, true});
             }
             const native::FlowRaster raster{.singleSample = true,
                                             .fullWrites = true,
@@ -1106,7 +1150,8 @@ void flowFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const auto &
                                             .verifiedViews = true,
                                             .verifiedLink = true,
                                             .verifiedFP32 = true,
-                                            .colorWidths = widths};
+                                            .colorWidths = widths,
+                                            .samples = samples};
             if (!k.acceptsFragment(raster, views))
                 throw std::runtime_error(std::string("rejected fragment flow: ") + path);
             auto pipeline = [MTLRenderPipelineDescriptor new];
@@ -1137,9 +1182,13 @@ void flowFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const auto &
             auto cb = [queue commandBuffer];
             auto enc = [cb renderCommandEncoderWithDescriptor:pass];
             [enc setRenderPipelineState:state];
-            [enc setViewport:MTLViewport{0, 0, width, height, 0, 1}];
-            if (cbv)
-                [enc setFragmentBuffer:cbv offset:0 atIndex:0];
+            [enc setViewport:MTLViewport{0, 0, double(width), double(height), 0, 1}];
+            for (unsigned slot = 0; slot < views.size(); ++slot)
+                [enc setFragmentBuffer:buffers[slot] offset:0 atIndex:slot];
+            if (sampled) {
+                [enc setFragmentTexture:texture atIndex:0];
+                [enc setScissorRect:scissor];
+            }
             [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
             [enc endEncoding];
             [cb commit];
@@ -1155,7 +1204,12 @@ void flowFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const auto &
                                                mipmapLevel:0];
                 for (unsigned i = 0; i < width * height; ++i) {
                     std::array<float, 4> expected{};
-                    if (uniform) {
+                    if (sampled) {
+                        unsigned x = i % width, y = i / width;
+                        bool inside = x >= scissor.x && x < scissor.x + scissor.width && y >= scissor.y &&
+                                      y < scissor.y + scissor.height;
+                        expected = inside ? texels[(7 - y) * width + x + 1] : std::array{2.f, 3.f, 4.f, 5.f};
+                    } else if (uniform) {
                         expected[3] = color[3];
                         for (unsigned j = 0; j < 3; ++j)
                             expected[j] = color[j] == 0 || color[3] == 0 ? 0.f : color[j] * color[3];

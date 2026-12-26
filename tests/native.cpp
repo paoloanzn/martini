@@ -187,6 +187,11 @@ static void checkFlowFragment(const native::Kernel &k) {
     std::vector<native::FlowView> views;
     for (auto &slot : k.flow)
         views.push_back({views.size() + 1, slot.minimumBytes, false});
+    using S = native::FlowSample;
+    std::vector<S> samples;
+    for (size_t i = 0; i < k.flowTextures.size(); ++i)
+        samples.push_back({3 + i, 64, 32, true, true, true}); // IDs 1 and 2 reserved for buffer checks.
+    raster.samples = samples;
     auto accepts = [&] { return k.acceptsFragment(raster, views); };
     assert(accepts() == !k.flowFP32);
     raster.verifiedFP32 = true;
@@ -234,7 +239,45 @@ static void checkFlowFragment(const native::Kernel &k) {
         pair.flow.back().write = true;
         assert(!pair.acceptsFragment(raster, buffers));
     }
+    if (!samples.empty()) {
+        raster.samples = {};
+        assert(!accepts());
+        raster.samples = std::span(samples).first(samples.size() - 1);
+        assert(!accepts());
+        raster.samples = samples;
+        for (auto &sample : samples) {
+            auto valid = sample;
+            for (auto field : {&S::identityRGBA32Float, &S::singleLevel2D, &S::exactCenters}) {
+                sample.*field = false;
+                assert(!accepts());
+                sample = valid;
+            }
+            for (auto dim : {&S::width, &S::height}) {
+                for (unsigned size : {0u, 1u, 3u, 16383u, 16384u, 16385u, 32768u}) {
+                    sample.*dim = size;
+                    assert(accepts() == (size == 1 || size == 16384));
+                }
+                sample = valid;
+            }
+            sample.allocation = 0;
+            assert(!accepts());
+            for (auto &view : views) {
+                sample.allocation = view.allocation;
+                assert(!accepts());
+            }
+            if (&sample != &samples.front()) {
+                sample.allocation = samples.front().allocation;
+                assert(!accepts());
+            }
+            sample = valid;
+        }
+    }
     assert(accepts());
+    samples.push_back({5, 64, 32, true, true, true});
+    raster.samples = samples;
+    assert(!accepts());
+    samples.pop_back();
+    raster.samples = samples;
     views.push_back({views.size() + 1, 16, false});
     assert(!accepts());
 }
@@ -1059,6 +1102,40 @@ int main(int argc, char **argv) {
             ++target;
         }
         assert(target == widths.size());
+        checkFlowFragment(k);
+    }
+    {
+        auto bytes = load("914a3a6c07cf");
+        native::Coverage ir;
+        auto k = native::compile(bytes, {}, native::Reduction::Direct, &ir);
+        assert(k.route == Route::FlowFragment && ir.validSSA() && ir.validSites() && ir.blocks.size() == 1);
+        assert(std::string_view(ir.operations.front().name) == "pixel_flow");
+        assert(k.flowFP32 && !k.flowLoop && !k.isFlow());
+        assert((k.flowColors == std::vector<unsigned>{4, 4}));
+        assert(!k.source.empty() && k.source == native::compile(bytes, {}).source);
+        assert(k.flow.size() == 1 && k.flowTextures.size() == 2);
+        auto &cbv = k.flow.front();
+        assert((cbv.binding == native::Binding{9, 64, 0}));
+        assert(!cbv.write && !cbv.typed && cbv.minimumBytes == 64);
+        // Ten sample sites share two texture slots, numbered independently of the CBV.
+        assert(ir.counts.at("image_sample_lz") == 10);
+        std::array<unsigned, 2> taps{};
+        size_t nextSlot = 0;
+        for (auto &op : ir.operations) {
+            if (std::string_view(op.name) != "image_sample_lz")
+                continue;
+            assert(op.table == 9 && (op.offset == 0 || op.offset == 32));
+            if (++taps[op.offset / 32] == 1) {
+                auto &slot = k.flowTextures.at(nextSlot++);
+                assert((slot.binding == native::Binding{9, op.offset, op.stride}));
+                assert(!slot.write && slot.typed && slot.minimumBytes == 0);
+            }
+        }
+        assert(taps[0] == 5 && taps[1] == 5);
+        assert(std::ranges::any_of(ir.operations, [](const native::Record &op) {
+            return std::string_view(op.name) == "s_buffer_load_dwordx2" && op.table == 9 && op.offset == 64 &&
+                   op.displacement == 56 && op.width == 2;
+        }));
         checkFlowFragment(k);
     }
     struct FlowVertexCase {

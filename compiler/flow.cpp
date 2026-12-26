@@ -39,12 +39,21 @@ bool Kernel::acceptsFragment(const FlowRaster &d, std::span<const FlowView> view
     if (route != Route::FlowFragment || !d.singleSample || !d.fullWrites || !d.noBlend || !d.noDepthStencil ||
         !d.noAlphaOverrides || !d.unobserved || !d.verifiedViews || !d.verifiedLink ||
         (flowFP32 && !d.verifiedFP32) || !std::ranges::equal(d.colorWidths, flowColors) ||
-        flow.size() != views.size() || flowColors.empty())
+        flow.size() != views.size() || flowColors.empty() || flowTextures.size() != d.samples.size())
         return false;
     for (size_t i = 0; i < views.size(); ++i) {
         auto &v = views[i];
         if (flow[i].write || !v.allocation || v.bytes < flow[i].minimumBytes ||
             std::ranges::contains(views.first(i), v.allocation, &FlowView::allocation))
+            return false;
+    }
+    for (size_t i = 0; i < d.samples.size(); ++i) {
+        auto &tex = d.samples[i];
+        if (flowTextures[i].write || !tex.allocation || !tex.identityRGBA32Float || !tex.singleLevel2D ||
+            !tex.exactCenters || !std::has_single_bit(tex.width) || !std::has_single_bit(tex.height) ||
+            tex.width > 16384 || tex.height > 16384 ||
+            std::ranges::contains(views, tex.allocation, &FlowView::allocation) ||
+            std::ranges::contains(d.samples.first(i), tex.allocation, &FlowSample::allocation))
             return false;
     }
     return true;
@@ -101,8 +110,8 @@ struct Flow {
             if (r.block == UINT32_MAX)
                 continue;
             string_view op = r.name;
-            if (op == "image_load" || op == "image_store") {
-                work.insert(work.end(), r.src, r.src + (op == "image_load" ? 2 : 3));
+            if (op == "image_load" || op == "image_store" || op == "image_sample_lz") {
+                work.insert(work.end(), r.src, r.src + (op == "image_store" ? 3 : 2));
                 continue;
             }
             if (op == "exp") {
@@ -208,8 +217,7 @@ struct Flow {
                 define(wide ? inst.writes[j].value : r.dst[j], elem);
         }
     }
-    void image(const Record &r, bool store) {
-        check(r.stride == 4 && r.width == (store ? 4u : 1u));
+    string texture(const Record &r, bool store) {
         Binding b{r.table, r.offset, r.stride};
         auto &textures = kernel.flowTextures;
         auto it = std::ranges::find(textures, b, &FlowBinding::binding);
@@ -219,7 +227,23 @@ struct Flow {
             textures.push_back({b, store, true, 0});
         else
             check(it->write == store);
-        string name = "tex" + to_string(slot);
+        return "tex" + to_string(slot);
+    }
+    void sample(const Record &r) {
+        check(kernel.flowFP32 && (r.packedXY == 1 || r.packedXY == 2) &&
+              (r.width == 1 || r.width == 3 || r.width == 4));
+        // For proven in-bounds centers both static samplers select one texel.
+        // Scaling by a power of two preserves the exact half-integer before truncation.
+        string tex = texture(r, false), tap = "tap" + to_string(r.dst[0]);
+        string uv = "as_type<float2>(uint2(" + operand(r.src[0]) + ", " + operand(r.src[1]) + "))";
+        string size = "float2(" + tex + ".get_width(), " + tex + ".get_height())";
+        body += "        float4 " + tap + " = " + tex + ".read(uint2(" + uv + " * " + size + "));\n";
+        for (unsigned j = 0; j < r.width; ++j)
+            define(r.dst[j], "as_type<uint>(" + tap + "[" + to_string(j) + "])");
+    }
+    void image(const Record &r, bool store) {
+        check(kernel.route == Route::Metal && r.stride == 4 && r.width == (store ? 4u : 1u));
+        string name = texture(r, store);
         string xy = "uint2(" + operand(r.src[0]) + ", " + operand(r.src[1]) + ")";
         if (store)
             body += "        " + name + ".write(uint4(" + operand(r.src[2]) + "), " + xy + ");\n";
@@ -522,6 +546,8 @@ struct Flow {
                 mask |= 1u << r.offset;
                 define(r.dst[0],
                        "as_type<uint>(in.row" + to_string(r.table) + "[" + to_string(r.offset) + "])");
+            } else if (op == "image_sample_lz") {
+                sample(r);
             } else if (op == "exp") {
                 check(r.table == kernel.flowColors.size() && (r.width == 1 || r.width == 2 || r.width == 4));
                 kernel.flowColors.push_back(r.width);
@@ -538,7 +564,7 @@ struct Flow {
             } else
                 emit(r);
         }
-        check(kernel.flowColors.size() == ir.operations[0].width && kernel.flowTextures.empty());
+        check(kernel.flowColors.size() == ir.operations[0].width);
         string inputs, params;
         for (unsigned row = 0; row < kernel.flowInputs.size(); ++row) {
             if (!kernel.flowInputs[row])
@@ -559,6 +585,12 @@ struct Flow {
                 params += ", ";
             string slot = to_string(i);
             params += "device const uint *buf" + slot + " [[buffer(" + slot + ")]]";
+        }
+        for (size_t i = 0; i < kernel.flowTextures.size(); ++i) {
+            if (!params.empty())
+                params += ", ";
+            string slot = to_string(i);
+            params += "texture2d<float,access::read> tex" + slot + " [[texture(" + slot + ")]]";
         }
         src += "struct Colors {\n" + fields + "};\nfragment Colors specialized(" + params +
                ") {\n    Colors out;\n" + declarations + body + "    return out;\n}\n";

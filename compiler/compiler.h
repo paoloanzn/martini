@@ -103,11 +103,18 @@ struct FlowDispatch {
     bool verifiedFP32 = false; // RNE, normal or signed zero throughout and all conversions in range.
     bool terminates = false;   // Independent proof for this dispatch, required for cyclic control flow.
 };
+struct FlowSample {
+    uint64_t allocation;
+    unsigned width, height;
+    bool identityRGBA32Float, singleLevel2D;
+    bool exactCenters; // Every final XY is an in-bounds texel center with bit-exact filtering.
+};
 struct FlowRaster {
     bool singleSample = false, fullWrites = false, noBlend = false, noDepthStencil = false,
          noAlphaOverrides = false;
     bool unobserved = false, verifiedViews = false, verifiedLink = false, verifiedFP32 = false;
     std::span<const unsigned> colorWidths{}; // distinct float32 attachments in MRT order
+    std::span<const FlowSample> samples{};   // in flowTextures order
 };
 struct FlowFetch {
     unsigned first = 0, count = 0, stride = 0;    // bytes; interleaved buffer at Metal slot 30
