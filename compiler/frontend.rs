@@ -6618,6 +6618,7 @@ pub unsafe extern "C" fn winmac_ssa(
                     .or_else(|| attribute_vertex(n, &mut report))
                     .or_else(|| tile_vertex::export(n, &mut report))
                     .or_else(|| vbatch::export(n, &mut report))
+                    .or_else(|| flow::vertex(n, &mut report))
                 else {
                     report.graphics_fallback(n);
                     return -3;

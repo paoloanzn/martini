@@ -14,8 +14,9 @@ static bool writeDXIL(void *ctx, const uint8_t *bytes, size_t n) {
 static void verifyGraphics(id<MTLDevice> device, const native::Kernel &k) {
     NSError *error = nil;
     MTLCompileOptions *options = nil;
-    if (k.route == native::Route::FlowFragment || k.route == native::Route::EntityMask ||
-        k.route == native::Route::Mesh || k.route == native::Route::TileVertex || k.attributeTransform) {
+    if (k.route == native::Route::FlowVertex || k.route == native::Route::FlowFragment ||
+        k.route == native::Route::EntityMask || k.route == native::Route::Mesh ||
+        k.route == native::Route::TileVertex || k.attributeTransform) {
         options = [MTLCompileOptions new];
         options.mathMode = MTLMathModeSafe;
     }
@@ -27,9 +28,9 @@ static void verifyGraphics(id<MTLDevice> device, const native::Kernel &k) {
                                                  : attribute ? @"attributes"
                                                  : vertex    ? @"fullscreen"
                                                              : @"specialized"];
-    auto type = k.route == native::Route::Mesh ? MTLFunctionTypeMesh
-                : vertex                       ? MTLFunctionTypeVertex
-                                               : MTLFunctionTypeFragment;
+    auto type = k.route == native::Route::Mesh                     ? MTLFunctionTypeMesh
+                : (vertex || k.route == native::Route::FlowVertex) ? MTLFunctionTypeVertex
+                                                                   : MTLFunctionTypeFragment;
     if (!function || function.functionType != type)
         throw std::runtime_error(error ? error.localizedDescription.UTF8String : "missing graphics function");
 }
@@ -134,6 +135,12 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
             puts("requires finite CBV float at byte 424 <= 0 to skip sampling");
         printf("radial depth: require canLinkRadial with row 1 UV and CBV user[%u]+%u\n", k.uniform.table,
                k.uniform.offset);
+        puts(k.source.c_str());
+        return 0;
+    }
+    if (k.route == native::Route::FlowVertex && device) {
+        verifyGraphics(device, k);
+        puts("vertex flow: require acceptsVertex and verified Generic linkage; stream at slot 30");
         puts(k.source.c_str());
         return 0;
     }
@@ -307,7 +314,7 @@ int main(int argc, char **argv) try {
         auto device = MTLCreateSystemDefaultDevice();
         unsigned compiled = 0, fallback = 0, invalid = 0;
         unsigned pixels = 0, pixelFallback = 0, uniforms = 0, parity = 0, radial = 0, alpha = 0,
-                 materials = 0, depths = 0, entities = 0, flowPixels = 0;
+                 materials = 0, depths = 0, entities = 0, flowPixels = 0, flowVertices = 0;
         std::string verifiedFragment, verifiedVertices[2];
         bool verifiedMesh[2][5]{}, verifiedUniform[2]{}, verifiedEntity[2]{};
         unsigned vertices = 0, attributes = 0, tileVertices = 0, vertexFallback = 0, meshes = 0,
@@ -348,6 +355,9 @@ int main(int argc, char **argv) try {
                         break;
                     case native::Route::UniformFragment:
                         label = "uniform-fragment";
+                        break;
+                    case native::Route::FlowVertex:
+                        label = "vertex-flow";
                         break;
                     case native::Route::FlowFragment:
                         label = "pixel-flow";
@@ -465,6 +475,10 @@ int main(int argc, char **argv) try {
                     }
                     ++uniforms;
                     continue;
+                case native::Route::FlowVertex:
+                    verifyGraphics(device, k);
+                    ++flowVertices;
+                    continue;
                 case native::Route::FlowFragment:
                     verifyGraphics(device, k);
                     ++flowPixels;
@@ -535,7 +549,7 @@ int main(int argc, char **argv) try {
         printf("%u position-only mesh candidates, %u mesh fallbacks\n", meshCandidates, meshes);
         printf("%u tile, %u fullscreen and %u attribute vertex candidates, %u vertex fallbacks\n",
                tileVertices, vertices, attributes, vertexFallback);
-        printf("%u general flow pixel candidates\n", flowPixels);
+        printf("%u general flow vertex and %u general flow pixel candidates\n", flowVertices, flowPixels);
         printf("%u literal, %u material, %u uniform color, %u parity, %u conditional entity mask, %u "
                "conditional alpha, %u conditional "
                "radial and %u "
@@ -545,8 +559,9 @@ int main(int argc, char **argv) try {
                pixels, materials, uniforms, parity, entities, alpha, radial, depths, pixelFallback);
         printf("%u native compute candidates, %u compute fallbacks, %u invalid containers\n", compiled,
                fallback, invalid);
-        unsigned candidates = flowPixels + tileVertices + compiled + pixels + uniforms + parity + materials +
-                              entities + alpha + radial + vertices + attributes + depths + meshCandidates;
+        unsigned candidates = flowVertices + flowPixels + tileVertices + compiled + pixels + uniforms +
+                              parity + materials + entities + alpha + radial + vertices + attributes +
+                              depths + meshCandidates;
         unsigned scanned = candidates + fallback + pixelFallback + vertexFallback + meshes;
         printf("%u/%u (%.2f%%) offline native candidates across supported stages\n", candidates, scanned,
                scanned ? 100.0 * candidates / scanned : 0.0);

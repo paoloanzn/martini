@@ -918,6 +918,139 @@ fragment void sampleAlpha(V v [[stage_in]], texture2d<float> tex [[texture(0)]],
     if (threshold[1] > scale * tex.sample(s, v.uv).a) discard_fragment();
 })";
 
+void flowVertex(id<MTLDevice> device, const auto &compile, const auto &metalFunction,
+                MTLCompileOptions *precise, const auto &renderRGBA) {
+    constexpr auto path = "04/042d5f1faac4e052dddc74e50196bb36d3b3c77e456f600d269a6fab237f6cd5.bin";
+    auto vertex = compile(path, "501b0a46deec8613e823e8d74a7a733a99de621faa91bee4666c9a801ff2fd57",
+                          native::Route::FlowVertex, @"specialized");
+    const auto &k = vertex.kernel;
+    if (k.flowInputs != std::array<unsigned, 32>{7, 7, 3} ||
+        k.flowOutputs != std::array<unsigned, 32>{0, 15, 15, 15} || !k.flowFP32 || k.flowLoop ||
+        !k.flowTextures.empty() || k.flow.size() != 2 || k.flow[0].binding != native::Binding{8, 0, 64} ||
+        k.flow[1].binding != native::Binding{8, 32, 0} || k.flow[0].minimumBytes != 64 ||
+        k.flow[1].minimumBytes != 128 || k.flow[0].write || k.flow[1].write || k.flow[0].typed ||
+        k.flow[1].typed)
+        throw std::runtime_error("unexpected vertex flow layout");
+
+    // Cancel a large translation in the first FMA so a split multiply/add moves the triangle.
+    constexpr float shift = 0x1p20f;
+    constexpr float vertices[][8] = {
+        {}, // Skip vertex zero to exercise firstVertex and per-vertex stepping.
+        {shift - .75f, -.64f, .23f, .91f, .16f, .32f, .11f, .28f},
+        {shift + .75f, -.53f, .65f, .23f, .86f, .49f, .97f, .19f},
+        {shift - .125f, .81f, .42f, .38f, .27f, .78f, .34f, .84f},
+    };
+    constexpr float object[][4] = {{.931f, -.13f, .07f, 4},
+                                   {.12f, .89f, -.11f, 5},
+                                   {-.17f, .09f, .77f, 6},
+                                   {-.931f * shift, .13f * shift, -.07f * shift, 7}};
+    constexpr float camera[][4] = {{.92f, .14f, -.04f, 8},    {-.15f, .96f, .08f, 9},
+                                   {.07f, .12f, .83f, 10},    {.05f, -.07f, .11f, 11},
+                                   {1.03f, .07f, .13f, .09f}, {-.08f, .93f, -.06f, -.12f},
+                                   {.12f, -.11f, .56f, .15f}, {-.03f, .02f, .24f, 1.04f}};
+    auto buffer = [&](const auto &data) {
+        auto b = [device newBufferWithBytes:data length:sizeof(data) options:MTLResourceStorageModeShared];
+        if (!b)
+            throw std::runtime_error("missing vertex flow buffer");
+        return b;
+    };
+    auto stream = buffer(vertices), srv = buffer(object), cbv = buffer(camera);
+    const native::FlowView views[] = {{srv.gpuAddress, srv.length, false},
+                                      {cbv.gpuAddress, cbv.length, false}};
+    const native::FlowFetch fetch{.first = 1,
+                                  .count = 3,
+                                  .stride = sizeof(vertices[0]),
+                                  .offsets = {0, 12, 24},
+                                  .widths = {3, 3, 2},
+                                  .stream = {stream.gpuAddress, stream.length, false},
+                                  .pureFloatFetch = true,
+                                  .singleInstance = true,
+                                  .nonIndexed = true,
+                                  .immutable = true,
+                                  .noCapture = true,
+                                  .verifiedViews = true,
+                                  .verifiedLink = true,
+                                  .verifiedFP32 = true};
+    if (!k.acceptsVertex(fetch, views))
+        throw std::runtime_error("rejected vertex flow draw");
+    auto layout = [MTLVertexDescriptor vertexDescriptor];
+    layout.layouts[30].stride = fetch.stride;
+    layout.layouts[30].stepFunction = MTLVertexStepFunctionPerVertex;
+    for (unsigned row = 0; row < 3; ++row) {
+        auto attr = layout.attributes[row];
+        attr.bufferIndex = 30;
+        attr.format = fetch.widths[row] == 3 ? MTLVertexFormatFloat3 : MTLVertexFormatFloat2;
+        attr.offset = fetch.offsets[row];
+    }
+
+    // The decoded affine chains accumulate XYZ then ZYX. Projection starts with legacy MUL
+    // and ends with a separate translation, not a fourth FMA.
+    struct Output {
+        std::array<float, 4> clip, color, uv;
+    } expected[std::size(vertices)]{};
+    for (unsigned i = fetch.first; i < fetch.first + fetch.count; ++i) {
+        const auto &v = vertices[i];
+        float world[3], eye[3];
+        for (unsigned j = 0; j < 3; ++j) {
+            float x = std::fma(object[0][j], v[0], object[3][j]);
+            world[j] = std::fma(object[2][j], v[2], std::fma(object[1][j], v[1], x));
+        }
+        for (unsigned j = 0; j < 3; ++j) {
+            float z = std::fma(camera[2][j], world[2], camera[3][j]);
+            eye[j] = std::fma(camera[0][j], world[0], std::fma(camera[1][j], world[1], z));
+        }
+        for (unsigned j = 0; j < 4; ++j) {
+            float x = eye[0] == 0 || camera[4][j] == 0 ? 0.f : camera[4][j] * eye[0];
+            expected[i].clip[j] =
+                camera[7][j] + std::fma(camera[6][j], eye[2], std::fma(camera[5][j], eye[1], x));
+        }
+        expected[i].color = {v[3], v[4], v[5], 1};
+        expected[i].uv = {v[6], v[7], 0, 1};
+    }
+    const std::string source = R"(#include <metal_stdlib>
+using namespace metal;
+struct Link {
+    float4 position [[position]];
+    float4 rgb [[user(locn1)]];
+    float4 uv [[user(locn2)]];
+    float4 clip [[user(locn3)]];
+};
+vertex Link reference(uint i [[vertex_id]], constant float4 *rows [[buffer(0)]]) {
+    return {rows[3*i], rows[3*i+1], rows[3*i+2], rows[3*i]};
+}
+fragment float4 probe(Link v [[stage_in]], constant uint &row [[buffer(0)]]) {
+    return row == 0 ? v.position : row == 1 ? v.rgb : row == 2 ? v.uv : v.clip;
+})";
+    auto reference = metalFunction(source, @"reference", path, precise);
+    auto probe = metalFunction(source, @"probe", path, precise);
+    for (unsigned row = 0; row < 4; ++row) {
+        auto draw = [&](bool oracle) {
+            return renderRGBA(
+                oracle ? reference : vertex.function, probe, path,
+                [&](id<MTLRenderCommandEncoder> enc) {
+                    if (oracle) {
+                        [enc setVertexBytes:expected length:sizeof(expected) atIndex:0];
+                    } else {
+                        [enc setVertexBuffer:srv offset:0 atIndex:0];
+                        [enc setVertexBuffer:cbv offset:0 atIndex:1];
+                        [enc setVertexBuffer:stream offset:0 atIndex:30];
+                    }
+                    [enc setFragmentBytes:&row length:sizeof(row) atIndex:0];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                            vertexStart:fetch.first
+                            vertexCount:fetch.count];
+                },
+                oracle ? nil : layout);
+        };
+        auto pixels = draw(true);
+        unsigned covered = 0;
+        for (unsigned i = 0; i < pixels.size(); i += 4)
+            covered += pixels[i] != 0x40000000u + i;
+        if (!covered || covered == pixels.size() / 4 || pixels != draw(false))
+            throw std::runtime_error("042d5f1faac4 vertex flow mismatch on row " + std::to_string(row));
+    }
+    puts("042d5f1faac4: vertex flow matched raster position, RGB1, UV01 and clip");
+}
 void flowFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const auto &compile,
                    id<MTLFunction> vertex) {
     enum class Output { Zero, Premultiply, UV };
@@ -1066,7 +1199,8 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
         if (k.route != route)
             throw std::runtime_error(std::string("unexpected fullscreen route: ") + path);
         auto options = route == native::Route::AttributeVertex || route == native::Route::TileVertex ||
-                               route == native::Route::EntityMask || route == native::Route::FlowFragment
+                               route == native::Route::EntityMask || route == native::Route::FlowFragment ||
+                               route == native::Route::FlowVertex
                            ? precise
                            : nil;
         auto function =
@@ -1230,8 +1364,9 @@ vertex Link fullscreen(uint i [[vertex_id]]) {
     const auto &literal = fragmentPrograms[8];
     auto colorPS = compile(literal.path, literal.sha, native::Route::Fragment, @"specialized");
     auto renderRGBA = [&](id<MTLFunction> vertex, id<MTLFunction> fragment, const char *path,
-                          const auto &encode) {
+                          const auto &encode, MTLVertexDescriptor *layout = nil) {
         auto pipeline = [MTLRenderPipelineDescriptor new];
+        pipeline.vertexDescriptor = layout;
         pipeline.vertexFunction = vertex;
         pipeline.fragmentFunction = fragment;
         pipeline.colorAttachments[0].pixelFormat = rgbaTarget.pixelFormat;
@@ -1260,6 +1395,7 @@ vertex Link fullscreen(uint i [[vertex_id]]) {
         [rgbaTarget getBytes:pixels.data() bytesPerRow:width * 16 fromRegion:region mipmapLevel:0];
         return pixels;
     };
+    flowVertex(device, compile, metalFunction, precise, renderRGBA);
     constexpr struct {
         const char *path, *sha;
         unsigned type;

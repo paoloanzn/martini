@@ -2,6 +2,7 @@
 #include "floating.h"
 #include "integer.h"
 #include <algorithm>
+#include <bit>
 #include <set>
 
 namespace native {
@@ -43,6 +44,28 @@ bool Kernel::acceptsFragment(const FlowRaster &d, std::span<const FlowView> view
     for (size_t i = 0; i < views.size(); ++i) {
         auto &v = views[i];
         if (flow[i].write || !v.allocation || v.bytes < flow[i].minimumBytes ||
+            std::ranges::contains(views.first(i), v.allocation, &FlowView::allocation))
+            return false;
+    }
+    return true;
+}
+bool Kernel::acceptsVertex(const FlowFetch &d, std::span<const FlowView> views) const {
+    if (route != Route::FlowVertex || !d.count || d.first > UINT32_MAX - d.count || !d.stride ||
+        d.stride > 2048 || d.stride % 4 || !d.stream.allocation ||
+        uint64_t(d.first + d.count) * d.stride > d.stream.bytes || !d.pureFloatFetch || !d.singleInstance ||
+        !d.nonIndexed || !d.immutable || !d.noCapture || !d.verifiedViews || !d.verifiedLink ||
+        (flowFP32 && !d.verifiedFP32) || views.size() != flow.size())
+        return false;
+    for (size_t row = 0; row < flowInputs.size(); ++row) {
+        unsigned width = std::popcount(flowInputs[row]);
+        if (width != d.widths[row] ||
+            (width && (d.offsets[row] % 4 || uint64_t(d.offsets[row]) + 4 * width > d.stride)))
+            return false;
+    }
+    for (size_t i = 0; i < views.size(); ++i) {
+        auto &v = views[i];
+        if (flow[i].write || !v.allocation || v.allocation == d.stream.allocation ||
+            v.bytes < flow[i].minimumBytes ||
             std::ranges::contains(views.first(i), v.allocation, &FlowView::allocation))
             return false;
     }
@@ -152,7 +175,12 @@ struct Flow {
     }
     void memory(const Record &r, bool store, bool scalar) {
         bool typed = string_view(r.name).contains("_format_");
-        check(r.width && r.width <= 4 && r.displacement % 4 == 0 && r.displacement <= UINT32_MAX - 16);
+        bool wide = scalar && (r.width == 8 || r.width == 16);
+        check(r.width && (r.width <= 4 || wide) && r.displacement % 4 == 0 &&
+              r.displacement <= UINT32_MAX - 64);
+        auto &inst = ir.blocks[r.block].instructions[r.index];
+        if (wide)
+            check(inst.writes.size() == r.width);
         unsigned width = typed ? 1 : r.width;
         size_t slot = 0;
         for (; slot < kernel.flow.size(); ++slot) {
@@ -177,7 +205,7 @@ struct Flow {
             if (store)
                 body += "        " + elem + " = " + operand(r.src[j + 1]) + ";\n";
             else
-                define(r.dst[j], elem);
+                define(wide ? inst.writes[j].value : r.dst[j], elem);
         }
     }
     void image(const Record &r, bool store) {
@@ -339,6 +367,65 @@ struct Flow {
         }
         check(order.size() == ir.blocks.size());
     }
+    Kernel vertex(std::span<const uint32_t> roots) {
+        check(ir.blocks.size() == 1);
+        kernel.route = Route::FlowVertex;
+        string fields, inputs;
+        bool position = false;
+        unsigned exports = 0;
+        for (auto &r : std::span(ir.operations).subspan(1)) {
+            string_view op = r.name;
+            if (op == "fetch") {
+                check(r.table < 31 && r.offset < 4);
+                auto &mask = kernel.flowInputs[r.table];
+                string row = to_string(r.table);
+                if (!mask)
+                    inputs += "    float4 row" + row + " [[attribute(" + row + ")]];\n";
+                mask |= 1u << r.offset;
+                if (live.contains(r.dst[0]))
+                    define(r.dst[0], "as_type<uint>(in.row" + row + "[" + to_string(r.offset) + "])");
+            } else if (r.block == UINT32_MAX) {
+                check(op == "table" || op == "constant");
+                input(r, roots);
+            } else if (op == "exp") {
+                check(r.width && r.width <= 4 && r.table <= 32);
+                string field = "position";
+                if (!r.table) {
+                    check(!position && r.width == 4);
+                    fields += "    float4 position [[position]];\n";
+                    position = true;
+                } else {
+                    auto &mask = kernel.flowOutputs[r.table - 1];
+                    check(!mask);
+                    mask = (1u << r.width) - 1;
+                    string row = to_string(r.table - 1);
+                    field = "row" + row;
+                    fields += "    float4 " + field + " [[user(locn" + row + ")]];\n";
+                }
+                body += "    out." + field + " = float4(";
+                for (unsigned j = 0; j < 4; ++j) {
+                    if (j)
+                        body += ", ";
+                    body += j < r.width ? "as_type<float>(" + operand(r.src[j]) + ")" : "0.0f";
+                }
+                body += ");\n";
+                ++exports;
+            } else
+                emit(r);
+        }
+        check(position && !inputs.empty() && exports == ir.operations[0].width && kernel.flow.size() <= 30 &&
+              kernel.flowTextures.empty());
+        string params = "Inputs in [[stage_in]]";
+        for (size_t i = 0; i < kernel.flow.size(); ++i) {
+            check(!kernel.flow[i].write);
+            auto slot = to_string(i);
+            params += ", device const uint *buf" + slot + " [[buffer(" + slot + ")]]";
+        }
+        kernel.source = preamble() + "struct Inputs {\n" + inputs + "};\nstruct Outputs {\n" + fields +
+                        "};\nvertex Outputs specialized(" + params + ") {\n    Outputs out;\n" +
+                        declarations + body + "    return out;\n}\n";
+        return std::move(kernel);
+    }
     Kernel fragment(std::span<const uint32_t> roots) {
         check(ir.blocks.size() == 1);
         kernel.route = Route::FlowFragment;
@@ -402,6 +489,8 @@ struct Flow {
         kernel.flowLoop = ir.operations[0].displacement == 1;
         kernel.flowFP32 = ir.operations[0].packedXY == 1;
         markLive();
+        if (string_view(ir.operations[0].name) == "vertex_flow")
+            return vertex(roots);
         if (string_view(ir.operations[0].name) == "pixel_flow")
             return fragment(roots);
         kernel.threads = ir.operations[0].width;

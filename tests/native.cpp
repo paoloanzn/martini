@@ -239,6 +239,100 @@ static void checkFlowFragment(const native::Kernel &k) {
     assert(!accepts());
 }
 
+static void checkFlowVertex(const native::Kernel &k) {
+    using F = native::FlowFetch;
+    F fetch{.first = 2,
+            .count = 3,
+            .pureFloatFetch = true,
+            .singleInstance = true,
+            .nonIndexed = true,
+            .immutable = true,
+            .noCapture = true,
+            .verifiedViews = true,
+            .verifiedLink = true,
+            .verifiedFP32 = true};
+    for (size_t row = 0; row < k.flowInputs.size(); ++row) {
+        if (!k.flowInputs[row])
+            continue;
+        fetch.offsets[row] = fetch.stride;
+        fetch.widths[row] = std::popcount(k.flowInputs[row]);
+        fetch.stride += 4 * fetch.widths[row];
+    }
+    fetch.stride += 4; // The last vertex must include the unused trailing word too.
+    fetch.stream = {1, (fetch.first + fetch.count) * fetch.stride, false};
+    std::array<native::FlowView, 2> views{
+        {{2, k.flow[0].minimumBytes, false}, {3, k.flow[1].minimumBytes, false}}};
+    auto accepts = [&] { return k.acceptsVertex(fetch, views); };
+    assert(accepts());
+    for (auto field : {&F::pureFloatFetch, &F::singleInstance, &F::nonIndexed, &F::immutable, &F::noCapture,
+                       &F::verifiedViews, &F::verifiedLink, &F::verifiedFP32}) {
+        auto invalid = fetch;
+        invalid.*field = false;
+        assert(!k.acceptsVertex(invalid, views));
+    }
+    auto variant = k;
+    variant.route = native::Route::Vertex;
+    assert(!variant.acceptsVertex(fetch, views));
+    variant = k;
+    variant.flow[1].write = true;
+    assert(!variant.acceptsVertex(fetch, views));
+    variant.flow[1].write = false;
+    variant.flowFP32 = false;
+    fetch.verifiedFP32 = false;
+    assert(variant.acceptsVertex(fetch, views));
+    fetch.verifiedFP32 = true;
+    for (size_t row = 0; row < fetch.widths.size(); ++row) {
+        auto width = fetch.widths[row];
+        if (!width)
+            continue;
+        auto invalid = fetch;
+        for (auto bad : {0u, width - 1, width + 1}) {
+            invalid.widths[row] = bad;
+            assert(!k.acceptsVertex(invalid, views));
+        }
+        invalid.widths[row] = width;
+        invalid.offsets[row] = fetch.stride - 4 * width;
+        assert(k.acceptsVertex(invalid, views));
+        for (auto bad : {fetch.offsets[row] + 1, invalid.offsets[row] + 4, UINT32_MAX - 3}) {
+            invalid.offsets[row] = bad;
+            assert(!k.acceptsVertex(invalid, views));
+        }
+    }
+    auto boundary = fetch;
+    --boundary.stream.bytes;
+    assert(!k.acceptsVertex(boundary, views));
+    boundary.stream.bytes = SIZE_MAX;
+    for (unsigned stride : {0u, fetch.stride - 1, 2048u, 2052u}) {
+        boundary.stride = stride;
+        assert(k.acceptsVertex(boundary, views) == (stride == 2048));
+    }
+    boundary.stride = fetch.stride;
+    boundary.count = 0;
+    assert(!k.acceptsVertex(boundary, views));
+    boundary.count = UINT32_MAX - boundary.first;
+    assert(k.acceptsVertex(boundary, views));
+    ++boundary.count;
+    assert(!k.acceptsVertex(boundary, views));
+    fetch.stream.allocation = 0;
+    assert(!accepts());
+    fetch.stream.allocation = 1;
+    for (auto &view : views) {
+        auto valid = view;
+        --view.bytes;
+        assert(!accepts());
+        view = valid;
+        for (uint64_t id = 0; id < valid.allocation; ++id) {
+            view.allocation = id; // Zero, the stream, or another read view.
+            assert(!accepts());
+        }
+        view = valid;
+    }
+    assert(accepts());
+    assert(!k.acceptsVertex(fetch, std::span(views).first(1)));
+    native::FlowView extra[]{views[0], views[1], {4, 128, false}};
+    assert(!k.acceptsVertex(fetch, extra));
+}
+
 static void checkMesh(const native::Kernel &k, bool cascade = false) {
     assert(k.route == native::Route::Mesh && !k.source.empty() && k.meshCascade == cascade);
     native::MeshDraw draw{1, 0, true, true, true, true, true, true, true};
@@ -966,6 +1060,47 @@ int main(int argc, char **argv) {
         }
         assert(target == widths.size());
         checkFlowFragment(k);
+    }
+    struct FlowVertexCase {
+        const char *prefix;
+        std::array<unsigned, 32> inputs;
+        native::Binding first, second;
+        unsigned firstBytes, secondBytes, wide;
+    };
+    constexpr FlowVertexCase flowVertices[] = {
+        {"042d5f1faac4", {7, 7, 3}, {8, 0, 64}, {8, 32, 0}, 64, 128, 16},
+        {"599944494ad3", {7, 3}, {9, 160, 0}, {9, 224, 0}, 48, 72, 8},
+    };
+    for (auto &test : flowVertices) {
+        auto bytes = load(test.prefix);
+        native::Coverage ir;
+        auto k = native::compile(bytes, {}, native::Reduction::Direct, &ir);
+        assert(k.route == Route::FlowVertex && ir.validSSA() && ir.validSites() && ir.blocks.size() == 1);
+        assert(k.flowFP32 && !k.flowLoop && k.flowTextures.empty() && k.flow.size() == 2);
+        assert(k.source.contains("[[stage_in]]") && k.source.contains("[[attribute(") &&
+               native::compile(bytes, {}).source == k.source);
+        const std::array<unsigned, 32> outputs{0, 15, 15, 15};
+        assert(k.flowInputs == test.inputs && k.flowOutputs == outputs);
+        assert(k.flow[0].binding == test.first && k.flow[0].minimumBytes == test.firstBytes);
+        assert(k.flow[1].binding == test.second && k.flow[1].minimumBytes == test.secondBytes);
+        for (auto &slot : k.flow)
+            assert(!slot.write && !slot.typed);
+        // Wide scalar reads retain all results in the graph, not just Record::dst's first four.
+        unsigned wide = 0, exports = 0;
+        for (auto &op : ir.operations) {
+            if (std::string_view(op.name) == "exp") {
+                assert(op.width == 4 && op.table == (exports ? exports + 1 : 0));
+                ++exports;
+            } else if (op.width == test.wide) {
+                auto &writes = ir.blocks.at(op.block).instructions.at(op.index).writes;
+                assert(writes.size() == op.width);
+                for (unsigned j = 0; j < 4; ++j)
+                    assert(op.dst[j] == writes[j].value);
+                ++wide;
+            }
+        }
+        assert(exports == 4 && wide == 2);
+        checkFlowVertex(k);
     }
     assert(native::compile(load("61efd85e554c"), {}).route == Route::VertexFallback);
     auto near = native::compile(load("506b9f66f2"), {});

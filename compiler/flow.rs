@@ -601,12 +601,18 @@ fn memory(
             offset,
             soffset,
             cache,
-        } if matches!(
-            i.name(),
-            "s_buffer_load_dword" | "s_buffer_load_dwordx2" | "s_buffer_load_dwordx4"
-        ) && *offset >= 0
+        } if (matches!(
+            (i.name(), *dwords),
+            ("s_buffer_load_dword", 1)
+                | ("s_buffer_load_dwordx2", 2)
+                | ("s_buffer_load_dwordx4", 4)
+        ) || (n.stage == HwStage::Vs
+            && matches!(
+                (i.name(), *dwords),
+                ("s_buffer_load_dwordx8", 8) | ("s_buffer_load_dwordx16", 16)
+            )))
+            && *offset >= 0
             && offset % 4 == 0
-            && (1..=4).contains(dwords)
             && *cache == Default::default() =>
         {
             descriptor(n, p, res, i, *base, r, false)?;
@@ -633,9 +639,16 @@ fn memory(
                 if code > 105 {
                     return None;
                 }
-                let value = i.write(Reg::S(code))?;
+                // Wide vertex reads use graph writes in register order, not
+                // arithmetic on SSA numbers. Keep the first four in dst.
+                let &(reg, value) = i.writes.get(j as usize)?;
+                if reg != Reg::S(code) || i.writes.len() != usize::from(*dwords) {
+                    return None;
+                }
                 values.data.insert(value);
-                r.dst[j as usize] = value.0;
+                if let Some(dst) = r.dst.get_mut(j as usize) {
+                    *dst = value.0;
+                }
             }
             Some(false)
         }
@@ -1107,6 +1120,83 @@ fn pixel_inputs(
     (first.is_empty() && sites.len() == io.interps.len()).then_some(sites)
 }
 
+// Shader stages share arithmetic and immutable, static scalar reads. Only
+// the vertex ABI can describe results wider than Record::dst.
+fn graphics_op(
+    n: &NativeProgram,
+    p: &Program,
+    res: &Resources,
+    i: &Inst,
+    values: &mut Values,
+    r: &mut Record,
+) -> Option<bool> {
+    match &i.fields {
+        Fields::Sop {
+            dst: Some(dst),
+            src,
+            imm: None,
+        } if i.name() == "s_mov_b32"
+            && src.len() == 1
+            && reg(src[0])
+                .and_then(|s| i.read(s))
+                .is_some_and(|v| values.tables.contains(&v)) =>
+        {
+            values.tables.insert(i.write(reg(*dst)?)?);
+            return Some(false);
+        }
+        Fields::Sop { .. } => scalar(i, values, r)?,
+        Fields::Valu(v) => vector(i, v, n.wave64, values, r)?,
+        Fields::Smem {
+            data: Some(Operand::Scalar { dwords: 4, .. }),
+            base: Operand::Scalar { dwords: 2, .. },
+            soffset:
+                Operand::Scalar {
+                    code: 125,
+                    dwords: 1,
+                },
+            cache,
+            ..
+        } if i.name() == "s_load_dwordx4" && *cache == Default::default() => {
+            if !res.descriptors.iter().any(
+                |d| matches!(d.source,Source::Loaded{load,first:0} if load==(0,r.index as usize)),
+            ) {
+                return None;
+            }
+            return Some(false);
+        }
+        Fields::Smem { .. } => {
+            if memory(n, p, res, i, values, r)? || r.packed_xy != 0 {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(true)
+}
+
+fn export_channels(
+    i: &Inst,
+    src: &[Option<Operand>; 4],
+    export: &io::Export,
+    values: &Values,
+    r: &mut Record,
+) -> Option<()> {
+    for (j, operand) in src.iter().enumerate() {
+        match (operand, export.values[j]) {
+            (Some(o @ Operand::Vector { dwords: 1, .. }), Some(value)) if j == r.width as usize => {
+                r.src[j] = values.operand(i, *o)?;
+                if r.src[j] != u64::from(value.0) {
+                    return None;
+                }
+                r.width += 1;
+            }
+            (None, None) => (),
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
 // Header width counts contiguous full-format color targets. Input records
 // carry (row, channel, flat) in (table, offset, stride). The draw must link
 // those exact channels, including the provoking vertex for flat inputs.
@@ -1174,46 +1264,6 @@ pub(super) fn pixel(n: &NativeProgram, report: &mut Report) -> Option<Vec<Record
                 dst: Some(Operand::Scalar { code: 124, .. }),
                 ..
             } if i.name() == "s_mov_b32" => continue, // M0 verified by pixel_inputs
-            Fields::Sop {
-                dst: Some(dst),
-                src,
-                imm: None,
-            } if i.name() == "s_mov_b32"
-                && src.len() == 1
-                && reg(src[0])
-                    .and_then(|s| i.read(s))
-                    .is_some_and(|v| values.tables.contains(&v)) =>
-            {
-                values.tables.insert(i.write(reg(*dst)?)?);
-                continue;
-            }
-            Fields::Sop { .. } => scalar(i, &mut values, &mut r)?,
-            Fields::Valu(v) => vector(i, v, n.wave64, &mut values, &mut r)?,
-            Fields::Smem {
-                data: Some(Operand::Scalar { dwords: 4, .. }),
-                base: Operand::Scalar { dwords: 2, .. },
-                soffset:
-                    Operand::Scalar {
-                        code: 125,
-                        dwords: 1,
-                    },
-                cache,
-                ..
-            } if i.name() == "s_load_dwordx4" && *cache == Default::default() => {
-                if !res
-                    .descriptors
-                    .iter()
-                    .any(|d| matches!(d.source,Source::Loaded{load,first:0} if load==(0,index)))
-                {
-                    return None;
-                }
-                continue;
-            }
-            Fields::Smem { .. } => {
-                if memory(n, &p, &res, i, &mut values, &mut r)? || r.packed_xy != 0 {
-                    return None;
-                }
-            }
             Fields::Exp {
                 target,
                 src,
@@ -1234,27 +1284,17 @@ pub(super) fn pixel(n: &NativeProgram, report: &mut Report) -> Option<Vec<Record
                     return None;
                 }
                 r.table = (*target).into();
-                for (j, operand) in src.iter().enumerate() {
-                    match (operand, export.values[j]) {
-                        (Some(o @ Operand::Vector { dwords: 1, .. }), Some(value))
-                            if j == r.width as usize =>
-                        {
-                            r.src[j] = values.operand(i, *o)?;
-                            if r.src[j] != u64::from(value.0) {
-                                return None;
-                            }
-                            r.width += 1;
-                        }
-                        (None, None) => (),
-                        _ => return None,
-                    }
-                }
+                export_channels(i, src, export, &values, &mut r)?;
                 if !matches!(r.width, 1 | 2 | 4) {
                     return None;
                 }
                 colors += 1;
             }
-            _ => return None,
+            _ => {
+                if !graphics_op(n, &p, &res, i, &mut values, &mut r)? {
+                    continue;
+                }
+            }
         }
         out.push(r);
     }
@@ -1262,6 +1302,170 @@ pub(super) fn pixel(n: &NativeProgram, report: &mut Report) -> Option<Vec<Record
         return None;
     }
     out[0].width = colors as u32;
+    out[0].packed_xy = values.fp32.into();
+    if report.emit.is_some() {
+        report.analyze(&p, Some(&res));
+    }
+    report.send_graph(&p, Some(&st))?;
+    Some(out)
+}
+
+// A candidate, not proof of the external shader's body. Before using it the
+// draw must independently certify a pure fetch of exactly these per-vertex
+// float32 channels (layout, stride, index and immutable spans included), no
+// other effects or clobbers, and no geometry stage or stream capture.
+// Header width counts exports including position. Never expose system VGPRs
+// as data just because a masked write reads the old destination.
+pub(super) fn vertex(n: &NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
+    use pixel_ops::{s, sop};
+    use winmac_shader::native::Usage;
+    let StageIo::Vs { inputs, outputs } = &n.io else {
+        return None;
+    };
+    if n.stage != HwStage::Vs
+        || !(1..=32).contains(&inputs.len())
+        || outputs.len() > 32
+        || n.used.iter().any(|u| {
+            u.root != RootType::Table || !matches!(u.kind, ResourceType::Cbv | ResourceType::Srv)
+        })
+    {
+        return None;
+    }
+    for (slot, a) in inputs.iter().enumerate() {
+        if a.usage != Usage::Generic
+            || a.row >= 32
+            || inputs[..slot].iter().any(|b| b.row == a.row)
+            || a.vgpr != 4 + 4 * slot as u8
+            || !matches!(a.mask, 1 | 3 | 7 | 15)
+            || u16::from(a.vgpr) + a.mask.count_ones() as u16 > n.vgprs
+        {
+            return None;
+        }
+    }
+    for (j, o) in outputs.iter().enumerate() {
+        if o.usage != Usage::Generic
+            || o.fp16
+            || o.pack2
+            || o.param >= 32
+            || o.row >= 32
+            || outputs[..j]
+                .iter()
+                .any(|a| a.row == o.row || a.param == o.param)
+        {
+            return None;
+        }
+    }
+    let (p, st) = range::build(&n.code, n.wave64, n.vgprs).ok()?;
+    let st = st.ok()?;
+    let [block] = p.blocks.as_slice() else {
+        return None;
+    };
+    let [fetch, body @ .., _end] = block.insts.as_slice() else {
+        return None;
+    };
+    let pair = s(4, 2);
+    let link = [Reg::S(4), Reg::S(5)];
+    if !block.phis.is_empty()
+        || block.exit != Exit::End
+        || order(&p, &st)?.1.is_some()
+        || fetch.name() != "s_swappc_b64"
+        || fetch.fields != sop(pair, &[pair])
+        || !fetch.reads.iter().map(|x| x.0).eq(link)
+        || !fetch.writes.iter().map(|x| x.0).eq(link)
+        || !fetch.reads.iter().all(|arg| p.inputs.contains(arg))
+    {
+        return None;
+    }
+    let io = io::raise(&p, n).ok()?;
+    if !io.interps.is_empty() || io.exports.len() != outputs.len() + 1 {
+        return None;
+    }
+    let res = resource::track(&p, &n.layout, n.stage, Some(&st)).ok()?;
+    let mut out = vec![Record::new("vertex_flow")?];
+    let mut values = Values::default();
+    for a in inputs {
+        for channel in 0..a.mask.count_ones() as u8 {
+            let reg = Reg::V(a.vgpr + channel);
+            let &(_, value) = p.inputs.iter().find(|x| x.0 == reg)?;
+            if !io.inputs.contains(&(
+                value,
+                io::Input::Attribute {
+                    row: a.row,
+                    channel,
+                },
+            )) || !values.data.insert(value)
+            {
+                return None;
+            }
+            let mut r = Record::new("fetch")?;
+            r.dst[0] = value.0;
+            r.table = a.row.into();
+            r.offset = channel.into();
+            r.width = 1;
+            out.push(r);
+        }
+    }
+    roots(n, &res, &mut values, &mut out)?;
+    let mut exports = io.exports.iter();
+    let mut targets = HashSet::new();
+    for (j, i) in body.iter().enumerate() {
+        let index = j + 1;
+        if i.writes
+            .iter()
+            .any(|(reg, _)| matches!(reg, Reg::S(126 | 127)))
+        {
+            return None;
+        }
+        let mut r = Record::new(i.name())?;
+        r.block = 0;
+        r.index = index as u32;
+        if let Fields::Exp {
+            target,
+            src,
+            compr: false,
+            done,
+            vm: false,
+        } = &i.fields
+        {
+            let export = exports.next()?;
+            if i.name() != "exp"
+                || export.site != (0, index)
+                || export.compressed
+                || export.done != *done
+                || !targets.insert(*target)
+            {
+                return None;
+            }
+            r.table = match (*target, export.target, *done) {
+                (12, io::Target::Position(0), true) => 0,
+                (
+                    32..=63,
+                    io::Target::Param {
+                        usage: Usage::Generic,
+                        row,
+                    },
+                    false,
+                ) if outputs
+                    .iter()
+                    .any(|o| o.row == row && o.param + 32 == *target) =>
+                {
+                    1 + u32::from(row)
+                }
+                _ => return None,
+            };
+            export_channels(i, src, export, &values, &mut r)?;
+            if r.width == 0 || (r.table == 0 && r.width != 4) {
+                return None;
+            }
+        } else if !graphics_op(n, &p, &res, i, &mut values, &mut r)? {
+            continue;
+        }
+        out.push(r);
+    }
+    if exports.next().is_some() || !targets.contains(&12) {
+        return None;
+    }
+    out[0].width = targets.len() as u32;
     out[0].packed_xy = values.fp32.into();
     if report.emit.is_some() {
         report.analyze(&p, Some(&res));

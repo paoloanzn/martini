@@ -2102,14 +2102,15 @@ bool ShaderIR::validSites() const {
             if (started || r.index != UINT32_MAX)
                 return false;
             std::string_view op = r.name;
-            bool input = op == "constant" || op == "table" || op == "local" || op == "local_y" ||
+            bool input = (op == "fetch" && std::string_view(operations.front().name) == "vertex_flow") ||
+                         op == "constant" || op == "table" || op == "local" || op == "local_y" ||
                          op == "local_z" || op == "group" || op == "group_y" || op == "group_z";
             if (&r == &operations.front()
                     ? (op != "compute" && op != "compute_flow" && op != "tile_fill" && op != "d16_copy" &&
                        op != "mesh_position" && op != "mesh_cascade" && op != "mesh_linear" &&
-                       op != "mesh_depth" && !selectedStage(op) && !skinStage(op) && op != "vertex" &&
-                       op != "attribute_vertex" && op != "attribute_affine" && op != "tile_vertex" &&
-                       op != "vbatch" && !pixelStage(op))
+                       op != "vertex_flow" && op != "mesh_depth" && !selectedStage(op) && !skinStage(op) &&
+                       op != "vertex" && op != "attribute_vertex" && op != "attribute_affine" &&
+                       op != "tile_vertex" && op != "vbatch" && !pixelStage(op))
                     : !input)
                 return false;
             continue;
@@ -2148,8 +2149,8 @@ static int recordsFor(std::span<const uint8_t> container, Coverage &ir, bool dia
         if (stage == "mesh_position" || stage == "mesh_cascade" || stage == "mesh_linear" ||
             stage == "mesh_depth" || selectedStage(stage) || skinStage(stage))
             return -4;
-        return (stage == "vertex" || stage == "attribute_vertex" || stage == "attribute_affine" ||
-                stage == "tile_vertex" || stage == "vbatch")
+        return (stage == "vertex" || stage == "vertex_flow" || stage == "attribute_vertex" ||
+                stage == "attribute_affine" || stage == "tile_vertex" || stage == "vbatch")
                    ? -3
                : pixelStage(stage) ? -2
                                    : 1;
@@ -3070,6 +3071,15 @@ fragment float4 specialized(constant uint *params [[buffer(0)]]) {
         }
         ir.rejection = "lower:pixel";
         return {Route::PixelFallback};
+    }
+    if (stage == "vertex_flow") {
+        if (mode == Reduction::Direct) {
+            auto result = lowerFlow(ir, constants);
+            if (result.route == Route::FlowVertex)
+                return result;
+        }
+        ir.rejection = "lower:vertex-flow";
+        return {Route::VertexFallback};
     }
     if (stage == "pixel_flow") {
         if (mode == Reduction::Direct) {

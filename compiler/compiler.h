@@ -32,7 +32,8 @@ enum class Route {
     AlphaDepth,
     Material,
     EntityMask,
-    FlowFragment
+    FlowFragment,
+    FlowVertex
 };
 // One non-aliasing linear buffer per role, bound at offset zero. Table
 // offsets are in bytes; step is the number of bytes reserved per grid lane.
@@ -108,6 +109,13 @@ struct FlowRaster {
     bool unobserved = false, verifiedViews = false, verifiedLink = false, verifiedFP32 = false;
     std::span<const unsigned> colorWidths{}; // distinct float32 attachments in MRT order
 };
+struct FlowFetch {
+    unsigned first = 0, count = 0, stride = 0;    // bytes; interleaved buffer at Metal slot 30
+    std::array<unsigned, 32> offsets{}, widths{}; // byte offset and float component count by attribute
+    FlowView stream{};
+    bool pureFloatFetch = false, singleInstance = false, nonIndexed = false, immutable = false;
+    bool noCapture = false, verifiedViews = false, verifiedLink = false, verifiedFP32 = false;
+};
 struct Kernel {
     Route route;
     std::vector<FlowBinding> flow{}, flowTextures{};
@@ -116,6 +124,8 @@ struct Kernel {
     // Generic rows mapped to [[user(locnN)]], low four bits are channels.
     std::array<unsigned, 32> flowInputs{};
     uint32_t flowFlat = 0;
+    std::array<unsigned, 32> flowOutputs{}; // Generic channel masks; position always XYZW.
+    bool acceptsVertex(const FlowFetch &fetch, std::span<const FlowView> views) const;
     bool acceptsFragment(const FlowRaster &raster, std::span<const FlowView> views) const;
     bool acceptsFlow(const FlowDispatch &dispatch, std::span<const FlowView> views,
                      std::span<const FlowTexture> textures = {}) const;
