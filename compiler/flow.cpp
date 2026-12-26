@@ -117,6 +117,14 @@ struct Flow {
         }
     }
     string declarations{}, body{};
+    string preamble() const {
+        string src = "#include <metal_stdlib>\nusing namespace metal;\n";
+        if (std::ranges::any_of(ir.opcodes, [](string_view op) {
+                return op == "v_med3_f32" || op == "v_min_f32" || op == "v_max_f32";
+            }))
+            src += orderedFloatHelpers;
+        return src;
+    }
     static string name(uint32_t value) { return "v" + to_string(value); }
     string operand(uint64_t value) const {
         if (value >> 32 == 1)
@@ -374,7 +382,7 @@ struct Flow {
                       ((kernel.flowFlat >> row) & 1 ? "flat" : "center_perspective") + "]];\n";
         }
         auto &src = kernel.source;
-        src = "#include <metal_stdlib>\nusing namespace metal;\n";
+        src = preamble();
         if (!inputs.empty()) {
             src += "struct Inputs {\n" + inputs + "};\n";
             params = "Inputs in [[stage_in]]";
@@ -414,7 +422,7 @@ struct Flow {
                std::ranges::any_of(kernel.flowTextures, &FlowBinding::write)));
         if (kernel.flowFP32)
             kernel.source = "// native:math-safe\n";
-        kernel.source += "#include <metal_stdlib>\nusing namespace metal;\nkernel void specialized(\n";
+        kernel.source += preamble() + "kernel void specialized(\n";
         for (size_t i = 0; i < kernel.flow.size(); ++i) {
             string slot = to_string(i);
             kernel.source += string("    device ") + (kernel.flow[i].write ? "" : "const ") + "uint *buf" +

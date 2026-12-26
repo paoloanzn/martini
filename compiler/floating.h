@@ -5,6 +5,18 @@
 #include <string_view>
 
 namespace native {
+// Finite numbers including -0/+0: use a signed integer order with -0 < +0.
+// This transform is its own inverse. Native float min/max can lose the sign.
+inline constexpr std::string_view orderedFloatHelpers = R"(
+int fpKey(int x) { return x ^ ((x >> 31) & 0x7fffffff); }
+int fpKey(float x) { return fpKey(as_type<int>(x)); }
+uint fpMin(float a,float b) { return as_type<uint>(fpKey(min(fpKey(a),fpKey(b)))); }
+uint fpMax(float a,float b) { return as_type<uint>(fpKey(max(fpKey(a),fpKey(b)))); }
+uint fpMedian(float a,float b,float c) {
+    int x=fpKey(a), y=fpKey(b), z=fpKey(c);
+    return as_type<uint>(fpKey(max(min(x,y),min(max(x,y),z))));
+}
+)";
 // Pure uint expressions in decoded source order; append the old destination
 // for FMAC. The caller must rule out packed, SDWA, DPP and other modifiers,
 // use safe Metal math (RNE, no contraction), and prove every FP32 input and
@@ -44,6 +56,8 @@ inline std::optional<std::string> floatExpression(std::string_view op, std::span
 
     const auto a = source(0), b = source(1);
     if (args.size() == 3) {
+        if (op == "v_med3_f32")
+            return "fpMedian(" + a + ", " + b + ", " + source(2) + ")";
         if (op == "v_fma_f32" || (op == "v_fmac_f32" && !((absMask | negMask) & 4u)) ||
             ((op == "v_fmaak_f32" || op == "v_fmamk_f32") && !absMask && !negMask))
             return raw("fma(" + a + ", " + b + ", " + source(2) + ")");
@@ -62,6 +76,8 @@ inline std::optional<std::string> floatExpression(std::string_view op, std::span
             return std::nullopt;
         return "uint(" + a + sign + b + ")";
     }
+    if (op == "v_max_f32" || op == "v_min_f32")
+        return std::string(op == "v_max_f32" ? "fpMax(" : "fpMin(") + a + ", " + b + ")";
     if (op == "v_add_f32")
         return raw(a + " + " + b);
     if (op == "v_sub_f32")

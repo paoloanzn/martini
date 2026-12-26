@@ -300,7 +300,8 @@ fn vector(i: &Inst, v: &Valu, wave64: bool, values: &mut Values, r: &mut Record)
         "v_cvt_i32_f32" | "v_cvt_u32_f32" => Some((1, 1)),
         "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
         | "v_fmac_f32" => Some((2, 3)),
-        "v_fma_f32" => Some((3, 7)),
+        "v_fma_f32" | "v_med3_f32" => Some((3, 7)),
+        "v_max_f32" | "v_min_f32" => Some((2, 3)),
         _ if matches!(
             test,
             Some("eq_f32" | "lg_f32" | "lt_f32" | "le_f32" | "gt_f32" | "ge_f32")

@@ -3247,16 +3247,19 @@ void floatExpressions(id<MTLDevice> device, id<MTLCommandQueue> queue) {
             throw std::runtime_error(std::string("missing float expression: ") + op);
         return *value;
     };
-    std::string source = R"(// native:math-safe
-#include <metal_stdlib>
-using namespace metal;
-kernel void specialized(constant uint *v [[buffer(0)]], device uint *out [[buffer(1)]]) {
+    std::string source = "// native:math-safe\n#include <metal_stdlib>\nusing namespace metal;\n";
+    source += native::orderedFloatHelpers;
+    source += R"(kernel void specialized(constant uint *v [[buffer(0)]], device uint *out [[buffer(1)]]) {
 )";
     std::vector<uint32_t> expected;
     auto emit = [&](const std::string &value, uint32_t reference) {
         source += "    out[" + std::to_string(expected.size()) + "] = " + value + ";\n";
         expected.push_back(reference);
     };
+    emit(expr("v_med3_f32", {"0x80000000u", "0u", "v[0]"}), bits(0.f));
+    emit(expr("v_med3_f32", {"v[2]", "0u", "0x80000000u"}), bits(-0.f));
+    emit(expr("v_min_f32", {"0x80000000u", "0u"}), bits(-0.f));
+    emit(expr("v_max_f32", {"0x80000000u", "0u"}), bits(0.f));
     emit(expr("v_mul_legacy_f32", {"v[3]", "v[0]"}), bits(0.f));
     emit(expr("v_mul_f32", {"v[3]", "v[0]"}), bits(-0.f));
     emit(expr("v_add_f32", {"v[4]", "v[2]"}, 3, 1), bits(-std::abs(x) + 1.f));
