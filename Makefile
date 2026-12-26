@@ -22,9 +22,7 @@ OFFLINE_FLAGS := -std=c++23 -O2 -Wall -Wextra -Werror -MMD -MP
 
 .build:
 	@mkdir -p $@
-.build/inst-%.o: compiler/live/%.mm | .build
-	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -fobjc-arc -iquote compiler -c $< -o $@
-.build/inst-%.o: compiler/tools/%.mm | .build
+.build/inst-%.o: compiler/inst/%.mm | .build
 	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -fobjc-arc -iquote compiler -c $< -o $@
 
 # Standalone Metal memory benchmarks.
@@ -46,7 +44,7 @@ native-scan: .build/native-scan
 WINMAC_SHADER := vendor/WinMac/crates/winmac-shader
 $(WINMAC_LIB): vendor/WinMac/Cargo.lock vendor/WinMac/Cargo.toml $(WINMAC_SHADER)/Cargo.toml $(WINMAC_SHADER)/build.rs $(shell find $(WINMAC_SHADER)/src -name '*.rs' 2>/dev/null) | .build
 	PATH="$(RUST_BIN):$$PATH" CARGO_PROFILE_DEV_OPT_LEVEL=2 cargo build --offline --locked --manifest-path vendor/WinMac/Cargo.toml -p winmac-shader --target-dir .build/winmac
-.build/frontend.a: compiler/frontend.rs compiler/mesh/mesh.rs compiler/pixel/alpha_extra.rs compiler/vertex/vbatch.rs compiler/pixel/glare.rs compiler/pixel/entity.rs compiler/flow/flow.rs $(WINMAC_LIB)
+.build/frontend.a: compiler/frontend.rs compiler/geometry/mesh.rs compiler/pixel/alpha_extra.rs compiler/geometry/vbatch.rs compiler/pixel/glare.rs compiler/pixel/entity.rs compiler/flow/flow.rs $(WINMAC_LIB)
 	PATH="$(RUST_BIN):$$PATH" rustc --edition 2024 --crate-type staticlib -O -L dependency=.build/winmac/debug/deps --extern winmac_shader=$(WINMAC_LIB) $< -o $@
 .build/native-flow.o: compiler/flow/flow.cpp compiler/compiler.h compiler/integer.h compiler/floating.h | .build
 	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -iquote compiler -c $< -o $@
@@ -147,7 +145,7 @@ SHADERS ?= $(HOME)/Library/Caches/Martini/shaders
 .PHONY: replay
 replay: .build/replay
 	@.build/replay "$(SHADERS)" "$(SAMPLES)" "$(CONTAINERS)"
-.build/inst-replay.o: compiler/tools/replay.mm | .build
+.build/inst-replay.o: compiler/inst/replay.mm | .build
 	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -fobjc-arc -iquote compiler -isystem /usr/local/include -c $< -o $@
 .build/replay: .build/inst-replay.o $(NATIVE)
 	$(OFFLINE_CXX) .build/inst-replay.o $(NATIVE) -o $@ -framework Metal -framework Foundation -L/usr/local/lib -Wl,-rpath,/usr/local/lib -lmetalirconverter
@@ -191,9 +189,9 @@ coverage: .build/native-scan
 lint: $(WINMAC_LIB)
 	"$(RUST_BIN)/rustfmt" --edition 2024 --check compiler/frontend.rs
 	"$(RUST_BIN)/clippy-driver" --edition 2024 --crate-type staticlib --emit metadata -D warnings -L dependency=.build/winmac/debug/deps --extern winmac_shader=$(WINMAC_LIB) compiler/frontend.rs -o .build/clippy.rmeta
-	clang-format -style='{BasedOnStyle: LLVM, IndentWidth: 4, ColumnLimit: 110}' --dry-run --Werror compiler/*.cpp compiler/*/*.cpp compiler/*.h compiler/*/*.mm tests/*.cpp
+	clang-format -style='{BasedOnStyle: LLVM, IndentWidth: 4, ColumnLimit: 110}' --dry-run --Werror compiler/*.cpp compiler/flow/*.cpp compiler/*.h compiler/inst/*.mm tests/*.cpp
 	@status=0; sdk=$$(xcrun --show-sdk-path) || exit 1; \
-	for src in compiler/*.cpp compiler/*/*.cpp compiler/*/*.mm tests/*.cpp; do \
+	for src in compiler/*.cpp compiler/flow/*.cpp compiler/inst/*.mm tests/*.cpp; do \
 	    case "$$src" in *.mm) arc=-fobjc-arc;; *) arc=;; esac; \
 	    clang-tidy "$$src" -- -std=c++23 -isysroot "$$sdk" -iquote compiler $$arc -isystem /usr/local/include || status=1; \
 	done; exit $$status

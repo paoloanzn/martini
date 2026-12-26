@@ -16,9 +16,9 @@ mod entity;
 mod flow;
 #[path = "pixel/glare.rs"]
 mod glare;
-#[path = "mesh/mesh.rs"]
+#[path = "geometry/mesh.rs"]
 mod mesh;
-#[path = "vertex/vbatch.rs"]
+#[path = "geometry/vbatch.rs"]
 mod vbatch;
 
 // Mirror of Record in compiler.h. Source operands are SSA numbers or
