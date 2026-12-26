@@ -67,7 +67,7 @@ struct MeshRemap {
 struct Kernel {
     Route route;
     Binding meshlets{}, meshObject{}, meshView{}, meshOrigin{};
-    bool meshAffine = false, meshCascade = false, meshLinear = false;
+    bool meshAffine = false, meshCascade = false, meshLinear = false, meshNoUV = false;
     // For root bit 28 bind the remap starting at ((root >> 6) & 0x1ffff0) words at slot 4.
     std::string meshIndirectSource{};
     unsigned meshVertexRoot = 0, meshConstantRoot = 0;
@@ -86,6 +86,8 @@ struct Kernel {
     // Alpha depth is a conditional, fragment-free plan. The offset word
     // addresses alphaIndices; the texture/sampler heaps follow it in order.
     unsigned alphaIndexWord = 0;
+    unsigned alphaGuard = 0; // ABI values in alpha_extra::Guard; zero is the original scale/cutoff plan.
+    Binding alphaFactor{};
     Binding alphaIndices{}, alphaScale{}, alphaThreshold{}, alphaSampler{}, alphaTextures{};
     // A skip-only proof on an otherwise unsupported pixel program.
     bool parityReject = false;
@@ -272,6 +274,9 @@ struct AlphaBindings {
     size_t textureHeapBytes = 0, samplerHeapBytes = 0;
     std::span<const uint32_t> indices{}, scale{}, threshold{};
     bool residentRGBA8 = false, standardSampler = false, verifiedDescriptors = false, unaliased = false;
+    std::span<const uint32_t> factor{};
+    float minimumSampledAlpha = 0; // Proven bound including filtering, LODs, border and rounding.
+    bool verifiedRow2W = false, arrayLayerZero = false; // Linked perspective W in [0,1]; verified array view.
 };
 // Success: use the original vertex alone with unchanged depth state.
 bool canLinkAlpha(const Kernel &vertex, const Kernel &alpha, const DepthDraw &draw, const AlphaBindings &b);

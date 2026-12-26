@@ -2016,11 +2016,12 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
                 uint32_t base = vertices.size() * sizeof(uint32_t) - (count - 1) * stride - bytes;
                 return (base << 7) | (stride << 3) | format;
             };
-            vertices[3] = mode == 0 ? attribute(8, 8, 2) : attribute(8, 4, 0);
+            // Poison absent streams: Depth reads neither, LinearDepth only reads UVs.
+            vertices[1] = vertices[3] = UINT32_MAX;
+            if (!k.meshNoUV)
+                vertices[3] = mode == 0 ? attribute(8, 8, 2) : attribute(8, 4, 0);
             if (k.meshCascade)
                 vertices[1] = mode == 1 ? attribute(4, 4, 6) : attribute(4, 16, 0);
-            else
-                vertices[1] = UINT32_MAX; // Linear depth only fetches the UV stream.
             auto observed = draw, indirectGrid = draw;
             observed.unobservedParameters = false;
             indirectGrid.directGrid = false;
@@ -2031,7 +2032,9 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
             if (k.meshLinear &&
                 k.meshThreads(draw, geometry, vertices, object, view, {}, std::span(origin).first(55)))
                 throw std::runtime_error("accepted truncated linear origin");
-            for (unsigned slot = k.meshLinear ? 3 : 1; slot <= 3; slot += 2) {
+            for (unsigned slot : {1u, 3u}) {
+                if (vertices[slot] == UINT32_MAX)
+                    continue;
                 auto outside = vertices;
                 outside[slot] += 4u << 7;
                 if (k.meshThreads(draw, geometry, outside, object, view, {}, origin))
@@ -2113,35 +2116,46 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
     }
 }
 void meshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
+    enum class Layout { Projective, Affine, Cascade, LinearDepth, Depth };
     constexpr struct {
         const char *path, *sha;
-        bool affine, cascade = false, linear = false;
+        Layout layout;
+        unsigned vertexRoot, meshlets;
     } programs[] = {
         {"0d/0d437e1790b1959ed921d29e0ee2677920c0038d5c63163fe0025a44b30b8fce.bin",
-         "b1935b3570dd4d0b9aceb3d341687e7750df32ea20568089d23c7614cec91844", false},
+         "b1935b3570dd4d0b9aceb3d341687e7750df32ea20568089d23c7614cec91844", Layout::Projective, 11, 64},
         {"61/6147414a47c716d2a6dd7307e77b9284437cb3194b931987d4d9273e79e7a245.bin",
-         "a56870cc3ad489e3b2aab187e8d699c3c80a14b7a18e9ef5712e4a40f2b6d2a6", true},
+         "a56870cc3ad489e3b2aab187e8d699c3c80a14b7a18e9ef5712e4a40f2b6d2a6", Layout::Affine, 11, 32},
         {"51/51ac2cddc9a90c46559a3ade03878e64267f9aac3264e87a76baad0ac212965d.bin",
-         "4c635f7d813053e02d0aa61f60a40f7b2adab2d16b075a9f1b1e94abed335f8a", true},
+         "4c635f7d813053e02d0aa61f60a40f7b2adab2d16b075a9f1b1e94abed335f8a", Layout::Affine, 10, 32},
         {"32/32f670d4894b0ecd41b45f57f38d89ff5a5c70c196e7e43d5610ccb07496a904.bin",
-         "26b853a4d7b751759b4556ef2b3bea632220268e4b0b126351e07f629768295d", true, true},
+         "26b853a4d7b751759b4556ef2b3bea632220268e4b0b126351e07f629768295d", Layout::Cascade, 10, 64},
+        {"a4/a459a9fcc203bda929d42919a7eecd232330672c41e79db922bb29c8bbb40e19.bin",
+         "e1aac639409c58618a00ccf42951f779a893f5355dcb88fdc8a75b554aa3d2e3", Layout::Cascade, 11, 64},
         {"9e/9e1ee0dd6f5cfd3da787d02fffa8dd27551b050690cbdb576c1af4a5c36087d3.bin",
-         "51302acab3a8a0c9bf0055b76157b4489031b22ffbbabec5930f467b87c4e01b", true, false, true},
+         "51302acab3a8a0c9bf0055b76157b4489031b22ffbbabec5930f467b87c4e01b", Layout::LinearDepth, 11, 32},
+        {"59/592bb3685a5fc043c55161590ee1ef82b3d68260801a75e5180726c975187d99.bin",
+         "ae7ae86e1f5ae81e22c0d762d8fcccb25feeb45b713cdb93c9fb3005ff13f4ee", Layout::Depth, 11, 0},
     };
-    for (auto [path, sha, affine, cascade, linear] : programs)
+    for (auto [path, sha, layout, vertexRoot, meshlets] : programs)
         @autoreleasepool {
             auto bytes = native::read(root / path);
             if (native::digest(bytes) != sha)
                 throw std::runtime_error(std::string("unexpected mesh fixture: ") + path);
             auto k = native::compile(bytes, {});
-            unsigned meshlets = affine && !cascade ? 32u : 64u;
+            bool affine = layout != Layout::Projective;
+            bool cascade = layout == Layout::Cascade;
+            bool noUV = layout == Layout::Depth;
+            bool linear = layout == Layout::LinearDepth || noUV;
             unsigned object = meshlets + (affine ? 32u : 64u);
             if (k.route != native::Route::Mesh || k.meshAffine != affine || k.meshCascade != cascade ||
-                k.meshLinear != linear || k.meshIndirectSource.empty() != (cascade || linear) ||
+                k.meshLinear != linear || k.meshNoUV != noUV ||
+                k.meshVertexRoot != vertexRoot || k.meshConstantRoot != vertexRoot + 2 ||
+                k.meshIndirectSource.empty() != (cascade || linear) ||
                 k.meshlets != native::Binding{9, meshlets, 1} ||
                 k.meshObject != native::Binding{9, object, 64} ||
                 k.meshView != native::Binding{9, object + 32, linear ? 528u : 416u} ||
-                (linear && k.meshOrigin != native::Binding{9, 128, 224}))
+                (linear && k.meshOrigin != native::Binding{9, object + 64, 224}))
                 throw std::runtime_error(std::string("unexpected mesh specialization: ") + path);
             checkMeshDepth(device, queue, k, root);
             printf("%.12s: direct%s 32/128-thread draws matched indexed depth in all modes\n", path + 3,

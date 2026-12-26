@@ -8,6 +8,7 @@ use winmac_shader::{
     Container, FourCC, HwStage, ResourceType, RootType, io, native_programs, range, resource,
 };
 
+mod alpha_extra;
 mod mesh;
 
 // Mirror of Record in compiler.h. Source operands are SSA numbers or
@@ -234,7 +235,7 @@ impl Report {
     fn mesh(&mut self, n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
         use winmac_shader::structure::Bool;
         if self.emit.is_none()
-            && (!matches!(n.vgprs, 9 | 15 | 16) || !matches!(n.used.len(), 5 | 6))
+            && (!matches!(n.vgprs, 9 | 12 | 15 | 16) || !matches!(n.used.len(), 5 | 6))
         {
             return None;
         }
@@ -5840,6 +5841,7 @@ pub unsafe extern "C" fn winmac_ssa(
                     .or_else(|| export_parity(n, &mut report))
                     .or_else(|| export_radial(n, &mut report))
                     .or_else(|| export_alpha(n, &mut report))
+                    .or_else(|| alpha_extra::export(n, &mut report))
                     .or_else(|| material::export(n, &mut report))
                     .or_else(|| parity_reject::export(n, &mut report))
                 else {

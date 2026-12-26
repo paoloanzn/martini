@@ -1233,20 +1233,38 @@ static bool compatibleDepth(const Kernel &vertex, const DepthDraw &draw) {
            draw.immutableInputs;
 }
 static bool alphaSurvives(const Kernel &alpha, const AlphaBindings &b) {
-    if (alpha.route != Route::AlphaDepth || !b.residentRGBA8 || !b.standardSampler ||
-        !b.verifiedDescriptors || !b.unaliased || b.indexOffset % 4 ||
-        b.indexOffset / 4 >= b.indices.size() || b.scale.empty() || b.threshold.size() < 2)
-        return false;
-    auto index = b.indices[b.indexOffset / 4];
-    if (index != b.textureIndex || index > UINT32_MAX / 32 || index >= b.textureHeapBytes / 32 ||
+    unsigned guard = alpha.alphaGuard;
+    if (alpha.route != Route::AlphaDepth || guard > 7 || !b.residentRGBA8 || !b.standardSampler ||
+        !b.verifiedDescriptors || !b.unaliased || b.scale.empty() || b.scale[0] != 0x3f800000u ||
         b.samplerHeapBytes < alpha.alphaSampler.offset + alpha.alphaSampler.step)
         return false;
-    // With unit scale the legacy product is nonnegative. Strict greater
-    // discards no covered lane, even when both threshold and alpha are zero.
-    float cutoff = std::bit_cast<float>(b.threshold[1]);
-    return b.scale[0] == 0x3f800000u && std::isfinite(cutoff) && cutoff <= 0;
+    if (guard != 6) {
+        uint64_t offset = uint64_t(b.indexOffset) + (guard == 7 ? 4 : 0);
+        if ((guard == 7 && !b.arrayLayerZero) || offset > UINT32_MAX || offset % 4 ||
+            offset / 4 >= b.indices.size())
+            return false;
+        auto index = b.indices[offset / 4];
+        if (index != b.textureIndex || index > UINT32_MAX / 32 || index >= b.textureHeapBytes / 32)
+            return false;
+    }
+    if (guard == 1)
+        return b.minimumSampledAlpha >= std::bit_cast<float>(0x3eb4b4b5u) && b.minimumSampledAlpha <= 1.f;
+    if ((guard == 2 || guard == 4 || guard == 5) && !b.verifiedRow2W)
+        return false;
+    if (guard == 3 || guard == 5) {
+        unsigned span = alpha.alphaFactor.step;
+        if (span < 4 || span % 4 || b.factor.size_bytes() < span || b.factor[span / 4 - 1] != 0x3f800000u)
+            return false;
+    }
+    unsigned cutoffWord = guard == 2 ? 4 : 1;
+    if (b.threshold.size() <= cutoffWord)
+        return false;
+    float cutoff = std::bit_cast<float>(b.threshold[cutoffWord]);
+    return std::isfinite(cutoff) && cutoff <= 0;
 }
 bool canLinkAlpha(const Kernel &vertex, const Kernel &alpha, const DepthDraw &draw, const AlphaBindings &b) {
+    if (alpha.alphaGuard == 2 || alpha.alphaGuard == 4 || alpha.alphaGuard == 5)
+        return false; // The fullscreen UV export has no second row.
     return compatibleDepth(vertex, draw) && vertex.fullscreenUV && draw.unitViewport && draw.noDepthBounds &&
            draw.unobservedFragment && alphaSurvives(alpha, b);
 }
@@ -1503,7 +1521,7 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
                 return ((header >> 9) & 0x7fffff) + id * ((header >> 5) & 15);
             };
             // Even dead parameter exports require proof that their original fetches were valid.
-            if ((meshCascade || meshLinear) &&
+            if ((meshCascade || (meshLinear && !meshNoUV)) &&
                 address(vertices[3]) + ((vertices[3] & 15) == 2 ? 2 : 1) > vertices.size())
                 return 0;
             if (meshCascade && address(vertices[1]) + ((vertices[1] & 15) == 6 ? 1 : 4) > vertices.size())
@@ -1812,8 +1830,8 @@ std::vector<uint8_t> read(const std::filesystem::path &path) {
 static bool pixelStage(std::string_view stage) {
     return stage == "pixel" || stage == "uniform_pixel" || stage == "parity_pixel" ||
            stage == "parity_reject" || stage == "raster_material" || stage == "material_pixel" ||
-           stage == "immediate_alpha" || stage == "alpha_depth" || stage == "radial_depth" ||
-           stage == "bypass_depth" || stage == "depth";
+           stage == "immediate_alpha" || stage == "alpha_depth" || stage == "alpha_extra" ||
+           stage == "radial_depth" || stage == "bypass_depth" || stage == "depth";
 }
 bool ShaderIR::validSites() const {
     if (blocks.empty() || operations.empty() || operations.front().block != UINT32_MAX)
@@ -1831,7 +1849,7 @@ bool ShaderIR::validSites() const {
                          op == "local_z" || op == "group" || op == "group_y" || op == "group_z";
             if (&r == &operations.front()
                     ? (op != "compute" && op != "tile_fill" && op != "d16_copy" && op != "mesh_position" &&
-                       op != "mesh_cascade" && op != "mesh_linear" && op != "vertex" &&
+                       op != "mesh_cascade" && op != "mesh_linear" && op != "mesh_depth" && op != "vertex" &&
                        op != "attribute_vertex" && !pixelStage(op))
                     : !input)
                 return false;
@@ -1867,7 +1885,8 @@ static int recordsFor(std::span<const uint8_t> container, Coverage &ir, bool dia
     if (count > 1 && !ir.validSites()) {
         ir.rejection = "lower:sites";
         std::string_view stage = ir.operations.front().name;
-        if (stage == "mesh_position" || stage == "mesh_cascade" || stage == "mesh_linear")
+        if (stage == "mesh_position" || stage == "mesh_cascade" || stage == "mesh_linear" ||
+            stage == "mesh_depth")
             return -4;
         return (stage == "vertex" || stage == "attribute_vertex") ? -3 : pixelStage(stage) ? -2 : 1;
     }
@@ -1972,7 +1991,8 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
     if (count == 1)
         return {Route::Fallback};
     bool cascade = std::string_view(ir.operations.front().name) == "mesh_cascade";
-    bool linear = std::string_view(ir.operations.front().name) == "mesh_linear";
+    bool depthOnly = std::string_view(ir.operations.front().name) == "mesh_depth";
+    bool linear = depthOnly || std::string_view(ir.operations.front().name) == "mesh_linear";
     if (linear || cascade || std::string_view(ir.operations.front().name) == "mesh_position") {
         auto &h = ir.operations.front();
         auto descriptor = [&](unsigned i, unsigned block, unsigned index, unsigned stride,
@@ -1984,19 +2004,18 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         };
         bool affine = h.displacement == 1, compact = h.table == 10;
         unsigned object = affine ? 3 : 2, view = linear ? 4 : affine ? 2 : 3;
-        unsigned transform = cascade ? 12 : 6;
-        bool layout = linear ? (count == 5 && ir.blocks.size() == 20 && !compact && affine &&
-                                descriptor(1, 0, 9, 1, 0) && descriptor(2, 9, 0, 0, 208) &&
-                                descriptor(3, 9, 4, 64, 0) && descriptor(4, 9, 5, 0, 400))
-                             : (count == 4 && ir.blocks.size() == (cascade ? 23u : 17u) &&
-                                (!cascade || (compact && affine)) &&
-                                descriptor(1, 0,
-                                           cascade   ? 6
-                                           : compact ? 4
-                                                     : 7,
-                                           1, 0) &&
-                                descriptor(object, transform, object - 2, 64, 0) &&
-                                descriptor(view, transform, view - 2, 0, 352));
+        unsigned transform = cascade ? 12 : linear && !depthOnly ? 9 : 6;
+        bool layout;
+        if (linear) {
+            layout = count == 5 && ir.blocks.size() == transform + 11 && !compact && affine &&
+                     descriptor(1, 0, depthOnly ? 6 : 9, 1, 0) && descriptor(2, transform, 0, 0, 208) &&
+                     descriptor(3, transform, 4, 64, 0) && descriptor(4, transform, 5, 0, 400);
+        } else {
+            unsigned site = cascade ? (compact ? 6 : 9) : (compact ? 4 : 7);
+            layout = count == 4 && ir.blocks.size() == transform + 11 && (!cascade || affine) &&
+                     descriptor(1, 0, site, 1, 0) && descriptor(object, transform, object - 2, 64, 0) &&
+                     descriptor(view, transform, view - 2, 0, 352);
+        }
         if (mode != Reduction::Direct || !layout || h.width != 128 || h.displacement > 1 ||
             (h.table != 11 && !(compact && affine)) || h.offset != h.table + 2) {
             ir.rejection = "lower:mesh-position";
@@ -2007,6 +2026,7 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         k.meshAffine = affine;
         k.meshCascade = cascade;
         k.meshLinear = linear;
+        k.meshNoUV = depthOnly;
         if (linear)
             k.meshOrigin = {9, ir.operations[2].offset, 224};
         k.meshVertexRoot = h.table;
@@ -2243,6 +2263,55 @@ vertex float4 attributes(uint id [[vertex_id]],device const float *stream [[buff
         k.source = "#include <metal_stdlib>\nusing namespace metal;\nstruct Output {\n" + fields +
                    "};\nfragment Output specialized(float4 p [[position]]" + args +
                    ") {\n    Output result;\n" + reads + "    return result;\n}\n";
+        return k;
+    }
+    if (std::string_view(ir.operations.front().name) == "alpha_extra") {
+        Kernel k{Route::AlphaDepth};
+        const auto &h = ir.operations.front();
+        unsigned g = k.alphaGuard = h.width;
+        bool fixed = g == 1, direct = g == 6, factor = g == 3 || g == 5;
+        auto reject = [&]() {
+            ir.rejection = "lower:extra-alpha";
+            return Kernel{Route::PixelFallback};
+        };
+        if (mode != Reduction::Direct || ir.blocks.size() != 3 || !g || g > 7 ||
+            h.offset != (fixed ? 0x3eb4b4b5u : 0u) || count != 6 + int(factor) - int(fixed) - int(direct))
+            return reject();
+        for (auto &r : std::span(ir.operations).subspan(1)) {
+            std::string_view op = r.name;
+            if (r.block)
+                return reject();
+            if (op == "s_load_dwordx4" && r.width == 4 && r.offset == 1072 && r.stride == 16 &&
+                r.table >= 13 && r.table <= 16)
+                k.alphaSampler = {r.table, r.offset, 16};
+            else if (op == "s_load_dwordx8" && r.width == 8 &&
+                     (direct ? r.table == 9 && (r.offset == 128 || r.offset == 192) && r.stride == 4
+                             : !r.offset && r.stride == 32 && (r.table == 14 || r.table == 15)))
+                k.alphaTextures = {r.table, r.offset, 32};
+            else if (op != "s_buffer_load_dword" || r.width != 1)
+                return reject();
+            else if (r.table == 8 && r.offset == 1856 && r.stride == 1 && !r.displacement)
+                k.alphaIndices = {8, 1856, 4};
+            else if (r.table == 9 && r.stride == 128 && !r.displacement &&
+                     (!r.offset || (g == 2 && r.offset == 32)))
+                k.alphaScale = {9, r.offset, 4};
+            else if (g == 2 && r.table == 8 && r.offset == 1024 && r.stride == 2044 && r.displacement == 16)
+                k.alphaThreshold = {8, 1024, 20};
+            else if (g != 2 && r.table == 9 && r.offset == 32 && r.stride == 68 && r.displacement == 4)
+                k.alphaThreshold = {9, 32, 8};
+            else if (factor && r.table == 10 && !r.offset && !r.stride && r.displacement >= 120 &&
+                     r.displacement <= 220 && !(r.displacement % 4))
+                k.alphaFactor = {10, 0, r.displacement + 4};
+            else
+                return reject();
+        }
+        if (!k.alphaScale.step || !k.alphaTextures.step || !k.alphaSampler.step ||
+            bool(k.alphaThreshold.step) == fixed || bool(k.alphaFactor.step) != factor ||
+            bool(k.alphaIndices.step) == direct ||
+            (!direct && k.alphaSampler.table != k.alphaTextures.table + 1))
+            return reject();
+        if (!direct)
+            k.alphaIndexWord = k.alphaTextures.table - 1;
         return k;
     }
     bool immediate = std::string_view(ir.operations.front().name) == "immediate_alpha";

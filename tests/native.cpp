@@ -481,6 +481,125 @@ int main(int argc, char **argv) {
         fixed.residentRGBA8 = false;
         assert(!native::canLinkAlpha(near, immediate, alphaDraw, fixed));
     }
+    // Pin each distinct alpha_extra binding layout. Only the addressed CBV word
+    // is one; earlier threshold words would discard if read as the cutoff.
+    struct AlphaCase {
+        const char *prefix;
+        unsigned guard, samplerRoot, scaleOffset = 0, factorOffset = 0, directOffset = 0;
+    };
+    constexpr AlphaCase extra[] = {
+        {"a2597b1c8ab8", 1, 16},
+        {"51b90eb6cced", 2, 16},
+        {"3084ebdc38f9", 2, 16, 32},
+        {"6f795a6ca8c4", 3, 16, 0, 120},
+        {"d6dd5e0a0055", 3, 16, 0, 188},
+        {"24eaf5864a91", 3, 16, 0, 204},
+        {"a0715f5563c5", 3, 16, 0, 220},
+        {"0e9cde22d956", 4, 15},
+        {"38418d68f1df", 5, 16, 0, 120},
+        {"f122ea67062f", 5, 16, 0, 152},
+        {"2ec0eb891159", 6, 13, 0, 0, 128},
+        {"1c572b695035", 6, 14, 0, 0, 192},
+        {"919bb864c31a", 7, 15},
+    };
+    for (auto [prefix, guard, sampler, scaleOffset, factorOffset, directOffset] : extra) {
+        auto k = native::compile(load(prefix), {}, native::Reduction::Direct, &alphaIR);
+        assert(k.route == Route::AlphaDepth && k.alphaGuard == guard && k.source.empty());
+        assert(alphaIR.validSites() && alphaIR.validSSA() && alphaIR.blocks.size() == 3);
+        const auto &header = alphaIR.operations.front();
+        assert(std::string_view(header.name) == "alpha_extra" && header.width == guard);
+        assert(header.offset == (guard == 1 ? 0x3eb4b4b5u : 0u));
+        assert((k.alphaSampler == native::Binding{sampler, 1072, 16}));
+        assert((k.alphaScale == native::Binding{9, scaleOffset, 4}));
+        auto b = bindings;
+        if (directOffset) {
+            assert((k.alphaTextures == native::Binding{9, directOffset, 32}));
+            b.indices = {};
+            b.indexOffset = b.textureIndex = b.textureHeapBytes = 0;
+        } else {
+            assert(k.alphaIndexWord == sampler - 2);
+            assert((k.alphaIndices == native::Binding{8, 1856, 4}));
+            assert((k.alphaTextures == native::Binding{sampler - 1, 0, 32}));
+        }
+        b.verifiedRow2W = guard == 2 || guard == 4 || guard == 5;
+        if (guard == 7) {
+            b.arrayLayerZero = true;
+            b.indexOffset = 0; // The shader adds four bytes, selecting indices[1].
+        }
+        std::vector<uint32_t> threshold(guard == 1 ? 0 : guard == 2 ? 5 : 2, 0x3f800000u);
+        if (threshold.empty()) {
+            b.minimumSampledAlpha = std::bit_cast<float>(0x3eb4b4b5u);
+        } else {
+            auto expected = guard == 2 ? native::Binding{8, 1024, 20} : native::Binding{9, 32, 8};
+            assert(k.alphaThreshold == expected);
+            threshold.back() = 0;
+        }
+        b.threshold = threshold;
+        std::vector<uint32_t> modulation;
+        if (factorOffset) {
+            assert((k.alphaFactor == native::Binding{10, 0, factorOffset + 4}));
+            modulation.resize(factorOffset / 4 + 1);
+            modulation.back() = 0x3f800000u;
+            b.factor = modulation;
+        }
+        auto eligible = [&](const native::AlphaBindings &test) {
+            if (guard != 2 && guard != 4 && guard != 5)
+                return native::canLinkAlpha(near, k, alphaDraw, test);
+            assert(!native::canLinkAlpha(near, k, alphaDraw, test));
+            native::MeshDraw linked{1, 0, true, true, true, true, false, true, true, true};
+            uint32_t m[] = {1, 1, 0, 2, 0, 0, 0, 0, 0, 0};
+            std::array<uint32_t, 32> v{};
+            std::array<float, 16> object{};
+            std::array<float, 104> view{};
+            return native::meshAlphaThreads(cascade, k, linked, m, v, object, view, test) == 32;
+        };
+        assert(eligible(b));
+        if (b.verifiedRow2W) {
+            auto missing = b;
+            missing.verifiedRow2W = false;
+            assert(!eligible(missing));
+        }
+        auto invalid = b;
+        invalid.scale = {};
+        assert(!eligible(invalid));
+        invalid = b;
+        invalid.samplerHeapBytes--;
+        assert(!eligible(invalid));
+        if (!directOffset) {
+            invalid = b;
+            invalid.textureHeapBytes--;
+            assert(!eligible(invalid));
+        }
+        if (guard == 1) {
+            for (auto bits : {0x3eb4b4b4u, 0x7fc00000u, 0x7f800000u}) {
+                invalid = b;
+                invalid.minimumSampledAlpha = std::bit_cast<float>(bits);
+                assert(!eligible(invalid));
+            }
+        } else {
+            invalid = b;
+            invalid.threshold = b.threshold.first(threshold.size() - 1);
+            assert(!eligible(invalid));
+            threshold.back() = 0x3f800000u;
+            assert(!eligible(b));
+            threshold.back() = 0;
+        }
+        if (factorOffset) {
+            invalid = b;
+            invalid.factor = b.factor.first(modulation.size() - 1);
+            assert(!eligible(invalid));
+            modulation.back() = 0;
+            assert(!eligible(b));
+        }
+        if (guard == 7) {
+            invalid = b;
+            invalid.arrayLayerZero = false;
+            assert(!eligible(invalid));
+            invalid = b;
+            invalid.indexOffset = 4;
+            assert(!eligible(invalid));
+        }
+    }
     indices[1] = bindings.textureIndex = UINT32_MAX;
     bindings.textureHeapBytes = SIZE_MAX;
     assert(!alphaEligible());
