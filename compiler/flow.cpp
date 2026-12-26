@@ -129,6 +129,15 @@ struct Flow {
     const ShaderIR &ir;
     Kernel kernel{Route::Metal};
     std::set<uint32_t> defined{}, live{};
+    // A masked VGPR write must carry its old value on the disabled path.
+    // WinMac records that implicit read using the physical register number.
+    static uint32_t previousValue(const Instruction &inst, const Record &r) {
+        check(inst.writes.size() == 1 && inst.writes[0].value == r.dst[0]);
+        auto reg = inst.writes[0].reg;
+        auto old = std::ranges::find(inst.reads, reg, &RegisterValue::reg);
+        check(reg >= 256 && reg < 512 && old != inst.reads.end());
+        return old->value;
+    }
     // Follow explicit data operands, not implicit old-register uses of
     // unguarded writes. Never eliminate a memory access or a branch.
     void markLive() {
@@ -169,7 +178,11 @@ struct Flow {
                 }
             } else {
                 check(r.width <= 3);
-                inputs[r.dst[0]].assign(r.src, r.src + r.width);
+                auto &deps = inputs[r.dst[0]];
+                deps.assign(r.src, r.src + r.width);
+                auto &inst = ir.blocks[r.block].instructions[r.index];
+                if (inst.guard != 1)
+                    deps.push_back(previousValue(inst, r));
             }
         }
         while (!work.empty()) {
@@ -315,6 +328,7 @@ struct Flow {
     }
     // Emit each decision at most once per block. In particular a shared
     // subgraph must not cause exponential growth of the generated source.
+    std::set<unsigned> emittedTests{};
     string condition(unsigned root) {
         check(root < ir.conditions.size());
         std::set<unsigned> used{root};
@@ -329,7 +343,7 @@ struct Flow {
             return n < 2 ? (n ? "true" : "false") : "test" + to_string(n);
         };
         for (unsigned i : used) {
-            if (i < 2)
+            if (i < 2 || !emittedTests.insert(i).second)
                 continue;
             auto &c = ir.conditions[i];
             body += "        bool " + label(i) + " = " + operand(c.argument) + " ? " + label(c.high) + " : " +
@@ -441,6 +455,7 @@ struct Flow {
             auto &b = ir.blocks[id];
             check(!b.indirect && b.successors.size() <= 2);
             body.clear();
+            emittedTests.clear();
             joins(b, "incoming");
             for (auto *r : records[id])
                 emit(*r);
@@ -485,8 +500,26 @@ struct Flow {
             string tag = "edge" + to_string(id);
             body += "    if (" + tag + ") {\n";
             joins(b, tag);
-            for (auto *r : records[id])
+            emittedTests.clear();
+            for (auto *r : records[id]) {
+                auto &inst = b.instructions[r->index];
+                if (inst.guard == 1) {
+                    emit(*r);
+                    continue;
+                }
+                string_view op = r->name;
+                bool store = op.starts_with("buffer_store_") || op == "image_store";
+                if (!store && !live.contains(r->dst[0]))
+                    continue;
+                auto test = condition(inst.guard);
+                auto old = store ? string{} : operand(previousValue(inst, *r));
+                body += "        if (" + test + ") {\n";
                 emit(*r);
+                body += "        }";
+                if (!store)
+                    body += " else { " + name(r->dst[0]) + " = " + old + "; }";
+                body += "\n";
+            }
             if (b.successors.size() == 2) {
                 auto test = condition(b.branch);
                 body += "        if (" + test + ")\n";
@@ -648,6 +681,8 @@ struct Flow {
         // Nonnegative shifts and sums cannot wrap on a writing lane if
         // the final byte address fits. Check coefficient arithmetic separately.
         for (auto &r : ir.operations) {
+            if (r.block != UINT32_MAX && ir.blocks[r.block].instructions[r.index].guard != 1)
+                return; // A conditional address producer is not an affine value on every lane.
             string_view op = r.name;
             if (op == "group")
                 values[r.dst[0]] = {1, 0};

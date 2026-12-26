@@ -1,7 +1,7 @@
 //! Per-lane compute IR. The caller exports the original graph once.
 //! Use its edge order, branch BDDs and parallel phi assignments, not record
-//! adjacency. Only materialize phis needed by explicit operands: old VGPR
-//! dependencies of unguarded writes need not even have an initialized value.
+//! adjacency. Guarded ALU writes also consume the old VGPR from the site's
+//! reads; unguarded writes need no initialized value for that implicit read.
 //!
 //! compute_flow: width/stride/offset = group X/Y/Z. Header displacement 1
 //! requires cyclic execution and an independent termination proof. ALU width
@@ -33,7 +33,11 @@ use winmac_shader::ir::{Program, Value};
 use winmac_shader::structure::{Atom, Bool, LaneExit, Structured};
 
 // Kahn order, not file order: forward progress need not mean increasing PC.
-fn order(p: &Program, st: &Structured) -> Result<(Vec<usize>, Option<Loops>), &'static str> {
+fn order(
+    p: &Program,
+    st: &Structured,
+    allow_guards: bool,
+) -> Result<(Vec<usize>, Option<Loops>), &'static str> {
     let mut pending: Vec<_> = p.blocks.iter().map(|b| b.preds.len()).collect();
     if pending.first() != Some(&0)
         || st.reach.first() != Some(&Bool::TRUE)
@@ -44,8 +48,8 @@ fn order(p: &Program, st: &Structured) -> Result<(Vec<usize>, Option<Loops>), &'
     {
         return Err("flow-cfg");
     }
-    // Guarded writes need the previous VGPR along the disabled path.
-    if st.guards.iter().flatten().any(Option::is_some) {
+    let guarded = st.guards.iter().flatten().any(Option::is_some);
+    if guarded && !allow_guards {
         return Err("flow-guard");
     }
     for (block, b) in p.blocks.iter().enumerate() {
@@ -69,6 +73,7 @@ fn order(p: &Program, st: &Structured) -> Result<(Vec<usize>, Option<Loops>), &'
                     last.name(),
                     "s_cbranch_execz" | "s_cbranch_scc0" | "s_cbranch_scc1"
                 ) => {}
+            _ if guarded => return Err("flow-guard"),
             _ => return Err("flow-branch"),
         }
     }
@@ -87,6 +92,9 @@ fn order(p: &Program, st: &Structured) -> Result<(Vec<usize>, Option<Loops>), &'
     }
     if result.len() == pending.len() {
         return Ok((result, None));
+    }
+    if guarded {
+        return Err("flow-guard");
     }
     let (blocks, loops) = Loops::prove(p, st).ok_or("flow-loop")?;
     Ok((blocks, Some(loops)))
@@ -237,6 +245,33 @@ struct Values {
 }
 
 impl Values {
+    fn predicate(&self, st: &Structured, test: Bool, defined: &HashSet<Value>) -> Option<()> {
+        for atom in st.bools.support(test) {
+            match atom {
+                Atom::Lane(v) if defined.contains(&v) && self.lanes.contains_key(&v) => (),
+                Atom::Uniform(v) if defined.contains(&v) && self.uniform.contains(&v) => (),
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    // Check before vector() defines the result. In a DAG, data includes a
+    // VGPR phi only if every incoming value was initialized.
+    fn guarded_write(&self, i: &Inst) -> Option<()> {
+        match (&i.fields, i.writes.as_slice()) {
+            (Fields::Valu(v), [(dst @ Reg::V(_), _)])
+                if i.name().starts_with("v_") && reg(v.dst?)? == *dst =>
+            {
+                self.data.contains(&i.read(*dst)?).then_some(())
+            }
+            // memory() still checks the exact opcode, operands and binding.
+            (Fields::Buffer { .. }, []) if i.name().starts_with("buffer_store_") => Some(()),
+            (Fields::Image { .. }, []) if i.name() == "image_store" => Some(()),
+            _ => None,
+        }
+    }
+
     fn operand(&self, i: &Inst, o: Operand) -> Option<u64> {
         if let Some(reg) = reg(o)
             && !self.data.contains(&i.read(reg)?)
@@ -810,7 +845,7 @@ pub(super) fn export(
     {
         return None;
     }
-    let (blocks, loops) = order(p, st)
+    let (blocks, loops) = order(p, st, true)
         .inspect_err(|&reason| report.reason = reason)
         .ok()?;
     let mut header = Record::new("compute_flow")?;
@@ -887,6 +922,11 @@ pub(super) fn export(
             }
         }
         for (index, i) in b.insts.iter().enumerate() {
+            if let Some(guard) = st.guards[block][index] {
+                report.reason = "flow-guard";
+                values.predicate(st, guard, &conditions)?;
+                values.guarded_write(i)?;
+            }
             report.reason = i.name();
             let mut r = Record::new(i.name())?;
             r.block = block as u32;
@@ -987,13 +1027,7 @@ pub(super) fn export(
         }
         if let LaneExit::Branch { when, .. } = st.exits[block] {
             report.reason = "flow-condition";
-            for atom in st.bools.support(when) {
-                match atom {
-                    Atom::Lane(v) if conditions.contains(&v) && values.lanes.contains_key(&v) => (),
-                    Atom::Uniform(v) if conditions.contains(&v) && values.uniform.contains(&v) => {}
-                    _ => return None,
-                }
-            }
+            values.predicate(st, when, &conditions)?;
         }
         defined[block] = conditions;
     }
@@ -1334,7 +1368,8 @@ pub(super) fn pixel(n: &NativeProgram, report: &mut Report) -> Option<Vec<Record
     let [block] = p.blocks.as_slice() else {
         return None;
     };
-    if !block.phis.is_empty() || block.exit != Exit::End || order(&p, &st).ok()?.1.is_some() {
+    if !block.phis.is_empty() || block.exit != Exit::End || order(&p, &st, false).ok()?.1.is_some()
+    {
         return None;
     }
     let io = io::raise(&p, n).ok()?;
@@ -1478,7 +1513,7 @@ pub(super) fn vertex(n: &NativeProgram, report: &mut Report) -> Option<Vec<Recor
     let link = [Reg::S(4), Reg::S(5)];
     if !block.phis.is_empty()
         || block.exit != Exit::End
-        || order(&p, &st).ok()?.1.is_some()
+        || order(&p, &st, false).ok()?.1.is_some()
         || fetch.name() != "s_swappc_b64"
         || fetch.fields != sop(pair, &[pair])
         || !fetch.reads.iter().map(|x| x.0).eq(link)

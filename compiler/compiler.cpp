@@ -2137,8 +2137,23 @@ bool ShaderIR::validSites() const {
             r.index >= blocks[r.block].instructions.size())
             return false;
         auto &inst = blocks[r.block].instructions[r.index];
-        if (inst.opcode >= opcodes.size() || opcodes[inst.opcode] != r.name || inst.guard != 1)
+        if (inst.opcode >= opcodes.size() || opcodes[inst.opcode] != r.name)
             return false;
+        if (inst.guard != 1) {
+            auto &header = operations.front();
+            if (std::string_view(header.name) != "compute_flow" || header.displacement ||
+                inst.guard >= conditions.size())
+                return false;
+            std::string_view op = r.name;
+            if (op.starts_with("buffer_store_") || op == "image_store") {
+                if (!inst.writes.empty())
+                    return false;
+            } else if (!op.starts_with("v_") || op.starts_with("v_cmp") || inst.writes.size() != 1 ||
+                       inst.writes[0].reg < 256 || inst.writes[0].reg >= 512 ||
+                       inst.writes[0].value != r.dst[0] ||
+                       !std::ranges::contains(inst.reads, inst.writes[0].reg, &RegisterValue::reg))
+                return false;
+        }
         started = true;
         previous = site;
     }

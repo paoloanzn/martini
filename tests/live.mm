@@ -9,6 +9,10 @@
 #include <fstream>
 #include <random>
 
+namespace native {
+Kernel lowerFlow(const ShaderIR &, std::span<const uint32_t>);
+}
+
 namespace {
 struct Entry {
     uint64_t gpuAddress, view, bytes;
@@ -327,6 +331,73 @@ void typedZero(const std::filesystem::path &containers, id<MTLDevice> device, id
     martini_buffer(output, false);
 }
 
+// Isolate a residual mask within one basic block. The first store observes
+// the merged register; the second must not touch inactive lanes at all.
+void guardedFlow(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+    using Atom = native::Condition::Atom;
+    native::ShaderIR ir;
+    ir.inputs = {{256, 1}};
+    ir.conditions = {{Atom::Constant, 0, 0, 0, true},
+                     {Atom::Constant, UINT64_MAX, 1, 1, true},
+                     {Atom::Lane, 3, 0, 1, false}};
+    ir.opcodes = {"v_mov_b32", "v_cmp_gt_u32", "v_lshlrev_b32", "buffer_store_dword"};
+    ir.blocks.resize(1);
+    auto &sites = ir.blocks.front().instructions;
+    sites = {{0, {}, {{257, 2}}, 1},           {1, {{256, 1}}, {{106, 3}}, 1},
+             {0, {{257, 2}}, {{257, 4}}, 2},   {2, {{256, 1}}, {{258, 5}}, 1},
+             {3, {{258, 5}, {257, 4}}, {}, 1}, {3, {{258, 5}, {257, 4}}, {}, 2}};
+    constexpr uint64_t literal = 1ull << 32;
+    ir.operations = {{"compute_flow", {}, {}, 32, 0, 1, 1, 0, UINT32_MAX, UINT32_MAX, 0},
+                     {"local", {1}, {}, 0, 0, 0, 0, 0, UINT32_MAX, UINT32_MAX, 0},
+                     {"v_mov_b32", {2}, {literal | 17}, 1, 0, 0, 0, 0, 0, 0, 0},
+                     {"v_cmp_gt_u32", {3}, {literal | 13, 1}, 2, 0, 0, 0, 0, 0, 1, 0},
+                     {"v_mov_b32", {4}, {literal | 99}, 1, 0, 0, 0, 0, 0, 2, 0},
+                     {"v_lshlrev_b32", {5}, {literal | 2, 1}, 2, 0, 0, 0, 0, 0, 3, 0},
+                     {"buffer_store_dword", {}, {5, 4}, 1, 0, 0, 1, 0, 0, 4, 0},
+                     {"buffer_store_dword", {}, {5, 4}, 1, 0, 32, 1, 0, 0, 5, 0}};
+    if (!ir.validSSA() || !ir.validSites())
+        throw std::runtime_error("invalid masked flow fixture");
+    auto k = native::lowerFlow(ir, {});
+    if (!k.isFlow() || k.flow.size() != 2 || k.flow[0].laneStride)
+        throw std::runtime_error("masked flow must not receive the live affine proof");
+    sites[2].reads.clear();
+    if (ir.validSites() || native::lowerFlow(ir, {}).isFlow())
+        throw std::runtime_error("masked write accepted without old register");
+    sites[2].reads = {{257, 2}};
+    sites[1].guard = 2;
+    if (ir.validSites())
+        throw std::runtime_error("guarded comparison accepted");
+    sites[1].guard = 1;
+    ir.conditions[2].argument = 5; // Not defined until after the first use of the guard.
+    if (native::lowerFlow(ir, {}).isFlow())
+        throw std::runtime_error("late guard definition accepted");
+    auto pipeline = native::compileMetal(device, k.source);
+    auto cb = [queue commandBuffer];
+    auto encoder = [cb computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline.state];
+    std::array<id<MTLBuffer>, 2> buffers;
+    for (size_t i = 0; i < 2; ++i) {
+        auto b = [device newBufferWithLength:128 options:MTLResourceStorageModeShared];
+        if (!b)
+            throw std::runtime_error("missing masked flow buffer");
+        memset(b.contents, 0xa5, b.length);
+        buffers[i] = b;
+        [encoder setBuffer:b offset:0 atIndex:i];
+    }
+    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [encoder endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted)
+        throw std::runtime_error("masked flow dispatch failed");
+    for (size_t i = 0; i < 2; ++i)
+        for (size_t lane = 0; lane < 32; ++lane)
+            if (static_cast<const uint32_t *>(buffers[i].contents)[lane] != (lane < 13 ? 99u
+                                                                             : i       ? 0xa5a5a5a5u
+                                                                                       : 17u))
+                throw std::runtime_error("disabled lane changed an output or lost its old value");
+}
+
 void rawFlow(const std::filesystem::path &containers, id<MTLDevice> device, id<MTLCommandQueue> queue,
              id<MTLComputePipelineState> stock) {
     const std::string name = "6a00f3f2f3518924d4edaf0fd90998cde96bbc521b7efbf618a8d63eb44f81e3";
@@ -514,6 +585,7 @@ void test(const std::filesystem::path &containers, const char *path) {
     auto indirect = martini_indirect(stock, threads, 2);
     typedZero(containers, device, queue, stock);
     rawFlow(containers, device, queue, stock);
+    guardedFlow(device, queue);
     if (!direct || !indirect || direct == indirect)
         throw std::runtime_error("missing or indistinguishable direct and indirect samples");
     martini_timing(indirect, 0);
