@@ -235,7 +235,8 @@ impl Report {
     fn mesh(&mut self, n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
         use winmac_shader::structure::Bool;
         if self.emit.is_none()
-            && (!matches!(n.vgprs, 9 | 12 | 15 | 16 | 34 | 36 | 40) || !matches!(n.used.len(), 5..=7))
+            && (!matches!(n.vgprs, 9 | 12 | 15 | 16 | 34 | 36 | 40)
+                || !matches!(n.used.len(), 5..=7))
         {
             return None;
         }
@@ -5905,6 +5906,434 @@ fn attribute_vertex(n: &winmac_shader::NativeProgram, report: &mut Report) -> Op
     Some(records)
 }
 
+// Position-only instanced weathering tiles. This recognizes the original
+// calculation; in particular it does NOT replace either reciprocal with '/'.
+// Header width = tile type (0..63), src[0..2] = VertexId, InstanceId SSA.
+// Sites: dimensions/scales, divisor, packed origin, POS0. The dummy PARAM0
+// stays in the graph and must be unobserved, including by stream capture.
+mod tile_vertex {
+    use super::*;
+    use Operand::{Const, Literal};
+    use pixel_ops::{load, s, sop, v, valu};
+    use winmac_shader::gfx10::Sdwa;
+
+    fn kind(insts: &[Inst]) -> Option<u32> {
+        let ty = match insts.len() {
+            52 => 0,
+            68 => match &insts[27].fields {
+                Fields::Valu(op)
+                    if insts[27].name() == "v_add_nc_u32" && op.src == [s(13, 1), v(3)] =>
+                {
+                    1
+                }
+                Fields::Valu(op) => match op.src.as_slice() {
+                    [_, Const(shift @ 129..=133), _] => 1 << (shift - 128),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            69 => {
+                let Fields::Sop { src, .. } = &insts[27].fields else {
+                    return None;
+                };
+                let [_, Const(c @ 131..=191)] = src.as_slice() else {
+                    return None;
+                };
+                let t = u32::from(c - 128);
+                if t.is_power_of_two() {
+                    return None;
+                }
+                t
+            }
+            _ => return None,
+        };
+        Some(ty)
+    }
+
+    // All schedules use the same three descriptors. Type zero never computes
+    // a grid size. Other types index type * tilesX * tilesY + InstanceId,
+    // using an add, a shift-add, or an explicit immediate multiply.
+    fn code(p: &winmac_shader::ir::Program, ty: u32) -> Option<()> {
+        let r = |n| s(n, 1);
+        let smov = |dst, src| ("s_mov_b32", sop(r(dst), &[src]));
+        let mov = |dst, src| ("v_mov_b32", valu(v(dst), &[src]));
+        let desc = |dst, base, offset| ("s_load_dwordx4", load(s(dst, 4), s(base, 2), offset));
+        let params = ("s_buffer_load_dwordx4", load(s(0, 4), s(0, 4), 68));
+        let divisor = |d| ("s_buffer_load_dword", load(r(d), s(d, 4), 8));
+        let list = |addr, base| {
+            (
+                "buffer_load_dword",
+                Fields::Buffer {
+                    data: Some(v(addr)),
+                    addr: v(addr),
+                    rsrc: s(base, 4),
+                    soffset: Const(128),
+                    offset: 0,
+                    offen: false,
+                    idxen: true,
+                    format: None,
+                    lds: false,
+                    tfe: false,
+                    cache: Default::default(),
+                },
+            )
+        };
+        let scalar = |name, dst, a, b| (name, sop(r(dst), &[a, b]));
+        let float = |dst, src| ("v_cvt_f32_u32", valu(v(dst), &[r(src)]));
+        let uint = |dst| ("v_cvt_u32_f32", valu(v(dst), &[v(dst)]));
+        let lane = |dst, src| ("v_readfirstlane_b32", valu(r(dst), &[v(src)]));
+        let rcp = |dst, src| ("v_rcp_f32", valu(v(dst), &[r(src)]));
+        let iflag = |dst| ("v_rcp_iflag_f32", valu(v(dst), &[v(dst)]));
+        let mul = |dst, bits| ("v_mul_legacy_f32", valu(v(dst), &[Literal(bits), v(dst)]));
+        let zero = Const(128);
+        let one = Const(242);
+        let tile = 32f32.to_bits();
+        let inv_tile = (1f32 / 32.).to_bits();
+        let mut ops = Vec::new();
+        if ty == 0 {
+            ops.extend([
+                smov(4, r(9)),
+                smov(9, zero),
+                smov(5, zero),
+                mov(1, zero),
+                desc(0, 4, 32),
+                desc(8, 8, 5696),
+                desc(4, 4, 0),
+                mov(2, one),
+                params,
+                divisor(8),
+                list(3, 4),
+                rcp(6, 1),
+                float(5, 8),
+                rcp(4, 0),
+                iflag(5),
+                scalar("s_sub_i32", 0, zero, r(8)),
+                mul(6, tile),
+                mul(4, tile),
+            ]);
+        } else {
+            ops.extend([
+                smov(10, r(9)),
+                smov(11, zero),
+                smov(9, zero),
+                desc(0, 10, 32),
+                mov(6, zero),
+                mov(7, one),
+                params,
+                ("v_cvt_u32_f32", valu(v(1), &[r(1)])),
+                ("v_cvt_u32_f32", valu(v(2), &[r(0)])),
+                rcp(4, 1),
+                lane(5, 1),
+                lane(4, 2),
+                scalar("s_add_i32", 5, r(5), Const(159)),
+                scalar("s_add_i32", 4, r(4), Const(159)),
+                float(2, 5),
+                float(1, 4),
+                desc(4, 8, 5696),
+                desc(8, 10, 0),
+                mul(4, tile),
+                mul(2, inv_tile),
+                mul(1, inv_tile),
+                uint(2),
+                uint(1),
+                lane(12, 2),
+                lane(13, 1),
+            ]);
+            let (grid, other) = if ty == 1 { (13, 12) } else { (12, 13) };
+            ops.extend([scalar("s_mul_i32", grid, r(grid), r(other)), divisor(4)]);
+            if ty > 1 && ty.is_power_of_two() {
+                ops.push((
+                    "v_lshl_add_u32",
+                    valu(
+                        v(1),
+                        &[r(grid), Const(128 + ty.trailing_zeros() as u8), v(3)],
+                    ),
+                ));
+            } else {
+                if ty != 1 {
+                    ops.push(scalar("s_mul_i32", grid, r(grid), Const(128 + ty as u8)));
+                }
+                ops.push(("v_add_nc_u32", valu(v(1), &[r(grid), v(3)])));
+            }
+            ops.extend([
+                rcp(3, 0),
+                list(1, 8),
+                mul(3, tile),
+                float(2, 4),
+                scalar("s_sub_i32", 6, zero, r(4)),
+                iflag(2),
+            ]);
+        }
+        // q is the unsigned reciprocal estimate, not the divisor. Preserve
+        // the wrapping low product, high-half refinement and both corrections.
+        // For d=6 and IDs 0..5 a corner lookup needs hi(5*q)==0 after
+        // refinement. A reciprocal one ULP above 0x3e2aaaab fails that test.
+        // The independent width/height reciprocals affect the actual FMA bits.
+        let (tmp, d, neg, q) = if ty == 0 { (5, 8, 0, 1) } else { (2, 4, 6, 5) };
+        let t = v(tmp);
+        let vcc = s(106, 2);
+        ops.extend([
+            mul(tmp, 0x4f7f_fffe),
+            uint(tmp),
+            lane(q, tmp),
+            scalar("s_mul_i32", neg, r(neg), r(q)),
+            scalar("s_mul_hi_u32", neg, r(q), r(neg)),
+            scalar("s_add_i32", q, r(q), r(neg)),
+            ("v_mul_hi_u32", valu(t, &[v(0), r(q)])),
+            ("v_mul_lo_u32", valu(t, &[t, r(d)])),
+            ("v_sub_nc_u32", valu(v(0), &[v(0), t])),
+        ]);
+        let select = || ("v_cndmask_b32", valu(v(0), &[v(0), t, vcc]));
+        for _ in 0..2 {
+            ops.extend([
+                ("v_subrev_nc_u32", valu(t, &[r(d), v(0)])),
+                ("v_cmp_le_u32", valu(vcc, &[r(d), v(0)])),
+                select(),
+            ]);
+        }
+        let (packed, x, y, cx, dx, dy, z, w) = if ty == 0 {
+            (3, 7, 8, 10, 4, 6, 1, 2)
+        } else {
+            (1, 5, 1, 0, 3, 4, 6, 7)
+        };
+        let two = Const(130);
+        // SDWA selects unsigned low/high halfwords; OMOD doubles each
+        // converted value BEFORE the first FMA. Both initial biases are -1.
+        let unpack = |dst, sel| {
+            (
+                "v_cvt_f32_u32",
+                Fields::Valu(Valu {
+                    dst: Some(v(dst)),
+                    src: vec![v(packed)],
+                    omod: 1,
+                    sdwa: Some(Sdwa {
+                        dst_sel: 6,
+                        dst_unused: 0,
+                        src_sel: [sel, 0],
+                        sext: 0,
+                    }),
+                    ..Default::default()
+                }),
+            )
+        };
+        let export = |target, regs: [u8; 4]| {
+            (
+                "exp",
+                Fields::Exp {
+                    target,
+                    src: regs.map(|reg| Some(v(reg))),
+                    compr: false,
+                    done: target == 12,
+                    vm: false,
+                },
+            )
+        };
+        ops.extend([
+            ("v_add_nc_u32", valu(t, &[two, v(0)])),
+            ("v_cmp_lt_u32", valu(vcc, &[two, v(0)])),
+            select(),
+            ("v_lshlrev_b32", valu(t, &[Const(129), v(0)])),
+            ("v_and_b32", valu(v(0), &[two, v(0)])),
+            ("v_and_b32", valu(t, &[two, t])),
+            ("v_cvt_f32_ubyte0", valu(v(0), &[v(0)])),
+            ("v_cvt_f32_ubyte0", valu(t, &[t])),
+            ("v_add_f32", valu(v(cx), &[Const(241), v(0)])),
+            ("v_sub_f32", valu(t, &[Const(240), t])),
+            unpack(x, 4),
+            unpack(packed, 5),
+            ("v_fma_f32", valu(v(x), &[v(x), r(2), Const(243)])),
+            ("v_fma_f32", valu(v(y), &[v(packed), r(3), Const(243)])),
+            ("v_fmac_f32", valu(v(x), &[v(cx), v(dx)])),
+            ("v_fmac_f32", valu(v(y), &[t, v(dy)])),
+            export(12, [x, y, z, w]),
+            export(32, [z, z, z, w]),
+            ("s_endpgm", Fields::Sopp { imm: 0 }),
+        ]);
+        pixel_ops::check(&p.blocks[0].insts, &ops, p.inputs.iter().copied().collect())?;
+        Some(())
+    }
+
+    pub(super) fn export(
+        n: &winmac_shader::NativeProgram,
+        report: &mut Report,
+    ) -> Option<Vec<Record>> {
+        let StageIo::Vs { inputs, outputs } = &n.io else {
+            return None;
+        };
+        if !n.wave64
+            || !inputs.is_empty()
+            || !outputs.is_empty()
+            || n.used.len() != 3
+            || !matches!(n.vgprs, 8 | 11)
+        {
+            return None;
+        }
+        let (p, st) = range::build(&n.code, n.wave64, n.vgprs).ok()?;
+        let st = st.ok()?;
+        let [block] = p.blocks.as_slice() else {
+            return None;
+        };
+        let ins = &block.insts;
+        let ty = kind(ins)?;
+        if block.exit != Exit::End
+            || !block.phis.is_empty()
+            || !st.discards.is_empty()
+            || st.guards.iter().flatten().any(Option::is_some)
+            || n.vgprs != if ty == 0 { 11 } else { 8 }
+        {
+            return None;
+        }
+        code(&p, ty)?;
+        let io = io::raise(&p, n).ok()?;
+        let input = |reg| {
+            p.inputs
+                .iter()
+                .find(|(r, _)| *r == Reg::V(reg))
+                .map(|&(_, id)| id)
+        };
+        let vertex = input(0)?;
+        let instance = input(3)?;
+        // Use the first matching instruction in the checked schedule.
+        let site = |name| ins.iter().position(|i| i.name() == name);
+        let sites = [
+            site("s_buffer_load_dwordx4")?,
+            site("s_buffer_load_dword")?,
+            site("buffer_load_dword")?,
+        ];
+        let instance_site = match ty {
+            0 => sites[2],
+            t if t > 1 && t.is_power_of_two() => site("v_lshl_add_u32")?,
+            _ => site("v_add_nc_u32")?,
+        };
+        let pos = site("exp")?;
+        if !io.interps.is_empty()
+            || io.inputs
+                != [
+                    (vertex, io::Input::VertexId),
+                    (input(2)?, io::Input::PrimitiveId),
+                    (instance, io::Input::InstanceId),
+                ]
+            || ins[site("v_mul_hi_u32")?].read(Reg::V(0))? != vertex
+            || ins[instance_site].read(Reg::V(3))? != instance
+            || io.exports.len() != 2
+        {
+            return None;
+        }
+        let mut position = Record::new("exp")?;
+        position.width = 4;
+        position.block = 0;
+        position.index = pos as u32;
+        let targets = [io::Target::Position(0), io::Target::Unread];
+        for (j, e) in io.exports.iter().enumerate() {
+            let inst = &ins[pos + j];
+            let Fields::Exp { src, .. } = &inst.fields else {
+                return None;
+            };
+            if e.site != (0, pos + j)
+                || e.target != targets[j]
+                || e.done != (j == 0)
+                || e.compressed
+            {
+                return None;
+            }
+            for (c, &o) in src.iter().enumerate() {
+                let value = inst.read(reg(o?)?)?;
+                if e.values[c] != Some(value) {
+                    return None;
+                }
+                if j == 0 {
+                    position.src[c] = value.0.into();
+                }
+            }
+        }
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).ok()?;
+        if res.scalar.len() != 3 || res.descriptors.len() != 3 {
+            return None;
+        }
+        let mut header = Record::new("tile_vertex")?;
+        header.width = ty;
+        header.src[0] = vertex.0.into();
+        header.src[1] = instance.0.into();
+        let mut out = vec![header];
+        // Each read must use all four words of its own descriptor. Check the
+        // actual slot as well as the table pointer tracked by WinMac.
+        use ResourceType::{Cbv, Srv};
+        for (j, (kind, table, offset, stride, displacement)) in [
+            (Srv, 9, 32, 288, 68),
+            (Cbv, 8, 5696, 0, 8),
+            (Srv, 9, 0, 4, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let site = sites[j];
+            let i = &ins[site];
+            let descriptor = res
+                .descriptors
+                .iter()
+                .find(|d| d.role == Role::Resource && d.site == (0, site))?;
+            let Source::Loaded {
+                load: (0, load),
+                first: 0,
+            } = descriptor.source
+            else {
+                return None;
+            };
+            let desc = ins.get(load)?;
+            let mut r = Record::new(i.name())?;
+            binding(&mut r, n, &res, (0, site), kind, 4)?;
+            let (_, address) = res.scalar.iter().find(|(s, _)| *s == (0, load))?;
+            let u = n.used.iter().find(|u| {
+                u.root == RootType::Table
+                    && u.user_data == table
+                    && u.slot == table - 8
+                    && u.table_offset_dwords == offset / 4
+            })?;
+            let mut slots = n.layout.iter().filter(|l| {
+                l.root == RootType::Table
+                    && l.user_data == table
+                    && l.slot == u.slot
+                    && l.table_offset_dwords == u.table_offset_dwords
+            });
+            let slot = slots.next()?;
+            if u.kind != kind
+                || u.dwords != 4
+                || (r.table, r.offset, r.stride) != (table.into(), offset, stride)
+                || n.layout.get(address.param)?.sgprs != 1
+                || slots.next().is_some()
+                || slot.sgprs != 1
+                || slot.base_register != u.lower_bound
+                || desc.writes.len() != 4
+            {
+                return None;
+            }
+            r.block = 0;
+            r.index = site as u32;
+            r.width = i.writes.len() as u32;
+            r.displacement = displacement;
+            if let Fields::Buffer { addr, .. } = i.fields {
+                r.src[0] = i.read(reg(addr)?)?.0.into();
+            }
+            for (k, &(reg, id)) in desc.writes.iter().enumerate() {
+                if i.read(reg)? != id {
+                    return None;
+                }
+                r.src[1 + k] = id.0.into();
+            }
+            for (dst, (_, id)) in r.dst.iter_mut().zip(&i.writes) {
+                *dst = id.0;
+            }
+            out.push(r);
+        }
+        out.push(position);
+        if report.emit.is_some() {
+            report.analyze(&p, Some(&res));
+        }
+        report.send_graph(&p, Some(&st))?;
+        Some(out)
+    }
+}
+
 // Position-only specialization for a nonindexed triangle with vertex IDs
 // 0,1,2. Preserve PARAM0's proven row in the header for link-time checks.
 // Dropping the varying requires a compatible fragment and no stream capture.
@@ -6135,8 +6564,9 @@ pub unsafe extern "C" fn winmac_ssa(
                 records
             }
             [n] if n.stage == HwStage::Vs => {
-                let Some(out) =
-                    export_vertex(n, &mut report).or_else(|| attribute_vertex(n, &mut report))
+                let Some(out) = export_vertex(n, &mut report)
+                    .or_else(|| attribute_vertex(n, &mut report))
+                    .or_else(|| tile_vertex::export(n, &mut report))
                 else {
                     return -3;
                 };

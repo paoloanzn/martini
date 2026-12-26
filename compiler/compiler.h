@@ -28,6 +28,7 @@ enum class Route {
     Parity,
     Radial,
     AttributeVertex,
+    TileVertex,
     AlphaDepth,
     Material
 };
@@ -88,6 +89,7 @@ struct Kernel {
     unsigned colorWords = 0;
     std::array<uint32_t, 4> colorBits{}; // Exact R32Float or RGBA32Float bits.
     std::array<unsigned, 4> attributeWidths{};
+    unsigned tileType = 0;
     unsigned positionWords = 0, positionRow = 0, attributeTransform = 0, matrixWord = 0;
     // Alpha depth is a conditional, fragment-free plan. The offset word
     // addresses alphaIndices; the texture/sampler heaps follow it in order.
@@ -207,6 +209,16 @@ struct FullscreenDraw {
     bool onlyR32Float = false, redOnly = false, noBlend = false, noDepthStencil = false;
     bool onlyRGBA32Float = false, rgbaWrites = false;
 };
+struct TileDraw {
+    FullscreenDraw raster;
+    unsigned firstInstance = 0, instances = 0;
+    bool verifiedBindings = false, preciseMath = false;
+    // Certify exact binary32 dimension reciprocals and correctly rounded rcp_iflag(6).
+    bool exactReciprocals = false;
+};
+std::optional<unsigned> tileVertexBase(const Kernel &vertex, const Kernel &fragment, const TileDraw &draw,
+                                       std::span<const uint32_t> dims, std::span<const uint32_t> divisor,
+                                       std::span<const uint32_t> origins);
 // One interleaved stream starting at buffer(0), offsets and stride in bytes.
 // verifiedFloatFetch certifies that the external fetch is pure per-vertex
 // float32, identity row/channel mapping, no indexing or instance adjustment.

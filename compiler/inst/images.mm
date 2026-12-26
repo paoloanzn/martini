@@ -943,7 +943,9 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
         auto k = native::compile(bytes, {});
         if (k.route != route)
             throw std::runtime_error(std::string("unexpected fullscreen route: ") + path);
-        auto options = route == native::Route::AttributeVertex ? precise : nil;
+        auto options = route == native::Route::AttributeVertex || route == native::Route::TileVertex
+                           ? precise
+                           : nil;
         auto function =
             route == native::Route::AlphaDepth ? nil : metalFunction(k.source, entry, path, options);
         return Stage{path, std::move(k), function};
@@ -1093,6 +1095,108 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
     };
     const auto &literal = fragmentPrograms[8];
     auto colorPS = compile(literal.path, literal.sha, native::Route::Fragment, @"specialized");
+    auto renderRGBA = [&](id<MTLFunction> vertex, id<MTLFunction> fragment, const char *path,
+                          const auto &encode) {
+        auto pipeline = [MTLRenderPipelineDescriptor new];
+        pipeline.vertexFunction = vertex;
+        pipeline.fragmentFunction = fragment;
+        pipeline.colorAttachments[0].pixelFormat = rgbaTarget.pixelFormat;
+        NSError *error = nil;
+        auto state = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
+        if (!state)
+            throw std::runtime_error(error.localizedDescription.UTF8String);
+        std::vector<uint32_t> pixels(width * height * 4);
+        for (unsigned i = 0; i < pixels.size(); ++i)
+            pixels[i] = 0x40000000u + i;
+        [rgbaTarget replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:width * 16];
+        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = rgbaTarget;
+        pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        auto cb = [queue commandBuffer];
+        auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+        [enc setRenderPipelineState:state];
+        [enc setCullMode:MTLCullModeNone];
+        encode(enc);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted)
+            throw std::runtime_error(std::string("RGBA draw failed: ") + path);
+        [rgbaTarget getBytes:pixels.data() bytesPerRow:width * 16 fromRegion:region mipmapLevel:0];
+        return pixels;
+    };
+    constexpr struct {
+        const char *path, *sha;
+        unsigned type;
+    } tileVertices[] = {
+        {"0c/0cb180e8e0a447f0f7ee5bc9db1339b7a724c837808bbcf64b9a03645247026e.bin",
+         "893daf39c81242b1de9137557d37a9699dc7ad5a7831dfd38248657a9495eec3", 38},
+        {"a2/a200eee5c17e3d3953f11a0e6e09da62fcdc57a1593e5490b6608d3de7f7e4e8.bin",
+         "9731eeaa05f396e481d363e16a76690170811d08a0a8df3e84bd79978404ef21", 2},
+        {"16/167501e87c35655180a2b88fbc93f922401aa8f89288064b822c82319bc0d60f.bin",
+         "5065d3343ba9d8a5b8fb1aa9e94da0e144d08b57bcdd546ae209830d088e913d", 0},
+    };
+    const native::TileDraw tileDraw{.raster = {.firstVertex = 0,
+                                               .vertexCount = 6,
+                                               .samples = 1,
+                                               .nonIndexedTriangle = true,
+                                               .noCull = true,
+                                               .noCapture = true,
+                                               .noBlend = true,
+                                               .noDepthStencil = true,
+                                               .onlyRGBA32Float = true,
+                                               .rgbaWrites = true},
+                                    .firstInstance = 0,
+                                    .instances = 1,
+                                    .verifiedBindings = true,
+                                    .preciseMath = true,
+                                    .exactReciprocals = true};
+    // Two columns by four rows. Origin scales are distinct from the dimension reciprocals.
+    std::array<uint32_t, 21> dims{};
+    dims[17] = std::bit_cast<uint32_t>(64.f);
+    dims[18] = std::bit_cast<uint32_t>(128.f);
+    dims[19] = std::bit_cast<uint32_t>(3.f / 256);
+    dims[20] = std::bit_cast<uint32_t>(3.f / 512);
+    constexpr std::array<uint32_t, 3> divisor{1, 2, 6};
+    for (auto [path, sha, type] : tileVertices) {
+        auto vertex = compile(path, sha, native::Route::TileVertex, @"tiles");
+        const auto &k = vertex.kernel;
+        if (k.tileType != type)
+            throw std::runtime_error(std::string("unexpected tile type: ") + path);
+        // Force a full-span lookup: only the last word describes a visible tile.
+        unsigned expectedBase = type * 2 * 4;
+        std::vector<uint32_t> origins(expectedBase + 1, 0xffffffffu);
+        for (auto [ox, oy] : {std::pair{28u, 60u}, std::pair{60u, 120u}}) {
+            origins.back() = ox | (oy << 16);
+            auto base = native::tileVertexBase(k, colorPS.kernel, tileDraw, dims, divisor, origins);
+            if (base != expectedBase || native::tileVertexBase(k, colorPS.kernel, tileDraw, dims, divisor,
+                                                               std::span(origins).first(expectedBase)))
+                throw std::runtime_error(std::string("incorrect tile origin range: ") + path);
+            auto pixels = renderRGBA(vertex.function, colorPS.function, path, [&](id<MTLRenderCommandEncoder> enc) {
+                [enc setVertexBytes:origins.data() length:std::span(origins).size_bytes() atIndex:0];
+                [enc setVertexBytes:dims.data() length:sizeof(dims) atIndex:1];
+                [enc setVertexBytes:&*base length:sizeof(*base) atIndex:2];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                        vertexStart:tileDraw.raster.firstVertex
+                        vertexCount:tileDraw.raster.vertexCount
+                      instanceCount:tileDraw.instances
+                       baseInstance:tileDraw.firstInstance];
+            });
+            // In normalized screen space the 32-pixel quad starts 8 pixels left and above
+            // the scaled origin. Metal flips Y. The second rectangle clips at the right edge.
+            float left = ox * (3.f / 256) - 8.f / 64;
+            float top = 1.f - oy * (3.f / 512) - 8.f / 128;
+            for (unsigned i = 0; i < pixels.size(); ++i) {
+                float x = (i / 4 % width + 0.5f) / width, y = (i / 4 / width + 0.5f) / height;
+                bool inside = x >= left && x < left + 32.f / 64 && y >= top && y < top + 32.f / 128;
+                uint32_t expected = inside ? std::bit_cast<uint32_t>(literal.expected[i % 4]) : 0x40000000u + i;
+                if (pixels[i] != expected)
+                    throw std::runtime_error(std::string("tile vertex raster mismatch: ") + path);
+            }
+        }
+    }
+    puts("Tile vertex types 38, 2 and 0 matched exact colors, clipped edges and untouched background");
     // A constant fragment cannot distinguish the near and far planes. Probe raster Z separately
     // without enabling depth/stencil or consuming any exported vertex parameters.
     const std::string attributeOracle = R"(#include <metal_stdlib>
@@ -1180,44 +1284,20 @@ fragment float4 probeZ(float4 p [[position]]) { return float4(p.z); }
                 throw std::runtime_error("accepted nonfinite vertex position");
         }
         auto render = [&](bool reference, id<MTLFunction> fragment) {
-            auto pipeline = [MTLRenderPipelineDescriptor new];
-            pipeline.vertexFunction = reference ? projected : vertex.function;
-            pipeline.fragmentFunction = fragment;
-            pipeline.colorAttachments[0].pixelFormat = rgbaTarget.pixelFormat;
-            NSError *error = nil;
-            auto state = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
-            if (!state)
-                throw std::runtime_error(error.localizedDescription.UTF8String);
-            std::vector<uint32_t> pixels(width * height * 4);
-            for (unsigned i = 0; i < pixels.size(); ++i)
-                pixels[i] = 0x40000000u + i;
-            [rgbaTarget replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:width * 16];
-            auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
-            pass.colorAttachments[0].texture = rgbaTarget;
-            pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
-            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-            auto cb = [queue commandBuffer];
-            auto enc = [cb renderCommandEncoderWithDescriptor:pass];
-            [enc setRenderPipelineState:state];
-            [enc setCullMode:MTLCullModeNone];
-            if (reference) {
-                [enc setVertexBytes:clip.data() length:sizeof(clip) atIndex:0];
-            } else {
-                [enc setVertexBytes:stream.data() length:stream.size() * sizeof(float) atIndex:0];
-                [enc setVertexBytes:layout->data() length:sizeof(*layout) atIndex:1];
-                if (transform)
-                    [enc setVertexBytes:params.data() length:params.size() * sizeof(float) atIndex:2];
-            }
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle
-                    vertexStart:draw.raster.firstVertex
-                    vertexCount:draw.raster.vertexCount];
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if (cb.status != MTLCommandBufferStatusCompleted)
-                throw std::runtime_error("attribute draw failed");
-            [rgbaTarget getBytes:pixels.data() bytesPerRow:width * 16 fromRegion:region mipmapLevel:0];
-            return pixels;
+            return renderRGBA(reference ? projected : vertex.function, fragment, path,
+                              [&](id<MTLRenderCommandEncoder> enc) {
+                if (reference) {
+                    [enc setVertexBytes:clip.data() length:sizeof(clip) atIndex:0];
+                } else {
+                    [enc setVertexBytes:stream.data() length:stream.size() * sizeof(float) atIndex:0];
+                    [enc setVertexBytes:layout->data() length:sizeof(*layout) atIndex:1];
+                    if (transform)
+                        [enc setVertexBytes:params.data() length:params.size() * sizeof(float) atIndex:2];
+                }
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                        vertexStart:draw.raster.firstVertex
+                        vertexCount:draw.raster.vertexCount];
+            });
         };
         auto reference = render(true, probeZ);
         if (reference != render(false, probeZ))

@@ -13,16 +13,18 @@ static bool writeDXIL(void *ctx, const uint8_t *bytes, size_t n) {
 static void verifyGraphics(id<MTLDevice> device, const native::Kernel &k) {
     NSError *error = nil;
     MTLCompileOptions *options = nil;
-    if (k.route == native::Route::Mesh || k.attributeTransform) {
+    if (k.route == native::Route::Mesh || k.route == native::Route::TileVertex || k.attributeTransform) {
         options = [MTLCompileOptions new];
         options.mathMode = MTLMathModeSafe;
     }
     auto library = [device newLibraryWithSource:@(k.source.c_str()) options:options error:&error];
     bool attribute = k.route == native::Route::AttributeVertex;
-    bool vertex = attribute || k.route == native::Route::Vertex;
-    auto function = [library newFunctionWithName:attribute ? @"attributes"
-                                                 : vertex  ? @"fullscreen"
-                                                           : @"specialized"];
+    bool tile = k.route == native::Route::TileVertex;
+    bool vertex = attribute || tile || k.route == native::Route::Vertex;
+    auto function = [library newFunctionWithName:tile        ? @"tiles"
+                                                 : attribute ? @"attributes"
+                                                 : vertex    ? @"fullscreen"
+                                                             : @"specialized"];
     auto type = k.route == native::Route::Mesh ? MTLFunctionTypeMesh
                 : vertex                       ? MTLFunctionTypeVertex
                                                : MTLFunctionTypeFragment;
@@ -63,6 +65,12 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
                    k.meshIndirectSource.empty() ? ", direct only" : "");
         if (k.meshLinear)
             printf("  origin user[9]+%u at slot %u\n", k.meshOrigin.offset, k.meshSkin ? 6u : 4u);
+        puts(k.source.c_str());
+        return 0;
+    }
+    if (k.route == native::Route::TileVertex && device) {
+        verifyGraphics(device, k);
+        printf("tile vertex: type %u, require tileVertexBase and six vertices per instance\n", k.tileType);
         puts(k.source.c_str());
         return 0;
     }
@@ -212,7 +220,8 @@ int main(int argc, char **argv) try {
                  materials = 0, depths = 0;
         std::string verifiedFragment, verifiedVertices[2];
         bool verifiedMesh[2][3]{};
-        unsigned vertices = 0, attributes = 0, vertexFallback = 0, meshes = 0, meshCandidates = 0;
+        unsigned vertices = 0, attributes = 0, tileVertices = 0, vertexFallback = 0, meshes = 0,
+                 meshCandidates = 0;
         fs::create_directories(".build/native");
         // Fixed offline specialization. Only root constants, not table addresses.
         uint32_t roots[9] = {0, 0, 0, 0, 0, 16, 0, 0, 4};
@@ -270,6 +279,9 @@ int main(int argc, char **argv) try {
                     case native::Route::PixelFallback:
                         label = "pixel-fallback";
                         break;
+                    case native::Route::TileVertex:
+                        label = "tile-vertex";
+                        break;
                     case native::Route::AttributeVertex:
                         label = k.attributeTransform ? "attribute-affine" : "attribute-vertex";
                         break;
@@ -314,6 +326,11 @@ int main(int argc, char **argv) try {
                     continue;
                 case native::Route::VertexFallback:
                     ++vertexFallback;
+                    continue;
+                case native::Route::TileVertex:
+                    if (!tileVertices)
+                        verifyGraphics(device, k);
+                    ++tileVertices;
                     continue;
                 case native::Route::AttributeVertex:
                     verifyGraphics(device, k);
@@ -389,8 +406,8 @@ int main(int argc, char **argv) try {
                 printf("%u blocked at %s\n", n, key.c_str());
         }
         printf("%u position-only mesh candidates, %u mesh fallbacks\n", meshCandidates, meshes);
-        printf("%u fullscreen and %u attribute vertex candidates, %u vertex fallbacks\n", vertices,
-               attributes, vertexFallback);
+        printf("%u tile, %u fullscreen and %u attribute vertex candidates, %u vertex fallbacks\n",
+               tileVertices, vertices, attributes, vertexFallback);
         printf("%u literal, %u material, %u uniform color, %u parity, %u conditional alpha, %u conditional "
                "radial and %u "
                "conditional depth "
@@ -399,8 +416,8 @@ int main(int argc, char **argv) try {
                pixels, materials, uniforms, parity, alpha, radial, depths, pixelFallback);
         printf("%u native compute candidates, %u compute fallbacks, %u invalid containers\n", compiled,
                fallback, invalid);
-        unsigned candidates = compiled + pixels + uniforms + parity + materials + alpha + radial + vertices +
-                              attributes + depths + meshCandidates;
+        unsigned candidates = tileVertices + compiled + pixels + uniforms + parity + materials + alpha +
+                              radial + vertices + attributes + depths + meshCandidates;
         unsigned scanned = candidates + fallback + pixelFallback + vertexFallback + meshes;
         printf("%u/%u (%.2f%%) offline native candidates across supported stages\n", candidates, scanned,
                scanned ? 100.0 * candidates / scanned : 0.0);

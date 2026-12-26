@@ -1341,6 +1341,28 @@ static bool compatibleColor(const Kernel &vertex, const Kernel &fragment, const 
     return vertex.route == Route::Vertex && !draw.firstVertex && draw.vertexCount == 3 &&
            compatibleTarget(fragment, draw);
 }
+std::optional<unsigned> tileVertexBase(const Kernel &vertex, const Kernel &fragment, const TileDraw &draw,
+                                       std::span<const uint32_t> dims, std::span<const uint32_t> divisor,
+                                       std::span<const uint32_t> origins) {
+    if (vertex.route != Route::TileVertex || vertex.tileType >= 64 || fragment.route != Route::Fragment ||
+        !compatibleTarget(fragment, draw.raster) || draw.raster.firstVertex || draw.raster.vertexCount != 6 ||
+        draw.firstInstance || !draw.instances || !draw.verifiedBindings || !draw.preciseMath ||
+        !draw.exactReciprocals || dims.size() < 21 || divisor.size() < 3 || divisor[2] != 6)
+        return std::nullopt;
+    unsigned base = vertex.tileType;
+    for (unsigned j = 0; j < 2; ++j) {
+        float extent = std::bit_cast<float>(dims[17 + j]), scale = std::bit_cast<float>(dims[19 + j]);
+        if (!(extent >= 32 && extent <= 16384) || extent != std::trunc(extent) ||
+            !std::has_single_bit(unsigned(extent)) || !std::isnormal(scale) || scale <= 0 ||
+            !std::isfinite(std::fma(131070.f, scale, -1.f)))
+            return std::nullopt;
+        base *= unsigned(extent) / 32;
+    }
+    uint64_t end = uint64_t(base) + draw.instances;
+    if (end > origins.size() || end > (1ull << 30))
+        return std::nullopt;
+    return base;
+}
 std::optional<std::array<uint32_t, 2>> attributeLayout(const Kernel &vertex, const Kernel &fragment,
                                                        const AttributeDraw &draw,
                                                        std::span<const float> stream,
@@ -1908,7 +1930,7 @@ bool ShaderIR::validSites() const {
                     ? (op != "compute" && op != "tile_fill" && op != "d16_copy" && op != "mesh_position" &&
                        op != "mesh_cascade" && op != "mesh_linear" && op != "mesh_depth" && !skinStage(op) &&
                        op != "vertex" && op != "attribute_vertex" && op != "attribute_affine" &&
-                       !pixelStage(op))
+                       op != "tile_vertex" && !pixelStage(op))
                     : !input)
                 return false;
             continue;
@@ -1946,9 +1968,11 @@ static int recordsFor(std::span<const uint8_t> container, Coverage &ir, bool dia
         if (stage == "mesh_position" || stage == "mesh_cascade" || stage == "mesh_linear" ||
             stage == "mesh_depth" || skinStage(stage))
             return -4;
-        return (stage == "vertex" || stage == "attribute_vertex" || stage == "attribute_affine") ? -3
-               : pixelStage(stage)                                                               ? -2
-                                                                                                 : 1;
+        return (stage == "vertex" || stage == "attribute_vertex" || stage == "attribute_affine" ||
+                stage == "tile_vertex")
+                   ? -3
+               : pixelStage(stage) ? -2
+                                   : 1;
     }
     return count;
 }
@@ -2284,6 +2308,43 @@ float4 legacy(float4 a, float b) {
         if (k.guarded)
             k.source += "    if(p.x>=dst.get_width() || p.y>=dst.get_height()) return;\n";
         k.source += "    dst.write(float4(as_type<float>(" + to_string(k.tileBits) + "u)),p);\n}\n";
+        return k;
+    }
+    if (stage == "tile_vertex") {
+        auto readSite = [&](unsigned i, std::string_view name, unsigned table, unsigned offset,
+                            unsigned stride, unsigned displacement, unsigned width) {
+            auto &r = ir.operations[i];
+            return std::string_view(r.name) == name && r.table == table && r.offset == offset &&
+                   r.stride == stride && r.displacement == displacement && r.width == width;
+        };
+        if (mode != Reduction::Direct || count != 5 || ir.blocks.size() != 1 ||
+            ir.operations[0].width >= 64 || !readSite(1, "s_buffer_load_dwordx4", 9, 32, 288, 68, 4) ||
+            !readSite(2, "s_buffer_load_dword", 8, 5696, 0, 8, 1) ||
+            !readSite(3, "buffer_load_dword", 9, 0, 4, 0, 1) ||
+            std::string_view(ir.operations[4].name) != "exp" || ir.operations[4].width != 4) {
+            ir.rejection = "lower:tile-vertex";
+            return {Route::VertexFallback};
+        }
+        Kernel k{Route::TileVertex};
+        k.tileType = ir.operations[0].width;
+        k.input = {9, 0, 4};
+        k.uniform = {9, 32, 84};
+        // For d=6 the checked reciprocal and refinement yield 0x2aaaaaaa;
+        // mulhi(id,q) and both correction predicates are zero for IDs 0..5.
+        k.source = R"(#include <metal_stdlib>
+using namespace metal;
+vertex float4 tiles(uint id [[vertex_id]], uint instance [[instance_id]],
+    device const uint *origins [[buffer(0)]], constant float *dims [[buffer(1)]],
+    constant uint &base [[buffer(2)]]) {
+    uint packed=origins[base+instance];
+    float2 xy=float2(packed&65535,packed>>16)*2.0f;
+    uint j=id+(id>2 ? 2 : 0);
+    float2 corner=float2(float(j&2)-0.5f,0.5f-float((j<<1)&2));
+    float2 origin=fma(xy,float2(dims[19],dims[20]),float2(-1));
+    float2 tile=32.0f/float2(dims[17],dims[18]);
+    return float4(fma(corner,tile,origin),0.0f,1.0f);
+}
+)";
         return k;
     }
     if (std::string_view(ir.operations.front().name) == "attribute_affine") {

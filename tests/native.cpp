@@ -343,6 +343,77 @@ int main(int argc, char **argv) {
                                 .redOnly = true,
                                 .noBlend = true,
                                 .noDepthStencil = true};
+    for (auto [prefix, type] : {std::pair{"0cb180e8e0a4", 38u}, {"a200eee5c17e", 2u}, {"167501e87c35", 0u}}) {
+        auto tile = native::compile(load(prefix), {});
+        assert(tile.route == Route::TileVertex && tile.tileType == type && !tile.source.empty());
+        native::TileDraw tiles{.raster = draw,
+                               .firstInstance = 0,
+                               .instances = 1,
+                               .verifiedBindings = true,
+                               .preciseMath = true,
+                               .exactReciprocals = true};
+        tiles.raster.vertexCount = 6;
+        auto bits = [](float x) { return std::bit_cast<uint32_t>(x); };
+        std::array<uint32_t, 21> dims{};
+        dims[17] = bits(64.f);
+        dims[18] = bits(128.f);
+        dims[19] = bits(1.f / 64);
+        dims[20] = bits(1.f / 128);
+        std::array<uint32_t, 3> divisor{0, 0, 6};
+        const unsigned base = type * 2 * 4; // Two columns and four rows of 32-pixel tiles.
+        std::vector<uint32_t> origins(base + 1);
+        auto index = [&] { return native::tileVertexBase(tile, fragment, tiles, dims, divisor, origins); };
+        assert(index() == base);
+        assert(!native::tileVertexBase(tile, near, tiles, dims, divisor, origins));
+        assert(!native::tileVertexBase(tile, fragment, tiles, std::span(dims).first(20), divisor, origins));
+        assert(!native::tileVertexBase(tile, fragment, tiles, dims, std::span(divisor).first(2), origins));
+        for (auto field : {&native::TileDraw::verifiedBindings, &native::TileDraw::preciseMath,
+                           &native::TileDraw::exactReciprocals}) {
+            tiles.*field = false;
+            assert(!index());
+            tiles.*field = true;
+        }
+        tiles.raster.firstVertex = 1;
+        assert(!index());
+        tiles.raster.firstVertex = 0;
+        tiles.raster.vertexCount = 3;
+        assert(!index());
+        tiles.raster.vertexCount = 6;
+        divisor[2] = 5;
+        assert(!index());
+        divisor[2] = 6;
+        for (unsigned axis : {17u, 18u, 19u, 20u}) {
+            auto saved = dims[axis];
+            for (auto invalid : {0u, 1u, bits(-1.f), 0x7f800000u, 0x7fc00000u}) {
+                dims[axis] = invalid;
+                assert(!index());
+            }
+            dims[axis] = saved;
+        }
+        for (float width : {16.f, 63.5f, 96.f, 32768.f}) {
+            dims[17] = bits(width);
+            assert(!index());
+        }
+        dims[17] = bits(64.f);
+        tiles.instances = 0;
+        assert(!index());
+        tiles.instances = 2;
+        assert(!index()); // The first origin fits, the second is missing.
+        origins.push_back(32u | (64u << 16));
+        assert(index() == base);
+        tiles.instances = UINT32_MAX;
+        assert(!index());
+        tiles.instances = 1;
+        tiles.firstInstance = 1;
+        assert(!index()); // Both origins fit, but the draw must start at instance zero.
+        tiles.firstInstance = 0;
+        dims[17] = bits(32.f);
+        dims[18] = bits(16384.f);
+        dims[19] = bits(1.f / 32);
+        dims[20] = bits(1.f / 16384);
+        origins.resize(type * 512 + 1);
+        assert(index() == type * 512);
+    }
     assert(native::canLinkFullscreen(near, fragment, draw) && native::canLinkFullscreen(far, fragment, draw));
     assert(!native::canLinkFullscreen(fragment, near, draw) && !native::canLinkFullscreen(near, near, draw));
     assert(!native::canLinkFullscreen(near, fragment, {}));
