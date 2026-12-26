@@ -1,0 +1,3 @@
+# Same limit as readability-function-cognitive-complexity in .clang-tidy.
+# Clippy also flags only scores strictly greater than the threshold.
+cognitive-complexity-threshold = 10

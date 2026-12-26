@@ -184,13 +184,25 @@ probe: .build/probe
 coverage: .build/native-scan
 	@$< "$(CONTAINERS)" --coverage
 
+# Closest Clippy equivalents of the .clang-tidy checks that are off by default.
+# Default rustc and Clippy lints cover the rest, including naming. clippy.toml
+# holds the complexity threshold and rustfmt.toml the format.
+CLIPPY_LINTS := -D warnings \
+	-D clippy::cognitive_complexity \
+	-D clippy::match_same_arms \
+	-D clippy::needless_continue \
+	-D clippy::needless_pass_by_value \
+	-D clippy::nonminimal_bool \
+	-D clippy::redundant_else \
+	-D clippy::renamed_function_params
+
 # Lint all offline translation units, even if an earlier one has findings.
 .PHONY: lint
 lint: $(WINMAC_LIB)
-	"$(RUST_BIN)/rustfmt" --edition 2024 --check compiler/frontend.rs
-	"$(RUST_BIN)/clippy-driver" --edition 2024 --crate-type staticlib --emit metadata -D warnings -L dependency=.build/winmac/debug/deps --extern winmac_shader=$(WINMAC_LIB) compiler/frontend.rs -o .build/clippy.rmeta
+	"$(RUST_BIN)/rustfmt" --check compiler/frontend.rs
 	clang-format -style='{BasedOnStyle: LLVM, IndentWidth: 4, ColumnLimit: 110}' --dry-run --Werror compiler/*.cpp compiler/*.h compiler/inst/*.mm tests/*.cpp
 	@status=0; sdk=$$(xcrun --show-sdk-path) || exit 1; \
+	CLIPPY_CONF_DIR=. "$(RUST_BIN)/clippy-driver" --edition 2024 --crate-type staticlib --emit metadata $(CLIPPY_LINTS) -L dependency=.build/winmac/debug/deps --extern winmac_shader=$(WINMAC_LIB) compiler/frontend.rs -o .build/clippy.rmeta || status=1; \
 	for src in compiler/*.cpp compiler/inst/*.mm tests/*.cpp; do \
 	    case "$$src" in *.mm) arc=-fobjc-arc;; *) arc=;; esac; \
 	    clang-tidy "$$src" -- -std=c++23 -isysroot "$$sdk" -iquote compiler $$arc -isystem /usr/local/include || status=1; \
