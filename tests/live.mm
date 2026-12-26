@@ -544,9 +544,9 @@ void guardedFlow(id<MTLDevice> device, id<MTLCommandQueue> queue) {
     if (ir.validSites() || native::lowerFlow(ir, {}).isFlow())
         throw std::runtime_error("masked write accepted without old register");
     sites[2].reads = {{257, 2}};
-    sites[1].guard = 2;
+    sites[1].guard = 2; // The comparison cannot supply its own guard.
     if (ir.validSites())
-        throw std::runtime_error("guarded comparison accepted");
+        throw std::runtime_error("self-guarded comparison accepted");
     sites[1].guard = 1;
     ir.conditions[2].argument = 5; // Not defined until after the first use of the guard.
     if (native::lowerFlow(ir, {}).isFlow())
@@ -576,6 +576,94 @@ void guardedFlow(id<MTLDevice> device, id<MTLCommandQueue> queue) {
                                                                              : i       ? 0xa5a5a5a5u
                                                                                        : 17u))
                 throw std::runtime_error("disabled lane changed an output or lost its old value");
+}
+
+// Each 32-byte row holds four merged VGPRs, a conditional lane marker and padding.
+void guardedLoad(id<MTLDevice> device, id<MTLCommandQueue> queue, uint32_t width) {
+    using Atom = native::Condition::Atom;
+    constexpr uint64_t literal = 1ull << 32;
+    constexpr uint32_t sentinel = 0xcafe1000u;
+    native::ShaderIR ir;
+    ir.inputs = {{256, 1}};
+    ir.conditions = {{Atom::Constant, 0, 0, 0, true},
+                     {Atom::Constant, UINT64_MAX, 1, 1, true},
+                     {Atom::Lane, 3, 0, 1, false},
+                     {Atom::Lane, 4, 0, 1, false},
+                     {Atom::Lane, 3, 0, 3, false}};
+    native::Record load{{}, {}, {2}, width, 0, 0, 1, 0, 0, 7, 0};
+    snprintf(load.name, sizeof load.name, "buffer_load_dwordx%u", width);
+    ir.opcodes = {"v_lshlrev_b32", "v_cmp_gt_u32",         "v_mov_b32",
+                  load.name,       "buffer_store_dwordx4", "buffer_store_dword"};
+    ir.blocks.resize(1);
+    auto &sites = ir.blocks.front().instructions;
+    // The second comparison (17 > lane) would also pass for lanes 0..6 without its guard.
+    sites = {{0, {{256, 1}}, {{257, 2}}, 1}, {1, {{256, 1}}, {{106, 3}}, 1}, {1, {{256, 1}}, {{106, 4}}, 2}};
+    ir.operations = {{"compute_flow", {}, {}, 32, 0, 1, 1, 0, UINT32_MAX, UINT32_MAX, 0},
+                     {"local", {1}, {}, 0, 0, 0, 0, 0, UINT32_MAX, UINT32_MAX, 0},
+                     {"v_lshlrev_b32", {2}, {literal | 5, 1}, 2, 0, 0, 0, 0, 0, 0, 0},
+                     {"v_cmp_gt_u32", {3}, {1, literal | 6}, 2, 0, 0, 0, 0, 0, 1, 0},
+                     {"v_cmp_gt_u32", {4}, {literal | 17, 1}, 2, 0, 0, 0, 0, 0, 2, 0}};
+    native::Instruction read{3, {{257, 2}}, {}, 2}, write{4, {{257, 2}}, {}, 1};
+    native::Record store{"buffer_store_dwordx4", {}, {2}, 4, 0, 32, 1, 0, 0, 8, 0};
+    for (uint32_t j = 0; j < 4; ++j) {
+        native::RegisterValue old{258 + j, 5 + 2 * j}, next{old.reg, old.value + 1};
+        sites.push_back({2, {}, {old}, 1});
+        ir.operations.push_back(
+            {"v_mov_b32", {old.value}, {literal | (sentinel + j)}, 1, 0, 0, 0, 0, 0, 3 + j, 0});
+        if (j < width) {
+            read.reads.push_back(old);
+            read.writes.push_back(next);
+            load.dst[j] = next.value;
+        }
+        write.reads.push_back(j < width ? next : old);
+        store.src[1 + j] = write.reads.back().value;
+    }
+    sites.insert(sites.end(), {read, write, {5, {{257, 2}, {256, 1}}, {}, 4}});
+    ir.operations.insert(ir.operations.end(),
+                         {load, store, {"buffer_store_dword", {}, {2, 1}, 1, 0, 32, 1, 16, 0, 9, 0}});
+    if (!ir.validSSA() || !ir.validSites())
+        throw std::runtime_error("invalid guarded load fixture");
+    auto k = native::lowerFlow(ir, {});
+    if (!k.isFlow() || k.flow.size() != 2 || k.boundedSource.empty())
+        throw std::runtime_error("missing bounded guarded load");
+    sites[load.index].reads.pop_back(); // Keep the address and all but the last old VGPR.
+    if (!ir.validSSA() || ir.validSites() || native::lowerFlow(ir, {}).isFlow())
+        throw std::runtime_error("guarded load accepted without its last old VGPR");
+
+    // Lane 21 can read only the first width-1 words. Lane 31 can store just two.
+    const uint32_t bytes[] = {21 * 32 + 4 * (width - 1), 31 * 32 + 8};
+    uint32_t data[32][8], expected[32][8];
+    memset(expected, 0xa5, sizeof expected);
+    for (unsigned lane = 0; lane < 32; ++lane) {
+        for (unsigned j = 0; j < 8; ++j)
+            data[lane][j] = 0x81000000u + lane * 8 + j;
+        for (unsigned j = 0; j < (lane == 31 ? 2u : 4u); ++j) {
+            bool enabled = lane > 6 && j < width;
+            bool inBounds = lane < 21 || (lane == 21 && j < width - 1);
+            expected[lane][j] = enabled ? (inBounds ? data[lane][j] : 0u) : sentinel + j;
+        }
+        if (lane > 6 && lane < 17)
+            expected[lane][4] = lane;
+    }
+    auto input = [device newBufferWithBytes:data length:sizeof data options:MTLResourceStorageModeShared];
+    auto output = [device newBufferWithLength:sizeof expected options:MTLResourceStorageModeShared];
+    if (!input || !output)
+        throw std::runtime_error("guarded load allocation failed");
+    memset(output.contents, 0xa5, output.length);
+    auto pipeline = native::compileMetal(device, k.boundedSource);
+    auto cb = [queue commandBuffer];
+    auto encoder = [cb computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline.state];
+    [encoder setBuffer:input offset:0 atIndex:0];
+    [encoder setBuffer:output offset:0 atIndex:1];
+    [encoder setBytes:bytes length:sizeof bytes atIndex:7];
+    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [encoder endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted || memcmp(input.contents, data, sizeof data) ||
+        memcmp(output.contents, expected, sizeof expected))
+        throw std::runtime_error(ir.opcodes[3] + ": guarded load, marker or padding mismatch");
 }
 
 void rawFlow(const std::filesystem::path &containers, id<MTLDevice> device, id<MTLCommandQueue> queue,
@@ -975,6 +1063,8 @@ void test(const std::filesystem::path &containers, const char *path) {
     rawFlow(containers, device, queue, stock);
     guardedFlow(device, queue);
     if (martini_aggressive()) {
+        for (uint32_t width : {2u, 3u, 4u})
+            guardedLoad(device, queue, width);
         boundFlow(containers, device, queue, stock);
         fullscreen(containers, device, queue);
     }

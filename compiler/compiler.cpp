@@ -1,3 +1,4 @@
+#include <set>
 #include "compiler.h"
 #include <algorithm>
 #include <array>
@@ -2187,13 +2188,34 @@ bool ShaderIR::validSites() const {
             return false;
         if (inst.guard != 1) {
             auto &header = operations.front();
-            if (std::string_view(header.name) != "compute_flow" || header.displacement ||
+            if (std::string_view(header.name) != "compute_flow" || header.displacement > 1 ||
                 inst.guard >= conditions.size())
                 return false;
             std::string_view op = r.name;
             if (op.starts_with("buffer_store_") || op == "image_store") {
                 if (!inst.writes.empty())
                     return false;
+            } else if (op.starts_with("v_cmp_") || op.starts_with("v_cmpx_")) {
+                // The BDD uses the raw, low comparison SSA word. An inactive
+                // lane contributes zero to a direct mask consumer, not old VCC.
+                if (inst.writes.empty() || inst.writes.size() > 2 || inst.writes[0].value != r.dst[0] ||
+                    (op.starts_with("v_cmpx_") ? inst.writes[0].reg != 126 : inst.writes[0].reg > 106) ||
+                    (inst.writes.size() == 2 && inst.writes[1].reg != inst.writes[0].reg + 1))
+                    return false;
+                std::vector<uint32_t> todo{inst.guard};
+                std::set<uint32_t> seen;
+                while (!todo.empty()) {
+                    auto node = todo.back();
+                    todo.pop_back();
+                    if (node <= 1 || !seen.insert(node).second)
+                        continue;
+                    auto &test = conditions[node];
+                    if (test.low >= node || test.high >= node ||
+                        (test.atom == Condition::Atom::Lane && test.argument == r.dst[0]))
+                        return false;
+                    todo.push_back(test.low);
+                    todo.push_back(test.high);
+                }
             } else {
                 bool load = op.starts_with("buffer_load_") || op == "image_load";
                 size_t width = load ? r.width : 1;

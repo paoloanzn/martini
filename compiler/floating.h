@@ -63,8 +63,8 @@ inline std::optional<std::string> floatExpression(std::string_view op, std::span
     const auto a = source(0), b = source(1);
     if (args.size() == 3) {
         if (op == "v_min3_f32" || op == "v_max3_f32")
-            return std::string(op == "v_min3_f32" ? "fpMin3(" : "fpMax3(") + a + ", " + b + ", " +
-                   source(2) + ")";
+            return std::string(op == "v_min3_f32" ? "fpMin3(" : "fpMax3(") + a + ", " + b + ", " + source(2) +
+                   ")";
         if (op == "v_med3_f32")
             return "fpMedian(" + a + ", " + b + ", " + source(2) + ")";
         if (op == "v_fma_f32" || (op == "v_fmac_f32" && !((absMask | negMask) & 4u)) ||
@@ -74,16 +74,26 @@ inline std::optional<std::string> floatExpression(std::string_view op, std::span
     }
     if (op.starts_with("v_cmp_")) {
         std::string_view rel = op.substr(6);
+        // Preserve the distinction between ordered LG and unordered NEQ.
+        if (rel == "f_f32" || rel == "tru_f32")
+            return rel == "f_f32" ? "0u" : "1u";
+        if (rel == "o_f32" || rel == "u_f32")
+            return std::string(rel == "o_f32" ? "uint(!(" : "uint((") + "isnan(" + a + ") || isnan(" + b +
+                   ")))";
+        bool invert = rel.starts_with("n");
+        if (invert)
+            rel.remove_prefix(1);
+        if (rel == "lg_f32")
+            return std::string(invert ? "uint(!(" : "uint((") + a + " < " + b + " || " + a + " > " + b + "))";
         std::string sign = rel == "lt_f32"   ? " < "
                            : rel == "le_f32" ? " <= "
                            : rel == "gt_f32" ? " > "
                            : rel == "ge_f32" ? " >= "
                            : rel == "eq_f32" ? " == "
-                           : rel == "lg_f32" ? " != "
                                              : "";
         if (sign.empty())
             return std::nullopt;
-        return "uint(" + a + sign + b + ")";
+        return invert ? "uint(!(" + a + sign + b + "))" : "uint(" + a + sign + b + ")";
     }
     if (op == "v_max_f32" || op == "v_min_f32")
         return std::string(op == "v_max_f32" ? "fpMax(" : "fpMin(") + a + ", " + b + ")";

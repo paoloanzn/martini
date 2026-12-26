@@ -2282,9 +2282,9 @@ int main(int argc, char **argv) {
     };
     // The specialized path still requires depth one. General flow reaches
     // instruction guards even for CS_ShadeAlpha (4x4x2) and the 4x4x4 case.
-    rejectedFlow("b80cd30e37e3", "front:geometry", "flow.reject.flow-guard-loop", 533);
-    rejectedFlow("a64f464c720e", "front:geometry", "flow.reject.flow-guard-loop", 62);
-    rejectedFlow("df11dcd012cd", "front:control-flow", "flow.reject.flow-guard-loop", 31);
+    rejectedFlow("b80cd30e37e3", "front:geometry", "flow.reject.flow-guard-branch", 533);
+    rejectedFlow("a64f464c720e", "front:geometry", "flow.reject.flow-guard-branch", 62);
+    rejectedFlow("df11dcd012cd", "front:control-flow", "flow.reject.flow-guard-branch", 31);
     rejectedFlow("0deb101f3fa1", "front:control-flow", "flow.reject.flow-branch", 5);
     rejectedFlow("0dec87e3f4dc", "front:control-flow", "flow.reject.flow-loop", 37);
     // The static eight-word CBV and two-channel image load now pass.

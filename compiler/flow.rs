@@ -7,7 +7,9 @@
 //! compute_flow: width/stride/offset = group X/Y/Z. Header displacement 1
 //! requires cyclic execution and an independent termination proof. ALU width
 //! is source count; s_cmpk retains its opcode and has an extended literal RHS;
-//! compares define one boolean at dst[0], even for Wave64. v_cndmask_b32
+//! compares define one raw boolean at dst[0], even for Wave64. A guarded
+//! compare has no old VGPR: its Lane atom is raw, but a direct cndmask
+//! sees guard && raw. Structured carries cmpx's EXEC effect. v_cndmask_b32
 //! sources are false, true, condition; s_cselect_b32 is true, false, SCC.
 //! Header packed_xy=1 requires RNE, safe math, normal finite or signed-zero
 //! FP32 inputs/intermediates/results and in-range truncating conversions.
@@ -229,18 +231,22 @@ impl UniformMasks {
         let LaneExit::Branch { when, .. } = st.exits[block] else {
             return None;
         };
-        // A repeated test may have folded on this path. Neither direction
-        // of a disagreement with the original mask may be reachable.
-        for set in [false, true] {
-            if st
-                .bools
-                .meet(&[(st.reach[block], true), (mask, set), (when, set != nz)])
-            {
-                return None;
-            }
-        }
-        Some(())
+        mask_exit(st, block, mask, when, nz)
     }
+}
+
+// A repeated test may fold on the incoming paths. Neither direction of
+// disagreement with the original mask is allowed on a reachable lane.
+fn mask_exit(st: &Structured, block: usize, mask: Bool, when: Bool, nz: bool) -> Option<()> {
+    for set in [false, true] {
+        if st
+            .bools
+            .meet(&[(st.reach[block], true), (mask, set), (when, set != nz)])
+        {
+            return None;
+        }
+    }
+    Some(())
 }
 
 struct Order {
@@ -278,11 +284,6 @@ fn order(p: &Program, st: &Structured, allow_guards: bool) -> Result<Order, &'st
             }
         }
     }
-    // A guarded loop needs loop-carried inactive values, not just a
-    // forward-path definition. Diagnose it before inspecting its exits.
-    if guarded && result.len() != pending.len() {
-        return Err("flow-guard-loop");
-    }
     let branch_error = if guarded {
         "flow-guard-branch"
     } else {
@@ -290,14 +291,19 @@ fn order(p: &Program, st: &Structured, allow_guards: bool) -> Result<Order, &'st
     };
     let mut vcc = false;
     for (block, b) in p.blocks.iter().enumerate() {
-        if st.guards[block].len() != b.insts.len() {
+        if st.guards[block].len() != b.insts.len()
+            || b.preds.iter().any(|&pred| pred >= p.blocks.len())
+        {
             return Err("flow-cfg");
+        }
+        // A synthetic jump block can be empty, with only its CFG edge.
+        if matches!((b.exit, st.exits[block]), (Exit::Jump(x), LaneExit::Jump(y)) if x == y) {
+            continue;
         }
         let last = b.insts.last().ok_or("flow-cfg")?;
         match (b.exit, st.exits[block]) {
             (Exit::End, LaneExit::End)
                 if last.name() == "s_endpgm" && last.fields == (Fields::Sopp { imm: 0 }) => {}
-            (Exit::Jump(x), LaneExit::Jump(y)) if x == y => (),
             (
                 Exit::Branch { taken, not_taken },
                 LaneExit::Branch {
@@ -326,26 +332,27 @@ fn order(p: &Program, st: &Structured, allow_guards: bool) -> Result<Order, &'st
             _ => return Err(branch_error),
         }
     }
+    let masks = if vcc {
+        Some(UniformMasks::new(p).ok_or(branch_error)?)
+    } else {
+        None
+    };
     if result.len() == pending.len() {
-        let masks = if vcc {
-            Some(UniformMasks::new(p).ok_or(branch_error)?)
-        } else {
-            None
-        };
         return Ok(Order {
             blocks: result,
             loops: None,
             masks,
         });
     }
-    if vcc {
-        return Err("flow-loop");
-    }
-    let (blocks, loops) = Loops::prove(p, st).ok_or("flow-loop")?;
+    let (blocks, loops) = Loops::prove(p, st).ok_or(if guarded {
+        "flow-guard-loop"
+    } else {
+        "flow-loop"
+    })?;
     Ok(Order {
         blocks,
         loops: Some(loops),
-        masks: None,
+        masks,
     })
 }
 
@@ -364,6 +371,87 @@ impl Loops {
         a == b
     }
 
+    // A loop may narrow and restore EXEC. A join of such masks needs no
+    // runtime phi only if all edges bring the same resolved function. Check
+    // both halves on each edge. Never admit a symbolic mask as scalar data.
+    fn control(p: &Program, st: &Structured, id: usize) -> Option<()> {
+        let b = &p.blocks[id];
+        let mut low = None;
+        let mut high = None;
+        for phi in &b.phis {
+            match phi.reg {
+                Reg::V(_) | Reg::S(0..=105) => (),
+                Reg::S(EXEC) => low = Some(phi),
+                Reg::S(127) if p.wave64 => high = Some(phi),
+                _ => return None,
+            }
+        }
+        if p.wave64
+            && (low.is_some() != high.is_some()
+                || b.insts.iter().any(|i| {
+                    i.write(Reg::S(EXEC)).is_some() != i.write(Reg::S(EXEC + 1)).is_some()
+                }))
+        {
+            return None;
+        }
+        if let Some(lo) = low {
+            let mask = st.masks.get(&lo.value)?;
+            if !st
+                .bools
+                .support(*mask)
+                .iter()
+                .all(|atom| matches!(atom, Atom::Uniform(_) | Atom::Lane(_)))
+                || lo
+                    .args
+                    .iter()
+                    .any(|arg| st.masks.get(arg).or_else(|| st.joined.get(arg)) != Some(mask))
+            {
+                return None;
+            }
+            if let Some(hi) = high
+                && (st.highs.get(&hi.value) != Some(&lo.value)
+                    || hi
+                        .args
+                        .iter()
+                        .zip(&lo.args)
+                        .any(|(h, l)| st.highs.get(h) != Some(l)))
+            {
+                return None;
+            }
+        }
+        let LaneExit::Branch { when, .. } = st.exits[id] else {
+            return Some(());
+        };
+        let last = b.insts.last()?;
+        match last.name() {
+            "s_cbranch_scc0" | "s_cbranch_scc1" => {
+                let flag = Atom::Uniform(last.read(Reg::Scc)?);
+                let (lo, hi) = if last.name() == "s_cbranch_scc1" {
+                    (Bool::FALSE, Bool::TRUE)
+                } else {
+                    (Bool::TRUE, Bool::FALSE)
+                };
+                (st.bools.node(when)? == (flag, lo, hi)).then_some(())
+            }
+            "s_cbranch_execz" | "s_cbranch_execnz" => {
+                let low = last.read(Reg::S(EXEC))?;
+                if p.wave64 && st.highs.get(&last.read(Reg::S(EXEC + 1))?) != Some(&low) {
+                    return None;
+                }
+                mask_exit(
+                    st,
+                    id,
+                    *st.masks.get(&low)?,
+                    when,
+                    last.name() == "s_cbranch_execnz",
+                )
+            }
+            // export() verifies the mask producer with dominating comparisons.
+            "s_cbranch_vccz" | "s_cbranch_vccnz" => Some(()),
+            _ => None,
+        }
+    }
+
     fn prove(p: &Program, st: &Structured) -> Option<(Vec<usize>, Self)> {
         let count = p.blocks.len();
         let mut seen = vec![false; count];
@@ -374,32 +462,7 @@ impl Loops {
                 blocks.push(id);
             } else if !std::mem::replace(seen.get_mut(id)?, true) {
                 let b = &p.blocks[id];
-                // No change to active lanes, including implicit cmpx and
-                // writes to either half of EXEC. WinMac can give ordinary
-                // scalar counter phis a symbolic mask too. Prove data by
-                // origin below; never allow a phi as a predicate or mask.
-                if b.insts
-                    .iter()
-                    .flat_map(|i| &i.writes)
-                    .any(|(reg, _)| matches!(reg, Reg::S(126 | 127)))
-                    || b.phis
-                        .iter()
-                        .any(|phi| !matches!(phi.reg, Reg::V(_) | Reg::S(0..=105)))
-                {
-                    return None;
-                }
-                if let LaneExit::Branch { when, .. } = st.exits[id] {
-                    let last = b.insts.last()?;
-                    let flag = Atom::Uniform(last.read(Reg::Scc)?);
-                    let (lo, hi) = match last.name() {
-                        "s_cbranch_scc0" => (Bool::TRUE, Bool::FALSE),
-                        "s_cbranch_scc1" => (Bool::FALSE, Bool::TRUE),
-                        _ => return None,
-                    };
-                    if st.bools.node(when)? != (flag, lo, hi) {
-                        return None;
-                    }
-                }
+                Self::control(p, st, id)?;
                 work.push((id, true));
                 work.extend(b.exit.successors().into_iter().map(|next| (next, false)));
             }
@@ -448,28 +511,39 @@ impl Loops {
     // Check each admitted phi against the completed data set and require
     // its source definition to be available at the corresponding edge.
     fn validate(&self, p: &Program, values: &Values) -> Option<()> {
+        // Position zero is block entry; a result is available only after
+        // its instruction, including the implicit old-VGPR reads of guards.
         let mut defs = HashMap::new();
         for &(reg, v) in &p.inputs {
-            defs.insert(v, (reg, 0));
+            defs.insert(v, (reg, 0, 0));
         }
         for (id, b) in p.blocks.iter().enumerate() {
             for phi in &b.phis {
-                defs.insert(phi.value, (phi.reg, id));
+                defs.insert(phi.value, (phi.reg, id, 0));
             }
-            for &(reg, v) in b.insts.iter().flat_map(|i| &i.writes) {
-                defs.insert(v, (reg, id));
+            for (index, i) in b.insts.iter().enumerate() {
+                for &(reg, v) in &i.writes {
+                    defs.insert(v, (reg, id, index + 1));
+                }
             }
         }
-        for b in &p.blocks {
+        for (id, b) in p.blocks.iter().enumerate() {
             for phi in &b.phis {
-                if !values.data.contains(&phi.value) {
-                    continue;
-                }
+                let data = values.data.contains(&phi.value);
                 for (&arg, &pred) in phi.args.iter().zip(&b.preds) {
-                    let &(reg, origin) = defs.get(&arg)?;
+                    let &(reg, origin, _) = defs.get(&arg)?;
                     if reg != phi.reg
-                        || !values.data.contains(&arg)
+                        || (data && !values.data.contains(&arg))
                         || !self.dominates(origin, pred)
+                    {
+                        return None;
+                    }
+                }
+            }
+            for (index, i) in b.insts.iter().enumerate() {
+                for &(reg, v) in &i.reads {
+                    let &(src, origin, ready) = defs.get(&v)?;
+                    if reg != src || !self.dominates(origin, id) || (origin == id && ready > index)
                     {
                         return None;
                     }
@@ -489,15 +563,102 @@ struct Values {
     tables: HashSet<Value>,
     // Low comparison SSA -> high SSA, if any. Require the exact pair at uses.
     lanes: HashMap<Value, Option<Value>>,
+    guarded_lanes: HashMap<Value, Bool>,
     uniform: HashSet<Value>,
     saved: HashMap<Value, Option<Value>>,
 }
 
 impl Values {
-    fn predicate(&self, st: &Structured, test: Bool, defined: &HashSet<Value>) -> Option<()> {
-        for atom in st.bools.support(test) {
+    // Atom::Lane denotes the raw compare; a direct mask consumer reads
+    // EXEC & raw. Verify equality when enabled and zero otherwise, even
+    // when the guard has been simplified on the incoming paths.
+    fn guarded_compare(
+        &mut self,
+        st: &Structured,
+        reach: Bool,
+        guard: Bool,
+        low: Value,
+    ) -> Option<()> {
+        if let Some(high) = self.lanes.get(&low)?
+            && st.highs.get(high) != Some(&low)
+        {
+            return None;
+        }
+        let mask = *st.masks.get(&low)?;
+        if st
+            .bools
+            .meet(&[(reach, true), (guard, false), (mask, true)])
+        {
+            return None;
+        }
+        for bit in [false, true] {
+            let facts = [(reach, true), (guard, true), (mask, bit)];
+            if st.bools.meet(&facts) && st.bools.decides(&facts, Atom::Lane(low)) != Some(bit) {
+                return None;
+            }
+        }
+        self.guarded_lanes.insert(low, guard);
+        Some(())
+    }
+
+    // Prove every decision path that consults a raw atom implies the
+    // producer guard. Walk the two ordered diagrams together. Variables
+    // only in the guard must be safe both ways. Bound the product graph.
+    fn protected(
+        st: &Structured,
+        reach: Bool,
+        test: Bool,
+        atoms: &[Atom],
+        target: Atom,
+        guard: Bool,
+    ) -> bool {
+        if !st.bools.meet(&[(reach, true), (guard, false)]) {
+            return true;
+        }
+        let rank: HashMap<_, _> = atoms.iter().enumerate().map(|(j, &a)| (a, j)).collect();
+        let mut pending = vec![(test, guard)];
+        let mut seen = HashSet::new();
+        while let Some((node, gate)) = pending.pop() {
+            if gate == Bool::TRUE || !seen.insert((node, gate)) {
+                continue;
+            }
+            let Some((atom, lo, hi)) = st.bools.node(node) else {
+                continue;
+            };
+            if atom == target || seen.len() > 4096 {
+                return false;
+            }
+            if rank[&atom] > rank[&target] {
+                continue;
+            }
+            match st.bools.node(gate) {
+                Some((g, no, yes)) if g == atom => pending.extend([(lo, no), (hi, yes)]),
+                Some((g, no, yes)) if rank.get(&g).is_none_or(|&j| j < rank[&atom]) => {
+                    pending.extend([(node, no), (node, yes)])
+                }
+                _ => pending.extend([(lo, gate), (hi, gate)]),
+            }
+        }
+        true
+    }
+
+    fn predicate(
+        &self,
+        st: &Structured,
+        reach: Bool,
+        test: Bool,
+        defined: &HashSet<Value>,
+    ) -> Option<()> {
+        let atoms = st.bools.support(test);
+        for &atom in &atoms {
             match atom {
-                Atom::Lane(v) if defined.contains(&v) && self.lanes.contains_key(&v) => (),
+                Atom::Lane(v) if defined.contains(&v) && self.lanes.contains_key(&v) => {
+                    if let Some(&guard) = self.guarded_lanes.get(&v)
+                        && !Self::protected(st, reach, test, &atoms, atom, guard)
+                    {
+                        return None;
+                    }
+                }
                 Atom::Uniform(v) if defined.contains(&v) && self.uniform.contains(&v) => (),
                 _ => return None,
             }
@@ -509,7 +670,9 @@ impl Values {
     // ALU operand may alias a destination. The read is still its old value.
     fn guarded_write(&self, i: &Inst, vgprs: u16) -> Result<(), &'static str> {
         let dst = match &i.fields {
-            Fields::Valu(_) if i.name().starts_with("v_cmp") => return Err("flow-guard-compare"),
+            // vector() checks the complete scalar mask destination. Verify
+            // the masked result separately after its SSA ID is known.
+            Fields::Valu(_) if i.name().starts_with("v_cmp") => return Ok(()),
             Fields::Valu(v) if i.name().starts_with("v_") && i.writes.len() == 1 => v.dst,
             Fields::Buffer { data, .. } if i.name().starts_with("buffer_load_") => *data,
             Fields::Image { data, .. } if i.name() == "image_load" => Some(*data),
@@ -637,7 +800,24 @@ fn vector(i: &Inst, v: &Valu, wave64: bool, values: &mut Values, r: &mut Record)
         "v_max_f32" | "v_min_f32" => Some((2, 3)),
         _ if matches!(
             test,
-            Some("eq_f32" | "lg_f32" | "lt_f32" | "le_f32" | "gt_f32" | "ge_f32")
+            Some(
+                "f_f32"
+                    | "lt_f32"
+                    | "eq_f32"
+                    | "le_f32"
+                    | "gt_f32"
+                    | "lg_f32"
+                    | "ge_f32"
+                    | "o_f32"
+                    | "u_f32"
+                    | "nge_f32"
+                    | "nlg_f32"
+                    | "ngt_f32"
+                    | "nle_f32"
+                    | "neq_f32"
+                    | "nlt_f32"
+                    | "tru_f32"
+            )
         ) =>
         {
             Some((2, 3))
@@ -680,8 +860,15 @@ fn vector(i: &Inst, v: &Valu, wave64: bool, values: &mut Values, r: &mut Record)
         };
         if (fp.is_none() && !comparison(test))
             || dwords != words
-            || (code == 126) != name.starts_with("v_cmpx_")
-            || (code > 106 && code != 126)
+            || (code == EXEC) != name.starts_with("v_cmpx_")
+            || (code > VCC && code != EXEC)
+            || !code.is_multiple_of(words)
+            || i.writes.len() != usize::from(words)
+            || !i
+                .writes
+                .iter()
+                .map(|x| x.0)
+                .eq((0..words).map(|j| Reg::S(code + j)))
         {
             return None;
         }
@@ -703,7 +890,7 @@ fn vector(i: &Inst, v: &Valu, wave64: bool, values: &mut Values, r: &mut Record)
         let [a, b, Operand::Scalar { code, dwords }] = v.src[..] else {
             return None;
         };
-        if dwords != words {
+        if dwords != words || code > VCC || !code.is_multiple_of(words) {
             return None;
         }
         let low = i.read(Reg::S(code))?;
@@ -1220,13 +1407,14 @@ pub(super) fn export(
                 .zip(&b.preds)
                 .all(|(v, &pred)| !forward(pred) || values.data.contains(v))
                 && (matches!(phi.reg, Reg::V(_))
-                    || b.preds.iter().all(|&pred| {
-                        uniform(st.reach[pred])
-                            && match st.exits[pred] {
-                                LaneExit::Branch { when, .. } => uniform(when),
-                                _ => true,
-                            }
-                    }))
+                    || matches!(phi.reg, Reg::S(0..=105))
+                        && b.preds.iter().all(|&pred| {
+                            uniform(st.reach[pred])
+                                && match st.exits[pred] {
+                                    LaneExit::Branch { when, .. } => uniform(when),
+                                    _ => true,
+                                }
+                        }))
             {
                 values.data.insert(phi.value);
             }
@@ -1234,7 +1422,7 @@ pub(super) fn export(
         for (index, i) in b.insts.iter().enumerate() {
             if let Some(guard) = st.guards[block][index] {
                 report.reason = "flow-guard-predicate";
-                values.predicate(st, guard, &conditions)?;
+                values.predicate(st, st.reach[block], guard, &conditions)?;
                 values
                     .guarded_write(i, n.vgprs)
                     .inspect_err(|&reason| report.reason = reason)
@@ -1348,14 +1536,27 @@ pub(super) fn export(
                 Fields::Sop { .. } => scalar(i, &mut values, &mut r)?,
                 _ => return None,
             }
+            // Direct consumers bypass the branch BDD, but still need the
+            // comparison on every path (not a previous loop iteration).
+            if matches!(i.name(), "v_cndmask_b32" | "s_cselect_b32")
+                && !conditions.contains(&Value(u32::try_from(r.src[2]).ok()?))
+            {
+                report.reason = "flow-condition";
+                return None;
+            }
             if i.name().starts_with("s_cmp") || i.name().starts_with("v_cmp") {
-                conditions.insert(Value(r.dst[0]));
+                let low = Value(r.dst[0]);
+                if let Some(guard) = st.guards[block][index] {
+                    report.reason = "flow-guard-compare";
+                    values.guarded_compare(st, st.reach[block], guard, low)?;
+                }
+                conditions.insert(low);
             }
             out.push(r);
         }
         if let LaneExit::Branch { when, .. } = st.exits[block] {
             report.reason = "flow-condition";
-            values.predicate(st, when, &conditions)?;
+            values.predicate(st, st.reach[block], when, &conditions)?;
         }
         defined[block] = conditions;
     }
@@ -1974,6 +2175,15 @@ mod tests {
     const UNIFORM: &str = "dfd921deb14c65032d1dd7cdefa093be11a29982b1f22458066cae31b3a75c0e";
     const MIXED: &str = "2bfdc19dc1f25b3a9d260fe19deb9cc9cac6f76d2e52c6d54f086543b7f8241f";
 
+    fn report() -> Report {
+        Report {
+            graph: None,
+            ctx: std::ptr::null_mut(),
+            emit: None,
+            reason: "",
+        }
+    }
+
     fn when(st: &Structured, block: usize) -> Bool {
         let LaneExit::Branch { when, .. } = st.exits[block] else {
             panic!("expected branch in b{block}")
@@ -2030,7 +2240,7 @@ mod tests {
     }
 
     #[test]
-    fn vcc_allows_independent_guards_but_not_partial_exec_or_loops() {
+    fn vcc_allows_independent_guards_but_not_partial_exec() {
         let (_, mut p, mut st) = fixture(UNIFORM);
         p.wave64 = false;
         assert_eq!(order(&p, &st, true).err(), Some("flow-branch"));
@@ -2042,19 +2252,183 @@ mod tests {
         }
         st.guards[0][20] = Some(Bool::FALSE);
         assert!(order(&p, &st, true).unwrap().masks.is_some());
-        // Turn b4's jump to b11 into a self-loop.
-        p.blocks[4].exit = Exit::Jump(4);
-        st.exits[4] = LaneExit::Jump(4);
-        p.blocks[4].preds.push(4);
-        p.blocks[11].preds.retain(|&b| b != 4);
-        assert_eq!(order(&p, &st, true).err(), Some("flow-guard-loop"));
-        st.guards[0][20] = None;
-        assert_eq!(order(&p, &st, true).err(), Some("flow-loop"));
+    }
+
+    #[test]
+    fn all_fp32_comparison_encodings() {
+        let predicates = [
+            "f", "lt", "eq", "le", "gt", "lg", "ge", "o", "u", "nge", "nlg", "ngt", "nle", "neq",
+            "nlt", "tru",
+        ];
+        for wave64 in [false, true] {
+            for (base, prefix) in [(0, "v_cmp_"), (16, "v_cmpx_")] {
+                for (op, pred) in predicates.iter().enumerate() {
+                    let cmp = 0x7c00_0080u32 | ((base + op as u32) << 17);
+                    let code = [cmp, 0xbf81_0000].map(u32::to_le_bytes).concat();
+                    let (p, _) = range::build(&code, wave64, 1).unwrap();
+                    let i = &p.blocks[0].insts[0];
+                    assert_eq!(i.name(), format!("{prefix}{pred}_f32"));
+                    let Fields::Valu(v) = &i.fields else {
+                        unreachable!()
+                    };
+                    let mut values = Values::default();
+                    values.data.insert(i.read(Reg::V(0)).unwrap());
+                    let mut r = Record::default();
+                    vector(i, v, wave64, &mut values, &mut r).unwrap();
+                    assert!(values.fp32);
+                    assert_eq!((r.width, r.dst[0]), (2, i.writes[0].1.0));
+                    assert_eq!(values.lanes[&Value(r.dst[0])], i.writes.get(1).map(|w| w.1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_compare_cannot_bypass_exec() {
+        for cmp in [0x7c1a_0080u32, 0x7c3a_0080] {
+            // cmp / cmpx_neq_f32
+            let mut words = vec![0x7da4_0080, cmp]; // narrow EXEC, then compare
+            if cmp == 0x7c1a_0080 {
+                words.push(0xbe80_3c6a); // s_and_saveexec_b32 s0,vcc
+            }
+            words.extend([0x7e00_0280, 0xbf81_0000]);
+            let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let (p, st) = range::build(&code, false, 1).unwrap();
+            let st = st.unwrap();
+            let mut values = Values::default();
+            let mut defined = HashSet::new();
+            values
+                .data
+                .insert(p.blocks[0].insts[0].read(Reg::V(0)).unwrap());
+            for i in &p.blocks[0].insts[..2] {
+                let Fields::Valu(v) = &i.fields else {
+                    unreachable!()
+                };
+                let mut r = Record::default();
+                vector(i, v, false, &mut values, &mut r).unwrap();
+                defined.insert(Value(r.dst[0]));
+            }
+            let low = p.blocks[0].insts[1].writes[0].1;
+            let guard = st.guards[0][1].unwrap();
+            values.guarded_compare(&st, Bool::TRUE, guard, low).unwrap();
+            let masked = st.guards[0][p.blocks[0].insts.len() - 2].unwrap();
+            let (_, _, raw) = st.bools.node(masked).unwrap();
+            assert_eq!(st.bools.support(raw), [Atom::Lane(low)]);
+            values.predicate(&st, Bool::TRUE, masked, &defined).unwrap();
+            values.predicate(&st, guard, raw, &defined).unwrap();
+            assert!(values.predicate(&st, Bool::TRUE, raw, &defined).is_none());
+            assert!(
+                values
+                    .guarded_compare(&st, Bool::TRUE, Bool::TRUE, low)
+                    .is_none()
+            );
+            defined.remove(&low);
+            assert!(
+                values
+                    .predicate(&st, Bool::TRUE, masked, &defined)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn existing_scalar_loops_still_export() {
+        for id in [
+            "3cfb50ada169b3797e23c779b670270112c574c8c53b2634349fc9ef98e0b301",
+            "ee4d2ad5058141a18ac2217ea22222dc17655b28b0d698cda6261b289ac5551a",
+        ] {
+            let (n, p, st) = fixture(id);
+            let res = resource::track(&p, &n.layout, n.stage, Some(&st)).unwrap();
+            let mut report = report();
+            let out = export(&n, &p, &st, &res, &mut report)
+                .unwrap_or_else(|| panic!("{id}: {}", report.reason));
+            assert_eq!(out[0].displacement, 1);
+        }
+    }
+
+    #[test]
+    fn guarded_loop_export_requires_termination_and_valid_backedges() {
+        let (mut n, _, _) =
+            fixture("90cde7f4b4620dfed7819ed44abc0105580e38f56c082de01470f144b1d9bf1f");
+        // Prepend a two-trip loop to a real compute store. Restore the
+        // saved entry EXEC before the scalar counter is updated.
+        let words = [
+            0xbed0_047e_u32, // s_mov_b64 s[80:81], exec
+            0xbed2_0380,     // s_mov_b32 s82, 0
+            0x7da4_0080,     // v_cmpx_eq_u32 exec, 0, v0
+            0x7c1a_0080,     // v_cmp_neq_f32 vcc, 0, v0
+            0x7c3a_0080,     // v_cmpx_neq_f32 exec, 0, v0
+            0x7e00_0300,     // v_mov_b32 v0, v0
+            0xbf88_0001,     // s_cbranch_execz -> restore
+            0x7e00_0300,     // v_mov_b32 v0, v0
+            0xbefe_0450,     // s_mov_b64 exec, s[80:81]
+            0x0200_0080,     // v_cndmask_b32 v0, 0, v0, vcc
+            0x8052_8152,     // s_add_u32 s82, s82, 1
+            0xbf0a_8252,     // s_cmp_lt_u32 s82, 2
+            0xbf85_fff5,     // s_cbranch_scc1 -> first cmpx
+        ];
+        n.code
+            .splice(..0, words.into_iter().flat_map(u32::to_le_bytes));
+        let (mut p, st) = range::build(&n.code, n.wave64, n.vgprs).unwrap();
+        let st = st.unwrap();
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).unwrap();
+        let mut report = report();
+        let out =
+            export(&n, &p, &st, &res, &mut report).unwrap_or_else(|| panic!("{}", report.reason));
+        assert_eq!((out[0].displacement, out[0].packed_xy), (1, 1));
+        assert!(st.guards[1][1..=3].iter().all(Option::is_some));
+        let select = out
+            .iter()
+            .find(|r| r.name.starts_with(b"v_cndmask_b32"))
+            .unwrap();
+        assert_eq!(select.src[2], u64::from(p.blocks[1].insts[1].writes[0].1.0));
+        assert!(st.guards[select.block as usize][select.index as usize].is_none());
+        let mut stale = st.clone();
+        stale.guards[1][0] = st.guards[1][3]; // not yet defined on this trip
+        assert!(export(&n, &p, &stale, &res, &mut report).is_none());
+        assert_eq!(report.reason, "flow-guard-predicate");
+        let back = p.blocks[1].preds.iter().position(|&b| b == 3).unwrap();
+        let wrong = p.blocks[1].insts[0].writes[0].1;
+        let phi = p.blocks[1]
+            .phis
+            .iter_mut()
+            .find(|p| p.reg == Reg::V(0))
+            .unwrap();
+        phi.args[back] = wrong;
+        assert!(export(&n, &p, &st, &res, &mut report).is_none());
+        assert_eq!(report.reason, "flow-phi");
     }
 
     #[test]
     fn general_flow_blockers() {
-        for (id, expected) in [(UNIFORM, "v_floor_f32"), (MIXED, "flow-branch")] {
+        for (id, expected) in [
+            (UNIFORM, "v_floor_f32"),
+            (MIXED, "flow-branch"),
+            (
+                "b80cd30e37e3fa05f7ea1926c76f0ee37f086b180ee4d3edbee08a3b8df3a7e6",
+                "flow-guard-branch",
+            ),
+            (
+                "a64f464c720ebaed29363f244a643eee841b1fcd06e405fcb533969ba06e892e",
+                "flow-guard-branch",
+            ),
+            (
+                "df11dcd012cd7382bfa63f42824e72741495b0934aca4c1b88ee86068962785a",
+                "flow-guard-branch",
+            ),
+            (
+                "0deb101f3fa107644c737ce605a1379b0c56992feffb948f7311f9db9fd2640d",
+                "flow-branch",
+            ),
+            (
+                "0dec87e3f4dc77a58fb8fc6da04be80646027c99ac80ffc0552d02d45bb5d60c",
+                "flow-loop",
+            ),
+            (
+                "ddff4833d895caf0dc156e645b0a2227fe53ebd7df846122f2b9cc8971f354c3",
+                "s_cselect_b64",
+            ),
+        ] {
             let (n, p, st) = fixture(id);
             if id == MIXED {
                 assert!(matches!(
@@ -2067,12 +2441,7 @@ mod tests {
                 ));
             }
             let res = resource::track(&p, &n.layout, n.stage, Some(&st)).unwrap();
-            let mut report = Report {
-                graph: None,
-                ctx: std::ptr::null_mut(),
-                emit: None,
-                reason: "",
-            };
+            let mut report = report();
             assert!(export(&n, &p, &st, &res, &mut report).is_none());
             assert_eq!(report.reason, expected, "{id}");
         }
@@ -2230,12 +2599,7 @@ mod tests {
         ] {
             let (n, p, mut st) = fixture(id);
             let res = resource::track(&p, &n.layout, n.stage, Some(&st)).unwrap();
-            let mut report = Report {
-                graph: None,
-                ctx: std::ptr::null_mut(),
-                emit: None,
-                reason: "",
-            };
+            let mut report = report();
             // Supply a guard on a load that overwrites its own address. The
             // image's comparison is later in the block and cannot guard it.
             st.guards[b][j] = Some(when(&st, 0));

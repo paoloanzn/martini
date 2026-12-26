@@ -129,8 +129,11 @@ struct Flow {
     const ShaderIR &ir;
     Kernel kernel{Route::Metal};
     bool bounded = false;
-    std::set<uint32_t> defined{}, live{};
+    std::set<uint32_t> defined{}, live{}, maskedSelects{};
     static bool vectorLoad(string_view op) { return op.starts_with("buffer_load_") || op == "image_load"; }
+    static bool vectorCompare(string_view op) {
+        return op.starts_with("v_cmp_") || op.starts_with("v_cmpx_");
+    }
     // WinMac records each masked write's previous value as an implicit read
     // of the same physical VGPR. SSA IDs need not be consecutive.
     static uint32_t previousValue(const Instruction &inst, const Record &r, unsigned j = 0) {
@@ -147,6 +150,7 @@ struct Flow {
     void markLive() {
         std::map<uint32_t, std::vector<uint64_t>> inputs;
         std::vector<uint64_t> work;
+        std::set<uint32_t> guardedComparisons;
         for (auto &c : ir.conditions)
             if (c.atom == Condition::Atom::Lane || c.atom == Condition::Atom::Uniform)
                 work.push_back(c.argument);
@@ -192,8 +196,16 @@ struct Flow {
                 auto &deps = inputs[r.dst[0]];
                 deps.assign(r.src, r.src + r.width);
                 auto &inst = ir.blocks[r.block].instructions[r.index];
-                if (inst.guard != 1)
-                    deps.push_back(previousValue(inst, r));
+                if (inst.guard != 1) {
+                    if (vectorCompare(op)) {
+                        auto &writes = inst.writes;
+                        check((writes.size() == 1 || writes.size() == 2) && writes[0].value == r.dst[0] &&
+                              writes[0].reg <= 128 - writes.size() &&
+                              (writes.size() == 1 || writes[1].reg == writes[0].reg + 1));
+                        guardedComparisons.insert(r.dst[0]);
+                    } else
+                        deps.push_back(previousValue(inst, r));
+                }
             }
         }
         while (!work.empty()) {
@@ -205,6 +217,13 @@ struct Flow {
             if (it != inputs.end())
                 work.insert(work.end(), it->second.begin(), it->second.end());
         }
+        // A direct CNDMASK reads the EXEC-masked bit, unlike a Lane atom.
+        // Discover these before emitting blocks: loop layout need not be SSA order.
+        if (!guardedComparisons.empty())
+            for (auto &r : ir.operations)
+                if (string_view(r.name) == "v_cndmask_b32" && live.contains(r.dst[0]) &&
+                    r.src[2] <= UINT32_MAX && guardedComparisons.contains(uint32_t(r.src[2])))
+                    maskedSelects.insert(uint32_t(r.src[2]));
     }
     string declarations{}, body{};
     string preamble() const {
@@ -333,17 +352,26 @@ struct Flow {
             define(r.dst[j], "as_type<uint>(" + tap + "[" + to_string(j) + "])");
     }
     void image(const Record &r, bool store) {
-        check(kernel.route == Route::Metal && r.stride == 4 && r.width == (store ? 4u : 1u));
+        check(kernel.route == Route::Metal && r.stride == 4 &&
+              (store ? r.width == 4 : r.width && r.width <= 4));
         string name = texture(r, store);
         string x = operand(r.src[0]), y = operand(r.src[1]);
         string xy = "uint2(" + x + ", " + y + ")";
         string valid;
         if (bounded)
             valid = x + " < " + name + ".get_width() && " + y + " < " + name + ".get_height()";
-        if (store)
+        if (store) {
             write(name + ".write(uint4(" + operand(r.src[2]) + "), " + xy + ")", valid);
-        else
-            load(r.dst[0], name + ".read(" + xy + ").x", valid);
+            return;
+        }
+        // Identity R32Uint, prefix masks only: (R, 0, 0, 1) in bounds,
+        // (0, 0, 0, 0) outside. Resolve XY before defining any aliased VGPR.
+        load(r.dst[0], name + ".read(" + xy + ").x", valid);
+        for (unsigned j = 1; j < r.width; ++j)
+            if (j == 3)
+                load(r.dst[j], "1u", valid);
+            else
+                define(r.dst[j], "0u");
     }
     void emit(const Record &r) {
         string op = r.name;
@@ -367,6 +395,8 @@ struct Flow {
         check(r.width <= args.size());
         for (unsigned j = 0; j < r.width; ++j)
             args[j] = operand(r.src[j]);
+        if (op == "v_cndmask_b32" && r.src[2] <= UINT32_MAX && maskedSelects.contains(uint32_t(r.src[2])))
+            args[2] = "mask" + to_string(r.src[2]);
         auto operands = std::span(args).first(r.width);
         auto expr = integerExpression(op, operands);
         if (!expr && kernel.flowFP32)
@@ -420,6 +450,55 @@ struct Flow {
         for (auto &phi : b.joins)
             if (live.contains(phi.result.value))
                 define(phi.result.value, "next" + name(phi.result.value));
+    }
+    void emitBlock(const Block &b, const string &tag, const std::vector<const Record *> &records) {
+        emittedTests.clear();
+        joins(b, tag);
+        for (auto *r : records) {
+            auto &inst = b.instructions[r->index];
+            if (inst.guard == 1) {
+                emit(*r);
+                continue;
+            }
+            string_view op = r->name;
+            bool store = op.starts_with("buffer_store_") || op == "image_store";
+            bool load = vectorLoad(op);
+            if (!store && !load && !live.contains(r->dst[0]))
+                continue;
+            if (vectorCompare(op)) {
+                // WinMac's Lane(low) is the raw comparison. Its decision graph
+                // already combines that bit with EXEC. Only a direct mask read
+                // needs the disabled lanes cleared, never an old SGPR value.
+                emit(*r);
+                if (maskedSelects.contains(r->dst[0])) {
+                    auto test = condition(inst.guard);
+                    string mask = "mask" + to_string(r->dst[0]);
+                    declarations += "    uint " + mask + ";\n";
+                    body += "        " + mask + " = " + test + " ? " + name(r->dst[0]) + " : 0u;\n";
+                }
+                continue;
+            }
+            auto test = condition(inst.guard);
+            string fallback;
+            if (!store) {
+                unsigned width = load ? r->width : 1;
+                check(width && width <= 4);
+                for (unsigned j = 0; j < width; ++j)
+                    fallback += " " + name(r->dst[j]) + " = " + operand(previousValue(inst, *r, j)) + ";";
+            }
+            body += "        if (" + test + ") {\n";
+            emit(*r);
+            body += "        }";
+            if (!store)
+                body += " else {" + fallback + " }";
+            body += "\n";
+        }
+        // Both layouts follow WinMac's per-lane exit. Cyclic kernels still
+        // require an independent termination proof at dispatch.
+        if (b.successors.size() == 2) {
+            auto test = condition(b.branch);
+            body += "        if (" + test + ")" + (kernel.flowLoop ? " " : "\n");
+        }
     }
     string edge(unsigned from, unsigned to) const {
         auto &preds = ir.blocks.at(to).predecessors;
@@ -503,17 +582,9 @@ struct Flow {
             auto &b = ir.blocks[id];
             check(!b.indirect && b.successors.size() <= 2);
             body.clear();
-            emittedTests.clear();
-            joins(b, "incoming");
-            for (auto *r : records[id])
-                emit(*r);
+            emitBlock(b, "incoming", records[id]);
             if (b.successors.empty())
                 body += "        return;\n";
-            if (b.successors.size() == 2) {
-                check(ir.conditions.at(b.branch).uniform);
-                auto test = condition(b.branch);
-                body += "        if (" + test + ") ";
-            }
             blocks.push_back(std::move(body));
         }
         body = prefix + "    uint incoming=0u;\n";
@@ -547,38 +618,7 @@ struct Flow {
             auto &b = ir.blocks[id];
             string tag = "edge" + to_string(id);
             body += "    if (" + tag + ") {\n";
-            joins(b, tag);
-            emittedTests.clear();
-            for (auto *r : records[id]) {
-                auto &inst = b.instructions[r->index];
-                if (inst.guard == 1) {
-                    emit(*r);
-                    continue;
-                }
-                string_view op = r->name;
-                bool store = op.starts_with("buffer_store_") || op == "image_store";
-                bool load = vectorLoad(op);
-                if (!store && !load && !live.contains(r->dst[0]))
-                    continue;
-                auto test = condition(inst.guard);
-                string fallback;
-                if (!store) {
-                    unsigned width = load ? r->width : 1;
-                    check(width && width <= 4);
-                    for (unsigned j = 0; j < width; ++j)
-                        fallback += " " + name(r->dst[j]) + " = " + operand(previousValue(inst, *r, j)) + ";";
-                }
-                body += "        if (" + test + ") {\n";
-                emit(*r);
-                body += "        }";
-                if (!store)
-                    body += " else {" + fallback + " }";
-                body += "\n";
-            }
-            if (b.successors.size() == 2) {
-                auto test = condition(b.branch);
-                body += "        if (" + test + ")\n";
-            }
+            emitBlock(b, tag, records[id]);
             for (size_t j = 0; j < b.successors.size(); ++j) {
                 auto next = b.successors[j];
                 check(next < pending.size() && pending[next]);
