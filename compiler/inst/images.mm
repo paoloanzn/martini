@@ -853,6 +853,71 @@ void materialChecks(id<MTLDevice> device, id<MTLCommandQueue> queue, const auto 
         }
     printf("%zu material layouts matched exact samples and untouched pixels\n", std::size(programs));
 }
+constexpr char alphaPath[] = "92/922686a34c7b220d027153230f6e6a3a21c3c2dd18d61062b5276e79a8f4054b.bin";
+constexpr char alphaSHA[] = "82fd94a645365527715dd5362e6d6d4380a165fddf175cb61c2c5a3e0d96c7d2";
+// Frozen SRV snapshots. Both the index and threshold have decoy words at byte zero.
+constexpr uint32_t alphaIndices[] = {99, 3};
+constexpr uint32_t alphaScale[] = {std::bit_cast<uint32_t>(1.f)};
+constexpr uint32_t alphaThreshold[] = {0x3f800000u, 0};
+constexpr uint32_t negativeThreshold[] = {0x3f800000u, std::bit_cast<uint32_t>(-0.25f)};
+constexpr uint32_t positiveThreshold[] = {0x3f800000u, std::bit_cast<uint32_t>(0.25f)};
+constexpr native::AlphaBindings alphaBindings{.indexOffset = 4,
+                                              .textureIndex = alphaIndices[1],
+                                              .textureHeapBytes = (alphaIndices[1] + 1) * 32,
+                                              .samplerHeapBytes = 1072 + 16,
+                                              .indices = alphaIndices,
+                                              .scale = alphaScale,
+                                              .threshold = alphaThreshold,
+                                              .residentRGBA8 = true,
+                                              .standardSampler = true,
+                                              .verifiedDescriptors = true,
+                                              .unaliased = true};
+
+uint8_t alphaTexel(unsigned i) {
+    return uint8_t(i * 73 + 29);
+}
+Texture makeAlphaTexture(id<MTLDevice> device, unsigned width, unsigned height) {
+    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                   width:width
+                                                                  height:height
+                                                               mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead;
+    auto texture = [device newTextureWithDescriptor:desc];
+    if (!texture)
+        throw std::runtime_error("missing alpha texture");
+    std::vector<std::array<uint8_t, 4>> texels(width * height);
+    for (unsigned i = 0; i < texels.size(); ++i)
+        texels[i] = {17, 93, 251, alphaTexel(i)};
+    [texture replaceRegion:MTLRegionMake2D(0, 0, width, height)
+               mipmapLevel:0
+                 withBytes:texels.data()
+               bytesPerRow:width * 4];
+    return texture;
+}
+void bindAlpha(id<MTLRenderCommandEncoder> enc, Texture texture, const native::AlphaBindings &inputs) {
+    [enc setFragmentTexture:texture atIndex:0];
+    [enc setFragmentBytes:inputs.scale.data() length:inputs.scale.size_bytes() atIndex:0];
+    [enc setFragmentBytes:inputs.threshold.data() length:inputs.threshold.size_bytes() atIndex:1];
+}
+// Sample at pixel centers so the CPU can identify the exact texel, including zero alpha.
+constexpr char alphaOracle[] = R"(#include <metal_stdlib>
+using namespace metal;
+struct V { float4 position [[position]]; float2 uv; };
+vertex V triangle(uint i [[vertex_id]], constant float &z [[buffer(0)]]) {
+    float2 uv = float2(i & 2, (i << 1) & 2);
+    return {float4(uv * float2(2, -2) + float2(-1, 1), z, 1), uv};
+}
+vertex V indexedUV(device const float4 *positions [[buffer(0)]], uint i [[vertex_id]]) {
+    float4 p = positions[i]; // Affine cascade: W = 1, so center UVs map directly to texels.
+    return {p, p.xy * float2(0.5f, -0.5f) + 0.5f};
+}
+fragment void sampleAlpha(V v [[stage_in]], texture2d<float> tex [[texture(0)]],
+                          constant float &scale [[buffer(0)]], constant float *threshold [[buffer(1)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);
+    if (threshold[1] > scale * tex.sample(s, v.uv).a) discard_fragment();
+})";
+
 void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root,
                        unsigned samples) {
     struct Stage {
@@ -1226,8 +1291,7 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
          "f20b4faa360722c8243ab78cd2794150e7eaf756374adc3c043bc8b0b9b00f87", 160, true},
         {"61/61eb9a7f423e7ced6f8c63a6c555cc57e03b608a157d9b231d6a72eed60a6cc4.bin",
          "0696d74baae44cedf38f9d85a3beaa3eca32dc82a744f53193c86b7f73ba9b45", 96, true, true},
-        {"92/922686a34c7b220d027153230f6e6a3a21c3c2dd18d61062b5276e79a8f4054b.bin",
-         "82fd94a645365527715dd5362e6d6d4380a165fddf175cb61c2c5a3e0d96c7d2", 0, false, false, 13},
+        {alphaPath, alphaSHA, 0, false, false, 13},
         {"68/684955a4402c8b689310733392355343a44a7b03a93accf2f5bddafd3d222f3d.bin",
          "c88858e9a3442d49ad872eb22a6be40f1cc061ee96413e57d06394e554762425", 0, false, false, 14},
     };
@@ -1267,48 +1331,10 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
     params[416 / 4] = std::bit_cast<uint32_t>(1.f);
     params[420 / 4] = std::bit_cast<uint32_t>(-2.f);
     params[428 / 4] = std::bit_cast<uint32_t>(1.f);
-    // Sample at pixel centers so the CPU can identify the exact texel, including zero alpha.
-    MTLTextureDescriptor *alphaDesc = [desc copy];
-    alphaDesc.pixelFormat = MTLPixelFormatRGBA8Unorm;
-    alphaDesc.usage = MTLTextureUsageShaderRead;
-    auto alphaTexture = [device newTextureWithDescriptor:alphaDesc];
-    if (!alphaTexture)
-        throw std::runtime_error("missing alpha texture");
-    std::vector<std::array<uint8_t, 4>> texels(width * height);
-    for (unsigned i = 0; i < texels.size(); ++i)
-        texels[i] = {17, 93, 251, uint8_t(i * 73 + 29)};
-    [alphaTexture replaceRegion:region mipmapLevel:0 withBytes:texels.data() bytesPerRow:width * 4];
-    const std::string oracle = R"(#include <metal_stdlib>
-using namespace metal;
-struct V { float4 position [[position]]; float2 uv; };
-vertex V triangle(uint i [[vertex_id]], constant float &z [[buffer(0)]]) {
-    float2 uv = float2(i & 2, (i << 1) & 2);
-    return {float4(uv * float2(2, -2) + float2(-1, 1), z, 1), uv};
-}
-fragment void sampleAlpha(V v [[stage_in]], texture2d<float> tex [[texture(0)]],
-                          constant float &scale [[buffer(0)]], constant float *threshold [[buffer(1)]]) {
-    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);
-    if (threshold[1] > scale * tex.sample(s, v.uv).a) discard_fragment();
-})";
-    auto sampledAlpha = depthPipeline(metalFunction(oracle, @"triangle", "alpha oracle"),
-                                      metalFunction(oracle, @"sampleAlpha", "alpha oracle"));
-    // Frozen SRV snapshots. Both the index and threshold have decoy words at byte zero.
-    constexpr uint32_t indices[] = {99, 3};
-    constexpr uint32_t scale[] = {std::bit_cast<uint32_t>(1.f)};
-    constexpr uint32_t alphaThreshold[] = {0x3f800000u, 0};
-    constexpr uint32_t negativeThreshold[] = {0x3f800000u, std::bit_cast<uint32_t>(-0.25f)};
-    constexpr uint32_t positiveThreshold[] = {0x3f800000u, std::bit_cast<uint32_t>(0.25f)};
-    const native::AlphaBindings bindings{.indexOffset = 4,
-                                         .textureIndex = indices[1],
-                                         .textureHeapBytes = (indices[1] + 1) * 32,
-                                         .samplerHeapBytes = 1072 + 16,
-                                         .indices = indices,
-                                         .scale = scale,
-                                         .threshold = alphaThreshold,
-                                         .residentRGBA8 = true,
-                                         .standardSampler = true,
-                                         .verifiedDescriptors = true,
-                                         .unaliased = true};
+    auto alphaTexture = makeAlphaTexture(device, width, height);
+    auto sampledAlpha = depthPipeline(metalFunction(alphaOracle, @"triangle", "alpha oracle"),
+                                      metalFunction(alphaOracle, @"sampleAlpha", "alpha oracle"));
+    const auto &bindings = alphaBindings;
     auto alphaDraw = depthDraw;
     alphaDraw.noDepthBounds = alphaDraw.unitDepthRange = alphaDraw.unobservedFragment = true;
     size_t depthPairs = 0;
@@ -1426,11 +1452,7 @@ fragment void sampleAlpha(V v [[stage_in]], texture2d<float> tex [[texture(0)]],
                         float z = far ? 1.f : 0.f;
                         [enc setRenderPipelineState:sampledAlpha];
                         [enc setVertexBytes:&z length:sizeof z atIndex:0];
-                        [enc setFragmentTexture:alphaTexture atIndex:0];
-                        [enc setFragmentBytes:inputs.scale.data() length:inputs.scale.size_bytes() atIndex:0];
-                        [enc setFragmentBytes:inputs.threshold.data()
-                                       length:inputs.threshold.size_bytes()
-                                      atIndex:1];
+                        bindAlpha(enc, alphaTexture, inputs);
                     } else
                         [enc setRenderPipelineState:radial && plan == Plan::VertexOnly ? vertexOnly : state];
                     [enc setDepthStencilState:ds];
@@ -1449,7 +1471,7 @@ fragment void sampleAlpha(V v [[stage_in]], texture2d<float> tex [[texture(0)]],
                 for (unsigned i = 0; i < pixels.size(); ++i) {
                     bool inside = full || inScissor(i % width, i / width);
                     if (alpha) {
-                        float a = texels[i][3] / 255.f * std::bit_cast<float>(inputs.scale[0]);
+                        float a = alphaTexel(i) / 255.f * std::bit_cast<float>(inputs.scale[0]);
                         inside &= a >= std::bit_cast<float>(inputs.threshold[1]);
                     }
                     uint32_t expected = changed && inside ? (far ? 0x3f800000u : 0u) : 0x3f000000u + i;
@@ -1697,7 +1719,8 @@ fragment void sampleAlpha(V v [[stage_in]], texture2d<float> tex [[texture(0)]],
     printf("%zu fullscreen pairs matched exact constants and untouched pixels\n",
            vertices.size() * std::size(fragmentPrograms));
 }
-void checkMeshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const native::Kernel &k) {
+void checkMeshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const native::Kernel &k,
+                    const std::filesystem::path &root) {
     auto options = [MTLCompileOptions new];
     options.languageVersion = MTLLanguageVersion3_0;
     options.mathMode = MTLMathModeSafe;
@@ -1740,6 +1763,23 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
     if (!indexed)
         throw std::runtime_error(error.localizedDescription.UTF8String);
     constexpr unsigned width = 256, height = 128;
+    std::optional<native::Kernel> alpha;
+    id<MTLRenderPipelineState> sampled = nil;
+    Texture alphaTexture = nil;
+    if (k.meshCascade) {
+        auto bytes = native::read(root / alphaPath);
+        if (native::digest(bytes) != alphaSHA)
+            throw std::runtime_error("unexpected cascade alpha fixture");
+        alpha = native::compile(bytes, {});
+        if (alpha->route != native::Route::AlphaDepth || alpha->alphaIndexWord != 13)
+            throw std::runtime_error("unexpected cascade alpha specialization");
+        vd.vertexFunction = function(@(alphaOracle), @"indexedUV");
+        vd.fragmentFunction = function(@(alphaOracle), @"sampleAlpha");
+        sampled = [device newRenderPipelineStateWithDescriptor:vd error:&error];
+        if (!sampled)
+            throw std::runtime_error(error.localizedDescription.UTF8String);
+        alphaTexture = makeAlphaTexture(device, width, height);
+    }
     auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
                                                                    width:width
                                                                   height:height
@@ -1847,7 +1887,7 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
                                   .identityR32Uint = true,
                                   .words = words};
     auto render = [&](const native::MeshDraw &grid, id<MTLBuffer> vertices, unsigned threads,
-                      size_t firstIndex = 0) {
+                      size_t firstIndex = 0, const native::AlphaBindings *inputs = nullptr) {
         auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.depthAttachment.texture = depth;
         pass.depthAttachment.loadAction = MTLLoadActionClear;
@@ -1856,10 +1896,10 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
         auto cb = [queue commandBuffer];
         auto enc = [cb renderCommandEncoderWithDescriptor:pass];
         bool indirect = grid.root & (1u << 28);
-        [enc setRenderPipelineState:vertices ? (indirect ? remapped : mesh) : indexed];
         [enc setDepthStencilState:state];
         [enc setCullMode:MTLCullModeNone];
         if (vertices) {
+            [enc setRenderPipelineState:indirect ? remapped : mesh];
             [enc setMeshBuffer:m offset:0 atIndex:0];
             [enc setMeshBuffer:vertices offset:0 atIndex:1];
             [enc setMeshBuffer:a offset:0 atIndex:2];
@@ -1872,6 +1912,9 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
                 threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
                   threadsPerMeshThreadgroup:MTLSizeMake(threads, 1, 1)];
         } else {
+            [enc setRenderPipelineState:inputs ? sampled : indexed];
+            if (inputs)
+                bindAlpha(enc, alphaTexture, *inputs);
             [enc setVertexBuffer:pos offset:0 atIndex:0];
             [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                             indexCount:indexCounts[grid.groups - 1] - firstIndex
@@ -1904,6 +1947,18 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
     for (auto x : {width / 4, 3 * width / 4})
         if (expected[height / 2 * width + x] >= 0x3f800000u)
             throw std::runtime_error("empty indexed mesh reference");
+    if (k.meshCascade) {
+        // Negative control: the same indexed geometry must lose precisely the low-alpha samples.
+        auto inputs = alphaBindings;
+        inputs.threshold = positiveThreshold;
+        auto masked = render(draw, nil, 0, 0, &inputs);
+        if (masked == expected)
+            throw std::runtime_error("positive cascade alpha cutoff discarded nothing");
+        float cutoff = std::bit_cast<float>(inputs.threshold[1]);
+        for (unsigned i = 0; i < masked.size(); ++i)
+            if (masked[i] != (alphaTexel(i) / 255.f < cutoff ? 0x3f800000u : expected[i]))
+                throw std::runtime_error("cascade alpha mask mismatch at pixel " + std::to_string(i));
+    }
     for (uint32_t mode : {0u, 1u, 2u}) {
         std::vector<uint32_t> vertices(32 + count * 3);
         vertices[0] = (128u << 7) | (12u << 3);
@@ -1959,8 +2014,35 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
             throw std::runtime_error("small mesh depth mismatch for mode " + std::to_string(mode));
         if (render(draw, packed, mixedThreads) != expected)
             throw std::runtime_error("mixed mesh depth mismatch for mode " + std::to_string(mode));
-        if (k.meshCascade)
+        if (k.meshCascade) {
+            for (auto linked : {small, draw}) {
+                linked.noFragment = false;
+                linked.unobservedParameters = false;
+                auto threads = [&](const native::AlphaBindings &inputs) {
+                    return native::meshAlphaThreads(k, *alpha, linked, geometry, vertices, object, view, inputs);
+                };
+                if (threads(alphaBindings))
+                    throw std::runtime_error("accepted unverified cascade alpha link");
+                // Assume independently verified linkage, finite center UVs and late, unobserved sampling.
+                // The indexed oracle supplies synthetic UVs, not the original attribute decoding.
+                linked.verifiedAlphaLink = true;
+                auto inputs = alphaBindings;
+                inputs.threshold = positiveThreshold;
+                if (threads(inputs))
+                    throw std::runtime_error("accepted positive cascade alpha cutoff");
+                for (auto cutoff : {std::span(alphaThreshold), std::span(negativeThreshold)}) {
+                    inputs.threshold = cutoff;
+                    auto groupWidth = threads(inputs);
+                    if (groupWidth != (linked.groups == 1 ? 32u : 128u))
+                        throw std::runtime_error("unexpected cascade alpha thread count");
+                    auto reference = render(linked, nil, 0, 0, &inputs);
+                    if (render(linked, packed, groupWidth) != reference)
+                        throw std::runtime_error("cascade alpha depth mismatch for mode " +
+                                                 std::to_string(mode));
+                }
+            }
             continue;
+        }
         auto remapThreads = [&](const native::MeshDraw &grid, const native::MeshRemap &mapping) {
             return k.meshThreads(grid, geometry, vertices, object, view, mapping);
         };
@@ -2015,9 +2097,9 @@ void meshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::files
                 k.meshObject != native::Binding{9, object, 64} ||
                 k.meshView != native::Binding{9, object + 32, 416})
                 throw std::runtime_error(std::string("unexpected mesh specialization: ") + path);
-            checkMeshDepth(device, queue, k);
+            checkMeshDepth(device, queue, k, root);
             printf("%.12s: direct%s 32/128-thread draws matched indexed depth in all modes\n", path + 3,
-                   cascade ? "" : " and remapped");
+                   cascade ? " and sampled alpha (922686a34c7b)" : " and remapped");
         }
 }
 void tileFills(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {

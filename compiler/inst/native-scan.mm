@@ -391,8 +391,12 @@ int main(int argc, char **argv) try {
                pixels, materials, uniforms, parity, alpha, radial, depths, pixelFallback);
         printf("%u native compute candidates, %u compute fallbacks, %u invalid containers\n", compiled,
                fallback, invalid);
-        return invalid || !(compiled || pixels || uniforms || parity || materials || alpha || radial ||
-                            vertices || attributes || depths || meshCandidates);
+        unsigned candidates = compiled + pixels + uniforms + parity + materials + alpha + radial + vertices +
+                              attributes + depths + meshCandidates;
+        unsigned scanned = candidates + fallback + pixelFallback + vertexFallback + meshes;
+        printf("%u/%u (%.2f%%) offline native candidates across supported stages\n", candidates, scanned,
+               scanned ? 100.0 * candidates / scanned : 0.0);
+        return invalid || !candidates;
     }
 } catch (const std::exception &e) {
     fprintf(stderr, "%s\n", e.what());

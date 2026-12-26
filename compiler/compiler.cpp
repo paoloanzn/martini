@@ -1222,10 +1222,9 @@ static bool compatibleDepth(const Kernel &vertex, const DepthDraw &draw) {
            draw.noCull && draw.noCapture && draw.singleSampleDepth32Only && draw.noBias && draw.lateTests &&
            draw.immutableInputs;
 }
-bool canLinkAlpha(const Kernel &vertex, const Kernel &alpha, const DepthDraw &draw, const AlphaBindings &b) {
-    if (alpha.route != Route::AlphaDepth || !compatibleDepth(vertex, draw) || !vertex.fullscreenUV ||
-        !draw.unitViewport || !draw.noDepthBounds || !draw.unobservedFragment || !b.residentRGBA8 ||
-        !b.standardSampler || !b.verifiedDescriptors || !b.unaliased || b.indexOffset % 4 ||
+static bool alphaSurvives(const Kernel &alpha, const AlphaBindings &b) {
+    if (alpha.route != Route::AlphaDepth || !b.residentRGBA8 || !b.standardSampler ||
+        !b.verifiedDescriptors || !b.unaliased || b.indexOffset % 4 ||
         b.indexOffset / 4 >= b.indices.size() || b.scale.empty() || b.threshold.size() < 2)
         return false;
     auto index = b.indices[b.indexOffset / 4];
@@ -1236,6 +1235,20 @@ bool canLinkAlpha(const Kernel &vertex, const Kernel &alpha, const DepthDraw &dr
     // discards no covered lane, even when both threshold and alpha are zero.
     float cutoff = std::bit_cast<float>(b.threshold[1]);
     return b.scale[0] == 0x3f800000u && std::isfinite(cutoff) && cutoff <= 0;
+}
+bool canLinkAlpha(const Kernel &vertex, const Kernel &alpha, const DepthDraw &draw, const AlphaBindings &b) {
+    return compatibleDepth(vertex, draw) && vertex.fullscreenUV && draw.unitViewport && draw.noDepthBounds &&
+           draw.unobservedFragment && alphaSurvives(alpha, b);
+}
+unsigned meshAlphaThreads(const Kernel &mesh, const Kernel &alpha, MeshDraw draw,
+                          std::span<const uint32_t> geometry, std::span<const uint32_t> vertices,
+                          std::span<const float> object, std::span<const float> view,
+                          const AlphaBindings &bindings) {
+    if (!mesh.meshCascade || draw.noFragment || !draw.verifiedAlphaLink || !alphaSurvives(alpha, bindings))
+        return 0;
+    // The verified fragment has no surviving effects. Retain the original attribute span checks.
+    draw.noFragment = draw.unobservedParameters = true;
+    return mesh.meshThreads(draw, geometry, vertices, object, view);
 }
 bool canLinkRadial(const Kernel &vertex, const Kernel &depth, const DepthDraw &draw,
                    std::span<const uint32_t> params) {

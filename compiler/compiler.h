@@ -54,6 +54,8 @@ struct MeshDraw {
     uint32_t root = 0;
     bool directGrid = false, verifiedBindings = false, immutable = false;
     bool depthOnly = false, noFragment = false, matchingRaster = false, preciseMath = false;
+    bool verifiedAlphaLink =
+        false; // Compatible root and UV linkage, finite center UVs, no capture, late unobserved sampling.
     bool unobservedParameters = false; // No capture, parameter consumers or observable attribute reads.
 };
 struct MeshRemap {
@@ -268,6 +270,10 @@ struct AlphaBindings {
 };
 // Success: use the original vertex alone with unchanged depth state.
 bool canLinkAlpha(const Kernel &vertex, const Kernel &alpha, const DepthDraw &draw, const AlphaBindings &b);
+unsigned meshAlphaThreads(const Kernel &mesh, const Kernel &alpha, MeshDraw draw,
+                          std::span<const uint32_t> geometry, std::span<const uint32_t> vertices,
+                          std::span<const float> object, std::span<const float> view,
+                          const AlphaBindings &bindings);
 enum class RadialPlan { Fallback, Fragment, VertexOnly, Clear };
 // VertexOnly uses fullscreenSource(true) without a fragment function.
 // Clear always writes 1, including for near-plane vertices.
