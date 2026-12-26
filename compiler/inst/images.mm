@@ -3158,15 +3158,15 @@ kernel void specialized(constant uint *v [[buffer(0)]], device uint *out [[buffe
     printf("%zu safe float expressions matched CPU bits\n", expected.size());
 }
 void computeFlow(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
-    constexpr unsigned groups = 2;
     // Descriptor offsets in original memory-site order, not sorted by table position.
     struct Slot {
         native::Binding binding;
         unsigned words;
         bool write, typed = false;
+        std::span<const uint32_t> input{};
     };
     auto check = [&](const char *path, const char *sha, std::span<const uint32_t> constants, unsigned blocks,
-                     unsigned threads, std::initializer_list<Slot> slots,
+                     unsigned groups, unsigned threads, std::initializer_list<Slot> slots,
                      std::initializer_list<unsigned> counts, const auto &reference,
                      bool verifiedLoop = false) {
         auto bytes = native::read(root / path);
@@ -3180,7 +3180,6 @@ void computeFlow(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::fil
         auto pipeline = native::compileMetal(device, k.source);
         if (threads > pipeline.state.maxTotalThreadsPerThreadgroup)
             throw std::runtime_error("insufficient flow group capacity");
-        // Two whole groups, with space for every lane even where a guard suppresses writes.
         const native::FlowDispatch dispatch{.groups = {groups, 1, 1},
                                             .threads = {threads, 1, 1},
                                             .verifiedDescriptors = true,
@@ -3191,7 +3190,7 @@ void computeFlow(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::fil
             std::vector<id<MTLBuffer>> buffers;
             std::vector<native::FlowView> views;
             std::vector<std::vector<uint32_t>> expected;
-            for (auto [binding, words, write, typed] : slots) {
+            for (auto [binding, words, write, typed, input] : slots) {
                 unsigned slot = buffers.size();
                 const auto &actual = k.flow[slot];
                 if (actual.binding != binding || actual.write != write || actual.typed != typed)
@@ -3199,6 +3198,11 @@ void computeFlow(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::fil
                 auto &data = expected.emplace_back(words);
                 for (unsigned i = 0; i < words; ++i)
                     data[i] = 0xa0000000u | (slot << 24) | i;
+                if (!input.empty()) {
+                    if (write || input.size() != words)
+                        throw std::runtime_error("invalid flow input");
+                    std::ranges::copy(input, data.begin());
+                }
                 if (binding == native::Binding{4, 128, 0}) // CBV count, loaded in blocks 1 and 4.
                     data[140 / 4] = count;
                 auto buffer = [device newBufferWithBytes:data.data()
@@ -3243,7 +3247,7 @@ void computeFlow(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::fil
         printf("%.12s: %u-block compute flow matched all buffers and guards\n", path + 3, blocks);
     };
     check("6a/6a00f3f2f3518924d4edaf0fd90998cde96bbc521b7efbf618a8d63eb44f81e3.bin",
-          "b6468dc1c8078b7335b6c86014ab5fb0030d44640401ac62ad01289dbda526f5", {}, 7, 32,
+          "b6468dc1c8078b7335b6c86014ab5fb0030d44640401ac62ad01289dbda526f5", {}, 7, 2, 32,
           {{{5, 64, 1}, 520, true}, {{5, 0, 1}, 520, true}, {{5, 32, 1}, 520, true}}, {32},
           [](auto &data, unsigned count) {
               // The second store tests a joined -1/0 flag from the first guard. Only IDs 0,1
@@ -3255,7 +3259,7 @@ void computeFlow(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::fil
                   }
           });
     check("13/1374616d04451041e86750c1617edd84c65ff43da92ca36bf43378e9221307fd.bin",
-          "c2a53085f5b6a1c4da311738d3231c55c117203e78f698efc83323259f1f7d6d", {}, 7, 1024,
+          "c2a53085f5b6a1c4da311738d3231c55c117203e78f698efc83323259f1f7d6d", {}, 7, 2, 1024,
           {{{4, 128, 0}, 40, false},
            {{4, 64, 4}, 8, true},
            {{4, 0, 4}, 40, true},
@@ -3274,18 +3278,36 @@ void computeFlow(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::fil
     // The guarded copy uses root words 5,6,7 as source, destination and count in 16-byte records.
     constexpr std::array<uint32_t, 8> roots{0, 0, 0, 0, 0, 3, 7, 93};
     check("90/90cde7f4b4620dfed7819ed44abc0105580e38f56c082de01470f144b1d9bf1f.bin",
-          "197af4616cb34b3a7913ab8b8591b6307de457592825226820c809c5f8b08faf", roots, 3, 64,
+          "197af4616cb34b3a7913ab8b8591b6307de457592825226820c809c5f8b08faf", roots, 3, 2, 64,
           {{{4, 0, 16}, 544, false}, {{4, 32, 16}, 544, true}}, {roots[7]}, [&](auto &data, unsigned count) {
               std::copy_n(data[0].begin() + 4 * roots[5], 4 * count, data[1].begin() + 4 * roots[6]);
+          });
+    // ((root[6] + 49) << 4) | 8 addresses CBV byte 792. Each unit enables eight lanes.
+    constexpr std::array<uint32_t, 7> smemRoots{};
+    std::array<uint32_t, 199> cbv{};
+    cbv[198] = 3;
+    check("50/50e8544533433879473553a8b40f967a719c42cc07fa91cc042fce688bdb38a6.bin",
+          "7cf2ed8de925a3d3da57e65cee35bf530ac1f40cbf18ac5e3ec3ed91fa7e44af", smemRoots, 3, 1, 64,
+          {{{4, 4128, 0}, cbv.size(), false, false, cbv}, {{5, 0, 4}, 64, true, true}}, {24},
+          [](auto &data, unsigned count) { std::fill_n(data[1].begin(), count, 0u); });
+    // Two lanes read triples six words apart from the immutable UAV and subtract lane + 2*component.
+    constexpr std::array<uint32_t, 9> uavRoots{0, 0, 0, 0, 0, 2, 0, 0, 1};
+    constexpr std::array<uint32_t, 9> input{10, 20, 30, 0, 0, 0, 40, 50, 60};
+    check("ab/abe16b564fbf47aad7016fd197c6037863c82c4253e306a54fea0ce1a81a581a.bin",
+          "f9892838fbc6d78cffe1e1402a27d1bfad814b6d62ee4f3cc95169e077bd639c", uavRoots, 3, 1, 32,
+          {{{4, 0, 4}, input.size(), false, true, input}, {{4, 32, 4}, 32, true, true}}, {6},
+          [](auto &data, unsigned) {
+              constexpr std::array<uint32_t, 6> result{10, 18, 26, 39, 47, 55};
+              std::ranges::copy(result, data[1].begin());
           });
     // No data inputs. B3 and B6 each start s11 at zero and exit after +4 reaches 16.
     // B3 handles rows 0,2,4; B4 increments s9 and exits at 5. Otherwise B6 handles
     // rows 1,3 and B1 increments s9 again. Each inner iteration clears 16 R32Uint
     // words at 4*(80*group + 16*row + s11), giving disjoint 320-word group ranges.
-    constexpr unsigned cleared = groups * 320;
+    constexpr unsigned loopGroups = 2, cleared = loopGroups * 320;
     check(
         "ee/ee4d2ad5058141a18ac2217ea22222dc17655b28b0d698cda6261b289ac5551a.bin",
-        "b3c79306fc683a913f73c180a03b0b8af11bb916e30cc580618a4257b201693c", {}, 9, 1,
+        "b3c79306fc683a913f73c180a03b0b8af11bb916e30cc580618a4257b201693c", {}, 9, loopGroups, 1,
         {{{4, 0, 4}, cleared + 8, true, true}}, {cleared},
         [](auto &data, unsigned count) { std::fill_n(data[0].begin(), count, 0u); }, true);
 }

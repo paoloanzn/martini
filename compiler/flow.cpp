@@ -55,8 +55,11 @@ struct Flow {
             if (r.block == UINT32_MAX)
                 continue;
             string_view op = r.name;
-            if (op.starts_with("s_buffer_"))
+            if (op.starts_with("s_buffer_")) {
+                if (r.packedXY)
+                    work.push_back(r.src[0]);
                 continue;
+            }
             if (op.starts_with("buffer_")) {
                 work.push_back(r.src[0]);
                 if (op.starts_with("buffer_store_")) {
@@ -123,7 +126,9 @@ struct Flow {
         view.typed |= typed;
         view.minimumBytes = std::max(view.minimumBytes, r.displacement + 4 * width);
         string address = to_string(r.displacement) + "u";
-        if (!scalar)
+        if (scalar && r.packedXY)
+            address += " + " + operand(r.src[0]); // SGPR offsets are bytes, not elements.
+        else if (!scalar)
             address += " + " + operand(r.src[0]) + " * " + to_string(r.stride) + "u";
         for (unsigned j = 0; j < width; ++j) {
             string elem = "buf" + to_string(slot) + "[((" + address + ") >> 2) + " + to_string(j) + "u]";

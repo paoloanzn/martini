@@ -1644,14 +1644,29 @@ int main(int argc, char **argv) {
     assert((sparse == std::array<uint32_t, 12>{0, 1, 1, 7, 7, 7, 7, 7, 0, 1, 1, 7}));
     auto flowCase = [&](const char *prefix, unsigned threads, unsigned blocks,
                         std::initializer_list<native::FlowBinding> slots,
-                        std::span<const uint32_t> roots = {}) {
+                        std::span<const uint32_t> roots = {}, std::string_view offsetOp = {},
+                        bool loop = false) {
         auto bytes = load(prefix);
         native::Coverage ir;
         auto flow = native::compile(bytes, roots, native::Reduction::Direct, &ir);
         assert(ir.validSSA() && ir.validSites() && ir.blocks.size() == blocks);
         assert(flow.route == Route::Metal && flow.source.contains("specialized"));
-        assert(!flow.flowLoop && flow.threads == threads && flow.rows == 1 &&
+        assert(flow.flowLoop == loop && flow.threads == threads && flow.rows == 1 &&
                flow.flow.size() == slots.size());
+        if (loop)
+            assert(ir.counts.at("dfs_back_edges") == 1);
+        if (!offsetOp.empty()) {
+            auto scalar = std::ranges::find_if(ir.operations, [](const native::Record &r) {
+                return std::string_view(r.name).starts_with("s_buffer_load_");
+            });
+            assert(scalar != ir.operations.end() && scalar->packedXY == 1 && scalar->displacement == 0);
+            assert(std::ranges::any_of(ir.operations, [&](const native::Record &r) {
+                return r.name == offsetOp && r.dst[0] == scalar->src[0];
+            }));
+            // The SGPR already holds a byte offset, even when the descriptor has stride 8.
+            assert(flow.source.contains("v" + std::to_string(scalar->src[0]) + ") >> 2"));
+            assert(native::compile(bytes, roots.first(roots.size() - 1)).route == Route::Fallback);
+        }
         size_t index = 0;
         for (auto &expected : slots) {
             auto &slot = flow.flow[index++];
@@ -1677,6 +1692,15 @@ int main(int argc, char **argv) {
     flowCase("90cde7f4b462", 64, 3, {{{4, 0, 16}, false, false, 16}, {{4, 32, 16}, true, false, 16}},
              flowRoots);
     flowCase("5e7c9cf310d6", 256, 3, {{{4, 32, 0}, false, false, 64}, {{4, 0, 1}, true, false, 16}});
+    const uint32_t cbvRoots[] = {0, 0, 0, 0, 0, 0, 2};
+    flowCase("50e854453343", 64, 3, {{{4, 4128, 0}, false, false, 4}, {{5, 0, 4}, true, true, 4}}, cbvRoots,
+             "s_or_b32");
+    const uint32_t loopRoots[] = {0, 0, 0, 0, 0, 0, 1, 2, 3};
+    flowCase("3cfb50ada169", 1, 7, {{{5, 0, 8}, false, false, 8}, {{5, 32, 8}, true, false, 8}}, loopRoots,
+             "s_lshl_b32", true);
+    // The first UAV is an immutable typed input, disjoint from the second UAV.
+    const uint32_t uavRoots[] = {0, 0, 0, 0, 0, 32, 1, 2, 3};
+    flowCase("abe16b564fbf", 32, 3, {{{4, 0, 4}, false, true, 4}, {{4, 32, 4}, true, true, 4}}, uavRoots);
     // Typed XYZW stores only write X through an identity R32Uint view.
     flowCase("df93b9fe80e2", 64, 8,
              {{{5, 96, 0}, false, false, 152},

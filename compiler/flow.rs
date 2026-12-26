@@ -13,7 +13,10 @@
 //! Keep raw bits in SSA. For FP instructions apply table (abs) then offset
 //! (neg) by source bit. Preserve fused operations, legacy multiply's +0 on
 //! zero inputs, and the original source order (including reverse subtract).
-//! Memory width is dwords. Scalar reads use displacement bytes. Vector reads
+//! Memory width is dwords. Scalar reads use displacement bytes plus src[0]
+//! (an SGPR byte offset, never stride-scaled) only when packed_xy=1 on the
+//! load itself. Read-only UAVs require the same immutable input guarantees
+//! as SRVs, including no overlap with outputs at other bindings. Vector reads
 //! and writes address src[0]*stride + displacement bytes; store data starts
 //! at src[1], load results at dst[0]. Typed X loads / XYZW stores require
 //! identity R32Uint views (retain all four store operands; only X is stored).
@@ -510,7 +513,7 @@ fn scalar(i: &Inst, values: &mut Values, r: &mut Record) -> Option<()> {
 
 // A descriptor load is folded only at a static binding. Require the precise
 // four reaching definitions and an unambiguous layout entry for that SRV,
-// CBV or UAV. In particular binding() alone also permits reading UAVs.
+// CBV or UAV. The whole-program check in export excludes read/write UAVs.
 fn descriptor(
     n: &NativeProgram,
     p: &Program,
@@ -566,6 +569,7 @@ fn descriptor(
         || slot.sgprs != 1
         || slot.base_register != u.lower_bound
         || !(u.kind == kind
+            || (!store && u.kind == ResourceType::Uav)
             || (!store && matches!(i.fields, Fields::Smem { .. }) && u.kind == ResourceType::Cbv))
     {
         return None;
@@ -586,11 +590,7 @@ fn memory(
             data: Some(Operand::Scalar { code, dwords }),
             base,
             offset,
-            soffset:
-                Operand::Scalar {
-                    code: 125,
-                    dwords: 1,
-                },
+            soffset,
             cache,
         } if matches!(
             i.name(),
@@ -601,6 +601,22 @@ fn memory(
             && *cache == Default::default() =>
         {
             descriptor(n, p, res, i, *base, r, false)?;
+            // Resolve before defining the result: the offset register may
+            // also be the first destination of this very load.
+            match *soffset {
+                Operand::Scalar {
+                    code: 125,
+                    dwords: 1,
+                } => {}
+                Operand::Scalar {
+                    code: 0..=105,
+                    dwords: 1,
+                } => {
+                    r.src[0] = values.operand(i, *soffset)?;
+                    r.packed_xy = 1;
+                }
+                _ => return None,
+            }
             r.displacement = *offset as u32;
             r.width = (*dwords).into();
             for j in 0..*dwords {
@@ -737,7 +753,7 @@ pub(super) fn export(
     }
     // BDD atoms must be materialized comparisons on every incoming path.
     let mut defined = vec![HashSet::<Value>::new(); p.blocks.len()];
-    let mut stores = false;
+    let mut access = HashMap::new();
     for block in blocks {
         let b = &p.blocks[block];
         let mut conditions = HashSet::new();
@@ -823,7 +839,13 @@ pub(super) fn export(
                     continue;
                 }
                 Fields::Smem { .. } | Fields::Buffer { .. } => {
-                    stores |= memory(n, p, res, i, &mut values, &mut r)?
+                    let store = memory(n, p, res, i, &mut values, &mut r)?;
+                    // Match backend view identity, not descriptor load site.
+                    // Reject either access order, even on disjoint CFG arms.
+                    if *access.entry((r.table, r.offset)).or_insert(store) != store {
+                        report.reason = "flow-read-write";
+                        return None;
+                    }
                 }
                 Fields::Valu(v) => vector(i, v, n.wave64, &mut values, &mut r)?,
                 Fields::Sop {
@@ -895,5 +917,5 @@ pub(super) fn export(
     // Export in original site order even if PC and topological orders differ.
     let first = out.partition_point(|r| r.block == u32::MAX);
     out[first..].sort_unstable_by_key(|r| (r.block, r.index));
-    stores.then_some(out)
+    access.values().any(|&store| store).then_some(out)
 }
