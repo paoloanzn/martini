@@ -143,7 +143,7 @@ void bridge(const std::filesystem::path &containers, const char *path, const std
                     pipeline.x,
                     pipeline.y,
                     pipeline.z};
-    auto submitAndCheck = [&](std::span<U64> batch, const std::string &route) {
+    auto submitAndCheck = [&](std::span<U64> batch, const std::string &route, unsigned samples = 1) {
         struct {
             U64 stream, words, ok, serial, bad;
         } submit{uintptr_t(batch.data()), batch.size(), 0, 0, 0};
@@ -158,8 +158,9 @@ void bridge(const std::filesystem::path &containers, const char *path, const std
         std::ifstream profile(report);
         bool found = false;
         for (std::string row; std::getline(profile, row);)
-            found |= row.starts_with(
-                route + (std::string_view(getenv("WINMAC_METAL4_CMD") ?: "") == "1" ? "1\t" : "0\t"));
+            found |= row.starts_with(route + (std::string_view(getenv("WINMAC_METAL4_CMD") ?: "") == "1"
+                                                  ? std::to_string(samples) + "\t"
+                                                  : "0\t"));
         if (!found)
             throw std::runtime_error("missing bridge route: " + route);
     };
@@ -174,6 +175,24 @@ void bridge(const std::filesystem::path &containers, const char *path, const std
             memcmp(reinterpret_cast<void *>(input.cpu), data.data(), input.len))
             throw std::runtime_error(fallback ? "bridge stock mismatch" : "bridge native mismatch");
     }
+    // Two pairs in one command buffer must both resolve. Keep writes independent
+    // so the test is also valid when dispatches can overlap.
+    entries[1].bytes += 4;
+    auto pairedOutput = buffer(output.len), alternate = buffer(heap.len);
+    memcpy(reinterpret_cast<void *>(output.cpu), initial.data(), output.len);
+    memcpy(reinterpret_cast<void *>(pairedOutput.cpu), initial.data(), pairedOutput.len);
+    auto other = reinterpret_cast<Entry *>(alternate.cpu) + roots[4] / 32;
+    other[0] = entries[0];
+    other[1] = {pairedOutput.gpu, 0, entries[1].bytes};
+    std::vector<U64> pair(std::begin(stream), std::end(stream));
+    pair.insert(pair.end(), std::begin(stream), std::end(stream));
+    pair[std::size(stream) + 2] = alternate.handle;
+    submitAndCheck(pair, name + "\tmartini\t3x1x1\t64x1x1\t3\t", 3);
+    for (auto handle : {output.cpu, pairedOutput.cpu})
+        if (memcmp(reinterpret_cast<void *>(handle), expected.data(), output.len))
+            throw std::runtime_error("paired Metal dispatch mismatch");
+    if (calls[Release](&pairedOutput.handle) || calls[Release](&alternate.handle))
+        throw std::runtime_error("paired buffer release failed");
     if (calls[Release](&pipeline.handle))
         throw std::runtime_error("raw pipeline release failed");
 
@@ -490,7 +509,16 @@ void test(const std::filesystem::path &containers, const char *path) {
     martini_timing(indirect, NAN);
     martini_timing(indirect, INFINITY);
     martini_timing(indirect, 1234);
+    martini_interval("mid", 0, 1, NAN, 2);
+    martini_interval("mid", 6, 5, 1, 2);
+    martini_interval("mid", 1, 2, 1, 1);
+    martini_interval("submit", 100, 200, 0.000000300, 0.000000400);
     martini_flush();
+    std::ifstream commands(std::string(getenv("MARTINI_PROFILE")) + ".commands.tsv");
+    std::string line;
+    if (!std::getline(commands, line) || line != "kind\tentry_ns\tcommit_ns\tstart_ns\tend_ns" ||
+        !std::getline(commands, line) || line != "submit\t100\t200\t300\t400" || std::getline(commands, line))
+        throw std::runtime_error("invalid command timeline");
     std::ifstream profile(getenv("MARTINI_PROFILE"));
     bool found = false;
     for (std::string row; std::getline(profile, row);)
@@ -506,7 +534,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "usage: %s <shader-containers> [winmac_metal.so]\n", argv[0]);
             return 2;
         }
-        if (setenv("MARTINI_PROFILE", ".build/live-test.tsv", 1)) {
+        if (setenv("MARTINI_PROFILE", ".build/live-test.tsv", 1) ||
+            setenv("MARTINI_TIMELINE", argc == 2 ? "1" : "0", 1)) {
             perror("MARTINI_PROFILE");
             return 1;
         }

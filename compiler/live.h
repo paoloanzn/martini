@@ -32,6 +32,8 @@ void martini_measure4(id<MTLDevice> device, id<MTL4ComputeCommandEncoder> encode
                       NSMutableArray<void (^)(int)> *__strong *completions, void (^encode)(void))
     API_AVAILABLE(macos(26.0));
 #endif
+// Host uptime in ns; Metal reports GPU intervals in seconds on the same clock.
+void martini_interval(const char *kind, uint64_t entry, uint64_t commit, double start, double end);
 void martini_present(id<MTLDrawable> drawable, uint64_t frame, uint64_t gpuNs, uint64_t errors,
                      NSUInteger width, NSUInteger height, NSUInteger drawableWidth,
                      NSUInteger drawableHeight);

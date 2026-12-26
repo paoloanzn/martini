@@ -48,7 +48,7 @@ unsigned setting(const char *name) {
 
 struct Profile {
     NSString *path;
-    FILE *frames = nullptr;
+    FILE *frames = nullptr, *commands = nullptr;
     uint64_t dispatches = 0, native = 0;
     unsigned warmup = setting("MARTINI_WARMUP");
     const unsigned period = setting("MARTINI_SAMPLE_EVERY");
@@ -128,6 +128,16 @@ Profile *profile() {
         } else {
             perror("martini: frame profile");
         }
+        if (setting("MARTINI_TIMELINE")) {
+            auto timeline = [state->path stringByAppendingString:@".commands.tsv"];
+            state->commands = fopen(timeline.fileSystemRepresentation, "w");
+            if (state->commands) {
+                fputs("kind\tentry_ns\tcommit_ns\tstart_ns\tend_ns\n", state->commands);
+                fflush(state->commands);
+            } else {
+                perror("martini: command timeline");
+            }
+        }
         std::atexit(martini_flush);
         return state;
     }();
@@ -177,8 +187,21 @@ void martini_flush() {
     if (auto *state = profile()) {
         dispatch_sync(state->writer, ^{
           state->snapshot(false);
+          if (state->commands)
+              fflush(state->commands);
         });
     }
+}
+
+void martini_interval(const char *kind, uint64_t entry, uint64_t commit, double start, double end) {
+    auto *state = profile();
+    if (!state || !state->commands || !kind || !commit || entry > commit || !(start > 0) || !(end > start) ||
+        !std::isfinite(end))
+        return;
+    // The bridge passes string literals. Never block its feedback thread on I/O.
+    dispatch_async(state->writer, ^{
+      fprintf(state->commands, "%s\t%llu\t%llu\t%.0f\t%.0f\n", kind, entry, commit, start * 1e9, end * 1e9);
+    });
 }
 
 void martini_present(id<MTLDrawable> drawable, uint64_t frame, uint64_t gpuNs, uint64_t errors,
@@ -202,6 +225,8 @@ void martini_present(id<MTLDrawable> drawable, uint64_t frame, uint64_t gpuNs, u
         fprintf(state->frames, "%llu\t%.0f\t%llu\t%llu\t%llu\t%llu\t%lux%lu\t%lux%lu\t%d\n", frame,
                 time * 1e9, gpuNs, errors, count, native, width, height, drawableWidth, drawableHeight,
                 measured);
+        if (state->commands)
+            fflush(state->commands);
         fflush(state->frames);
       });
     }];

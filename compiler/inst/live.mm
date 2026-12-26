@@ -125,6 +125,7 @@ void martini_copy(id<MTLBuffer> destination, size_t offset, size_t bytes, NSMuta
 @interface MartiniProgram : NSObject {
   @public
     std::string shader;
+    bool reportedFlow;
     std::vector<uint8_t> original;
     std::vector<std::pair<unsigned, uint32_t>> constants;
     std::optional<native::Kernel> kernel;
@@ -245,8 +246,23 @@ static bool dispatchProgram(id<MTLComputePipelineState> stock, id<MTLBuffer> hea
         for (size_t i = 0; i < k.flow.size(); ++i)
             views[i] = {slots[i].object.gpuAddress, slots[i].bytes, false, slots[i].offset};
         native::FlowDispatch launch{{unsigned(groups.width), 1, 1}, {k.threads, 1, 1}, true};
-        if (!k.acceptsRawFlow(launch, std::span(views).first(k.flow.size())))
+        if (!k.acceptsRawFlow(launch, std::span(views).first(k.flow.size()))) {
+            // Explain a rejected proof once per pipeline, without logging addresses.
+            if (!p->reportedFlow && getenv("MARTINI_TIMELINE")) {
+                p->reportedFlow = true;
+                for (size_t i = 0; i < k.flow.size(); ++i) {
+                    auto &slot = k.flow[i];
+                    auto previous = std::span(views).first(i);
+                    auto backing =
+                        std::ranges::find(previous, views[i].allocation, &native::FlowView::allocation);
+                    fprintf(stderr,
+                            "martini: raw flow %s slot=%zu bytes=%zu backing=%td stride=%u min=%u limit=%u\n",
+                            p->shader.c_str(), i, views[i].bytes, backing - previous.begin(), slot.laneStride,
+                            slot.minimumBytes, slot.laneLimit);
+                }
+            }
             return record("winmac:bounds");
+        }
     } else if (k.d16ZeroRoot) {
         const auto &dst = slots[1];
         auto range =
