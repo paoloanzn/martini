@@ -1,0 +1,683 @@
+//! Acyclic, per-lane compute IR. The caller exports the original graph once.
+//! Use its edge order, branch BDDs and parallel phi assignments, not record
+//! adjacency. Only materialize phis needed by explicit operands: old VGPR
+//! dependencies of unguarded writes need not even have an initialized value.
+//!
+//! compute_flow: width/stride = group X/Y (Z=1). ALU width is source count;
+//! compares define one boolean at dst[0], even for Wave64. v_cndmask_b32
+//! sources are false, true, condition; s_cselect_b32 is true, false, SCC.
+//! Memory width is dwords. Scalar reads use displacement bytes. Vector reads
+//! and writes address src[0]*stride + displacement bytes; store data starts
+//! at src[1], load results at dst[0]. Typed X loads / XYZW stores require
+//! identity R32Uint views (retain all four store operands; only X is stored).
+//! Require original full groups, frozen tables/constants and immutable inputs,
+//! linear resident views, aligned in-bounds nonwrapping accesses and disjoint,
+//! race-free outputs. Unsupported bindings/operations must stay on fallback.
+use super::*;
+use std::collections::{HashMap, HashSet};
+use winmac_shader::NativeProgram;
+use winmac_shader::ir::{Program, Value};
+use winmac_shader::structure::{Atom, Bool, LaneExit, Structured};
+
+// Kahn order, not file order: forward progress need not mean increasing PC.
+fn order(p: &Program, st: &Structured) -> Option<Vec<usize>> {
+    let mut pending: Vec<_> = p.blocks.iter().map(|b| b.preds.len()).collect();
+    if pending.first() != Some(&0)
+        || st.reach.first() != Some(&Bool::TRUE)
+        || st.exits.len() != pending.len()
+        || st.guards.len() != pending.len()
+        || st.reach.len() != pending.len()
+        || !st.discards.is_empty()
+    {
+        return None;
+    }
+    let mut result = vec![0];
+    let mut cursor = 0;
+    while let Some(&block) = result.get(cursor) {
+        cursor += 1;
+        let b = &p.blocks[block];
+        if st.guards[block].len() != b.insts.len() || st.guards[block].iter().any(Option::is_some) {
+            // Guarded writes need the previous VGPR along the disabled path.
+            return None;
+        }
+        let last = b.insts.last()?;
+        match (b.exit, st.exits[block]) {
+            (Exit::End, LaneExit::End)
+                if last.name() == "s_endpgm" && last.fields == (Fields::Sopp { imm: 0 }) => {}
+            (Exit::Jump(x), LaneExit::Jump(y)) if x == y => (),
+            (
+                Exit::Branch { taken, not_taken },
+                LaneExit::Branch {
+                    taken: t,
+                    not_taken: f,
+                    ..
+                },
+            ) if (taken, not_taken) == (t, f)
+                && matches!(
+                    last.name(),
+                    "s_cbranch_execz" | "s_cbranch_scc0" | "s_cbranch_scc1"
+                ) => {}
+            _ => return None,
+        }
+        for next in b.exit.successors() {
+            let count = pending.get_mut(next)?;
+            *count = count.checked_sub(1)?;
+            if *count == 0 {
+                result.push(next);
+            }
+        }
+    }
+    (result.len() == pending.len()).then_some(result)
+}
+
+// Descriptor bits, saved masks, unused SCC results and uninitialized inputs
+// are deliberately absent. They cannot escape through a phi or a data use.
+#[derive(Default)]
+struct Values {
+    data: HashSet<Value>,
+    tables: HashSet<Value>,
+    // Low comparison SSA -> high SSA, if any. Require the exact pair at uses.
+    lanes: HashMap<Value, Option<Value>>,
+    uniform: HashSet<Value>,
+    saved: HashMap<Value, Option<Value>>,
+}
+
+impl Values {
+    fn operand(&self, i: &Inst, o: Operand) -> Option<u64> {
+        if let Some(reg) = reg(o)
+            && !self.data.contains(&i.read(reg)?)
+        {
+            return None;
+        }
+        match o {
+            Operand::Const(k @ 241..=247) => {
+                let f = [0.5f32, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0][usize::from(k - 240)];
+                Some((1u64 << 32) | u64::from(f.to_bits()))
+            }
+            _ => read(i, o),
+        }
+    }
+
+    fn arguments(&self, r: &mut Record, i: &Inst, src: &[Operand], count: usize) -> Option<()> {
+        if src.len() != count {
+            return None;
+        }
+        for (d, &o) in r.src.iter_mut().zip(src) {
+            *d = self.operand(i, o)?;
+        }
+        r.width = count as u32;
+        Some(())
+    }
+
+    fn result(&mut self, r: &mut Record, i: &Inst, reg: Reg) -> Option<()> {
+        let v = i.write(reg)?;
+        r.dst[0] = v.0;
+        self.data.insert(v);
+        Some(())
+    }
+}
+
+fn comparison(name: &str) -> bool {
+    matches!(
+        name,
+        "eq_u32"
+            | "ne_u32"
+            | "lg_u32"
+            | "lt_u32"
+            | "le_u32"
+            | "gt_u32"
+            | "ge_u32"
+            | "eq_i32"
+            | "ne_i32"
+            | "lg_i32"
+            | "lt_i32"
+            | "le_i32"
+            | "gt_i32"
+            | "ge_i32"
+    )
+}
+
+fn vector(i: &Inst, v: &Valu, wave64: bool, values: &mut Values, r: &mut Record) -> Option<()> {
+    if *v
+        != (Valu {
+            dst: v.dst,
+            src: v.src.clone(),
+            ..Default::default()
+        })
+    {
+        return None;
+    }
+    let name = i.name();
+    let words = if wave64 { 2 } else { 1 };
+    if let Some(test) = name
+        .strip_prefix("v_cmp_")
+        .or_else(|| name.strip_prefix("v_cmpx_"))
+    {
+        let Operand::Scalar { code, dwords } = v.dst? else {
+            return None;
+        };
+        if !comparison(test)
+            || dwords != words
+            || (code == 126) != name.starts_with("v_cmpx_")
+            || (code > 106 && code != 126)
+        {
+            return None;
+        }
+        values.arguments(r, i, &v.src, 2)?;
+        let low = i.write(Reg::S(code))?;
+        let high = if wave64 {
+            Some(i.write(Reg::S(code + 1))?)
+        } else {
+            None
+        };
+        values.lanes.insert(low, high);
+        r.dst[0] = low.0;
+        return Some(());
+    }
+    let dst @ Reg::V(_) = reg(v.dst?)? else {
+        return None;
+    };
+    if name == "v_cndmask_b32" {
+        let [a, b, Operand::Scalar { code, dwords }] = v.src[..] else {
+            return None;
+        };
+        if dwords != words {
+            return None;
+        }
+        let low = i.read(Reg::S(code))?;
+        let high = if wave64 {
+            Some(i.read(Reg::S(code + 1))?)
+        } else {
+            None
+        };
+        if values.lanes.get(&low) != Some(&high) {
+            return None;
+        }
+        r.src[0] = values.operand(i, a)?;
+        r.src[1] = values.operand(i, b)?;
+        r.src[2] = low.0.into();
+        r.width = 3;
+    } else {
+        let arity = match name {
+            "v_mov_b32" | "v_not_b32" | "v_bfrev_b32" => 1,
+            "v_add_nc_u32" | "v_sub_nc_u32" | "v_subrev_nc_u32" | "v_mul_lo_u32"
+            | "v_mul_hi_u32" | "v_and_b32" | "v_or_b32" | "v_xor_b32" | "v_lshlrev_b32"
+            | "v_lshrrev_b32" | "v_ashrrev_i32" | "v_min_u32" | "v_max_u32" | "v_min_i32"
+            | "v_max_i32" => 2,
+            "v_add3_u32" | "v_lshl_add_u32" | "v_add_lshl_u32" | "v_lshl_or_b32"
+            | "v_and_or_b32" | "v_or3_b32" | "v_bfe_u32" | "v_bfi_b32" => 3,
+            _ => return None,
+        };
+        values.arguments(r, i, &v.src, arity)?;
+    }
+    values.result(r, i, dst)
+}
+
+// Only save/restore a complete EXEC, or narrow it with a comparison.
+// WinMac has already propagated these operations into exits and guards.
+// Never let an SGPR used for a saved mask become an integer by accident.
+fn mask(i: &Inst, wave64: bool, values: &mut Values) -> Option<()> {
+    let Fields::Sop {
+        dst: Some(Operand::Scalar { code: dst, dwords }),
+        src,
+        imm: None,
+    } = &i.fields
+    else {
+        return None;
+    };
+    let [
+        Operand::Scalar {
+            code: src,
+            dwords: width,
+        },
+    ] = src[..]
+    else {
+        return None;
+    };
+    if *dwords != width || width != if wave64 { 2 } else { 1 } {
+        return None;
+    }
+    let low = i.read(Reg::S(src))?;
+    let high = if wave64 {
+        Some(i.read(Reg::S(src.checked_add(1)?))?)
+    } else {
+        None
+    };
+    match i.name() {
+        "s_mov_b32" | "s_mov_b64" if *dst == 126 => {
+            return (values.saved.get(&low) == Some(&high)).then_some(());
+        }
+        "s_mov_b32" | "s_mov_b64" if src == 126 => (),
+        "s_and_saveexec_b32" | "s_and_saveexec_b64" if values.lanes.get(&low) == Some(&high) => (),
+        _ => return None,
+    };
+    if *dst > 106 {
+        return None;
+    }
+    let saved = i.write(Reg::S(*dst))?;
+    let high = if wave64 {
+        Some(i.write(Reg::S(dst + 1))?)
+    } else {
+        None
+    };
+    values.saved.insert(saved, high);
+    Some(())
+}
+
+fn scalar(i: &Inst, values: &mut Values, r: &mut Record) -> Option<()> {
+    let Fields::Sop { dst, src, imm } = &i.fields else {
+        return None;
+    };
+    let name = i.name();
+    if let Some(test) = name.strip_prefix("s_cmp_") {
+        if !comparison(test) || dst.is_some() || imm.is_some() {
+            return None;
+        }
+        values.arguments(r, i, src, 2)?;
+        let cond = i.write(Reg::Scc)?;
+        values.uniform.insert(cond);
+        r.dst[0] = cond.0;
+        return Some(());
+    }
+    let dst @ Reg::S(_) = reg((*dst)?)? else {
+        return None;
+    };
+    if let Some(k) = imm {
+        if name != "s_movk_i32" || !src.is_empty() {
+            return None;
+        }
+        r.src[0] = (1u64 << 32) | u64::from(*k as i16 as i32 as u32);
+        r.width = 1;
+    } else {
+        let count = match name {
+            "s_mov_b32" | "s_not_b32" | "s_brev_b32" => 1,
+            "s_mul_i32" | "s_add_i32" | "s_sub_i32" | "s_add_u32" | "s_sub_u32" | "s_and_b32"
+            | "s_or_b32" | "s_xor_b32" | "s_lshr_b32" | "s_lshl_b32" | "s_ashr_i32"
+            | "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" | "s_bfe_u32"
+            | "s_cselect_b32" => 2,
+            _ => return None,
+        };
+        values.arguments(r, i, src, count)?;
+        if name == "s_cselect_b32" {
+            let flag = i.read(Reg::Scc)?;
+            if !values.uniform.contains(&flag) {
+                return None;
+            }
+            r.src[2] = flag.0.into();
+            r.width = 3;
+        }
+    }
+    values.result(r, i, dst)
+}
+
+// A descriptor load is folded only at a static binding. Require the precise
+// four reaching definitions and an unambiguous layout entry for that SRV,
+// CBV or UAV. In particular binding() alone also permits reading UAVs.
+fn descriptor(
+    n: &NativeProgram,
+    p: &Program,
+    res: &Resources,
+    i: &Inst,
+    base: Operand,
+    r: &mut Record,
+    store: bool,
+) -> Option<()> {
+    let site = (r.block as usize, r.index as usize);
+    let Operand::Scalar { code, dwords: 4 } = base else {
+        return None;
+    };
+    let kind = if store {
+        ResourceType::Uav
+    } else {
+        ResourceType::Srv
+    };
+    binding(r, n, res, site, kind, 4)?;
+    let d = res
+        .descriptors
+        .iter()
+        .find(|d| d.site == site && d.role == Role::Resource)?;
+    let Source::Loaded { load, first: 0 } = d.source else {
+        return None;
+    };
+    let producer = p.blocks.get(load.0)?.insts.get(load.1)?;
+    if producer.name() != "s_load_dwordx4" || producer.writes.len() != 4 {
+        return None;
+    }
+    for j in 0..4 {
+        if i.read(Reg::S(code.checked_add(j)?))? != producer.writes[j as usize].1 {
+            return None;
+        }
+    }
+    let (_, a) = res.scalar.iter().find(|(s, _)| *s == load)?;
+    let root = n.layout.get(a.param)?;
+    let u = n.used.iter().find(|u| {
+        u.root == RootType::Table
+            && u.user_data == root.user_data
+            && u.slot == root.slot
+            && u.table_offset_dwords == r.offset / 4
+    })?;
+    let mut slots = n.layout.iter().filter(|l| {
+        l.root == RootType::Table
+            && l.user_data == root.user_data
+            && l.slot == root.slot
+            && l.table_offset_dwords == r.offset / 4
+    });
+    let slot = slots.next()?;
+    if root.sgprs != 1
+        || slots.next().is_some()
+        || slot.sgprs != 1
+        || slot.base_register != u.lower_bound
+        || !(u.kind == kind
+            || (!store && matches!(i.fields, Fields::Smem { .. }) && u.kind == ResourceType::Cbv))
+    {
+        return None;
+    }
+    Some(())
+}
+
+fn memory(
+    n: &NativeProgram,
+    p: &Program,
+    res: &Resources,
+    i: &Inst,
+    values: &mut Values,
+    r: &mut Record,
+) -> Option<bool> {
+    match &i.fields {
+        Fields::Smem {
+            data: Some(Operand::Scalar { code, dwords }),
+            base,
+            offset,
+            soffset:
+                Operand::Scalar {
+                    code: 125,
+                    dwords: 1,
+                },
+            cache,
+        } if matches!(
+            i.name(),
+            "s_buffer_load_dword" | "s_buffer_load_dwordx2" | "s_buffer_load_dwordx4"
+        ) && *offset >= 0
+            && offset % 4 == 0
+            && (1..=4).contains(dwords)
+            && *cache == Default::default() =>
+        {
+            descriptor(n, p, res, i, *base, r, false)?;
+            r.displacement = *offset as u32;
+            r.width = (*dwords).into();
+            for j in 0..*dwords {
+                let code = code.checked_add(j)?;
+                if code > 105 {
+                    return None;
+                }
+                let value = i.write(Reg::S(code))?;
+                values.data.insert(value);
+                r.dst[j as usize] = value.0;
+            }
+            Some(false)
+        }
+        Fields::Buffer {
+            data: Some(Operand::Vector { reg, dwords }),
+            addr,
+            rsrc,
+            soffset: Operand::Const(128),
+            offset,
+            offen,
+            idxen,
+            format: None,
+            lds: false,
+            tfe: false,
+            cache,
+        } if !(*offen && *idxen)
+            && *offset % 4 == 0
+            && (1..=4).contains(dwords)
+            && *cache == Default::default() =>
+        {
+            let store = match i.name() {
+                "buffer_load_dword"
+                | "buffer_load_dwordx2"
+                | "buffer_load_dwordx3"
+                | "buffer_load_dwordx4"
+                | "buffer_load_format_x" => false,
+                "buffer_store_dword"
+                | "buffer_store_dwordx2"
+                | "buffer_store_dwordx3"
+                | "buffer_store_dwordx4"
+                | "buffer_store_format_xyzw" => true,
+                _ => return None,
+            };
+            descriptor(n, p, res, i, *rsrc, r, store)?;
+            if (*offen && r.stride != 1)
+                || (*idxen && (r.stride == 0 || !r.stride.is_multiple_of(4)))
+                || (i.name().contains("_format_") && (r.stride != 4 || *offset != 0))
+                || (store && !i.writes.is_empty())
+            {
+                return None;
+            }
+            r.width = (*dwords).into();
+            r.displacement = (*offset).into();
+            r.src[0] = if *offen || *idxen {
+                values.operand(i, *addr)?
+            } else {
+                1u64 << 32
+            };
+            for j in 0..*dwords {
+                let v = reg.checked_add(j)?;
+                if store {
+                    r.src[1 + j as usize] =
+                        values.operand(i, Operand::Vector { reg: v, dwords: 1 })?;
+                } else {
+                    let value = i.write(Reg::V(v))?;
+                    values.data.insert(value);
+                    r.dst[j as usize] = value.0;
+                }
+            }
+            Some(store)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn export(
+    n: &NativeProgram,
+    p: &Program,
+    st: &Structured,
+    res: &Resources,
+    report: &mut Report,
+) -> Option<Vec<Record>> {
+    report.reason = "flow-cfg";
+    let StageIo::Cs(cs) = &n.io else { return None };
+    let [threads, rows, 1] = cs.threads else {
+        return None;
+    };
+    if n.stage != HwStage::Cs
+        || p.thread_counts
+        || p.wave64 != n.wave64
+        || !(1..=1024).contains(&threads.checked_mul(rows)?)
+    {
+        return None;
+    }
+    let blocks = order(p, st)?;
+    let mut header = Record::new("compute_flow")?;
+    header.width = threads;
+    header.stride = rows;
+    let mut out = vec![header];
+    let mut values = Values::default();
+    report.reason = "flow-input";
+    let io = io::raise(p, n).ok()?;
+    for (v, input) in io.inputs {
+        let mut r = Record::new(match input {
+            io::Input::GroupId(0) => "group",
+            io::Input::GroupId(1) => "group_y",
+            io::Input::GroupId(2) => "group_z",
+            io::Input::ThreadIdInGroup(0) => "local",
+            io::Input::ThreadIdInGroup(1) => "local_y",
+            io::Input::ThreadIdInGroup(2) => "local_z",
+            _ => return None,
+        })?;
+        r.dst[0] = v.0;
+        values.data.insert(v);
+        out.push(r);
+    }
+    for &(v, param, word) in &res.params {
+        let root = n.layout.get(param)?;
+        let mut r = Record::new(match root.root {
+            RootType::Constants => {
+                values.data.insert(v);
+                "constant"
+            }
+            RootType::Table if word == 0 && root.sgprs == 1 => {
+                values.tables.insert(v);
+                "table"
+            }
+            _ => return None,
+        })?;
+        r.dst[0] = v.0;
+        r.table = u32::from(root.user_data).checked_add(word)?;
+        out.push(r);
+    }
+    // BDD atoms must be materialized comparisons on every incoming path.
+    let mut defined = vec![HashSet::<Value>::new(); p.blocks.len()];
+    let mut stores = false;
+    for block in blocks {
+        let b = &p.blocks[block];
+        let mut conditions = HashSet::new();
+        if let Some((&first, rest)) = b.preds.split_first() {
+            conditions.clone_from(&defined[first]);
+            for &pred in rest {
+                conditions.retain(|v| defined[pred].contains(v));
+            }
+        }
+        let uniform = |test| {
+            st.bools
+                .support(test)
+                .iter()
+                .all(|a| matches!(a, Atom::Uniform(_)))
+        };
+        // A lane-dependent edge cannot select a scalar: hardware SGPRs
+        // are shared even when only some lanes execute the predecessor.
+        for phi in &b.phis {
+            if phi.args.len() != b.preds.len() || phi.args.is_empty() {
+                return None;
+            }
+            if phi.args.iter().all(|v| values.data.contains(v))
+                && (matches!(phi.reg, Reg::V(_))
+                    || b.preds.iter().all(|&pred| {
+                        uniform(st.reach[pred])
+                            && match st.exits[pred] {
+                                LaneExit::Branch { when, .. } => uniform(when),
+                                _ => true,
+                            }
+                    }))
+            {
+                values.data.insert(phi.value);
+            }
+        }
+        for (index, i) in b.insts.iter().enumerate() {
+            report.reason = i.name();
+            let mut r = Record::new(i.name())?;
+            r.block = block as u32;
+            r.index = index as u32;
+            match &i.fields {
+                Fields::Sopp { .. }
+                    if index + 1 == b.insts.len()
+                        && matches!(
+                            (i.name(), b.exit),
+                            ("s_branch", Exit::Jump(_))
+                                | ("s_endpgm", Exit::End)
+                                | (
+                                    "s_cbranch_execz" | "s_cbranch_scc0" | "s_cbranch_scc1",
+                                    Exit::Branch { .. }
+                                )
+                        ) =>
+                {
+                    continue;
+                }
+                Fields::Smem {
+                    data: Some(Operand::Scalar { dwords: 4, .. }),
+                    base: Operand::Scalar { dwords: 2, .. },
+                    soffset:
+                        Operand::Scalar {
+                            code: 125,
+                            dwords: 1,
+                        },
+                    cache,
+                    ..
+                } if i.name() == "s_load_dwordx4" && *cache == Default::default() => {
+                    if !res.descriptors.iter().any(
+                        |d| matches!(d.source,Source::Loaded{load,first:0} if load==(block,index)),
+                    ) {
+                        return None;
+                    }
+                    continue;
+                }
+                Fields::Smem { .. } | Fields::Buffer { .. } => {
+                    stores |= memory(n, p, res, i, &mut values, &mut r)?
+                }
+                Fields::Valu(v) => vector(i, v, n.wave64, &mut values, &mut r)?,
+                Fields::Sop {
+                    dst: Some(dst),
+                    src,
+                    imm: None,
+                } if i.name() == "s_mov_b32"
+                    && src.len() == 1
+                    && reg(src[0])
+                        .and_then(|s| i.read(s))
+                        .is_some_and(|v| values.tables.contains(&v)) =>
+                {
+                    // Pointer copies are only available to resource tracking.
+                    values.tables.insert(i.write(reg(*dst)?)?);
+                    continue;
+                }
+                Fields::Sop {
+                    dst:
+                        Some(Operand::Scalar {
+                            code: 125,
+                            dwords: 1,
+                        }),
+                    ..
+                } if i.name() == "s_mov_b32" && i.writes.is_empty() => continue,
+                Fields::Sop { dst, src, .. }
+                    if matches!(
+                        i.name(),
+                        "s_mov_b64" | "s_and_saveexec_b64" | "s_and_saveexec_b32"
+                    ) || (i.name() == "s_mov_b32"
+                        && (matches!(dst, Some(Operand::Scalar { code: 126, .. }))
+                            || matches!(src.first(), Some(Operand::Scalar { code: 126, .. })))) =>
+                {
+                    // Restoring EXEC before reconvergence can re-enable lanes that
+                    // never took this edge. A per-lane Metal branch cannot do so.
+                    if matches!(dst, Some(Operand::Scalar { code: 126, .. }))
+                        && !uniform(st.reach[block])
+                    {
+                        return None;
+                    }
+                    mask(i, n.wave64, &mut values)?;
+                    continue;
+                }
+                Fields::Sop { .. } => scalar(i, &mut values, &mut r)?,
+                _ => return None,
+            }
+            if i.name().starts_with("s_cmp_") || i.name().starts_with("v_cmp") {
+                conditions.insert(Value(r.dst[0]));
+            }
+            out.push(r);
+        }
+        if let LaneExit::Branch { when, .. } = st.exits[block] {
+            report.reason = "flow-condition";
+            for atom in st.bools.support(when) {
+                match atom {
+                    Atom::Lane(v) if conditions.contains(&v) && values.lanes.contains_key(&v) => (),
+                    Atom::Uniform(v) if conditions.contains(&v) && values.uniform.contains(&v) => {}
+                    _ => return None,
+                }
+            }
+        }
+        defined[block] = conditions;
+    }
+    report.reason = "flow-store";
+    // Export in original site order even if PC and topological orders differ.
+    let first = out.partition_point(|r| r.block == u32::MAX);
+    out[first..].sort_unstable_by_key(|r| (r.block, r.index));
+    stores.then_some(out)
+}

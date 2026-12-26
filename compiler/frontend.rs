@@ -10,6 +10,7 @@ use winmac_shader::{
 
 mod alpha_extra;
 mod entity;
+mod flow;
 mod glare;
 mod mesh;
 mod vbatch;
@@ -647,35 +648,65 @@ fn four_level_sampler(n: &winmac_shader::NativeProgram, out: &mut [Record]) -> O
     sample.src[2] = level.src[0];
     Some(())
 }
-fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
+fn export(
+    n: &winmac_shader::NativeProgram,
+    report: &mut Report,
+    flow_only: bool,
+) -> Option<Vec<Record>> {
     report.reason = "ssa";
     let (p, st) = range::build(&n.code, n.wave64, n.vgprs).ok()?;
-    let tracked = if report.emit.is_some() {
-        let result = resource::track(&p, &n.layout, n.stage, st.as_ref().ok());
-        report.analyze(&p, result.as_ref().ok());
-        report.send_graph(&p, st.as_ref().ok())?;
-        Some(result)
-    } else {
+    let st = st.ok();
+    let tracked = resource::track(&p, &n.layout, n.stage, st.as_ref()).ok();
+    if report.emit.is_some() {
+        report.analyze(&p, tracked.as_ref());
+        report.send_graph(&p, st.as_ref())?;
+    }
+    report.reason = "structure";
+    let st = st.as_ref()?;
+    let specialized = if flow_only {
         None
+    } else {
+        specialized_compute(n, report, &p, st, tracked.as_ref())
     };
+    let out = specialized.or_else(|| {
+        let res = tracked.as_ref()?;
+        let reason = report.reason;
+        let result = flow::export(n, &p, st, res, report);
+        if result.is_none() {
+            // Preserve the historical first blocker alongside the general pass's blocker.
+            if let Some(emit) = report.emit {
+                let key = format!("flow.reject.{}", report.reason);
+                emit(report.ctx, key.as_ptr(), key.len(), 1);
+            }
+            report.reason = reason;
+        }
+        result
+    })?;
+    if report.emit.is_none() {
+        report.send_graph(&p, Some(st))?;
+    }
+    Some(out)
+}
+
+fn specialized_compute(
+    n: &winmac_shader::NativeProgram,
+    report: &mut Report,
+    p: &winmac_shader::ir::Program,
+    st: &winmac_shader::structure::Structured,
+    tracked: Option<&Resources>,
+) -> Option<Vec<Record>> {
     report.reason = "geometry";
     let StageIo::Cs(cs) = &n.io else { return None };
     let [threads, rows, 1] = cs.threads else {
         return None;
     };
-    if n.wave64
-        && let Ok(structured) = &st
-    {
-        let resources = tracked.as_ref().and_then(|r| r.as_ref().ok());
+    if n.wave64 {
         let specialized = match (cs.threads, cs.rsrc2) {
-            ([4, 16, 1], 2444) => tile_fill::export(n, &p, structured, resources),
-            ([64, 1, 1], 138 | 2442) => d16_copy::export(n, &p, structured, resources),
+            ([4, 16, 1], 2444) => tile_fill::export(n, p, st, tracked),
+            ([64, 1, 1], 138 | 2442) => d16_copy::export(n, p, st, tracked),
             _ => None,
         };
         if let Some(out) = specialized {
-            if report.emit.is_none() {
-                report.send_graph(&p, Some(structured))?;
-            }
             return Some(out);
         }
     }
@@ -684,9 +715,7 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
     let counted = counted_candidate(blocks);
     let init = rows == 1
         && matches!(blocks.len(), 3 | 4)
-        && st
-            .as_ref()
-            .is_ok_and(|st| initializer(blocks, st, n.wave64, threads).is_some());
+        && initializer(blocks, st, n.wave64, threads).is_some();
     // A terminal EXEC guard only skips the side-effecting tail. No joins
     // carrying values, mask restoration, wave operations or divergent barriers.
     let guarded = match blocks.as_slice() {
@@ -718,7 +747,7 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
         return None;
     }
     report.reason = "structure";
-    let st = st.ok()?;
+
     // Use WinMac's structured per-lane condition, including both halves
     // of Wave64. The terminal branch must skip iff either comparison fails.
     let mut bounds = None;
@@ -744,11 +773,9 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
         bounds = Some((x, y));
     }
     report.reason = "resource";
-    let res = tracked
-        .unwrap_or_else(|| resource::track(&p, &n.layout, n.stage, Some(&st)))
-        .ok()?;
+    let res = tracked?;
     report.reason = "io";
-    let io = io::raise(&p, n).ok()?;
+    let io = io::raise(p, n).ok()?;
     let mut output = None;
     let mut mip_levels = 0;
     let local = if init {
@@ -903,7 +930,7 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                     binding(
                         &mut r,
                         n,
-                        &res,
+                        res,
                         site,
                         if init {
                             ResourceType::Cbv
@@ -1188,7 +1215,7 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                     binding(
                         &mut r,
                         n,
-                        &res,
+                        res,
                         site,
                         if store {
                             ResourceType::Uav
@@ -1259,7 +1286,7 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
                     binding(
                         &mut r,
                         n,
-                        &res,
+                        res,
                         site,
                         if store {
                             ResourceType::Uav
@@ -1313,11 +1340,6 @@ fn export(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<R
     if out.len() == 1 {
         report.reason = "no-body";
         return None;
-    }
-    // Coverage already received the graph, including for rejected programs.
-    // Without diagnostics, only serialize it for a native candidate.
-    if report.emit.is_none() {
-        report.send_graph(&p, Some(&st))?;
     }
     Some(out)
 }
@@ -6543,6 +6565,7 @@ pub unsafe extern "C" fn winmac_ssa(
     ctx: *mut std::ffi::c_void,
     emit: Option<extern "C" fn(*mut std::ffi::c_void, *const u8, usize, usize)>,
     graph: Option<FlowSink>,
+    flow_only: bool,
 ) -> i32 {
     std::panic::catch_unwind(|| {
         let bytes = unsafe { std::slice::from_raw_parts(data, len) };
@@ -6595,7 +6618,7 @@ pub unsafe extern "C" fn winmac_ssa(
                 out
             }
             [n] if n.stage == HwStage::Cs => {
-                let Some(out) = export(n, &mut report) else {
+                let Some(out) = export(n, &mut report, flow_only) else {
                     report.add(report.reason, usize::MAX);
                     return 1;
                 };

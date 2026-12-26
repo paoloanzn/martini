@@ -172,14 +172,24 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
             printf("native %s, %ux%u %s: %s.metal\n",
                    k.halfSize.step
                        ? (k.mipChannels == 1 ? "R32Float Q10 mip chain" : "RGBA32Float Q10 mip chain")
-                   : k.d16Copy  ? "RGBA16Uint packed buffer copy"
-                   : k.tileFill ? "RGBA32Float tile fill"
-                   : k.scatter  ? "checked scatter"
-                   : k.columns  ? "R32Uint column sum"
-                   : k.sampled  ? (k.array ? "RGBA8Unorm array center" : "RGBA8Unorm center")
-                   : k.image    ? "RGBA16Uint"
-                                : "linear buffers",
+                   : !k.flow.empty() ? "control-flow buffers"
+                   : k.d16Copy       ? "RGBA16Uint packed buffer copy"
+                   : k.tileFill      ? "RGBA32Float tile fill"
+                   : k.scatter       ? "checked scatter"
+                   : k.columns       ? "R32Uint column sum"
+                   : k.sampled       ? (k.array ? "RGBA8Unorm array center" : "RGBA8Unorm center")
+                   : k.image         ? "RGBA16Uint"
+                                     : "linear buffers",
                    k.threads, k.rows, m.hit ? "archive hit" : "compiled", m.path.c_str());
+            if (!k.flow.empty()) {
+                puts("  require acceptsFlow with verified access bounds and exclusive writes");
+                for (size_t i = 0; i < k.flow.size(); ++i) {
+                    auto &s = k.flow[i];
+                    printf("  buffer(%zu) %s user[%u]+%u stride %u minimum %u%s\n", i,
+                           s.write ? "write" : "read", s.binding.table, s.binding.offset, s.binding.step,
+                           s.minimumBytes, s.typed ? " identity R32Uint" : "");
+                }
+            }
             for (auto [role, b] : {std::pair{"input", k.input}, std::pair{"output", k.output}})
                 if (b.step)
                     printf("  %s: user[%u] + %u bytes, %u B%s\n", role, b.table, b.offset, b.step,
@@ -283,7 +293,7 @@ int main(int argc, char **argv) try {
                     const char *label = "fallback";
                     switch (k.route) {
                     case native::Route::Metal:
-                        label = "native";
+                        label = k.flow.empty() ? "native" : "native-flow";
                         break;
                     case native::Route::UniformFragment:
                         label = "uniform-fragment";

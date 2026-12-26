@@ -38,6 +38,60 @@ static void checkSSA() {
     assert(!graph.validSSA());
 }
 
+static void checkFlow(const native::Kernel &k) {
+    using D = native::FlowDispatch;
+    D dispatch{{1, 1, 1}, {k.threads, k.rows, 1}, true, true, true, true};
+    std::vector<native::FlowView> views;
+    for (auto &slot : k.flow)
+        views.push_back({views.size() + 1, slot.minimumBytes, slot.typed});
+    auto launch = [&] { return k.acceptsFlow(dispatch, views); };
+    assert(launch());
+    assert(!k.accepts(k.threads * k.rows, SIZE_MAX, SIZE_MAX, SIZE_MAX, true));
+    for (auto field :
+         {&D::verifiedDescriptors, &D::immutableInputs, &D::boundedAddresses, &D::exclusiveWrites}) {
+        dispatch.*field = false;
+        assert(!launch());
+        dispatch.*field = true;
+    }
+    for (auto &count : dispatch.groups) {
+        count = 0;
+        assert(!launch());
+        count = 65536;
+        assert(!launch());
+        count = 65535;
+        assert(launch());
+        count = 1;
+    }
+    for (auto &count : dispatch.threads) {
+        auto expected = count;
+        for (auto invalid : {expected - 1, expected + 1}) {
+            count = invalid;
+            assert(!launch());
+        }
+        count = expected;
+    }
+    for (size_t i = 0; i < views.size(); ++i) {
+        auto &view = views[i];
+        --view.bytes;
+        assert(!launch());
+        view.bytes = k.flow[i].minimumBytes + 4;
+        assert(launch());
+        view.bytes = k.flow[i].minimumBytes;
+        view.identityR32Uint = !k.flow[i].typed;
+        assert(launch() == !k.flow[i].typed);
+        view.identityR32Uint = k.flow[i].typed;
+        for (size_t allocation = 0; allocation <= i; ++allocation) {
+            view.allocation = allocation; // Zero or an alias of any earlier slot.
+            assert(!launch());
+        }
+        view.allocation = i + 1;
+    }
+    assert(launch());
+    assert(!k.acceptsFlow(dispatch, std::span(views).first(views.size() - 1)));
+    views.push_back({views.size() + 1, 256, true});
+    assert(!launch());
+}
+
 static void checkMesh(const native::Kernel &k, bool cascade = false) {
     assert(k.route == native::Route::Mesh && !k.source.empty() && k.meshCascade == cascade);
     native::MeshDraw draw{1, 0, true, true, true, true, true, true, true};
@@ -1537,6 +1591,46 @@ int main(int argc, char **argv) {
     sparse.fill(7);
     assert(native::interpretSingle(typedCode, {}, {}, {}, sparse));
     assert((sparse == std::array<uint32_t, 12>{0, 1, 1, 7, 7, 7, 7, 7, 0, 1, 1, 7}));
+    auto flowCase = [&](const char *prefix, unsigned threads, unsigned blocks,
+                        std::initializer_list<native::FlowBinding> slots,
+                        std::span<const uint32_t> roots = {}) {
+        auto bytes = load(prefix);
+        native::Coverage ir;
+        auto flow = native::compile(bytes, roots, native::Reduction::Direct, &ir);
+        assert(ir.validSSA() && ir.validSites() && ir.blocks.size() == blocks);
+        assert(flow.route == Route::Metal && flow.source.contains("specialized"));
+        assert(flow.threads == threads && flow.rows == 1 && flow.flow.size() == slots.size());
+        size_t index = 0;
+        for (auto &expected : slots) {
+            auto &slot = flow.flow[index++];
+            assert(slot.binding == expected.binding && slot.write == expected.write &&
+                   slot.typed == expected.typed && slot.minimumBytes == expected.minimumBytes);
+        }
+        checkFlow(flow);
+        assert(native::compile(bytes, roots).source == flow.source);
+        ir.operations.back().block = blocks; // A real operation must belong to the exported graph.
+        assert(!ir.validSites());
+    };
+    // Slots follow first use, not descriptor offset. Repeated CBV loads and stores reuse their slots.
+    flowCase("6a00f3f2f351", 32, 7,
+             {{{5, 64, 1}, true, false, 12}, {{5, 0, 1}, true, false, 12}, {{5, 32, 1}, true, false, 12}});
+    flowCase("1374616d0445", 1024, 7,
+             {{{4, 128, 0}, false, false, 144},
+              {{4, 64, 4}, true, false, 4},
+              {{4, 0, 4}, true, false, 4},
+              {{4, 96, 4}, true, false, 4},
+              {{4, 32, 4}, true, false, 4}});
+    // The last dword at +12 extends both 16-byte structured views past the first x2 access.
+    const uint32_t flowRoots[8] = {0, 0, 0, 0, 0, 64, 1, 2};
+    flowCase("90cde7f4b462", 64, 3, {{{4, 0, 16}, false, false, 16}, {{4, 32, 16}, true, false, 16}},
+             flowRoots);
+    flowCase("5e7c9cf310d6", 256, 3, {{{4, 32, 0}, false, false, 64}, {{4, 0, 1}, true, false, 16}});
+    // Typed XYZW stores only write X through an identity R32Uint view.
+    flowCase("df93b9fe80e2", 64, 8,
+             {{{5, 96, 0}, false, false, 152},
+              {{5, 64, 4}, true, true, 4},
+              {{5, 0, 4}, true, true, 4},
+              {{5, 32, 1}, true, false, 12}});
     auto checkInitializer = [&](const char *id, unsigned lanes, unsigned bytes, unsigned params) {
         auto code = load(id);
         native::Coverage flow;

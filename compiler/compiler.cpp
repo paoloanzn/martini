@@ -21,12 +21,13 @@
 #include <vector>
 
 namespace native {
+Kernel lowerFlow(const ShaderIR &, std::span<const uint32_t>);
 namespace {
 static_assert(sizeof(Record) == 128 && offsetof(Record, src) == 48 && offsetof(Record, block) == 116 &&
               offsetof(Record, packedXY) == 124);
 extern "C" int32_t winmac_ssa(const uint8_t *, size_t, Record *, size_t, void *,
                               void (*)(void *, const char *, size_t, size_t),
-                              bool (*)(void *, const uint32_t *, size_t));
+                              bool (*)(void *, const uint32_t *, size_t), bool);
 bool recordGraph(void *ctx, const uint32_t *words, size_t size) noexcept try {
     auto &c = *static_cast<Coverage *>(ctx);
     std::span data(words, size);
@@ -2047,7 +2048,7 @@ bool Kernel::acceptsPreserved(size_t lanes, size_t inBytes, size_t outBytes, uin
 }
 bool Kernel::accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t uniformBytes,
                      bool identityR32Output) const {
-    if (d16Copy || secondOutput.step || (r32Output && !identityR32Output))
+    if (!flow.empty() || d16Copy || secondOutput.step || (r32Output && !identityR32Output))
         return false;
     auto fits = [&](unsigned step, size_t length) {
         return !step || (lanes <= UINT32_MAX / step && lanes <= length / step);
@@ -2104,10 +2105,11 @@ bool ShaderIR::validSites() const {
             bool input = op == "constant" || op == "table" || op == "local" || op == "local_y" ||
                          op == "local_z" || op == "group" || op == "group_y" || op == "group_z";
             if (&r == &operations.front()
-                    ? (op != "compute" && op != "tile_fill" && op != "d16_copy" && op != "mesh_position" &&
-                       op != "mesh_cascade" && op != "mesh_linear" && op != "mesh_depth" &&
-                       !selectedStage(op) && !skinStage(op) && op != "vertex" && op != "attribute_vertex" &&
-                       op != "attribute_affine" && op != "tile_vertex" && op != "vbatch" && !pixelStage(op))
+                    ? (op != "compute" && op != "compute_flow" && op != "tile_fill" && op != "d16_copy" &&
+                       op != "mesh_position" && op != "mesh_cascade" && op != "mesh_linear" &&
+                       op != "mesh_depth" && !selectedStage(op) && !skinStage(op) && op != "vertex" &&
+                       op != "attribute_vertex" && op != "attribute_affine" && op != "tile_vertex" &&
+                       op != "vbatch" && !pixelStage(op))
                     : !input)
                 return false;
             continue;
@@ -2124,13 +2126,14 @@ bool ShaderIR::validSites() const {
     }
     return started;
 }
-static int recordsFor(std::span<const uint8_t> container, Coverage &ir, bool diagnostics) {
+static int recordsFor(std::span<const uint8_t> container, Coverage &ir, bool diagnostics,
+                      bool flowOnly = false) {
     if (container.empty())
         return -1;
     auto exportRecords = [&](size_t capacity) {
         ir.operations.resize(capacity);
         return winmac_ssa(container.data(), container.size(), ir.operations.data(), capacity, &ir,
-                          diagnostics ? recordStat : nullptr, recordGraph);
+                          diagnostics ? recordStat : nullptr, recordGraph, flowOnly);
     };
     int count = exportRecords(256);
     if (count > 0 && size_t(count) > ir.operations.size()) {
@@ -2160,7 +2163,8 @@ bool interpretSingle(std::span<const uint8_t> container, std::span<const uint32_
     int count = recordsFor(container, ir, false);
     auto &code = ir.operations;
     std::optional<Binding> outputBinding;
-    require(count > 1 && ir.blocks.size() == 1 && code[0].width == 1 && code[0].stride == 1);
+    require(count > 1 && std::string_view(code[0].name) == "compute" && ir.blocks.size() == 1 &&
+            code[0].width == 1 && code[0].stride == 1);
     std::map<uint32_t, uint32_t> values;
     std::map<uint32_t, bool> pointers;
     for (int pc = 1; pc < count; ++pc) {
@@ -3067,13 +3071,37 @@ fragment float4 specialized(constant uint *params [[buffer(0)]]) {
         ir.rejection = "lower:pixel";
         return {Route::PixelFallback};
     }
+    if (stage == "compute_flow") {
+        require(mode == Reduction::Direct);
+        auto result = lowerFlow(ir, constants);
+        ir.rejection = result.route == Route::Metal ? "" : "lower:flow";
+        return result;
+    }
     Lower lower;
     lower.mode = mode;
     lower.coverage = coverage;
-    auto result = lower.run(ir, constants);
-    if (coverage)
-        coverage->rejection.clear();
-    return result;
+    try {
+        auto result = lower.run(ir, constants);
+        ir.rejection.clear();
+        return result;
+    } catch (Unsupported &) {
+        // A legacy pass can admit a shader and later fail an optimization
+        // precondition. Do not lose that program if the general path works.
+        // For a straight-line shader the existing address/stride checks
+        // are authoritative; never bypass a failed specialization contract.
+        if (mode == Reduction::Direct && stage == "compute" && ir.blocks.size() > 1) {
+            Coverage general;
+            if (recordsFor(container, general, coverage != nullptr, true) > 1 &&
+                std::string_view(general.operations.front().name) == "compute_flow") {
+                auto result = lowerFlow(general, constants);
+                if (result.route == Route::Metal) {
+                    ir = std::move(general);
+                    return result;
+                }
+            }
+        }
+        throw;
+    }
 } catch (Unsupported &) {
     return {Route::Fallback};
 }

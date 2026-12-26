@@ -75,8 +75,29 @@ struct SkinBindings {
     std::span<const uint32_t> overrides{}; // Indexed by object key; UINT32_MAX means base[12].
     bool exactReciprocal = false;          // Original rcp_iflag of the meshlet count is correctly rounded.
 };
+// A flow binding occupies one Metal buffer slot, in first-use order. The
+// offset in Binding is the original descriptor-table offset, not a byte bias.
+struct FlowBinding {
+    Binding binding;
+    bool write, typed;
+    uint32_t minimumBytes;
+};
+struct FlowView {
+    uint64_t allocation;
+    size_t bytes;
+    bool identityR32Uint;
+};
+struct FlowDispatch {
+    std::array<unsigned, 3> groups{}, threads{};
+    bool verifiedDescriptors = false, immutableInputs = false;
+    // Proof for this exact grid: all effective addresses are aligned, in the
+    // corresponding view, without wrap, and no two lanes write the same word.
+    bool boundedAddresses = false, exclusiveWrites = false;
+};
 struct Kernel {
     Route route;
+    std::vector<FlowBinding> flow{};
+    bool acceptsFlow(const FlowDispatch &dispatch, std::span<const FlowView> views) const;
     Binding meshlets{}, meshObject{}, meshView{}, meshOrigin{};
     Binding meshPalette{}, meshBoneBase{}, meshOverrides{};
     bool meshPackedSkin = false;

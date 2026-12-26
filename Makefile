@@ -37,15 +37,17 @@ pages: .build/pages
 CONTAINERS ?= $(HOME)/Library/Caches/Martini/shader-containers
 RUST_BIN ?= $(HOME)/.rustup/toolchains/1.98.1-aarch64-apple-darwin/bin
 WINMAC_LIB := .build/winmac/debug/libwinmac_shader.rlib
-NATIVE := .build/native-compiler.o .build/frontend.a
+NATIVE := .build/native-compiler.o .build/native-flow.o .build/frontend.a
 .PHONY: native-scan
 native-scan: .build/native-scan
 	@$< "$(CONTAINERS)"
 WINMAC_SHADER := vendor/WinMac/crates/winmac-shader
 $(WINMAC_LIB): vendor/WinMac/Cargo.lock vendor/WinMac/Cargo.toml $(WINMAC_SHADER)/Cargo.toml $(WINMAC_SHADER)/build.rs $(shell find $(WINMAC_SHADER)/src -name '*.rs' 2>/dev/null) | .build
 	PATH="$(RUST_BIN):$$PATH" CARGO_PROFILE_DEV_OPT_LEVEL=2 cargo build --offline --locked --manifest-path vendor/WinMac/Cargo.toml -p winmac-shader --target-dir .build/winmac
-.build/frontend.a: compiler/frontend.rs compiler/mesh.rs compiler/alpha_extra.rs compiler/vbatch.rs compiler/glare.rs compiler/entity.rs $(WINMAC_LIB)
+.build/frontend.a: compiler/frontend.rs compiler/mesh.rs compiler/alpha_extra.rs compiler/vbatch.rs compiler/glare.rs compiler/entity.rs compiler/flow.rs $(WINMAC_LIB)
 	PATH="$(RUST_BIN):$$PATH" rustc --edition 2024 --crate-type staticlib -O -L dependency=.build/winmac/debug/deps --extern winmac_shader=$(WINMAC_LIB) $< -o $@
+.build/native-flow.o: compiler/flow.cpp compiler/compiler.h compiler/integer.h | .build
+	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -c $< -o $@
 .build/native-compiler.o: compiler/compiler.cpp | .build
 	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -c $< -o $@
 .build/native-scan: .build/inst-native-scan.o $(NATIVE)
