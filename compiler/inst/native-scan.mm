@@ -76,8 +76,12 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
     }
     if (k.route == native::Route::AttributeVertex && device) {
         verifyGraphics(device, k);
-        printf("attribute vertex: %u position components; require attributeLayout for external fetch\n",
-               k.positionWords);
+        if (k.batchStride)
+            printf("batch vertex: use batchPositions with CBV user[%u]+%u, stride %u\n", k.uniform.table,
+                   k.uniform.offset, k.batchStride);
+        else
+            printf("attribute vertex: %u position components; require attributeLayout for external fetch\n",
+                   k.positionWords);
         puts(k.source.c_str());
         return 0;
     }
@@ -283,7 +287,9 @@ int main(int argc, char **argv) try {
                         label = "tile-vertex";
                         break;
                     case native::Route::AttributeVertex:
-                        label = k.attributeTransform ? "attribute-affine" : "attribute-vertex";
+                        label = k.batchStride          ? "vertex-batch"
+                                : k.attributeTransform ? "attribute-affine"
+                                                       : "attribute-vertex";
                         break;
                     case native::Route::Vertex:
                         label = "vertex";

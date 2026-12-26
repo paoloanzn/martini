@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <bit>
 #include <cassert>
+#include <cfenv>
 #include <cstdio>
 #include <limits>
 
@@ -635,6 +636,84 @@ int main(int argc, char **argv) {
     affine("c375e2b47280", {4, 2}, 1, 1, 16, {8, 160, 160});
     affine("3cbf9d0ff906", {4, 2, 2}, 2, 1, 16, {8, 64, 96});
     affine("90055859ed3e", {4, 4, 2}, 2, 1, 16, {8, 64, 128});
+    struct BatchCase {
+        const char *prefix;
+        std::array<unsigned, 4> widths;
+        unsigned xy, selector;
+        bool normalized;
+        unsigned stride, matrixWord;
+    };
+    constexpr BatchCase batches[] = {
+        {"d8b317ee8b83", {2, 1}, 0, 1, false, 96, 8},        {"7dbb739302af", {2, 1}, 0, 1, false, 128, 16},
+        {"caabebadbda7", {4, 2, 1}, 1, 2, false, 64, 8},     {"94fee205b9e6", {2, 2, 1}, 1, 2, false, 64, 8},
+        {"0aaaf31b7bf1", {4, 2, 2, 1}, 2, 3, false, 96, 16}, {"9614c35ab5ab", {4, 2}, 1, 0, true, 160, 16},
+        {"9446c54b7b82", {4, 4, 2}, 2, 1, true, 32, 0},
+    };
+    for (auto [prefix, widths, xy, selector, normalized, stride, word] : batches) {
+        native::Coverage graph;
+        auto k = native::compile(load(prefix), {}, native::Reduction::Direct, &graph);
+        assert(k.route == Route::AttributeVertex && graph.validSSA() && graph.validSites());
+        assert(k.attributeWidths == widths && k.positionRow == xy && k.batchRow == selector);
+        assert(k.batchNormalized == normalized && k.batchStride == stride && k.matrixWord == word);
+        auto layout = attr;
+        layout.verifiedFloatFetch = false;
+        layout.linearFloat4CBV = layout.verifiedBatchFetch = layout.verifiedCBV = layout.preciseMath = true;
+        layout.raster.firstVertex = 1;
+        layout.widths = widths;
+        layout.offsets = {4, 20, 36, 52};
+        layout.stride = 56;
+        std::array<float, 56> data{};
+        std::vector<float> params(256 * stride / 4);
+        const unsigned p = layout.offsets[xy] / 4, s = layout.offsets[selector] / 4 + (normalized ? 2 : 0);
+        auto encode = [&](uint32_t b) { return normalized ? float(b) / 255.f : std::bit_cast<float>(b); };
+        // Three different batches in draw order, with a skipped leading vertex.
+        for (auto b : {0u, 255u}) {
+            auto m = params.data() + b * stride / 4 + word;
+            m[0] = 1.f;
+            m[1] = 2.f;
+            m[3] = float(b);
+            m[4] = -1.f;
+            m[5] = 3.f;
+            m[7] = b ? -255.f : 0.f;
+        }
+        data[14 + s] = encode(255);
+        data[14 + p] = 1.f;
+        data[14 + p + 1] = data[28 + p] = 2.f;
+        data[28 + p + 1] = 3.f;
+        data[42 + s] = encode(17);
+        // (1+e)*(1-e)-1 must retain -e^2 in both outer X and inner Y FMAs.
+        data[42 + p] = data[42 + p + 1] = 1.f + 0x1p-23f;
+        auto m = params.data() + 17 * stride / 4 + word;
+        m[0] = m[5] = 1.f - 0x1p-23f;
+        m[3] = m[7] = -1.f;
+        auto pack = [&] { return native::batchPositions(k, green, layout, data, params); };
+        const std::vector<std::array<float, 2>> expected{{260, -250}, {8, 7}, {-0x1p-46f, -0x1p-46f}};
+        assert(pack() == expected);
+        assert(std::fesetround(FE_DOWNWARD) == 0);
+        assert(!pack());
+        assert(std::fesetround(FE_TONEAREST) == 0);
+        assert(!native::attributeLayout(k, green, layout, data, params));
+        auto legacy = layout;
+        legacy.verifiedFloatFetch = true;
+        legacy.verifiedBatchFetch = false;
+        assert(!native::attributeLayout(k, green, legacy, data, params));
+        assert(!native::batchPositions(k, green, layout, data, std::span(params).first(params.size() - 1)));
+        assert(!native::batchPositions(k, green, layout, std::span(data).first(42), params));
+        for (auto field : {&native::AttributeDraw::linearFloat4CBV,
+                           &native::AttributeDraw::verifiedBatchFetch, &native::AttributeDraw::verifiedCBV,
+                           &native::AttributeDraw::preciseMath, &native::AttributeDraw::immutable}) {
+            layout.*field = false;
+            assert(!pack());
+            layout.*field = true;
+        }
+        data[42 + s] = normalized ? 0.5f : std::bit_cast<float>(256u);
+        assert(!pack());
+        data[42 + s] = normalized ? std::numeric_limits<float>::quiet_NaN() : 17.f;
+        assert(!pack());
+        data[42 + s] = encode(17);
+        m[5] = std::numeric_limits<float>::max();
+        assert(!pack());
+    }
     attr.offsets[2] = 32;
     assert(!native::attributeLayout(position, green, attr, stream));
     attr.offsets[2] = 28;

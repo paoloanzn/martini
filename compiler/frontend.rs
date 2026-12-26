@@ -10,6 +10,7 @@ use winmac_shader::{
 
 mod alpha_extra;
 mod mesh;
+mod vbatch;
 
 // Mirror of Record in compiler.h. Source operands are SSA numbers or
 // (1<<32 | literal). Dword ranges need not have contiguous SSA numbers.
@@ -6567,6 +6568,7 @@ pub unsafe extern "C" fn winmac_ssa(
                 let Some(out) = export_vertex(n, &mut report)
                     .or_else(|| attribute_vertex(n, &mut report))
                     .or_else(|| tile_vertex::export(n, &mut report))
+                    .or_else(|| vbatch::export(n, &mut report))
                 else {
                     return -3;
                 };

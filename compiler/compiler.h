@@ -90,6 +90,8 @@ struct Kernel {
     std::array<uint32_t, 4> colorBits{}; // Exact R32Float or RGBA32Float bits.
     std::array<unsigned, 4> attributeWidths{};
     unsigned tileType = 0;
+    unsigned batchRow = 0, batchStride = 0;
+    bool batchNormalized = false;
     unsigned positionWords = 0, positionRow = 0, attributeTransform = 0, matrixWord = 0;
     // Alpha depth is a conditional, fragment-free plan. The offset word
     // addresses alphaIndices; the texture/sampler heaps follow it in order.
@@ -227,8 +229,16 @@ struct AttributeDraw {
     unsigned stride = 0;
     std::array<unsigned, 4> offsets{}, widths{};
     bool verifiedFloatFetch = false, singleInstance = false, immutable = false, preciseMath = false;
-    bool verifiedCBV = false; // Exact immutable view at vertex.uniform through GPU completion.
+    bool verifiedCBV = false;     // Exact immutable view at vertex.uniform through GPU completion.
+    bool linearFloat4CBV = false; // Indexed CBV addresses linear 16-byte elements.
+    bool verifiedBatchFetch =
+        false; // Same-vertex float32 XY and an exact byte selector, no instance adjustment.
 };
+// Upload the returned XY stream at slot zero, starting the Metal draw at vertex zero.
+std::optional<std::vector<std::array<float, 2>>> batchPositions(const Kernel &vertex, const Kernel &fragment,
+                                                                const AttributeDraw &draw,
+                                                                std::span<const float> stream,
+                                                                std::span<const float> params);
 // Upload this exact uint2 at vertex buffer(1) and keep the stream immutable.
 std::optional<std::array<uint32_t, 2>> attributeLayout(const Kernel &vertex, const Kernel &fragment,
                                                        const AttributeDraw &draw,

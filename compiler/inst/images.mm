@@ -943,9 +943,8 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
         auto k = native::compile(bytes, {});
         if (k.route != route)
             throw std::runtime_error(std::string("unexpected fullscreen route: ") + path);
-        auto options = route == native::Route::AttributeVertex || route == native::Route::TileVertex
-                           ? precise
-                           : nil;
+        auto options =
+            route == native::Route::AttributeVertex || route == native::Route::TileVertex ? precise : nil;
         auto function =
             route == native::Route::AlphaDepth ? nil : metalFunction(k.source, entry, path, options);
         return Stage{path, std::move(k), function};
@@ -1173,16 +1172,17 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
             if (base != expectedBase || native::tileVertexBase(k, colorPS.kernel, tileDraw, dims, divisor,
                                                                std::span(origins).first(expectedBase)))
                 throw std::runtime_error(std::string("incorrect tile origin range: ") + path);
-            auto pixels = renderRGBA(vertex.function, colorPS.function, path, [&](id<MTLRenderCommandEncoder> enc) {
-                [enc setVertexBytes:origins.data() length:std::span(origins).size_bytes() atIndex:0];
-                [enc setVertexBytes:dims.data() length:sizeof(dims) atIndex:1];
-                [enc setVertexBytes:&*base length:sizeof(*base) atIndex:2];
-                [enc drawPrimitives:MTLPrimitiveTypeTriangle
-                        vertexStart:tileDraw.raster.firstVertex
-                        vertexCount:tileDraw.raster.vertexCount
-                      instanceCount:tileDraw.instances
-                       baseInstance:tileDraw.firstInstance];
-            });
+            auto pixels =
+                renderRGBA(vertex.function, colorPS.function, path, [&](id<MTLRenderCommandEncoder> enc) {
+                    [enc setVertexBytes:origins.data() length:std::span(origins).size_bytes() atIndex:0];
+                    [enc setVertexBytes:dims.data() length:sizeof(dims) atIndex:1];
+                    [enc setVertexBytes:&*base length:sizeof(*base) atIndex:2];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                            vertexStart:tileDraw.raster.firstVertex
+                            vertexCount:tileDraw.raster.vertexCount
+                          instanceCount:tileDraw.instances
+                           baseInstance:tileDraw.firstInstance];
+                });
             // In normalized screen space the 32-pixel quad starts 8 pixels left and above
             // the scaled origin. Metal flips Y. The second rectangle clips at the right edge.
             float left = ox * (3.f / 256) - 8.f / 64;
@@ -1190,7 +1190,8 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
             for (unsigned i = 0; i < pixels.size(); ++i) {
                 float x = (i / 4 % width + 0.5f) / width, y = (i / 4 / width + 0.5f) / height;
                 bool inside = x >= left && x < left + 32.f / 64 && y >= top && y < top + 32.f / 128;
-                uint32_t expected = inside ? std::bit_cast<uint32_t>(literal.expected[i % 4]) : 0x40000000u + i;
+                uint32_t expected =
+                    inside ? std::bit_cast<uint32_t>(literal.expected[i % 4]) : 0x40000000u + i;
                 if (pixels[i] != expected)
                     throw std::runtime_error(std::string("tile vertex raster mismatch: ") + path);
             }
@@ -1286,18 +1287,22 @@ fragment float4 probeZ(float4 p [[position]]) { return float4(p.z); }
         auto render = [&](bool reference, id<MTLFunction> fragment) {
             return renderRGBA(reference ? projected : vertex.function, fragment, path,
                               [&](id<MTLRenderCommandEncoder> enc) {
-                if (reference) {
-                    [enc setVertexBytes:clip.data() length:sizeof(clip) atIndex:0];
-                } else {
-                    [enc setVertexBytes:stream.data() length:stream.size() * sizeof(float) atIndex:0];
-                    [enc setVertexBytes:layout->data() length:sizeof(*layout) atIndex:1];
-                    if (transform)
-                        [enc setVertexBytes:params.data() length:params.size() * sizeof(float) atIndex:2];
-                }
-                [enc drawPrimitives:MTLPrimitiveTypeTriangle
-                        vertexStart:draw.raster.firstVertex
-                        vertexCount:draw.raster.vertexCount];
-            });
+                                  if (reference) {
+                                      [enc setVertexBytes:clip.data() length:sizeof(clip) atIndex:0];
+                                  } else {
+                                      [enc setVertexBytes:stream.data()
+                                                   length:stream.size() * sizeof(float)
+                                                  atIndex:0];
+                                      [enc setVertexBytes:layout->data() length:sizeof(*layout) atIndex:1];
+                                      if (transform)
+                                          [enc setVertexBytes:params.data()
+                                                       length:params.size() * sizeof(float)
+                                                      atIndex:2];
+                                  }
+                                  [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                                          vertexStart:draw.raster.firstVertex
+                                          vertexCount:draw.raster.vertexCount];
+                              });
         };
         auto reference = render(true, probeZ);
         if (reference != render(false, probeZ))
@@ -1322,6 +1327,85 @@ fragment float4 probeZ(float4 p [[position]]) { return float4(p.z); }
             throw std::runtime_error(std::string("invalid attribute coverage: ") + path);
     }
     puts("XY, XYZ and affine attribute vertices matched depth, colors and untouched background");
+    constexpr struct {
+        const char *path, *sha;
+        bool normalized;
+    } batchPrograms[] = {
+        {"d8/d8b317ee8b83d55d5aa411483bdb89229197abbb1cc7d8ff006548770152c29e.bin",
+         "a9b1d966e9a490ac2b93482507201bcfffe75986fd445db7514c86a19284c745", false},
+        {"3e/3ef752f6888e50a93e0b228bfc2c69f1cbdbb2b8b35658aa8795b7d31299d0e6.bin",
+         "fc6bbe9c466506924fded033775e33f52eb7e7165b69322702981387e1004aa6", true},
+    };
+    for (auto [path, sha, normalized] : batchPrograms) {
+        auto vertex = compile(path, sha, native::Route::AttributeVertex, @"attributes");
+        const auto &v = vertex.kernel;
+        auto widths = normalized ? std::array{4u, 2u, 0u, 0u} : std::array{2u, 1u, 0u, 0u};
+        if (v.attributeWidths != widths || v.positionRow != (normalized ? 1u : 0u) ||
+            v.batchRow != (normalized ? 0u : 1u) || v.batchNormalized != normalized || v.batchStride != 96 ||
+            v.matrixWord != 8)
+            throw std::runtime_error(std::string("unexpected VBatch layout: ") + path);
+        native::AttributeDraw draw{.raster = tileDraw.raster,
+                                   .stride = 32,
+                                   .offsets = {4, 20, 0, 0},
+                                   .widths = widths,
+                                   .verifiedFloatFetch = false,
+                                   .singleInstance = true,
+                                   .immutable = true,
+                                   .preciseMath = true,
+                                   .verifiedCBV = true};
+        draw.linearFloat4CBV = draw.verifiedBatchFetch = true;
+        draw.raster.firstVertex = 1; // Skip a decoy record in the original interleaved stream.
+        draw.raster.vertexCount = 9;
+        unsigned xyWord = draw.offsets[v.positionRow] / 4;
+        unsigned selectorWord = draw.offsets[v.batchRow] / 4 + (normalized ? 2 : 0);
+        std::array<float, 10 * 8> stream{};
+        stream.fill(3.f);
+        std::vector<float> params(256 * v.batchStride / 4, 7.f);
+        std::array<std::array<float, 4>, 9> clip{};
+        unsigned index = 0;
+        for (uint32_t batch : {0u, 127u, 255u}) {
+            float center = batch == 0 ? -0.625f : batch == 127 ? 0.f : 0.625f;
+            const float matrix[] = {0.411f, 0.074f, 5.f, center, -0.113f, 0.897f, 6.f, center / 4};
+            std::ranges::copy(matrix, params.begin() + batch * v.batchStride / 4 + v.matrixWord);
+            for (auto [x, y] :
+                 {std::pair{-0.57f, -0.61f}, std::pair{0.51f, -0.43f}, std::pair{0.13f, 0.63f}}) {
+                auto *record = stream.data() + (index + 1) * 8;
+                auto *xy = record + xyWord;
+                xy[0] = x;
+                xy[1] = y;
+                // The verified fetch gives either normalized Z or the raw uint bits in X.
+                record[selectorWord] = normalized ? float(batch) / 255.f : std::bit_cast<float>(batch);
+                clip[index++] = {std::fma(x, 0.411f, std::fma(y, 0.074f, center)),
+                                 std::fma(x, -0.113f, std::fma(y, 0.897f, center / 4)), 0.f, 1.f};
+            }
+        }
+        auto packed = native::batchPositions(v, colorPS.kernel, draw, stream, params);
+        if (!packed || packed->size() != clip.size())
+            throw std::runtime_error(std::string("unexpected VBatch position count: ") + path);
+        for (unsigned i = 0; i < clip.size(); ++i)
+            if ((*packed)[i] != std::array{clip[i][0], clip[i][1]})
+                throw std::runtime_error(std::string("VBatch projection mismatch: ") + path);
+        auto invalid = stream;
+        invalid[9 * 8 + selectorWord] = normalized ? 0.5f : 1.f;
+        auto truncated = std::span(params).first(params.size() - 1);
+        if (native::batchPositions(v, colorPS.kernel, draw, invalid, params) ||
+            native::batchPositions(v, colorPS.kernel, draw, stream, truncated))
+            throw std::runtime_error(std::string("accepted invalid VBatch selector or CBV: ") + path);
+        auto render = [&](id<MTLFunction> function, const auto &positions) {
+            return renderRGBA(function, colorPS.function, path, [&](id<MTLRenderCommandEncoder> enc) {
+                [enc setVertexBytes:positions.data() length:std::span(positions).size_bytes() atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:positions.size()];
+            });
+        };
+        auto reference = render(projected, clip);
+        // Each triangle spans its own third of the target and crosses the middle scanline.
+        for (auto x : {3 * width / 16, width / 2, 13 * width / 16})
+            if (reference[4 * (width * (height / 2) + x)] != std::bit_cast<uint32_t>(literal.expected[0]))
+                throw std::runtime_error(std::string("missing VBatch reference triangle: ") + path);
+        if (render(vertex.function, *packed) != reference)
+            throw std::runtime_error(std::string("VBatch raster mismatch: ") + path);
+    }
+    puts("Raw and normalized VBatch selectors matched projected vertices across three batches");
     std::vector<Stage> vertices;
     for (auto [path, sha, far, uv] : vertexPrograms) {
         auto vertex = compile(path, sha, native::Route::Vertex, @"fullscreen");
@@ -2009,9 +2093,10 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
     draw.unobservedParameters = hasParameters;
     // The base is a palette entry index at byte 48. Entry zero is a decoy.
     constexpr std::array<float, 36> palette{
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        1, 0.015625f, 0, 0.0078125f, 0, 1, 0, -0.015625f, 0.01731f, -0.0367f, 0.9371f, 0.042f,
-        1, 0, -0.015625f, -0.0078125f, 0.015625f, 1, 0, 0.015625f, -0.0231f, 0.0167f, 0.973f, -0.031f};
+        0,           0,          0,        0,        0,         0,        0,          0,      0,
+        0,           0,          0,        1,        0.015625f, 0,        0.0078125f, 0,      1,
+        0,           -0.015625f, 0.01731f, -0.0367f, 0.9371f,   0.042f,   1,          0,      -0.015625f,
+        -0.0078125f, 0.015625f,  1,        0,        0.015625f, -0.0231f, 0.0167f,    0.973f, -0.031f};
     std::array<uint32_t, 32> boneBase{};
     boneBase[48 / 4] = 1;
     auto paletteBuffer = k.meshSkin ? buffer(palette) : nil;
@@ -2234,11 +2319,13 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
         auto checkInputs = [&](native::SkinBindings skin) {
             if (k.meshThreads(reversed, geometry, vertices, object, view, {}, origin, skin) ||
                 k.meshThreads(draw, badIndex, vertices, object, view, {}, origin, skin) ||
-                k.meshThreads(draw, geometry, vertices, std::span(object).first(15), view, {}, origin, skin) ||
+                k.meshThreads(draw, geometry, vertices, std::span(object).first(15), view, {}, origin,
+                              skin) ||
                 k.meshThreads(draw, std::span(geometry).first(geometry.size() - 1), vertices, object, view,
                               {}, origin, skin) ||
-                k.meshThreads(draw, geometry, std::span(vertices).first(vertices.size() - (k.meshSkin ? 1 : 2)),
-                              object, view, {}, origin, skin) ||
+                k.meshThreads(draw, geometry,
+                              std::span(vertices).first(vertices.size() - (k.meshSkin ? 1 : 2)), object, view,
+                              {}, origin, skin) ||
                 k.meshThreads(draw, geometry, vertices, object, std::span(view).first(view.size() - 1), {},
                               origin, skin))
                 throw std::runtime_error("unexpected mesh draw contract");
@@ -2258,7 +2345,8 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
             auto observed = draw, indirectGrid = draw;
             observed.unobservedParameters = false;
             indirectGrid.directGrid = false;
-            if ((hasParameters && k.meshThreads(observed, geometry, vertices, object, view, {}, origin, skin)) ||
+            if ((hasParameters &&
+                 k.meshThreads(observed, geometry, vertices, object, view, {}, origin, skin)) ||
                 k.meshThreads(indirectGrid, geometry, vertices, object, view, {}, origin, skin) ||
                 k.meshThreads(reversed, geometry, vertices, object, view, remap, origin, skin))
                 throw std::runtime_error("accepted unsafe direct-only mesh draw");
@@ -2294,7 +2382,7 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
                     return k.meshThreads(grid, geometry, stream, object, view, {}, origin, skin);
                 };
                 auto badWeight = vertices, badBone = vertices;
-                badWeight[34] = 0x01fe; // ID zero belongs to the second meshlet only.
+                badWeight[34] = 0x01fe;               // ID zero belongs to the second meshlet only.
                 badBone[start] = bytes ? 2u : 0x100u; // Raw indices use all twelve low bits.
                 if (threads(draw, badWeight) || threads(small, badWeight) != 32 || threads(draw, badBone) ||
                     k.meshThreads(draw, geometry, vertices, object, view, {}, origin,
@@ -2405,23 +2493,22 @@ void meshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::files
         {"59/592bb3685a5fc043c55161590ee1ef82b3d68260801a75e5180726c975187d99.bin",
          "ae7ae86e1f5ae81e22c0d762d8fcccb25feeb45b713cdb93c9fb3005ff13f4ee", Layout::Depth, 11, 0},
         {"61/614c41c3a24dfe63cfaf9e607dc39a1537940b1e06b19122b7e326353015352d.bin",
-         "d614aa0c6ff3808893853f290b35e09dc86f9c158ddce4a54a9e1552f936ebb0",
-         Layout::Projective, 11, 64, 128, 128},
+         "d614aa0c6ff3808893853f290b35e09dc86f9c158ddce4a54a9e1552f936ebb0", Layout::Projective, 11, 64, 128,
+         128},
         {"57/573dc0116b4efb022f91019208e0394c16e076e0bd5522a404a32845cacddeb8.bin",
-         "518f3d381f505cf155fbdc34254d1f633448b68bcc0b5b8a0314395616a89848",
-         Layout::Projective, 11, 32, 64, 64},
+         "518f3d381f505cf155fbdc34254d1f633448b68bcc0b5b8a0314395616a89848", Layout::Projective, 11, 32, 64,
+         64},
         {"0c/0c10d777fc2853903b337bb4232de9b8cd9c7b55b2d123b5c9cefb4a9abdce68.bin",
-         "fc42d366ba56a172dbf598176a9f35e80dc6b6d2eb6ef263b0026a08067084bb",
-         Layout::Projective, 10, 32, 64, 64},
+         "fc42d366ba56a172dbf598176a9f35e80dc6b6d2eb6ef263b0026a08067084bb", Layout::Projective, 10, 32, 64,
+         64},
         {"95/95077ed39ae8a0101e0f4e88cc9594f864125bddd55f83da8c4f5ea16c533b8c.bin",
-         "072d28d035fcba06ff25520776693ef52e7fd51a2df4feae2b55011eabf5182e",
-         Layout::Affine, 11, 64, 128, 128},
+         "072d28d035fcba06ff25520776693ef52e7fd51a2df4feae2b55011eabf5182e", Layout::Affine, 11, 64, 128,
+         128},
         {"50/507c7f9f4fa483ba1b591992264e12bdcb73f29605af1c8134916171418c485c.bin",
-         "8b0835ec600ea21b9a69e6f9ebe83990223b249a4cb19c69707b2c85488e3d1e",
-         Layout::LinearDepth, 11, 32, 160, 64},
+         "8b0835ec600ea21b9a69e6f9ebe83990223b249a4cb19c69707b2c85488e3d1e", Layout::LinearDepth, 11, 32, 160,
+         64},
         {"68/6879167529f2f22692b092139316f48a8a2e83f6cd6c3983dc11b40a29fda71a.bin",
-         "d1b3c505010239ee887594bff1467bc764b6340dbd397ceea125a59380dc5027",
-         Layout::Cascade, 10, 64, 64, 96},
+         "d1b3c505010239ee887594bff1467bc764b6340dbd397ceea125a59380dc5027", Layout::Cascade, 10, 64, 64, 96},
     };
     for (auto [path, sha, layout, vertexRoot, meshlets, skinPalette, skinObject] : programs)
         @autoreleasepool {

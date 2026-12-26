@@ -5,6 +5,7 @@
 #include <arm_neon.h>
 #endif
 #include <bit>
+#include <cfenv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1363,27 +1364,79 @@ std::optional<unsigned> tileVertexBase(const Kernel &vertex, const Kernel &fragm
         return std::nullopt;
     return base;
 }
+static bool validAttributeStream(const Kernel &vertex, const Kernel &fragment, const AttributeDraw &draw,
+                                 std::span<const float> stream) {
+    const auto &r = draw.raster;
+    if (vertex.route != Route::AttributeVertex || fragment.route != Route::Fragment ||
+        !compatibleTarget(fragment, r) || !r.vertexCount || r.vertexCount % 3 || !draw.singleInstance ||
+        !draw.immutable || draw.widths != vertex.attributeWidths || !draw.stride || draw.stride % 4)
+        return false;
+    for (size_t row = 0; row < draw.widths.size(); row++) {
+        auto offset = draw.offsets[row];
+        if (offset % 4 || offset > draw.stride || draw.widths[row] > (draw.stride - offset) / 4)
+            return false;
+    }
+    if (vertex.positionRow >= draw.widths.size())
+        return false;
+    auto stride = draw.stride / 4;
+    uint64_t end = uint64_t(r.firstVertex) + r.vertexCount;
+    if (end > stream.size() / stride || end > UINT32_MAX / stride)
+        return false;
+    return true;
+}
+std::optional<std::vector<std::array<float, 2>>> batchPositions(const Kernel &vertex, const Kernel &fragment,
+                                                                const AttributeDraw &draw,
+                                                                std::span<const float> stream,
+                                                                std::span<const float> params) {
+    if (std::fegetround() != FE_TONEAREST || !draw.linearFloat4CBV || !vertex.batchStride ||
+        !draw.verifiedBatchFetch || !draw.verifiedCBV || !draw.preciseMath ||
+        !validAttributeStream(vertex, fragment, draw, stream) || vertex.batchRow >= draw.widths.size() ||
+        draw.widths[vertex.positionRow] != 2 ||
+        draw.widths[vertex.batchRow] != (vertex.batchNormalized ? 4u : 1u) || vertex.batchStride % 4 ||
+        vertex.matrixWord + uint64_t(8) > vertex.batchStride / 4)
+        return std::nullopt;
+    auto valid = [](float x) { return std::bit_cast<uint32_t>(x) == 0 || std::isnormal(x); };
+    unsigned stride = draw.stride / 4, xy = draw.offsets[vertex.positionRow] / 4;
+    unsigned selector = draw.offsets[vertex.batchRow] / 4 + (vertex.batchNormalized ? 2 : 0);
+    std::vector<std::array<float, 2>> positions;
+    positions.reserve(draw.raster.vertexCount);
+    for (size_t j = 0; j < draw.raster.vertexCount; ++j) {
+        auto input = stream.subspan((draw.raster.firstVertex + j) * stride, stride);
+        uint32_t b = std::bit_cast<uint32_t>(input[selector]);
+        if (vertex.batchNormalized) {
+            float z = input[selector];
+            if (!(z >= 0 && z <= 1))
+                return std::nullopt;
+            b = uint32_t(z * 255.f + 0.5f);
+            if (std::bit_cast<uint32_t>(float(b) / 255.f) != std::bit_cast<uint32_t>(z))
+                return std::nullopt;
+        }
+        if (b > 255 || (b + 1) * uint64_t(vertex.batchStride) > params.size_bytes() || !valid(input[xy]) ||
+            !valid(input[xy + 1]))
+            return std::nullopt;
+        auto &position = positions.emplace_back();
+        for (unsigned axis = 0; axis < 2; ++axis) {
+            auto m = params.subspan(b * (vertex.batchStride / 4) + vertex.matrixWord + axis * 4, 4);
+            if (!valid(m[0]) || !valid(m[1]) || !valid(m[3]))
+                return std::nullopt;
+            float y = std::fma(input[xy + 1], m[1], m[3]);
+            position[axis] = std::fma(input[xy], m[0], y);
+            if (!valid(y) || !valid(position[axis]))
+                return std::nullopt;
+        }
+    }
+    return positions;
+}
 std::optional<std::array<uint32_t, 2>> attributeLayout(const Kernel &vertex, const Kernel &fragment,
                                                        const AttributeDraw &draw,
                                                        std::span<const float> stream,
                                                        std::span<const float> params) {
-    const auto &r = draw.raster;
-    if (vertex.route != Route::AttributeVertex || fragment.route != Route::Fragment ||
-        !compatibleTarget(fragment, r) || !r.vertexCount || r.vertexCount % 3 || !draw.verifiedFloatFetch ||
-        !draw.singleInstance || !draw.immutable || draw.widths != vertex.attributeWidths || !draw.stride ||
-        draw.stride % 4)
+    if (vertex.batchStride || !draw.verifiedFloatFetch ||
+        !validAttributeStream(vertex, fragment, draw, stream))
         return std::nullopt;
-    for (size_t row = 0; row < draw.widths.size(); row++) {
-        auto offset = draw.offsets[row];
-        if (offset % 4 || offset > draw.stride || draw.widths[row] > (draw.stride - offset) / 4)
-            return std::nullopt;
-    }
-    if (vertex.positionRow >= draw.widths.size())
-        return std::nullopt;
+    auto &r = draw.raster;
     auto stride = draw.stride / 4, offset = draw.offsets[vertex.positionRow] / 4;
     uint64_t end = uint64_t(r.firstVertex) + r.vertexCount;
-    if (end > stream.size() / stride || end > UINT32_MAX / stride)
-        return std::nullopt;
     auto valid = [](float x) { return std::isfinite(x) && std::fpclassify(x) != FP_SUBNORMAL; };
     bool diagonal = vertex.attributeTransform == 2;
     if (vertex.attributeTransform) {
@@ -1930,7 +1983,7 @@ bool ShaderIR::validSites() const {
                     ? (op != "compute" && op != "tile_fill" && op != "d16_copy" && op != "mesh_position" &&
                        op != "mesh_cascade" && op != "mesh_linear" && op != "mesh_depth" && !skinStage(op) &&
                        op != "vertex" && op != "attribute_vertex" && op != "attribute_affine" &&
-                       op != "tile_vertex" && !pixelStage(op))
+                       op != "tile_vertex" && op != "vbatch" && !pixelStage(op))
                     : !input)
                 return false;
             continue;
@@ -1969,7 +2022,7 @@ static int recordsFor(std::span<const uint8_t> container, Coverage &ir, bool dia
             stage == "mesh_depth" || skinStage(stage))
             return -4;
         return (stage == "vertex" || stage == "attribute_vertex" || stage == "attribute_affine" ||
-                stage == "tile_vertex")
+                stage == "tile_vertex" || stage == "vbatch")
                    ? -3
                : pixelStage(stage) ? -2
                                    : 1;
@@ -2308,6 +2361,33 @@ float4 legacy(float4 a, float b) {
         if (k.guarded)
             k.source += "    if(p.x>=dst.get_width() || p.y>=dst.get_height()) return;\n";
         k.source += "    dst.write(float4(as_type<float>(" + to_string(k.tileBits) + "u)),p);\n}\n";
+        return k;
+    }
+    if (stage == "vbatch") {
+        auto &h = ir.operations.front();
+        if (mode != Reduction::Direct || ir.blocks.size() != 1 || h.width != 2 || h.table != 8 ||
+            h.offset % 32 || h.src[4] > 3 || h.src[5] > 3 || h.src[h.src[4]] != 2 ||
+            (h.packedXY != 0 && h.packedXY != 2) || h.src[h.src[5]] != (h.packedXY ? 4u : 1u) ||
+            h.stride < 32 || h.stride > 160 || h.stride % 32 || h.displacement % 32 ||
+            h.displacement > h.stride - 32) {
+            ir.rejection = "lower:vbatch";
+            return {Route::VertexFallback};
+        }
+        Kernel k{Route::AttributeVertex};
+        std::copy_n(h.src, 4, k.attributeWidths.begin());
+        k.positionWords = 2;
+        k.positionRow = h.src[4];
+        k.batchRow = h.src[5];
+        k.batchNormalized = h.packedXY == 2;
+        k.batchStride = h.stride;
+        k.matrixWord = h.displacement / 4;
+        k.uniform = {h.table, h.offset, h.stride};
+        k.source = R"(#include <metal_stdlib>
+using namespace metal;
+vertex float4 attributes(uint id [[vertex_id]],device const float2 *positions [[buffer(0)]]) {
+    return float4(positions[id],0.0f,1.0f);
+}
+)";
         return k;
     }
     if (stage == "tile_vertex") {
