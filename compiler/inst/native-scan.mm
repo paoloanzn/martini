@@ -1,5 +1,6 @@
 #include "archive.h"
 #include "compiler.h"
+#include <algorithm>
 #include <fstream>
 #include <stdexcept>
 namespace fs = std::filesystem;
@@ -183,6 +184,8 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
                    k.threads, k.rows, m.hit ? "archive hit" : "compiled", m.path.c_str());
             if (!k.flow.empty()) {
                 puts("  require acceptsFlow with verified access bounds and exclusive writes");
+                if (k.flowLoop)
+                    puts("  require verified loop termination for the original dispatch");
                 for (size_t i = 0; i < k.flow.size(); ++i) {
                     auto &s = k.flow[i];
                     printf("  buffer(%zu) %s user[%u]+%u stride %u minimum %u%s\n", i,
@@ -250,6 +253,40 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
     printf("WinMac default DXIL fallback: %s\n", path.c_str());
     return 0;
 }
+// Count affected containers, not instruction occurrences. A single large
+// shader should not determine which shared operations to implement first.
+struct FallbackFeatures {
+    unsigned programs = 0, graphs = 0, cycles = 0, lane = 0, uniform = 0, joins = 0, unknown = 0;
+    std::map<std::string, unsigned> opcodes;
+    void add(const native::Coverage &ir) {
+        ++programs;
+        if (ir.blocks.empty())
+            return;
+        ++graphs;
+        auto present = [&](const char *key) {
+            auto it = ir.counts.find(key);
+            return it != ir.counts.end() && it->second;
+        };
+        cycles += present("dfs_back_edges");
+        joins += present("phis");
+        lane += present("lane_branches");
+        uniform += present("uniform_branches");
+        unknown += ir.conditions.empty();
+        for (auto &op : ir.opcodes)
+            ++opcodes[op]; // interned once per program
+    }
+    void print(const std::string &stage) const {
+        printf("%s: %u/%u fallback graphs, %u cycles, %u joins, %u uniform branches, %u lane branches, %u "
+               "unstructured\n",
+               stage.c_str(), graphs, programs, cycles, joins, uniform, lane, unknown);
+        std::vector<std::pair<std::string, unsigned>> ranked(opcodes.begin(), opcodes.end());
+        std::ranges::stable_sort(ranked, [](auto &a, auto &b) { return a.second > b.second; });
+        printf("  frequent operations by container:");
+        for (size_t i = 0; i < ranked.size() && i < 12; ++i)
+            printf(" %s=%u", ranked[i].first.c_str(), ranked[i].second);
+        puts("");
+    }
+};
 int main(int argc, char **argv) try {
     @autoreleasepool {
         if (argc != 2 && argc != 3)
@@ -268,6 +305,7 @@ int main(int argc, char **argv) try {
         bool census = argc == 3 && std::string_view(argv[2]) == "--coverage";
         std::ofstream report;
         std::map<std::string, unsigned> reasons;
+        std::map<std::string, FallbackFeatures> features;
         if (census) {
             report.exceptions(std::ios::failbit | std::ios::badbit);
             report.open(".build/native/coverage.tsv");
@@ -350,6 +388,14 @@ int main(int argc, char **argv) try {
                     default:
                         break;
                     }
+                    if (k.route == native::Route::Fallback)
+                        features["compute"].add(stats);
+                    if (k.route == native::Route::PixelFallback)
+                        features["pixel"].add(stats);
+                    if (k.route == native::Route::MeshFallback)
+                        features["mesh"].add(stats);
+                    if (k.route == native::Route::VertexFallback)
+                        features["vertex"].add(stats);
                     report << path.stem().string() << '\t' << label << '\t' << stats.rejection << '\t';
                     for (auto w : stats.swizzles)
                         ++stats.counts["swizzle." + std::to_string(w)];
@@ -461,6 +507,8 @@ int main(int argc, char **argv) try {
         }
         if (census) {
             report.close();
+            for (auto &[stage, counts] : features)
+                counts.print(stage);
             for (auto &[key, n] : reasons)
                 printf("%u blocked at %s\n", n, key.c_str());
         }

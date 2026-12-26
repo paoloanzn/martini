@@ -329,6 +329,28 @@ impl Report {
         }
         mesh::export(n, &p, st?)
     }
+    // Coverage needs the same graph for a rejected graphics program as for
+    // compute. Do not decode it a second time on the normal compile path.
+    fn graphics_fallback(&mut self, n: &winmac_shader::NativeProgram) {
+        if self.emit.is_none() || self.reason == "graph_error" {
+            return;
+        }
+        let built = if n.stage == HwStage::Ps {
+            range::build(&n.patched_code(), n.wave64, n.vgprs)
+        } else {
+            range::build(&n.code, n.wave64, n.vgprs)
+        };
+        let Ok((p, st)) = built else {
+            self.add("analysis.ssa_failed", 1);
+            return;
+        };
+        if st.is_err() {
+            self.add("analysis.unstructured", 1);
+        }
+        let res = resource::track(&p, &n.layout, n.stage, st.as_ref().ok());
+        self.analyze(&p, res.as_ref().ok());
+        let _ = self.send_graph(&p, st.as_ref().ok());
+    }
     fn analyze(&self, p: &winmac_shader::ir::Program, res: Option<&Resources>) {
         use std::collections::BTreeMap;
         let mut counts = BTreeMap::<&str, usize>::new();
@@ -6597,6 +6619,7 @@ pub unsafe extern "C" fn winmac_ssa(
                     .or_else(|| tile_vertex::export(n, &mut report))
                     .or_else(|| vbatch::export(n, &mut report))
                 else {
+                    report.graphics_fallback(n);
                     return -3;
                 };
                 out
@@ -6613,6 +6636,7 @@ pub unsafe extern "C" fn winmac_ssa(
                     .or_else(|| glare::export(n, &mut report))
                     .or_else(|| entity::export(n, &mut report))
                 else {
+                    report.graphics_fallback(n);
                     return -2;
                 };
                 out
