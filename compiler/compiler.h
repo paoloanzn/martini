@@ -82,7 +82,7 @@ struct Kernel {
     unsigned colorWords = 0;
     std::array<uint32_t, 4> colorBits{}; // Exact R32Float or RGBA32Float bits.
     std::array<unsigned, 4> attributeWidths{};
-    unsigned positionWords = 0;
+    unsigned positionWords = 0, positionRow = 0, attributeTransform = 0, matrixWord = 0;
     // Alpha depth is a conditional, fragment-free plan. The offset word
     // addresses alphaIndices; the texture/sampler heaps follow it in order.
     unsigned alphaIndexWord = 0;
@@ -208,12 +208,14 @@ struct AttributeDraw {
     FullscreenDraw raster;
     unsigned stride = 0;
     std::array<unsigned, 4> offsets{}, widths{};
-    bool verifiedFloatFetch = false, singleInstance = false, immutable = false;
+    bool verifiedFloatFetch = false, singleInstance = false, immutable = false, preciseMath = false;
+    bool verifiedCBV = false; // Exact immutable view at vertex.uniform through GPU completion.
 };
 // Upload this exact uint2 at vertex buffer(1) and keep the stream immutable.
 std::optional<std::array<uint32_t, 2>> attributeLayout(const Kernel &vertex, const Kernel &fragment,
                                                        const AttributeDraw &draw,
-                                                       std::span<const float> stream);
+                                                       std::span<const float> stream,
+                                                       std::span<const float> params = {});
 bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw);
 // Supply a frozen copy of the exact bound CBV. Bind its first four words
 // unchanged at fragment buffer(0) until GPU completion.

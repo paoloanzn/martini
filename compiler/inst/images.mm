@@ -873,9 +873,7 @@ constexpr native::AlphaBindings alphaBindings{.indexOffset = 4,
                                               .verifiedDescriptors = true,
                                               .unaliased = true};
 
-uint8_t alphaTexel(unsigned i) {
-    return uint8_t(i * 73 + 29);
-}
+uint8_t alphaTexel(unsigned i) { return uint8_t(i * 73 + 29); }
 Texture makeAlphaTexture(id<MTLDevice> device, unsigned width, unsigned height) {
     auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                    width:width
@@ -925,9 +923,12 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
         native::Kernel kernel;
         id<MTLFunction> function;
     };
-    auto metalFunction = [&](const std::string &source, NSString *entry, const char *path) {
+    auto precise = [MTLCompileOptions new];
+    precise.mathMode = MTLMathModeSafe;
+    auto metalFunction = [&](const std::string &source, NSString *entry, const char *path,
+                             MTLCompileOptions *options = nil) {
         NSError *error = nil;
-        auto library = [device newLibraryWithSource:@(source.c_str()) options:nil error:&error];
+        auto library = [device newLibraryWithSource:@(source.c_str()) options:options error:&error];
         if (!library)
             throw std::runtime_error(error.localizedDescription.UTF8String);
         auto function = [library newFunctionWithName:entry];
@@ -942,7 +943,9 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
         auto k = native::compile(bytes, {});
         if (k.route != route)
             throw std::runtime_error(std::string("unexpected fullscreen route: ") + path);
-        auto function = route == native::Route::AlphaDepth ? nil : metalFunction(k.source, entry, path);
+        auto options = route == native::Route::AttributeVertex ? precise : nil;
+        auto function =
+            route == native::Route::AlphaDepth ? nil : metalFunction(k.source, entry, path, options);
         return Stage{path, std::move(k), function};
     };
     materialChecks(device, queue, compile);
@@ -1034,7 +1037,9 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
     constexpr struct {
         const char *path, *sha;
         std::array<unsigned, 4> widths;
-        unsigned positionWords;
+        unsigned positionWords, row = 0, transform = 0, matrixWord = 0;
+        native::Binding uniform{};
+        bool far = false;
     } attributePrograms[] = {
         {"58/58d926085fca4999bcd90e36030e1b3a98bfcadd51de877cfe5e6de0da688e12.bin",
          "672f389b67f217e8cf805442d2c77fab415b0b01f69241d18386639a313e1298",
@@ -1044,13 +1049,67 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
          "cb59a7e7d17e113b312bddd33d488b90d4c191cf998ca3f4790aeacb6d1ce0da",
          {3, 4, 0, 0},
          2},
+        {"67/6719e1bc1f82443acd9c86af95c125583d1e8f3123f4dae929ba36c18e4e5f8a.bin",
+         "1cc31822133d45a29549294825b8e3aa09ee1735d794e808f91c4a7a03985e85",
+         {4, 2},
+         2,
+         1,
+         1,
+         8,
+         {8, 64, 96}},
+        {"1f/1f6307d6bdfde96a52e5d0bfba3abc8ed800173f17d14ddc66101a8c25f773e1.bin",
+         "b21c121867fd5875b1ed53cfce50c8144918365d0eaf13024ecc1227ffc2138d",
+         {2, 2},
+         2,
+         1,
+         1,
+         8,
+         {8, 64, 64}},
+        {"90/90055859ed3eed31300a0008e199bc9da4f3e2e2f2eb5432e22161651702cf20.bin",
+         "5f25ef37524e221d3f555afa0ca7c1bd4263fe34dd9edf01240c1fa5acd81f34",
+         {4, 4, 2},
+         2,
+         2,
+         1,
+         16,
+         {8, 64, 128}},
+        {"d7/d7ac2cc93ea6ea94dfb39b110b436fa9951167a1448039024af258b2afc1189d.bin",
+         "628ef5cac5349dca15c74a52e100e6c9705ffa9cedb5b8a50438887321183321",
+         {2},
+         2,
+         0,
+         1,
+         0,
+         {8, 0, 32},
+         true},
+        {"0d/0d007b998ee2d8b202ed34c0f016df79d20ec6e398557fc2033e91521850312b.bin",
+         "47619217b5c893709a01256c3b0819b0bce8665a8d348fdfa17f8874e3fb1b65",
+         {2},
+         2,
+         0,
+         2,
+         0,
+         {9, 192, 32}},
     };
     const auto &literal = fragmentPrograms[8];
     auto colorPS = compile(literal.path, literal.sha, native::Route::Fragment, @"specialized");
-    for (auto [path, sha, widths, words] : attributePrograms) {
+    // A constant fragment cannot distinguish the near and far planes. Probe raster Z separately
+    // without enabling depth/stencil or consuming any exported vertex parameters.
+    const std::string attributeOracle = R"(#include <metal_stdlib>
+using namespace metal;
+vertex float4 projected(uint i [[vertex_id]], constant float4 *clip [[buffer(0)]]) {
+    return clip[i];
+}
+fragment float4 probeZ(float4 p [[position]]) { return float4(p.z); }
+)";
+    auto projected = metalFunction(attributeOracle, @"projected", "attribute oracle", precise);
+    auto probeZ = metalFunction(attributeOracle, @"probeZ", "attribute depth probe", precise);
+    for (auto [path, sha, widths, words, row, transform, matrixWord, uniform, far] : attributePrograms) {
         auto vertex = compile(path, sha, native::Route::AttributeVertex, @"attributes");
         const auto &v = vertex.kernel;
-        if (v.attributeWidths != widths || v.positionWords != words)
+        if (v.attributeWidths != widths || v.positionWords != words || v.positionRow != row ||
+            v.attributeTransform != transform || v.matrixWord != matrixWord || v.fullscreenFar != far ||
+            (transform && v.uniform != uniform))
             throw std::runtime_error(std::string("unexpected attribute fetch: ") + path);
         native::AttributeDraw draw{.raster = {.firstVertex = 1,
                                               .vertexCount = 6,
@@ -1062,72 +1121,127 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
                                               .noDepthStencil = true,
                                               .onlyRGBA32Float = true,
                                               .rgbaWrites = true},
-                                   .stride = widths[2] ? 40u : 32u,
-                                   .offsets = {4, 16, widths[2] ? 32u : 0u, 0},
+                                   .stride = 44,
+                                   .offsets = {4, 20, 36, 0},
                                    .widths = widths,
                                    .verifiedFloatFetch = true,
                                    .singleInstance = true,
-                                   .immutable = true};
-        // Skip a decoy record. XY exports zero depth despite the out-of-clip fetched Z.
-        unsigned stride = draw.stride / 4;
-        std::vector<float> stream(7 * stride, 3.f);
+                                   .immutable = true,
+                                   .preciseMath = true,
+                                   .verifiedCBV = true};
+        // Leave decoys in every unused row and in all parameter-only CBV words.
+        unsigned stride = draw.stride / 4, xy = draw.offsets[row] / 4;
+        std::vector<float> stream(7 * stride, 3.f), params(uniform.step / 4, 7.f);
+        // Cancel a large X translation so splitting or reordering the FMAs moves raster edges.
+        constexpr float shift = 0x1p20f;
+        constexpr float nested[] = {0.931f,  0.273f, 4.f, -0.931f * shift - 0.07f,
+                                    -0.219f, 1.137f, 5.f, 0.219f * shift + 0.103f};
+        constexpr float diagonal[] = {1.125f, -0.817f, -1.125f * shift + 0.125f, -0.137f};
+        if (transform == 1)
+            std::ranges::copy(nested, params.begin() + matrixWord);
+        if (transform == 2)
+            std::ranges::copy(diagonal, params.begin() + matrixWord);
+        std::array<std::array<float, 4>, 7> clip{};
         unsigned index = 1;
         for (unsigned corner : {0, 1, 2, 2, 1, 3}) {
-            auto *p = stream.data() + index++ * stride + 1;
-            p[0] = corner & 1 ? 0.5f : -0.5f;
-            p[1] = corner & 2 ? 0.5f : -0.5f;
-            p[2] = words == 2 ? 2.f : 0.5f;
+            auto *p = stream.data() + index * stride + xy;
+            float x = (transform ? shift : 0.f) + (corner & 1 ? 0.5f : -0.5f);
+            float y = corner & 2 ? 0.5f : -0.5f;
+            p[0] = x;
+            p[1] = y;
+            if (transform == 1) {
+                // The original FMAC adds X to the rounded Y+bias result.
+                auto axis = [&](const float *m) { return std::fma(m[0], x, std::fma(m[1], y, m[3])); };
+                clip[index] = {axis(nested), axis(nested + 4), far ? 1.f : 0.f, 1.f};
+            } else if (transform == 2) {
+                clip[index] = {std::fma(diagonal[0], x, diagonal[2]), std::fma(diagonal[1], y, diagonal[3]),
+                               0.f, 1.f};
+            } else {
+                p[2] = words == 2 ? 2.f : 0.5f; // XY ignores the fetched out-of-clip Z.
+                clip[index] = {x, y, words == 2 ? 0.f : p[2], 1.f};
+            }
+            ++index;
         }
-        auto layout = native::attributeLayout(v, colorPS.kernel, draw, stream);
-        if (!layout || *layout != std::array<uint32_t, 2>{stride, 1})
+        auto layout = native::attributeLayout(v, colorPS.kernel, draw, stream, params);
+        if (!layout || *layout != std::array<uint32_t, 2>{stride, xy})
             throw std::runtime_error(std::string("incorrect attribute layout: ") + path);
+        if (transform) {
+            auto unsafe = draw;
+            unsafe.preciseMath = false;
+            auto truncated = std::span(params).first(params.size() - 1);
+            if (native::attributeLayout(v, colorPS.kernel, unsafe, stream, params) ||
+                native::attributeLayout(v, colorPS.kernel, draw, stream, truncated))
+                throw std::runtime_error(std::string("accepted unsafe affine draw: ") + path);
+        }
         auto invalid = stream;
         for (uint32_t bits : {0x7f800000u, 0x7fc00000u}) {
-            invalid[6 * stride + words] = std::bit_cast<float>(bits);
-            if (native::attributeLayout(v, colorPS.kernel, draw, invalid))
+            invalid[6 * stride + xy + words - 1] = std::bit_cast<float>(bits);
+            if (native::attributeLayout(v, colorPS.kernel, draw, invalid, params))
                 throw std::runtime_error("accepted nonfinite vertex position");
         }
-        auto pipeline = [MTLRenderPipelineDescriptor new];
-        pipeline.vertexFunction = vertex.function;
-        pipeline.fragmentFunction = colorPS.function;
-        pipeline.colorAttachments[0].pixelFormat = rgbaTarget.pixelFormat;
-        NSError *error = nil;
-        auto state = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
-        if (!state)
-            throw std::runtime_error(error.localizedDescription.UTF8String);
-        std::vector<uint32_t> pixels(width * height * 4);
-        for (unsigned i = 0; i < pixels.size(); ++i)
-            pixels[i] = 0x40000000u + i;
-        [rgbaTarget replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:width * 16];
-        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.colorAttachments[0].texture = rgbaTarget;
-        pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        auto cb = [queue commandBuffer];
-        auto enc = [cb renderCommandEncoderWithDescriptor:pass];
-        [enc setRenderPipelineState:state];
-        [enc setCullMode:MTLCullModeNone];
-        [enc setVertexBytes:stream.data() length:stream.size() * sizeof(float) atIndex:0];
-        [enc setVertexBytes:layout->data() length:sizeof(*layout) atIndex:1];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle
-                vertexStart:draw.raster.firstVertex
-                vertexCount:draw.raster.vertexCount];
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted)
-            throw std::runtime_error("attribute draw failed");
-        [rgbaTarget getBytes:pixels.data() bytesPerRow:width * 16 fromRegion:region mipmapLevel:0];
+        auto render = [&](bool reference, id<MTLFunction> fragment) {
+            auto pipeline = [MTLRenderPipelineDescriptor new];
+            pipeline.vertexFunction = reference ? projected : vertex.function;
+            pipeline.fragmentFunction = fragment;
+            pipeline.colorAttachments[0].pixelFormat = rgbaTarget.pixelFormat;
+            NSError *error = nil;
+            auto state = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
+            if (!state)
+                throw std::runtime_error(error.localizedDescription.UTF8String);
+            std::vector<uint32_t> pixels(width * height * 4);
+            for (unsigned i = 0; i < pixels.size(); ++i)
+                pixels[i] = 0x40000000u + i;
+            [rgbaTarget replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:width * 16];
+            auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = rgbaTarget;
+            pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            auto cb = [queue commandBuffer];
+            auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+            [enc setRenderPipelineState:state];
+            [enc setCullMode:MTLCullModeNone];
+            if (reference) {
+                [enc setVertexBytes:clip.data() length:sizeof(clip) atIndex:0];
+            } else {
+                [enc setVertexBytes:stream.data() length:stream.size() * sizeof(float) atIndex:0];
+                [enc setVertexBytes:layout->data() length:sizeof(*layout) atIndex:1];
+                if (transform)
+                    [enc setVertexBytes:params.data() length:params.size() * sizeof(float) atIndex:2];
+            }
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                    vertexStart:draw.raster.firstVertex
+                    vertexCount:draw.raster.vertexCount];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted)
+                throw std::runtime_error("attribute draw failed");
+            [rgbaTarget getBytes:pixels.data() bytesPerRow:width * 16 fromRegion:region mipmapLevel:0];
+            return pixels;
+        };
+        auto reference = render(true, probeZ);
+        if (reference != render(false, probeZ))
+            throw std::runtime_error(std::string("attribute coverage or depth mismatch: ") + path);
+        auto pixels = render(false, colorPS.function);
+        unsigned covered = 0;
         for (unsigned i = 0; i < pixels.size(); ++i) {
-            unsigned x = i / 4 % width, y = i / 4 / width;
-            bool inside =
-                x >= width / 4 && x < width - width / 4 && y >= height / 4 && y < height - height / 4;
+            bool inside = reference[i] != 0x40000000u + i;
+            if (!transform) {
+                unsigned x = i / 4 % width, y = i / 4 / width;
+                bool central =
+                    x >= width / 4 && x < width - width / 4 && y >= height / 4 && y < height - height / 4;
+                if (inside != central)
+                    throw std::runtime_error(std::string("attribute reference mismatch: ") + path);
+            }
+            covered += inside;
             uint32_t expected = inside ? std::bit_cast<uint32_t>(literal.expected[i % 4]) : 0x40000000u + i;
             if (pixels[i] != expected)
                 throw std::runtime_error(std::string("attribute raster mismatch: ") + path);
         }
+        if (!covered || covered == pixels.size())
+            throw std::runtime_error(std::string("invalid attribute coverage: ") + path);
     }
-    puts("XY and XYZ attribute vertices matched exact colors and untouched background");
+    puts("XY, XYZ and affine attribute vertices matched depth, colors and untouched background");
     std::vector<Stage> vertices;
     for (auto [path, sha, far, uv] : vertexPrograms) {
         auto vertex = compile(path, sha, native::Route::Vertex, @"fullscreen");
@@ -2051,7 +2165,8 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
                           origin) ||
             k.meshThreads(draw, geometry, std::span(vertices).first(vertices.size() - 2), object, view, {},
                           origin) ||
-            k.meshThreads(draw, geometry, vertices, object, std::span(view).first(view.size() - 1), {}, origin))
+            k.meshThreads(draw, geometry, vertices, object, std::span(view).first(view.size() - 1), {},
+                          origin))
             throw std::runtime_error("unexpected mesh draw contract");
         auto packed = buffer(vertices);
         if (render(small, packed, smallThreads) != first)
@@ -2065,7 +2180,8 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
                 linked.noFragment = false;
                 linked.unobservedParameters = false;
                 auto threads = [&](const native::AlphaBindings &inputs) {
-                    return native::meshAlphaThreads(k, *alpha, linked, geometry, vertices, object, view, inputs);
+                    return native::meshAlphaThreads(k, *alpha, linked, geometry, vertices, object, view,
+                                                    inputs);
                 };
                 if (threads(alphaBindings))
                     throw std::runtime_error("accepted unverified cascade alpha link");
@@ -2149,9 +2265,8 @@ void meshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::files
             bool linear = layout == Layout::LinearDepth || noUV;
             unsigned object = meshlets + (affine ? 32u : 64u);
             if (k.route != native::Route::Mesh || k.meshAffine != affine || k.meshCascade != cascade ||
-                k.meshLinear != linear || k.meshNoUV != noUV ||
-                k.meshVertexRoot != vertexRoot || k.meshConstantRoot != vertexRoot + 2 ||
-                k.meshIndirectSource.empty() != (cascade || linear) ||
+                k.meshLinear != linear || k.meshNoUV != noUV || k.meshVertexRoot != vertexRoot ||
+                k.meshConstantRoot != vertexRoot + 2 || k.meshIndirectSource.empty() != (cascade || linear) ||
                 k.meshlets != native::Binding{9, meshlets, 1} ||
                 k.meshObject != native::Binding{9, object, 64} ||
                 k.meshView != native::Binding{9, object + 32, linear ? 528u : 416u} ||
@@ -2159,7 +2274,9 @@ void meshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::files
                 throw std::runtime_error(std::string("unexpected mesh specialization: ") + path);
             checkMeshDepth(device, queue, k, root);
             printf("%.12s: direct%s 32/128-thread draws matched indexed depth in all modes\n", path + 3,
-                   cascade ? " and sampled alpha (922686a34c7b)" : linear ? " linear" : " and remapped");
+                   cascade  ? " and sampled alpha (922686a34c7b)"
+                   : linear ? " linear"
+                            : " and remapped");
         }
 }
 void tileFills(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {

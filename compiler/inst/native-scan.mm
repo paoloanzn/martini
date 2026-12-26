@@ -13,7 +13,7 @@ static bool writeDXIL(void *ctx, const uint8_t *bytes, size_t n) {
 static void verifyGraphics(id<MTLDevice> device, const native::Kernel &k) {
     NSError *error = nil;
     MTLCompileOptions *options = nil;
-    if (k.route == native::Route::Mesh) {
+    if (k.route == native::Route::Mesh || k.attributeTransform) {
         options = [MTLCompileOptions new];
         options.mathMode = MTLMathModeSafe;
     }
@@ -265,7 +265,7 @@ int main(int argc, char **argv) try {
                         label = "pixel-fallback";
                         break;
                     case native::Route::AttributeVertex:
-                        label = "attribute-vertex";
+                        label = k.attributeTransform ? "attribute-affine" : "attribute-vertex";
                         break;
                     case native::Route::Vertex:
                         label = "vertex";

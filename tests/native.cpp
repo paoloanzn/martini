@@ -408,6 +408,64 @@ int main(int argc, char **argv) {
         invalid.*field = false;
         assert(!native::attributeLayout(position, green, invalid, stream));
     }
+    // Padded rows keep the selected XY offset distinct from both row zero and
+    // a tightly packed layout. The CBV includes reads feeding dropped PARAMs.
+    auto affine = [&](const char *prefix, std::array<unsigned, 4> widths, unsigned row, unsigned kind,
+                      unsigned word, native::Binding uniform, bool farDepth = false) {
+        native::Coverage graph;
+        auto v = native::compile(load(prefix), {}, native::Reduction::Direct, &graph);
+        assert(v.route == Route::AttributeVertex && graph.validSites() && graph.validSSA());
+        assert(v.attributeWidths == widths && v.positionRow == row && v.positionWords == 2);
+        assert(v.attributeTransform == kind && v.fullscreenFar == farDepth);
+        assert(v.matrixWord == word && v.uniform == uniform);
+        auto layout = attr;
+        layout.verifiedCBV = true;
+        layout.preciseMath = true;
+        layout.widths = widths;
+        layout.offsets = {4, 20, 36, 0};
+        layout.stride = 44;
+        std::array<float, 33> data{};
+        unsigned xy = layout.offsets[row] / 4;
+        for (unsigned i = xy; i < data.size(); i += 11) {
+            data[i] = 0.25f;
+            data[i + 1] = 0.5f;
+        }
+        std::vector<float> params(uniform.step / 4);
+        params[word] = params[word + (kind == 1 ? 5 : 1)] = 1.f;
+        auto link = [&] { return native::attributeLayout(v, green, layout, data, params); };
+        assert((link() == std::array<uint32_t, 2>{11, xy}));
+        assert(!native::attributeLayout(v, green, layout, data, std::span(params).first(params.size() - 1)));
+        assert(!native::attributeLayout(v, green, layout, std::span(data).first(22 + xy + 1), params));
+        layout.verifiedCBV = false;
+        assert(!link());
+        layout.verifiedCBV = true;
+        layout.preciseMath = false;
+        assert(!link());
+        layout.preciseMath = true;
+        layout.widths[row] = 1;
+        assert(!link());
+        layout.widths[row] = 2;
+        data[22 + xy + 1] = std::numeric_limits<float>::quiet_NaN();
+        assert(!link());
+        data[22 + xy + 1] = 0.5f;
+        params[word] = std::numeric_limits<float>::infinity();
+        assert(!link());
+        params[word] = std::numeric_limits<float>::min(); // Normal times 0.25 produces a subnormal.
+        assert(!link());
+        if (kind == 1) {
+            // The outer FMA would hide a subnormal inner result.
+            params[word] = 1.f;
+            params[word + 1] = std::numeric_limits<float>::min();
+            assert(!link());
+        }
+    };
+    affine("6ba203b2c328", {2}, 0, 1, 0, {8, 0, 32});
+    affine("d7ac2cc93ea6", {2}, 0, 1, 0, {8, 0, 32}, true);
+    affine("0d007b998ee2", {2}, 0, 2, 0, {9, 192, 32});
+    affine("1f6307d6bdfd", {2, 2}, 1, 1, 8, {8, 64, 64});
+    affine("c375e2b47280", {4, 2}, 1, 1, 16, {8, 160, 160});
+    affine("3cbf9d0ff906", {4, 2, 2}, 2, 1, 16, {8, 64, 96});
+    affine("90055859ed3e", {4, 4, 2}, 2, 1, 16, {8, 64, 128});
     attr.offsets[2] = 32;
     assert(!native::attributeLayout(position, green, attr, stream));
     attr.offsets[2] = 28;

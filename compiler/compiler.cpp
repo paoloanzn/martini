@@ -1342,7 +1342,8 @@ static bool compatibleColor(const Kernel &vertex, const Kernel &fragment, const 
 }
 std::optional<std::array<uint32_t, 2>> attributeLayout(const Kernel &vertex, const Kernel &fragment,
                                                        const AttributeDraw &draw,
-                                                       std::span<const float> stream) {
+                                                       std::span<const float> stream,
+                                                       std::span<const float> params) {
     const auto &r = draw.raster;
     if (vertex.route != Route::AttributeVertex || fragment.route != Route::Fragment ||
         !compatibleTarget(fragment, r) || !r.vertexCount || r.vertexCount % 3 || !draw.verifiedFloatFetch ||
@@ -1354,16 +1355,40 @@ std::optional<std::array<uint32_t, 2>> attributeLayout(const Kernel &vertex, con
         if (offset % 4 || offset > draw.stride || draw.widths[row] > (draw.stride - offset) / 4)
             return std::nullopt;
     }
-    auto stride = draw.stride / 4, offset = draw.offsets[0] / 4;
+    if (vertex.positionRow >= draw.widths.size())
+        return std::nullopt;
+    auto stride = draw.stride / 4, offset = draw.offsets[vertex.positionRow] / 4;
     uint64_t end = uint64_t(r.firstVertex) + r.vertexCount;
     if (end > stream.size() / stride || end > UINT32_MAX / stride)
         return std::nullopt;
-    for (size_t i = r.firstVertex; i < end; ++i)
-        for (unsigned j = 0; j < vertex.positionWords; ++j) {
-            float f = stream[i * stride + offset + j];
-            if (!std::isfinite(f) || std::fpclassify(f) == FP_SUBNORMAL)
-                return std::nullopt;
+    auto valid = [](float x) { return std::isfinite(x) && std::fpclassify(x) != FP_SUBNORMAL; };
+    bool diagonal = vertex.attributeTransform == 2;
+    if (vertex.attributeTransform) {
+        if (!draw.preciseMath || !draw.verifiedCBV || params.size_bytes() < vertex.uniform.step ||
+            vertex.matrixWord > params.size() || params.size() - vertex.matrixWord < (diagonal ? 4u : 8u))
+            return std::nullopt;
+        params = params.subspan(vertex.matrixWord);
+        if (!std::ranges::all_of(params.first(diagonal ? 4 : 8), valid))
+            return std::nullopt;
+    }
+    for (size_t i = r.firstVertex; i < end; ++i) {
+        auto p = stream.subspan(i * stride + offset, vertex.positionWords);
+        if (!std::ranges::all_of(p, valid))
+            return std::nullopt;
+        if (!vertex.attributeTransform)
+            continue;
+        for (unsigned j = 0; j < 2; ++j) {
+            if (diagonal) {
+                if (!valid(std::fma(params[j], p[j], params[2 + j])))
+                    return std::nullopt;
+            } else {
+                auto m = params.subspan(4 * j);
+                float y = std::fma(m[1], p[1], m[3]);
+                if (!valid(y) || !valid(std::fma(m[0], p[0], y)))
+                    return std::nullopt;
+            }
         }
+    }
     return std::array{stride, offset};
 }
 bool canLinkFullscreen(const Kernel &vertex, const Kernel &fragment, const FullscreenDraw &draw) {
@@ -1850,7 +1875,7 @@ bool ShaderIR::validSites() const {
             if (&r == &operations.front()
                     ? (op != "compute" && op != "tile_fill" && op != "d16_copy" && op != "mesh_position" &&
                        op != "mesh_cascade" && op != "mesh_linear" && op != "mesh_depth" && op != "vertex" &&
-                       op != "attribute_vertex" && !pixelStage(op))
+                       op != "attribute_vertex" && op != "attribute_affine" && !pixelStage(op))
                     : !input)
                 return false;
             continue;
@@ -1888,7 +1913,9 @@ static int recordsFor(std::span<const uint8_t> container, Coverage &ir, bool dia
         if (stage == "mesh_position" || stage == "mesh_cascade" || stage == "mesh_linear" ||
             stage == "mesh_depth")
             return -4;
-        return (stage == "vertex" || stage == "attribute_vertex") ? -3 : pixelStage(stage) ? -2 : 1;
+        return (stage == "vertex" || stage == "attribute_vertex" || stage == "attribute_affine") ? -3
+               : pixelStage(stage)                                                               ? -2
+                                                                                                 : 1;
     }
     return count;
 }
@@ -2184,6 +2211,42 @@ float4 legacy(float4 a, float b) {
         if (k.guarded)
             k.source += "    if(p.x>=dst.get_width() || p.y>=dst.get_height()) return;\n";
         k.source += "    dst.write(float4(as_type<float>(" + to_string(k.tileBits) + "u)),p);\n}\n";
+        return k;
+    }
+    if (std::string_view(ir.operations.front().name) == "attribute_affine") {
+        auto &h = ir.operations.front();
+        bool diagonal = h.src[5] == 2;
+        if (mode != Reduction::Direct || ir.blocks.size() != 1 || h.width != 2 || h.src[4] > 2 ||
+            h.src[h.src[4]] != 2 || (!diagonal && h.src[5] != 1) || h.table != (diagonal ? 9u : 8u) ||
+            h.packedXY > 1 || h.stride > 160 || h.stride % 32 || h.displacement > 64 || h.displacement % 32 ||
+            h.displacement + 32 > h.stride ||
+            std::ranges::any_of(std::span(h.src).first(4), [](auto n) { return n > 4; }) ||
+            std::ranges::none_of(ir.operations, [](const auto &r) {
+                return std::string_view(r.name) == "exp" && r.width == 4;
+            })) {
+            ir.rejection = "lower:attribute-affine";
+            return {Route::VertexFallback};
+        }
+        Kernel k{Route::AttributeVertex};
+        std::copy_n(h.src, 4, k.attributeWidths.begin());
+        k.positionWords = 2;
+        k.positionRow = h.src[4];
+        k.attributeTransform = h.src[5];
+        k.matrixWord = h.displacement / 4;
+        k.uniform = {h.table, h.offset, h.stride};
+        k.fullscreenFar = h.packedXY;
+        k.source = R"(#include <metal_stdlib>
+using namespace metal;
+vertex float4 attributes(uint id [[vertex_id]],device const float *stream [[buffer(0)]],
+    constant uint2 &layout [[buffer(1)]], constant float *params [[buffer(2)]]) {
+    uint p=id*layout.x+layout.y;
+    float x=stream[p], y=stream[p+1];
+    constant float *m=params+)" +
+                   to_string(k.matrixWord) + ";\n";
+        k.source += diagonal
+                        ? "    return float4(fma(m[0],x,m[2]), fma(m[1],y,m[3]), "
+                        : "    return float4(fma(m[0],x,fma(m[1],y,m[3])), fma(m[4],x,fma(m[5],y,m[7])), ";
+        k.source += k.fullscreenFar ? "1.0f,1.0f);\n}\n" : "0.0f,1.0f);\n}\n";
         return k;
     }
     if (std::string_view(ir.operations.front().name) == "attribute_vertex") {

@@ -5416,6 +5416,274 @@ fn export_pixel(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option
     Some(out)
 }
 
+// attribute_affine reuses src[0..4] (row widths), width=2. src[4] selects
+// the XY row, src[5] is 1 for two nested FMAs or 2 for diagonal scale/bias.
+// packed_xy is the literal depth (0 or 1). table/offset identify the CBV;
+// displacement is the matrix base, stride the entire readable span, in bytes.
+// Keep even the parameter-only loads: the original fetch and all CBV reads
+// must be valid and immutable. Link only with unobserved parameters, precise
+// fused arithmetic and finite normal-or-zero inputs and rounding points.
+fn attribute_affine(
+    n: &winmac_shader::NativeProgram,
+    p: &winmac_shader::ir::Program,
+    res: &Resources,
+    mut header: Record,
+    attributes: &std::collections::BTreeMap<winmac_shader::ir::Value, (u8, u8)>,
+) -> Option<Vec<Record>> {
+    use Operand::Const;
+    use pixel_ops::{load, s, sop, valu};
+    use std::collections::BTreeMap;
+    let [cb] = n.used.as_slice() else { return None };
+    let [((0, descriptor), address)] = res.scalar.as_slice() else {
+        return None;
+    };
+    if cb.kind != ResourceType::Cbv
+        || cb.root != RootType::Table
+        || cb.stride != 0
+        || cb.dwords != 4
+        || !matches!((cb.user_data, cb.slot), (8, 0) | (9, 1))
+        || cb.table_offset_dwords > 48
+        || address.dynamic.is_some()
+        || address.offset != cb.table_offset_dwords * 4
+        || n.layout.get(address.param)?.sgprs != 1
+    {
+        return None;
+    }
+    let mut slots = n.layout.iter().filter(|r| {
+        r.root == RootType::Table
+            && r.user_data == cb.user_data
+            && r.slot == cb.slot
+            && r.table_offset_dwords == cb.table_offset_dwords
+    });
+    let slot = slots.next()?;
+    if slot.base_register != cb.lower_bound || slot.sgprs != 1 || slots.next().is_some() {
+        return None;
+    }
+    header.width = 2;
+    header.table = cb.user_data.into();
+    header.offset = address.offset;
+    let insts = &p.blocks[0].insts;
+    let desc = insts.get(*descriptor)?;
+    let pointer = if cb.user_data == 8 { 8 } else { 2 };
+    let mut setup = if pointer == 8 {
+        vec![sop(s(9, 1), &[Const(128)])]
+    } else {
+        vec![sop(s(2, 1), &[s(9, 1)]), sop(s(3, 1), &[Const(128)])]
+    }
+    .into_iter();
+    // Only an attribute can be the independent variable of a position FMA.
+    // Other pure arithmetic may feed PARAM, never position. Coefficients are
+    // CBV word offsets, not SGPR numbers (loads overlap and can be reordered).
+    #[derive(Clone, Copy)]
+    enum Term {
+        Input(u8, u8),
+        Literal(u32),
+        Fma(u32, u8, u8, u32),
+        Nested(u32, u8),
+        Other,
+    }
+    use Term::*;
+    let mut terms: BTreeMap<_, _> = attributes
+        .iter()
+        .map(|(&id, &(row, c))| (id, Input(row, c)))
+        .collect();
+    let mut words = BTreeMap::new();
+    let mut defs: pixel_ops::Definitions = p.inputs.iter().copied().collect();
+    let mut records = Vec::with_capacity(insts.len());
+    let mut position = None;
+    let mut loaded = [false; 5]; // Eight-word chunks, in CBV order.
+    for (site, i) in insts[..insts.len() - 1].iter().enumerate() {
+        if i.reads.iter().any(|(reg, id)| defs.get(reg) != Some(id)) {
+            return None;
+        }
+        defs.extend(i.writes.iter().copied());
+        let mut r = Record::new(i.name())?;
+        r.block = 0;
+        r.index = site as u32;
+        r.width = i.writes.len() as u32;
+        for (dst, (_, id)) in r.dst.iter_mut().zip(&i.writes) {
+            *dst = id.0;
+        }
+        match (i.name(), &i.fields) {
+            ("s_swappc_b64", _) if site == 0 => {
+                for j in 0..2 {
+                    r.src[j] = i.read(Reg::S(4 + j as u8))?.0.into();
+                }
+            }
+            ("s_mov_b32", Fields::Sop { src, .. })
+                if site < *descriptor && i.fields == setup.next()? =>
+            {
+                r.src[0] = read(i, src[0])?;
+            }
+            (
+                "s_load_dwordx4",
+                Fields::Smem {
+                    data: Some(data), ..
+                },
+            ) if site == *descriptor => {
+                if setup.next().is_some()
+                    || !matches!(
+                        data,
+                        Operand::Scalar {
+                            code: 0..=102,
+                            dwords: 4
+                        }
+                    )
+                    || i.fields != load(*data, s(pointer, 2), header.offset as i32)
+                    || r.width != 4
+                {
+                    return None;
+                }
+                r.table = header.table;
+                r.offset = header.offset;
+                for j in 0..2 {
+                    r.src[1 + j] = i.read(Reg::S(pointer + j as u8))?.0.into();
+                }
+            }
+            (
+                "s_buffer_load_dwordx8" | "s_buffer_load_dwordx16",
+                Fields::Smem {
+                    data: Some(data @ Operand::Scalar { code, dwords }),
+                    base,
+                    offset,
+                    ..
+                },
+            ) => {
+                let width = if i.name() == "s_buffer_load_dwordx8" {
+                    8
+                } else {
+                    16
+                };
+                if site <= *descriptor
+                    || !matches!(offset, 0 | 64 | 128)
+                    || r.width != width
+                    || u32::from(*dwords) != width
+                    || *code > 106 - *dwords
+                    || i.fields != load(*data, *base, *offset)
+                    || !matches!(desc.fields, Fields::Smem { data: Some(d), .. } if d == *base)
+                {
+                    return None;
+                }
+                binding(&mut r, n, res, (0, site), ResourceType::Cbv, 4)?;
+                r.displacement = *offset as u32;
+                for (j, &(reg, id)) in desc.writes.iter().enumerate() {
+                    if i.read(reg)? != id {
+                        return None;
+                    }
+                    r.src[1 + j] = id.0.into();
+                }
+                // The graph retains every result, including those beyond dst[3].
+                for j in 0..*dwords {
+                    words.insert(
+                        i.write(Reg::S(code + j))?,
+                        r.displacement / 4 + u32::from(j),
+                    );
+                }
+                header.stride = header.stride.max(r.displacement + 4 * width);
+                let first = r.displacement as usize / 32;
+                for chunk in loaded.get_mut(first..first + width as usize / 8)? {
+                    if *chunk {
+                        return None;
+                    }
+                    *chunk = true;
+                }
+            }
+            ("v_mov_b32" | "v_fma_f32" | "v_fmac_f32", Fields::Valu(op)) => {
+                let dst @ Operand::Vector {
+                    reg: index,
+                    dwords: 1,
+                } = op.dst?
+                else {
+                    return None;
+                };
+                if u16::from(index) >= n.vgprs || i.fields != valu(dst, &op.src) {
+                    return None;
+                }
+                let id = |o| i.read(reg(o)?);
+                let coefficient = |o| words.get(&id(o)?).copied();
+                let term = match (i.name(), op.src.as_slice()) {
+                    ("v_mov_b32", [Const(128)]) => Literal(0),
+                    ("v_mov_b32", [Const(242)]) => Literal(1),
+                    ("v_mov_b32", [src]) => {
+                        coefficient(*src)?;
+                        Other
+                    }
+                    ("v_fma_f32", [a, b, c]) => {
+                        let (a, c) = (coefficient(*a)?, coefficient(*c)?);
+                        match *terms.get(&id(*b)?)? {
+                            Input(row, channel) => Fma(a, row, channel, c),
+                            _ => Other,
+                        }
+                    }
+                    ("v_fmac_f32", [a, b]) => {
+                        let a = coefficient(*a)?;
+                        let acc = id(dst)?;
+                        r.src[2] = acc.0.into();
+                        match (*terms.get(&id(*b)?)?, *terms.get(&acc)?) {
+                            (Input(row, 0), Fma(y, other, 1, bias))
+                                if other == row && y == a + 1 && bias == a + 3 =>
+                            {
+                                Nested(a, row)
+                            }
+                            _ => Other,
+                        }
+                    }
+                    _ => return None,
+                };
+                for (dst, &src) in r.src.iter_mut().zip(&op.src) {
+                    *dst = match src {
+                        Const(242) => (1 << 32) | u64::from(1f32.to_bits()),
+                        _ => read(i, src)?,
+                    };
+                }
+                terms.insert(i.write(Reg::V(index))?, term);
+            }
+            ("exp", Fields::Exp { target, src, .. }) => {
+                let mut values = [Other; 4];
+                r.width = 4;
+                for (j, &operand) in src.iter().enumerate() {
+                    let value = i.read(reg(operand?)?)?;
+                    values[j] = *terms.get(&value)?;
+                    r.src[j] = value.0.into();
+                }
+                if *target == 12 && position.replace(values).is_some() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        records.push(r);
+    }
+    if !loaded[0] || loaded.windows(2).any(|c| !c[0] && c[1]) {
+        return None;
+    }
+    let [x, y, Literal(depth), Literal(1)] = position? else {
+        return None;
+    };
+    let (row, kind, base) = match (x, y) {
+        (Nested(a, row), Nested(b, other))
+            if row == other && b == a + 4 && matches!(a, 0 | 8 | 16) =>
+        {
+            (row, 1, a)
+        }
+        (Fma(0, row, 0, 2), Fma(1, other, 1, 3)) if row == other => (row, 2, 0),
+        _ => return None,
+    };
+    if header.src[usize::from(row)] != 2
+        || header.src[usize::from(row) + 1] != 0
+        || (kind == 2) != (cb.user_data == 9)
+        || (kind == 2 && (depth != 0 || header.stride != 32))
+    {
+        return None;
+    }
+    header.src[4] = row.into();
+    header.src[5] = kind;
+    header.packed_xy = depth;
+    header.displacement = base * 4;
+    records.insert(0, header);
+    Some(records)
+}
+
 // The external fetch body is opaque. Recognize its ABI, not arbitrary calls:
 // the draw must independently establish a pure, matching attribute fetch.
 // PARAM exports stay in the graph and can be dropped only for an input-free
@@ -5426,10 +5694,16 @@ fn attribute_vertex(n: &winmac_shader::NativeProgram, report: &mut Report) -> Op
     let StageIo::Vs { inputs, outputs } = &n.io else {
         return None;
     };
-    if !n.wave64 || !n.used.is_empty() || !(1..=4).contains(&inputs.len()) || outputs.len() > 2 {
+    let affine = !n.used.is_empty();
+    let max_params = if affine { 5 } else { 2 };
+    if !n.wave64 || !(1..=4).contains(&inputs.len()) || outputs.len() > max_params {
         return None;
     }
-    let mut header = Record::new("attribute_vertex")?;
+    let mut header = Record::new(if affine {
+        "attribute_affine"
+    } else {
+        "attribute_vertex"
+    })?;
     for (slot, input) in inputs.iter().enumerate() {
         let row = usize::from(input.row);
         if input.usage != Usage::Generic
@@ -5443,7 +5717,19 @@ fn attribute_vertex(n: &winmac_shader::NativeProgram, report: &mut Report) -> Op
         }
         header.src[row] = input.mask.count_ones().into();
     }
-    if inputs[0].row != 0 || !matches!(header.src[0], 2 | 3) {
+    if affine {
+        // XY is the final row; preceding rows are still fetched.
+        if !matches!(
+            header.src,
+            [2, 0, 0, 0, 0, 0] | [2 | 4, 2, 0, 0, 0, 0] | [4, 2 | 4, 2, 0, 0, 0]
+        ) || inputs
+            .iter()
+            .enumerate()
+            .any(|(i, input)| usize::from(input.row) != i)
+        {
+            return None;
+        }
+    } else if inputs[0].row != 0 || !matches!(header.src[0], 2 | 3) {
         return None;
     }
     let (p, st) = range::build(&n.code, n.wave64, n.vgprs).ok()?;
@@ -5463,14 +5749,14 @@ fn attribute_vertex(n: &winmac_shader::NativeProgram, report: &mut Report) -> Op
         || fetch.fields != sop(pair, &[pair])
         || !fetch.reads.iter().map(|r| r.0).eq([Reg::S(4), Reg::S(5)])
         || !fetch.writes.iter().map(|r| r.0).eq([Reg::S(4), Reg::S(5)])
-        || exports.len() != 1 + outputs.len().max(1)
+        || (!affine && exports.len() != 1 + outputs.len().max(1))
         || end.name() != "s_endpgm"
         || end.fields != (Fields::Sopp { imm: 0 })
     {
         return None;
     }
     let io = io::raise(&p, n).ok()?;
-    if !io.interps.is_empty() || io.exports.len() != exports.len() {
+    if !io.interps.is_empty() || io.exports.len() != 1 + outputs.len().max(1) {
         return None;
     }
     // WinMac models the fetch results as entry SSA values. Never count an
@@ -5492,37 +5778,18 @@ fn attribute_vertex(n: &winmac_shader::NativeProgram, report: &mut Report) -> Op
             attributes.insert(id, (input.row, channel));
         }
     }
-    let mut constants = [None; 2];
-    for mov in [first, second] {
-        let Fields::Valu(op) = &mov.fields else {
-            return None;
-        };
-        let dst @ Operand::Vector {
-            reg: index,
-            dwords: 1,
-        } = op.dst?
-        else {
-            return None;
-        };
-        let [src @ Operand::Const(128 | 242)] = op.src.as_slice() else {
-            return None;
-        };
-        if mov.name() != "v_mov_b32"
-            || mov.fields != valu(dst, &[*src])
-            || u16::from(index) >= n.vgprs
-        {
-            return None;
-        }
-        constants[usize::from(*src == Operand::Const(242))] = Some(mov.write(reg(dst)?)?);
-    }
-    let [Some(zero), Some(one)] = constants else {
-        return None;
+    // Affine PARAM exports may be interleaved with ALU and CBV reads.
+    let first_row = if affine {
+        outputs.first().map_or(0, |o| o.row)
+    } else {
+        1
     };
-    let mut position = Record::new("exp")?;
-    position.width = 4;
-    position.block = 0;
-    position.index = 3;
-    for (j, (inst, export)) in exports.iter().zip(&io.exports).enumerate() {
+    if first_row > 1 {
+        return None;
+    }
+    for (j, export) in io.exports.iter().enumerate() {
+        let (0, site) = export.site else { return None };
+        let inst = block.insts.get(site)?;
         let Fields::Exp {
             target,
             src,
@@ -5543,7 +5810,7 @@ fn attribute_vertex(n: &winmac_shader::NativeProgram, report: &mut Report) -> Op
                 || output.fp16
                 || output.pack2
                 || output.param != j as u8 - 1
-                || output.row != j as u8
+                || output.row != first_row + output.param
             {
                 return None;
             }
@@ -5560,7 +5827,7 @@ fn attribute_vertex(n: &winmac_shader::NativeProgram, report: &mut Report) -> Op
             || *done != (j == 0)
             || export.compressed
             || export.done != *done
-            || export.site != (0, 3 + j)
+            || (!affine && site != 3 + j)
             || export.target != semantic
         {
             return None;
@@ -5570,32 +5837,72 @@ fn attribute_vertex(n: &winmac_shader::NativeProgram, report: &mut Report) -> Op
             if export.values[c] != Some(value) {
                 return None;
             }
-            let attribute = attributes.get(&value).copied();
-            if j != 0 {
-                if attribute.is_none() && value != zero && value != one {
-                    return None;
-                }
-                continue;
-            }
-            match c {
-                0 | 1 if attribute == Some((0, c as u8)) => {}
-                2 if attribute == Some((0, 2)) => header.width = 3,
-                2 if value == zero => header.width = 2,
-                3 if value == one => {}
-                _ => return None,
-            }
-            position.src[c] = value.0.into();
         }
     }
     let res = resource::track(&p, &n.layout, n.stage, Some(&st)).ok()?;
-    if !res.scalar.is_empty() || !res.descriptors.is_empty() {
-        return None;
-    }
+    let records = if affine {
+        attribute_affine(n, &p, &res, header, &attributes)?
+    } else {
+        if !res.scalar.is_empty() || !res.descriptors.is_empty() {
+            return None;
+        }
+        let mut constants = [None; 2];
+        for mov in [first, second] {
+            let Fields::Valu(op) = &mov.fields else {
+                return None;
+            };
+            let dst @ Operand::Vector {
+                reg: index,
+                dwords: 1,
+            } = op.dst?
+            else {
+                return None;
+            };
+            let [src @ Operand::Const(128 | 242)] = op.src.as_slice() else {
+                return None;
+            };
+            if mov.name() != "v_mov_b32"
+                || mov.fields != valu(dst, &[*src])
+                || u16::from(index) >= n.vgprs
+            {
+                return None;
+            }
+            constants[usize::from(*src == Operand::Const(242))] = Some(mov.write(reg(dst)?)?);
+        }
+        let [Some(zero), Some(one)] = constants else {
+            return None;
+        };
+        let mut position = Record::new("exp")?;
+        position.width = 4;
+        position.block = 0;
+        position.index = 3;
+        for (j, export) in io.exports.iter().enumerate() {
+            for (c, &source) in export.values.iter().enumerate() {
+                let value = source?;
+                let attribute = attributes.get(&value).copied();
+                if j != 0 {
+                    if attribute.is_none() && value != zero && value != one {
+                        return None;
+                    }
+                    continue;
+                }
+                match c {
+                    0 | 1 if attribute == Some((0, c as u8)) => {}
+                    2 if attribute == Some((0, 2)) => header.width = 3,
+                    2 if value == zero => header.width = 2,
+                    3 if value == one => {}
+                    _ => return None,
+                }
+                position.src[c] = value.0.into();
+            }
+        }
+        vec![header, position]
+    };
     if report.emit.is_some() {
         report.analyze(&p, Some(&res));
     }
     report.send_graph(&p, Some(&st))?;
-    Some(vec![header, position])
+    Some(records)
 }
 
 // Position-only specialization for a nonindexed triangle with vertex IDs
