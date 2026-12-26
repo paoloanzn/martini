@@ -1,7 +1,10 @@
 #include "archive.h"
 #include "compiler.h"
 #include <algorithm>
+#include <cstdlib>
 #include <fstream>
+#include <iostream>
+#include <set>
 #include <stdexcept>
 namespace fs = std::filesystem;
 extern "C" bool winmac_fallback(const uint8_t *, size_t, void *, bool (*)(void *, const uint8_t *, size_t));
@@ -312,10 +315,127 @@ struct FallbackFeatures {
         puts("");
     }
 };
+static const char *routeLabel(const native::Kernel &k) {
+    switch (k.route) {
+    case native::Route::Metal:
+        return k.isFlow() ? "native-flow" : "native";
+    case native::Route::UniformFragment:
+        return "uniform-fragment";
+    case native::Route::FlowVertex:
+        return "vertex-flow";
+    case native::Route::FlowFragment:
+        return "pixel-flow";
+    case native::Route::Material:
+        return "material";
+    case native::Route::AlphaDepth:
+        return "alpha-depth";
+    case native::Route::Radial:
+        return k.radialBypass ? "radial-bypass" : "radial-depth";
+    case native::Route::EntityMask:
+        return k.entityDirect ? "entity-direct" : "entity-mask";
+    case native::Route::Parity:
+        return "parity";
+    case native::Route::Depth:
+        return "depth";
+    case native::Route::Fragment:
+        return "fragment";
+    case native::Route::PixelFallback:
+        return "pixel-fallback";
+    case native::Route::TileVertex:
+        return "tile-vertex";
+    case native::Route::AttributeVertex:
+        return k.batchStride          ? "vertex-batch"
+               : k.attributeTransform ? "attribute-affine"
+                                      : "attribute-vertex";
+    case native::Route::Vertex:
+        return "vertex";
+    case native::Route::Mesh:
+        return k.meshSelected  ? "mesh-selected"
+               : k.meshSkin    ? "mesh-skin"
+               : k.meshLinear  ? "mesh-linear"
+               : k.meshCascade ? "mesh-cascade"
+               : k.meshAffine  ? "mesh-affine"
+                               : "mesh-position";
+    case native::Route::MeshFallback:
+        return "mesh-fallback";
+    case native::Route::VertexFallback:
+        return "vertex-fallback";
+    case native::Route::Fallback:
+        return "fallback";
+    case native::Route::Invalid:
+        return "invalid";
+    case native::Route::OtherStage:
+        return "other-stage";
+    }
+}
+static constexpr char coverageHeader[] = "container\troute\tfirst_blocker\tstatic_counts\n";
+static void writeCoverage(std::ostream &report, std::string_view container, const char *label,
+                          native::Coverage &stats) {
+    report << container << '\t' << label << '\t' << stats.rejection << '\t';
+    for (auto w : stats.swizzles)
+        ++stats.counts["swizzle." + std::to_string(w)];
+    for (auto &[key, n] : stats.counts)
+        report << key << '=' << n << ' ';
+    report << '\n';
+}
+static int encountered(const fs::path &root, std::span<const uint32_t> roots) {
+    std::set<std::string> ids;
+    for (std::string line; std::getline(std::cin, line);) {
+        if (line.ends_with('\r'))
+            line.pop_back();
+        ids.insert(line);
+    }
+    if (std::cin.bad() || !std::cin.eof())
+        throw std::runtime_error("cannot read container IDs");
+    const char *audit = std::getenv("MARTINI_AUDIT");
+    std::cout << coverageHeader;
+    for (const auto &container : ids) {
+        native::Coverage stats;
+        if (container.size() != 64 || container.find_first_not_of("0123456789abcdef") != container.npos) {
+            auto invalid = container;
+            std::ranges::replace_if(invalid, [](unsigned char c) { return c < 32 || c >= 127; }, '?');
+            stats.rejection = "input:invalid-id";
+            writeCoverage(std::cout, invalid, "invalid", stats);
+            continue;
+        }
+        const char *label;
+        try {
+            auto bytes = native::read(root / container.substr(0, 2) / (container + ".bin"));
+            auto k = native::compile(bytes, roots, native::Reduction::Direct, &stats);
+            label = routeLabel(k);
+            if (stats.rejection.empty()) {
+                if (k.route == native::Route::Invalid)
+                    stats.rejection = "front:malformed-container";
+                else if (k.route == native::Route::OtherStage || k.route == native::Route::Fallback)
+                    stats.rejection = "front:unmatched-program";
+            }
+            // Only constant inputs can specialize lowering on the offline root values.
+            if (audit && std::string_view(audit) == "1" &&
+                std::ranges::any_of(stats.operations,
+                                    [](const auto &r) { return std::string_view(r.name) == "constant"; }))
+                stats.counts["audit.info.root-dependent"] = 1;
+        } catch (const fs::filesystem_error &e) {
+            bool missing = e.code() == std::errc::no_such_file_or_directory;
+            label = missing ? "missing" : "error";
+            stats.rejection = missing ? "read:missing-container" : "read:filesystem-error";
+        } catch (const std::exception &e) {
+            label = "error";
+            stats.rejection = e.what();
+            std::ranges::replace_if(
+                stats.rejection, [](char c) { return c == '\t' || c == '\n' || c == '\r'; }, ' ');
+        }
+        writeCoverage(std::cout, container, label, stats);
+    }
+    return !std::cout.flush();
+}
 int main(int argc, char **argv) try {
     @autoreleasepool {
         if (argc != 2 && argc != 3)
-            throw std::runtime_error("usage: native-scan CONTAINERS [PREFIX]");
+            throw std::runtime_error("usage: native-scan CONTAINERS [PREFIX|--coverage|--encountered]");
+        // Fixed offline specialization. Only root constants, not table addresses.
+        uint32_t roots[9] = {0, 0, 0, 0, 0, 16, 0, 0, 4};
+        if (argc == 3 && std::string_view(argv[2]) == "--encountered")
+            return encountered(argv[1], roots);
         auto device = MTLCreateSystemDefaultDevice();
         unsigned compiled = 0, fallback = 0, invalid = 0;
         unsigned pixels = 0, pixelFallback = 0, uniforms = 0, parity = 0, radial = 0, alpha = 0,
@@ -325,8 +445,6 @@ int main(int argc, char **argv) try {
         unsigned vertices = 0, attributes = 0, tileVertices = 0, vertexFallback = 0, meshes = 0,
                  meshCandidates = 0;
         fs::create_directories(".build/native");
-        // Fixed offline specialization. Only root constants, not table addresses.
-        uint32_t roots[9] = {0, 0, 0, 0, 0, 16, 0, 0, 4};
         bool census = argc == 3 && std::string_view(argv[2]) == "--coverage";
         std::ofstream report;
         std::map<std::string, unsigned> reasons;
@@ -334,7 +452,7 @@ int main(int argc, char **argv) try {
         if (census) {
             report.exceptions(std::ios::failbit | std::ios::badbit);
             report.open(".build/native/coverage.tsv");
-            report << "container\troute\tfirst_blocker\tstatic_counts\n";
+            report << coverageHeader;
         }
         if (argc == 3 && !census)
             return one(device, argv[1], argv[2], roots);
@@ -353,72 +471,6 @@ int main(int argc, char **argv) try {
                     if (stats.counts.contains("graph_error") ||
                         (blocks != stats.counts.end() && stats.blocks.size() != blocks->second))
                         throw std::runtime_error("invalid control-flow transfer for " + path.stem().string());
-                    const char *label = "fallback";
-                    switch (k.route) {
-                    case native::Route::Metal:
-                        label = k.isFlow() ? "native-flow" : "native";
-                        break;
-                    case native::Route::UniformFragment:
-                        label = "uniform-fragment";
-                        break;
-                    case native::Route::FlowVertex:
-                        label = "vertex-flow";
-                        break;
-                    case native::Route::FlowFragment:
-                        label = "pixel-flow";
-                        break;
-                    case native::Route::Material:
-                        label = "material";
-                        break;
-                    case native::Route::AlphaDepth:
-                        label = "alpha-depth";
-                        break;
-                    case native::Route::Radial:
-                        label = k.radialBypass ? "radial-bypass" : "radial-depth";
-                        break;
-                    case native::Route::EntityMask:
-                        label = k.entityDirect ? "entity-direct" : "entity-mask";
-                        break;
-                    case native::Route::Parity:
-                        label = "parity";
-                        break;
-                    case native::Route::Depth:
-                        label = "depth";
-                        break;
-                    case native::Route::Fragment:
-                        label = "fragment";
-                        break;
-                    case native::Route::PixelFallback:
-                        label = "pixel-fallback";
-                        break;
-                    case native::Route::TileVertex:
-                        label = "tile-vertex";
-                        break;
-                    case native::Route::AttributeVertex:
-                        label = k.batchStride          ? "vertex-batch"
-                                : k.attributeTransform ? "attribute-affine"
-                                                       : "attribute-vertex";
-                        break;
-                    case native::Route::Vertex:
-                        label = "vertex";
-                        break;
-                    case native::Route::Mesh:
-                        label = k.meshSelected  ? "mesh-selected"
-                                : k.meshSkin    ? "mesh-skin"
-                                : k.meshLinear  ? "mesh-linear"
-                                : k.meshCascade ? "mesh-cascade"
-                                : k.meshAffine  ? "mesh-affine"
-                                                : "mesh-position";
-                        break;
-                    case native::Route::MeshFallback:
-                        label = "mesh-fallback";
-                        break;
-                    case native::Route::VertexFallback:
-                        label = "vertex-fallback";
-                        break;
-                    default:
-                        break;
-                    }
                     if (k.route == native::Route::Fallback)
                         features["compute"].add(stats);
                     if (k.route == native::Route::PixelFallback)
@@ -427,12 +479,7 @@ int main(int argc, char **argv) try {
                         features["mesh"].add(stats);
                     if (k.route == native::Route::VertexFallback)
                         features["vertex"].add(stats);
-                    report << path.stem().string() << '\t' << label << '\t' << stats.rejection << '\t';
-                    for (auto w : stats.swizzles)
-                        ++stats.counts["swizzle." + std::to_string(w)];
-                    for (auto &[key, n] : stats.counts)
-                        report << key << '=' << n << ' ';
-                    report << '\n';
+                    writeCoverage(report, path.stem().string(), routeLabel(k), stats);
                     if (k.route == native::Route::Fallback)
                         ++reasons[stats.rejection];
                 }

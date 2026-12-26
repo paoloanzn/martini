@@ -9,6 +9,7 @@ use winmac_shader::{
 };
 
 mod alpha_extra;
+mod audit;
 mod entity;
 mod flow;
 mod glare;
@@ -6715,6 +6716,9 @@ pub unsafe extern "C" fn winmac_ssa(
             emit,
             reason: "unsupported",
         };
+        if report.emit.is_some() && std::env::var("MARTINI_AUDIT").as_deref() == Ok("1") {
+            audit::container(&programs, &report);
+        }
         let out = match programs.as_slice() {
             [n] if n.stage == HwStage::Ms => {
                 let Some(records) = report.mesh(n) else {

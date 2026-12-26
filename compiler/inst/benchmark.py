@@ -293,7 +293,10 @@ def gpo(game, seconds, timeout, cycles):
     cycle = 0
     while not cycles or cycle < cycles:
         cycle += 1
-        subprocess.run(['make', '-j3', 'live-build'], check=True, env=base)
+        targets = ['live-build']
+        if base.get('MARTINI_AGGRESSIVE') == '1':
+            targets.append('.build/native-scan')
+        subprocess.run(['make', '-j3', *targets], check=True, env=base)
         built = revision()
         fps = {'1': [], '0': []}
         for pair, native in (('AB', '1'), ('AB', '0'), ('BA', '0'), ('BA', '1'), ('sample', '1')):
@@ -308,6 +311,9 @@ def gpo(game, seconds, timeout, cycles):
             if revision() != built:
                 raise SystemExit('Game binaries changed during the cycle; comparison invalid')
             coverage(profile, stock=native == '0', sampled=sampled)
+            if sampled and env.get('MARTINI_AGGRESSIVE') == '1':
+                subprocess.run([sys.executable, '-B', str(Path(__file__).with_name('blockers.py')), str(profile)],
+                               check=True, env=base)
             if not sampled:
                 fps[native].append(rate)
         a, b = statistics.mean(fps['1']), statistics.mean(fps['0'])

@@ -44,7 +44,7 @@ native-scan: .build/native-scan
 WINMAC_SHADER := vendor/WinMac/crates/winmac-shader
 $(WINMAC_LIB): vendor/WinMac/Cargo.lock vendor/WinMac/Cargo.toml $(WINMAC_SHADER)/Cargo.toml $(WINMAC_SHADER)/build.rs $(shell find $(WINMAC_SHADER)/src -name '*.rs' 2>/dev/null) | .build
 	PATH="$(RUST_BIN):$$PATH" CARGO_PROFILE_DEV_OPT_LEVEL=2 cargo build --offline --locked --manifest-path vendor/WinMac/Cargo.toml -p winmac-shader --target-dir .build/winmac
-FRONTEND := compiler/frontend.rs compiler/mesh.rs compiler/alpha_extra.rs compiler/vbatch.rs compiler/glare.rs compiler/entity.rs compiler/flow.rs
+FRONTEND := compiler/frontend.rs compiler/audit.rs compiler/mesh.rs compiler/alpha_extra.rs compiler/vbatch.rs compiler/glare.rs compiler/entity.rs compiler/flow.rs
 .build/frontend.a: $(FRONTEND) $(WINMAC_LIB)
 	PATH="$(RUST_BIN):$$PATH" rustc --edition 2024 --crate-type staticlib -O -L dependency=.build/winmac/debug/deps --extern winmac_shader=$(WINMAC_LIB) $< -o $@
 .build/native-flow.o: compiler/flow.cpp compiler/compiler.h compiler/integer.h compiler/floating.h | .build
@@ -61,6 +61,10 @@ PROFILE ?= $(CURDIR)/.build/profile.tsv
 hot:
 	@test -s "$(PROFILE)" || { echo 'No profile; run make live-profile first.' >&2; exit 1; }
 	@python3 compiler/inst/benchmark.py --hot "$(PROFILE)"
+
+.PHONY: blockers
+blockers: .build/native-scan
+	@python3 -B compiler/inst/blockers.py --scanner $< --containers "$(CONTAINERS)" "$(PROFILE)"
 
 LIVE_STAGE := .build/live-winmac
 LIVE_BRIDGE := $(LIVE_STAGE)/target/metal-arm64/aarch64-unix/winmac_metal.so
