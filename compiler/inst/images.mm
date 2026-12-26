@@ -918,6 +918,126 @@ fragment void sampleAlpha(V v [[stage_in]], texture2d<float> tex [[texture(0)]],
     if (threshold[1] > scale * tex.sample(s, v.uv).a) discard_fragment();
 })";
 
+void flowFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const auto &compile,
+                   id<MTLFunction> vertex) {
+    enum class Output { Zero, Premultiply, UV };
+    const struct {
+        const char *path, *sha;
+        Output output;
+        std::vector<unsigned> widths;
+    } programs[] = {
+        {"6f/6f6ca857de104306b821c24cbf77e7db0d1084ced8a9f465f160a408b81dad54.bin",
+         "6cad34bdd3a0a77038321bb9e182e0e5a07cc586898e3d2b2c3d293e5b94fc21",
+         Output::Zero,
+         {4, 2, 4}},
+        {"fe/fe52586276af82cd5dea172d67ce124a9b89e1010717253402cd30c1b8067564.bin",
+         "20d29835fd6e8f6e3ac8ca084023246836fff5a53d36088d5f40f8505c6fb68d",
+         Output::Premultiply,
+         {4}},
+        {"a5/a54e88ef01b8d4ae22c24a3a43ed749be5713604d2ccbd21f79d9b38707d00b3.bin",
+         "bd46a82dc80d9c114188f7b3c14dea964c8de73df1bb60dd8d1ed4716608629d",
+         Output::UV,
+         {4, 4}},
+    };
+    constexpr unsigned width = 64, height = 32;
+    constexpr std::array color{-1.375f, 0.7123f, -0.f, 0.357f};
+    for (const auto &[path, sha, output, widths] : programs)
+        @autoreleasepool {
+            auto fragment = compile(path, sha, native::Route::FlowFragment, @"specialized");
+            const auto &k = fragment.kernel;
+            bool uniform = output == Output::Premultiply;
+            std::array<unsigned, 32> inputs{};
+            if (output == Output::UV)
+                inputs[1] = 15;
+            if (k.flowColors != widths || k.flowInputs != inputs || k.flowFlat || !k.flowTextures.empty() ||
+                k.flowLoop || k.flowFP32 != uniform || k.flow.size() != unsigned(uniform) ||
+                (uniform &&
+                 (k.flow[0].binding != native::Binding{8, 32, 0} || k.flow[0].write || k.flow[0].typed)))
+                throw std::runtime_error(std::string("unexpected fragment flow layout: ") + path);
+            id<MTLBuffer> cbv = nil;
+            std::vector<native::FlowView> views;
+            if (uniform) {
+                cbv = [device newBufferWithBytes:color.data()
+                                          length:sizeof(color)
+                                         options:MTLResourceStorageModeShared];
+                if (!cbv)
+                    throw std::runtime_error("missing fragment flow CBV");
+                views.push_back({cbv.gpuAddress, cbv.length, false});
+            }
+            const native::FlowRaster raster{.singleSample = true,
+                                            .fullWrites = true,
+                                            .noBlend = true,
+                                            .noDepthStencil = true,
+                                            .noAlphaOverrides = true,
+                                            .unobserved = true,
+                                            .verifiedViews = true,
+                                            .verifiedLink = true,
+                                            .verifiedFP32 = true,
+                                            .colorWidths = widths};
+            if (!k.acceptsFragment(raster, views))
+                throw std::runtime_error(std::string("rejected fragment flow: ") + path);
+            auto pipeline = [MTLRenderPipelineDescriptor new];
+            pipeline.vertexFunction = vertex;
+            pipeline.fragmentFunction = fragment.function;
+            auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            for (unsigned t = 0; t < widths.size(); ++t) {
+                auto format = widths[t] == 2 ? MTLPixelFormatRG32Float : MTLPixelFormatRGBA32Float;
+                pipeline.colorAttachments[t].pixelFormat = format;
+                auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                               width:width
+                                                                              height:height
+                                                                           mipmapped:NO];
+                desc.usage = MTLTextureUsageRenderTarget;
+                desc.storageMode = MTLStorageModeShared;
+                auto target = pass.colorAttachments[t];
+                target.texture = [device newTextureWithDescriptor:desc];
+                if (!target.texture)
+                    throw std::runtime_error("missing fragment flow target");
+                target.loadAction = MTLLoadActionClear;
+                target.clearColor = MTLClearColorMake(2, 3, 4, 5);
+                target.storeAction = MTLStoreActionStore;
+            }
+            NSError *error = nil;
+            auto state = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
+            if (!state)
+                throw std::runtime_error(error.localizedDescription.UTF8String);
+            auto cb = [queue commandBuffer];
+            auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+            [enc setRenderPipelineState:state];
+            [enc setViewport:MTLViewport{0, 0, width, height, 0, 1}];
+            if (cbv)
+                [enc setFragmentBuffer:cbv offset:0 atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted)
+                throw std::runtime_error(std::string("fragment flow draw failed: ") + path);
+            for (unsigned t = 0; t < widths.size(); ++t) {
+                unsigned channels = widths[t];
+                std::vector<uint32_t> pixels(width * height * channels);
+                [pass.colorAttachments[t].texture getBytes:pixels.data()
+                                               bytesPerRow:width * channels * 4
+                                                fromRegion:MTLRegionMake2D(0, 0, width, height)
+                                               mipmapLevel:0];
+                for (unsigned i = 0; i < width * height; ++i) {
+                    std::array<float, 4> expected{};
+                    if (uniform) {
+                        expected[3] = color[3];
+                        for (unsigned j = 0; j < 3; ++j)
+                            expected[j] = color[j] == 0 || color[3] == 0 ? 0.f : color[j] * color[3];
+                    } else if (output == Output::UV && !t)
+                        expected = {(i % width + 0.5f) / width, (i / width + 0.5f) / height, 0.f, 1.f};
+                    for (unsigned j = 0; j < channels; ++j)
+                        if (pixels[i * channels + j] != std::bit_cast<uint32_t>(expected[j]))
+                            throw std::runtime_error(std::string(path) + " fragment flow mismatch at MRT " +
+                                                     std::to_string(t) + " word " +
+                                                     std::to_string(i * channels + j));
+                }
+            }
+            printf("%.12s: fragment flow matched all MRT words\n", path + 3);
+        }
+}
 void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root,
                        unsigned samples) {
     struct Stage {
@@ -946,13 +1066,24 @@ void constantFragments(id<MTLDevice> device, id<MTLCommandQueue> queue, const st
         if (k.route != route)
             throw std::runtime_error(std::string("unexpected fullscreen route: ") + path);
         auto options = route == native::Route::AttributeVertex || route == native::Route::TileVertex ||
-                               route == native::Route::EntityMask
+                               route == native::Route::EntityMask || route == native::Route::FlowFragment
                            ? precise
                            : nil;
         auto function =
             route == native::Route::AlphaDepth ? nil : metalFunction(k.source, entry, path, options);
         return Stage{path, std::move(k), function};
     };
+    // Use two unclipped triangles: clipping an oversized triangle can change
+    // interpolant rounding near the viewport boundary even with constant W.
+    auto linked = metalFunction(R"(#include <metal_stdlib>
+using namespace metal;
+struct Link { float4 position [[position]]; float4 row1 [[user(locn1)]]; };
+vertex Link fullscreen(uint i [[vertex_id]]) {
+    float2 uv = float2(i & 1u, i >> 1u);
+    return {float4(uv * float2(2,-2) + float2(-1,1), 0, 1), float4(uv, 0, 1)};
+})",
+                                @"fullscreen", "flow vertex", precise);
+    flowFragments(device, queue, compile, linked);
     materialChecks(device, queue, compile);
     constexpr struct {
         const char *path, *sha;

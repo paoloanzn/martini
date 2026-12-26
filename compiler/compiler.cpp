@@ -2084,7 +2084,7 @@ static bool skinStage(std::string_view stage) {
            stage == "mesh_skin_cascade" || packedSkinStage(stage);
 }
 static bool pixelStage(std::string_view stage) {
-    return stage == "pixel" || stage == "uniform_pixel" || stage == "entity_mask" ||
+    return stage == "pixel" || stage == "pixel_flow" || stage == "uniform_pixel" || stage == "entity_mask" ||
            stage == "entity_direct" || stage == "glare_zero" || stage == "parity_pixel" ||
            stage == "parity_reject" || stage == "raster_material" || stage == "material_pixel" ||
            stage == "immediate_alpha" || stage == "alpha_depth" || stage == "alpha_extra" ||
@@ -3071,6 +3071,15 @@ fragment float4 specialized(constant uint *params [[buffer(0)]]) {
         ir.rejection = "lower:pixel";
         return {Route::PixelFallback};
     }
+    if (stage == "pixel_flow") {
+        if (mode == Reduction::Direct) {
+            auto result = lowerFlow(ir, constants);
+            if (result.route == Route::FlowFragment)
+                return result;
+        }
+        ir.rejection = "lower:pixel-flow";
+        return {Route::PixelFallback};
+    }
     if (stage == "compute_flow") {
         require(mode == Reduction::Direct);
         auto result = lowerFlow(ir, constants);
@@ -3089,9 +3098,8 @@ fragment float4 specialized(constant uint *params [[buffer(0)]]) {
         // precondition. Do not lose that program if the general path works.
         // Keep legacy straight-line buffer stride checks authoritative.
         // Image stores have an independent coordinate and view contract.
-        bool imageStore = std::ranges::any_of(ir.operations, [](const Record &r) {
-            return std::string_view(r.name) == "image_store";
-        });
+        bool imageStore = std::ranges::any_of(
+            ir.operations, [](const Record &r) { return std::string_view(r.name) == "image_store"; });
         if (mode == Reduction::Direct && stage == "compute" && (ir.blocks.size() > 1 || imageStore)) {
             Coverage general;
             if (recordsFor(container, general, coverage != nullptr, true) > 1 &&

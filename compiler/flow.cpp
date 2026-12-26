@@ -34,6 +34,20 @@ bool Kernel::acceptsFlow(const FlowDispatch &d, std::span<const FlowView> views,
     return true;
 }
 
+bool Kernel::acceptsFragment(const FlowRaster &d, std::span<const FlowView> views) const {
+    if (route != Route::FlowFragment || !d.singleSample || !d.fullWrites || !d.noBlend || !d.noDepthStencil ||
+        !d.noAlphaOverrides || !d.unobserved || !d.verifiedViews || !d.verifiedLink ||
+        (flowFP32 && !d.verifiedFP32) || !std::ranges::equal(d.colorWidths, flowColors) ||
+        flow.size() != views.size() || flowColors.empty())
+        return false;
+    for (size_t i = 0; i < views.size(); ++i) {
+        auto &v = views[i];
+        if (flow[i].write || !v.allocation || v.bytes < flow[i].minimumBytes ||
+            std::ranges::contains(views.first(i), v.allocation, &FlowView::allocation))
+            return false;
+    }
+    return true;
+}
 namespace {
 using std::string;
 using std::string_view;
@@ -68,6 +82,13 @@ struct Flow {
                 work.insert(work.end(), r.src, r.src + (op == "image_load" ? 2 : 3));
                 continue;
             }
+            if (op == "exp") {
+                check(r.width <= 4);
+                work.insert(work.end(), r.src, r.src + r.width);
+                continue;
+            }
+            if (op.starts_with("v_interp_"))
+                continue;
             if (op.starts_with("s_buffer_")) {
                 if (r.packedXY)
                     work.push_back(r.src[0]);
@@ -310,10 +331,71 @@ struct Flow {
         }
         check(order.size() == ir.blocks.size());
     }
+    Kernel fragment(std::span<const uint32_t> roots) {
+        check(ir.blocks.size() == 1);
+        kernel.route = Route::FlowFragment;
+        string fields;
+        for (auto &r : std::span(ir.operations).subspan(1)) {
+            string_view op = r.name;
+            if (r.block == UINT32_MAX) {
+                check(op == "table" || op == "constant");
+                input(r, roots);
+            } else if (op.starts_with("v_interp_")) {
+                check(r.table < kernel.flowInputs.size() && r.offset < 4 && r.stride <= 1);
+                auto &mask = kernel.flowInputs[r.table];
+                check(!mask || ((kernel.flowFlat >> r.table) & 1) == r.stride);
+                kernel.flowFlat |= r.stride << r.table;
+                mask |= 1u << r.offset;
+                define(r.dst[0],
+                       "as_type<uint>(in.row" + to_string(r.table) + "[" + to_string(r.offset) + "])");
+            } else if (op == "exp") {
+                check(r.table == kernel.flowColors.size() && (r.width == 1 || r.width == 2 || r.width == 4));
+                kernel.flowColors.push_back(r.width);
+                auto slot = to_string(r.table);
+                string type = r.width == 1 ? "float" : "float" + to_string(r.width);
+                fields += "    " + type + " c" + slot + " [[color(" + slot + ")]];\n";
+                body += "    out.c" + slot + " = " + type + "(";
+                for (unsigned j = 0; j < r.width; ++j) {
+                    if (j)
+                        body += ", ";
+                    body += "as_type<float>(" + operand(r.src[j]) + ")";
+                }
+                body += ");\n";
+            } else
+                emit(r);
+        }
+        check(kernel.flowColors.size() == ir.operations[0].width && kernel.flowTextures.empty());
+        string inputs, params;
+        for (unsigned row = 0; row < kernel.flowInputs.size(); ++row) {
+            if (!kernel.flowInputs[row])
+                continue;
+            auto slot = to_string(row);
+            inputs += "    float4 row" + slot + " [[user(locn" + slot + "), " +
+                      ((kernel.flowFlat >> row) & 1 ? "flat" : "center_perspective") + "]];\n";
+        }
+        auto &src = kernel.source;
+        src = "#include <metal_stdlib>\nusing namespace metal;\n";
+        if (!inputs.empty()) {
+            src += "struct Inputs {\n" + inputs + "};\n";
+            params = "Inputs in [[stage_in]]";
+        }
+        for (size_t i = 0; i < kernel.flow.size(); ++i) {
+            check(!kernel.flow[i].write);
+            if (!params.empty())
+                params += ", ";
+            string slot = to_string(i);
+            params += "device const uint *buf" + slot + " [[buffer(" + slot + ")]]";
+        }
+        src += "struct Colors {\n" + fields + "};\nfragment Colors specialized(" + params +
+               ") {\n    Colors out;\n" + declarations + body + "    return out;\n}\n";
+        return std::move(kernel);
+    }
     Kernel run(std::span<const uint32_t> roots) {
         kernel.flowLoop = ir.operations[0].displacement == 1;
         kernel.flowFP32 = ir.operations[0].packedXY == 1;
         markLive();
+        if (string_view(ir.operations[0].name) == "pixel_flow")
+            return fragment(roots);
         kernel.threads = ir.operations[0].width;
         kernel.rows = ir.operations[0].stride;
         std::vector<std::vector<const Record *>> records(ir.blocks.size());

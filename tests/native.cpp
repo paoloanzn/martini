@@ -181,6 +181,64 @@ static void checkFlow(const native::Kernel &k) {
     assert(!launch());
 }
 
+static void checkFlowFragment(const native::Kernel &k) {
+    using R = native::FlowRaster;
+    R raster{true, true, true, true, true, true, true, true, false, k.flowColors};
+    std::vector<native::FlowView> views;
+    for (auto &slot : k.flow)
+        views.push_back({views.size() + 1, slot.minimumBytes, false});
+    auto accepts = [&] { return k.acceptsFragment(raster, views); };
+    assert(accepts() == !k.flowFP32);
+    raster.verifiedFP32 = true;
+    assert(accepts());
+    raster.verifiedFP32 = k.flowFP32;
+    auto wrongRoute = k;
+    wrongRoute.route = native::Route::Fragment;
+    assert(!wrongRoute.acceptsFragment(raster, views));
+    for (auto field : {&R::singleSample, &R::fullWrites, &R::noBlend, &R::noDepthStencil,
+                       &R::noAlphaOverrides, &R::unobserved, &R::verifiedViews, &R::verifiedLink}) {
+        raster.*field = false;
+        assert(!accepts());
+        raster.*field = true;
+    }
+    auto widths = k.flowColors;
+    raster.colorWidths = widths;
+    for (auto &width : widths) {
+        auto original = width;
+        width = original == 4 ? 2 : 4;
+        assert(!accepts());
+        width = original;
+    }
+    raster.colorWidths = std::span(widths).first(widths.size() - 1);
+    assert(!accepts());
+    widths.push_back(4);
+    raster.colorWidths = widths;
+    assert(!accepts());
+    raster.colorWidths = k.flowColors;
+    if (!views.empty()) {
+        assert(!k.acceptsFragment(raster, {}));
+        --views[0].bytes;
+        assert(!accepts());
+        ++views[0].bytes;
+        views[0].allocation = 0;
+        assert(!accepts());
+        views[0].allocation = 1;
+        // Split the CBV into two binding slots to isolate the allocation guard.
+        auto pair = k;
+        pair.flow.push_back(k.flow.front());
+        pair.flow.back().binding.offset += 32;
+        native::FlowView buffers[]{views[0], views[0]};
+        assert(!pair.acceptsFragment(raster, buffers));
+        buffers[1].allocation = 2;
+        assert(pair.acceptsFragment(raster, buffers));
+        pair.flow.back().write = true;
+        assert(!pair.acceptsFragment(raster, buffers));
+    }
+    assert(accepts());
+    views.push_back({views.size() + 1, 16, false});
+    assert(!accepts());
+}
+
 static void checkMesh(const native::Kernel &k, bool cascade = false) {
     assert(k.route == native::Route::Mesh && !k.source.empty() && k.meshCascade == cascade);
     native::MeshDraw draw{1, 0, true, true, true, true, true, true, true};
@@ -843,6 +901,72 @@ int main(int argc, char **argv) {
     assert(fragment.route == Route::Fragment && !fragment.accepts(1, 0, 4));
     assert(fragmentIR.validSSA() && fragmentIR.validSites() && fragmentIR.counts.at("exp") == 1);
     assert(native::compile(pixel, {}, native::Reduction::SIMD).route == Route::PixelFallback);
+    struct FlowPixel {
+        const char *prefix;
+        std::vector<unsigned> widths;
+        bool fp32, row1, flat;
+    };
+    const FlowPixel flowPixels[] = {
+        {"6f6ca857de10", {4, 2, 4}, false, false, false},
+        {"fe52586276af", {4}, true, false, false},
+        {"a54e88ef01b8", {4, 4}, false, true, false},
+        {"1a567ae8e692", {4, 4, 4, 4}, false, true, true},
+    };
+    for (auto &[prefix, widths, fp32, row1, flat] : flowPixels) {
+        auto bytes = load(prefix);
+        native::Coverage ir;
+        auto k = native::compile(bytes, {}, native::Reduction::Direct, &ir);
+        assert(k.route == Route::FlowFragment && ir.validSSA() && ir.validSites() && ir.blocks.size() == 1);
+        assert(!k.source.empty() && k.source == native::compile(bytes, {}).source);
+        assert(k.flowColors == widths && k.flowFP32 == fp32 && !k.flowLoop && k.flowTextures.empty());
+        std::array<unsigned, 32> inputs{};
+        inputs[1] = row1 ? 15 : 0;
+        assert(k.flowInputs == inputs && k.flowFlat == (flat ? 2u : 0u));
+        auto color = std::ranges::find_if(ir.operations, [](const native::Record &r) {
+            return std::string_view(r.name) == "s_buffer_load_dwordx4";
+        });
+        if (fp32) {
+            assert(color != ir.operations.end() && color->width == 4 && color->displacement == 0);
+            assert(k.flow.size() == 1 && k.source.contains("[[buffer(0)]]"));
+            auto &cbv = k.flow.front();
+            assert((cbv.binding == native::Binding{8, 32, 0} && !cbv.write && !cbv.typed &&
+                    cbv.minimumBytes == 16));
+        } else {
+            assert(k.flow.empty());
+        }
+        // Follow each MRT channel back to its producer rather than relying on SSA numbering.
+        auto producer = [&](uint64_t value) -> const native::Record & {
+            auto it = std::ranges::find_if(
+                ir.operations, [&](const native::Record &r) { return r.block == 0 && r.dst[0] == value; });
+            assert(it != ir.operations.end());
+            return *it;
+        };
+        unsigned target = 0;
+        for (auto &out : ir.operations) {
+            if (std::string_view(out.name) != "exp")
+                continue;
+            assert(out.table == target && out.width == widths.at(target));
+            for (unsigned c = 0; c < out.width; ++c) {
+                auto &src = producer(out.src[c]);
+                std::string_view op = src.name;
+                if (fp32) {
+                    assert(src.src[0] == color->dst[c]);
+                    if (c < 3)
+                        assert(op == "v_mul_legacy_f32" && src.src[1] == color->dst[3]);
+                    else
+                        assert(op == "v_mov_b32");
+                } else if (flat || (row1 && target == 0)) {
+                    assert(op == (flat ? "v_interp_mov_f32" : "v_interp_p2_f32"));
+                    assert(src.table == 1 && src.offset == c && src.stride == flat);
+                } else {
+                    assert(op == "v_mov_b32" && src.src[0] == (1ull << 32)); // Literal zero.
+                }
+            }
+            ++target;
+        }
+        assert(target == widths.size());
+        checkFlowFragment(k);
+    }
     assert(native::compile(load("61efd85e554c"), {}).route == Route::VertexFallback);
     auto near = native::compile(load("506b9f66f2"), {});
     auto far = native::compile(load("666e629240"), {});

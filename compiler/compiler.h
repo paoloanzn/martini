@@ -31,7 +31,8 @@ enum class Route {
     TileVertex,
     AlphaDepth,
     Material,
-    EntityMask
+    EntityMask,
+    FlowFragment
 };
 // One non-aliasing linear buffer per role, bound at offset zero. Table
 // offsets are in bytes; step is the number of bytes reserved per grid lane.
@@ -101,13 +102,24 @@ struct FlowDispatch {
     bool verifiedFP32 = false; // RNE, normal or signed zero throughout and all conversions in range.
     bool terminates = false;   // Independent proof for this dispatch, required for cyclic control flow.
 };
+struct FlowRaster {
+    bool singleSample = false, fullWrites = false, noBlend = false, noDepthStencil = false,
+         noAlphaOverrides = false;
+    bool unobserved = false, verifiedViews = false, verifiedLink = false, verifiedFP32 = false;
+    std::span<const unsigned> colorWidths{}; // distinct float32 attachments in MRT order
+};
 struct Kernel {
     Route route;
     std::vector<FlowBinding> flow{}, flowTextures{};
     bool flowLoop = false, flowFP32 = false;
+    std::vector<unsigned> flowColors{};
+    // Generic rows mapped to [[user(locnN)]], low four bits are channels.
+    std::array<unsigned, 32> flowInputs{};
+    uint32_t flowFlat = 0;
+    bool acceptsFragment(const FlowRaster &raster, std::span<const FlowView> views) const;
     bool acceptsFlow(const FlowDispatch &dispatch, std::span<const FlowView> views,
                      std::span<const FlowTexture> textures = {}) const;
-    bool isFlow() const { return !flow.empty() || !flowTextures.empty(); }
+    bool isFlow() const { return route == Route::Metal && (!flow.empty() || !flowTextures.empty()); }
     Binding meshlets{}, meshObject{}, meshView{}, meshOrigin{};
     Binding meshPalette{}, meshBoneBase{}, meshOverrides{};
     bool meshPackedSkin = false;

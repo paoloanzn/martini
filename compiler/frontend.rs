@@ -6635,6 +6635,7 @@ pub unsafe extern "C" fn winmac_ssa(
                     .or_else(|| parity_reject::export(n, &mut report))
                     .or_else(|| glare::export(n, &mut report))
                     .or_else(|| entity::export(n, &mut report))
+                    .or_else(|| flow::pixel(n, &mut report))
                 else {
                     report.graphics_fallback(n);
                     return -2;

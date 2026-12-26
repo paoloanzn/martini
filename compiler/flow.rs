@@ -743,6 +743,32 @@ fn memory(
     }
 }
 
+fn roots(
+    n: &NativeProgram,
+    res: &Resources,
+    values: &mut Values,
+    out: &mut Vec<Record>,
+) -> Option<()> {
+    for &(v, param, word) in &res.params {
+        let root = n.layout.get(param)?;
+        let mut r = Record::new(match root.root {
+            RootType::Constants => {
+                values.data.insert(v);
+                "constant"
+            }
+            RootType::Table if word == 0 && root.sgprs == 1 => {
+                values.tables.insert(v);
+                "table"
+            }
+            _ => return None,
+        })?;
+        r.dst[0] = v.0;
+        r.table = u32::from(root.user_data).checked_add(word)?;
+        out.push(r);
+    }
+    Some(())
+}
+
 pub(super) fn export(
     n: &NativeProgram,
     p: &Program,
@@ -785,23 +811,7 @@ pub(super) fn export(
         values.data.insert(v);
         out.push(r);
     }
-    for &(v, param, word) in &res.params {
-        let root = n.layout.get(param)?;
-        let mut r = Record::new(match root.root {
-            RootType::Constants => {
-                values.data.insert(v);
-                "constant"
-            }
-            RootType::Table if word == 0 && root.sgprs == 1 => {
-                values.tables.insert(v);
-                "table"
-            }
-            _ => return None,
-        })?;
-        r.dst[0] = v.0;
-        r.table = u32::from(root.user_data).checked_add(word)?;
-        out.push(r);
-    }
+    roots(n, res, &mut values, &mut out)?;
     // BDD atoms must be materialized comparisons on every incoming path.
     let mut defined = vec![HashSet::<Value>::new(); p.blocks.len()];
     let mut access = HashMap::new();
@@ -972,4 +982,289 @@ pub(super) fn export(
     let first = out.partition_point(|r| r.block == u32::MAX);
     out[first..].sort_unstable_by_key(|r| (r.block, r.index));
     access.values().any(|&(store, _)| store).then_some(out)
+}
+
+// Only the raised second half (or the provoking vertex move) is an input.
+// Never put the barycentrics, M0 or the partial result into Values::data.
+fn pixel_inputs(
+    p: &Program,
+    io: &io::Io,
+    inputs: &[winmac_shader::native::PsInput],
+) -> Option<HashMap<usize, Record>> {
+    use pixel_ops::{s, v};
+    use winmac_shader::native::Usage;
+    let insts = &p.blocks[0].insts;
+    let input = |reg| p.inputs.iter().find(|(r, _)| *r == reg).map(|&(_, v)| v);
+    let primitive = io.initialized_sgprs?.checked_sub(2)?;
+    let mut m0 = None;
+    let mut first = HashSet::new();
+    let mut sites = HashMap::new();
+    for (j, a) in inputs.iter().enumerate() {
+        if a.usage != Usage::Generic
+            || a.fp16
+            || a.pack2
+            || a.row2 != 0
+            || !(1..=15).contains(&a.mask)
+            || inputs[..j]
+                .iter()
+                .any(|b| b.attr == a.attr || b.row == a.row)
+        {
+            return None;
+        }
+    }
+    for (index, i) in insts.iter().enumerate() {
+        if i.write(Reg::S(124)).is_some() {
+            if i.name() != "s_mov_b32"
+                || i.fields != pixel_ops::sop(s(124, 1), &[s(primitive, 1)])
+                || i.read(Reg::S(primitive))? != input(Reg::S(primitive))?
+            {
+                return None;
+            }
+            m0 = i.write(Reg::S(124));
+        }
+        let Fields::Vintrp { dst, src, attr } = i.fields else {
+            continue;
+        };
+        let Operand::Attr {
+            index: attr,
+            chan,
+            high: false,
+        } = attr
+        else {
+            return None;
+        };
+        let dst @ Reg::V(_) = reg(dst)? else {
+            return None;
+        };
+        let a = inputs.iter().find(|a| a.attr == attr)?;
+        if chan >= 4 || a.mask & (1 << chan) == 0 || i.read(Reg::S(124))? != m0? {
+            return None;
+        }
+        let attribute = io::Attribute {
+            usage: Usage::Generic,
+            row: a.row,
+            channel: chan,
+            high: false,
+        };
+        let bary = |k| {
+            let value = input(Reg::V(k))?;
+            (src == v(k)
+                && i.read(Reg::V(k))? == value
+                && io.inputs.contains(&(
+                    value,
+                    io::Input::Barycentric {
+                        kind: io::Barycentric::PerspectiveCenter,
+                        index: k,
+                    },
+                )))
+            .then_some(())
+        };
+        if i.name() == "v_interp_p1_f32" && !a.flat {
+            bary(0)?;
+            first.insert(index);
+            continue;
+        }
+        let (_, raised) = io.interps.iter().find(|(site, _)| *site == (0, index))?;
+        match raised {
+            io::Interp::Interpolated {
+                attribute: actual,
+                barycentric: io::Barycentric::PerspectiveCenter,
+                first: halves,
+                unless,
+            } if !a.flat
+                && i.name() == "v_interp_p2_f32"
+                && *actual == attribute
+                && unless.is_empty() =>
+            {
+                bary(1)?;
+                let &[(0, half)] = halves.as_slice() else {
+                    return None;
+                };
+                if !first.remove(&half) || insts[half].write(dst)? != i.read(dst)? {
+                    return None;
+                }
+            }
+            io::Interp::Vertex {
+                attribute: actual,
+                vertex: 2,
+            } if a.flat
+                && i.name() == "v_interp_mov_f32"
+                && src == Operand::Const(2)
+                && *actual == attribute => {}
+            _ => return None,
+        }
+        let mut r = Record::new(i.name())?;
+        r.block = 0;
+        r.index = index as u32;
+        r.width = 1;
+        r.dst[0] = i.write(dst)?.0;
+        r.table = a.row.into();
+        r.offset = chan.into();
+        r.stride = a.flat.into();
+        sites.insert(index, r);
+    }
+    (first.is_empty() && sites.len() == io.interps.len()).then_some(sites)
+}
+
+// Header width counts contiguous full-format color targets. Input records
+// carry (row, channel, flat) in (table, offset, stride). The draw must link
+// those exact channels, including the provoking vertex for flat inputs.
+pub(super) fn pixel(n: &NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
+    let StageIo::Ps {
+        inputs,
+        input_addr: 2,
+        db_shader_control: 16,
+        patches,
+    } = &n.io
+    else {
+        return None;
+    };
+    if n.stage != HwStage::Ps
+        || !(1..=8).contains(&patches.len())
+        || patches
+            .iter()
+            .enumerate()
+            .any(|(j, patch)| usize::from(patch.mrt) != j)
+        || n.used
+            .iter()
+            .any(|u| !matches!(u.kind, ResourceType::Srv | ResourceType::Cbv))
+    {
+        return None;
+    }
+    let (p, st) = range::build(&n.patched_code(), n.wave64, n.vgprs).ok()?;
+    let st = st.ok()?;
+    let [block] = p.blocks.as_slice() else {
+        return None;
+    };
+    if !block.phis.is_empty() || block.exit != Exit::End || order(&p, &st)?.1.is_some() {
+        return None;
+    }
+    let io = io::raise(&p, n).ok()?;
+    if io.exports.len() != patches.len() {
+        return None;
+    }
+    let mut interps = pixel_inputs(&p, &io, inputs)?;
+    let res = resource::track(&p, &n.layout, n.stage, Some(&st)).ok()?;
+    let mut out = vec![Record::new("pixel_flow")?];
+    let mut values = Values::default();
+    roots(n, &res, &mut values, &mut out)?;
+    let mut colors = 0;
+    let [body @ .., _end] = block.insts.as_slice() else {
+        return None;
+    };
+    for (index, i) in body.iter().enumerate() {
+        if colors == patches.len()
+            || i.writes
+                .iter()
+                .any(|(reg, _)| matches!(reg, Reg::S(126 | 127)))
+        {
+            return None;
+        }
+        let mut r = Record::new(i.name())?;
+        r.block = 0;
+        r.index = index as u32;
+        match &i.fields {
+            Fields::Vintrp { .. } if i.name() == "v_interp_p1_f32" => continue,
+            Fields::Vintrp { .. } => {
+                r = interps.remove(&index)?;
+                values.data.insert(Value(r.dst[0]));
+            }
+            Fields::Sop {
+                dst: Some(Operand::Scalar { code: 124, .. }),
+                ..
+            } if i.name() == "s_mov_b32" => continue, // M0 verified by pixel_inputs
+            Fields::Sop {
+                dst: Some(dst),
+                src,
+                imm: None,
+            } if i.name() == "s_mov_b32"
+                && src.len() == 1
+                && reg(src[0])
+                    .and_then(|s| i.read(s))
+                    .is_some_and(|v| values.tables.contains(&v)) =>
+            {
+                values.tables.insert(i.write(reg(*dst)?)?);
+                continue;
+            }
+            Fields::Sop { .. } => scalar(i, &mut values, &mut r)?,
+            Fields::Valu(v) => vector(i, v, n.wave64, &mut values, &mut r)?,
+            Fields::Smem {
+                data: Some(Operand::Scalar { dwords: 4, .. }),
+                base: Operand::Scalar { dwords: 2, .. },
+                soffset:
+                    Operand::Scalar {
+                        code: 125,
+                        dwords: 1,
+                    },
+                cache,
+                ..
+            } if i.name() == "s_load_dwordx4" && *cache == Default::default() => {
+                if !res
+                    .descriptors
+                    .iter()
+                    .any(|d| matches!(d.source,Source::Loaded{load,first:0} if load==(0,index)))
+                {
+                    return None;
+                }
+                continue;
+            }
+            Fields::Smem { .. } => {
+                if memory(n, &p, &res, i, &mut values, &mut r)? || r.packed_xy != 0 {
+                    return None;
+                }
+            }
+            Fields::Exp {
+                target,
+                src,
+                compr: false,
+                done,
+                vm,
+            } if i.name() == "exp" => {
+                let export = &io.exports[colors];
+                let last = colors + 1 == patches.len();
+                if *target != patches[colors].mrt
+                    || *done != last
+                    || *vm != last
+                    || export.site != (0, index)
+                    || export.target != io::Target::Color(*target)
+                    || export.compressed
+                    || export.done != last
+                {
+                    return None;
+                }
+                r.table = (*target).into();
+                for (j, operand) in src.iter().enumerate() {
+                    match (operand, export.values[j]) {
+                        (Some(o @ Operand::Vector { dwords: 1, .. }), Some(value))
+                            if j == r.width as usize =>
+                        {
+                            r.src[j] = values.operand(i, *o)?;
+                            if r.src[j] != u64::from(value.0) {
+                                return None;
+                            }
+                            r.width += 1;
+                        }
+                        (None, None) => (),
+                        _ => return None,
+                    }
+                }
+                if !matches!(r.width, 1 | 2 | 4) {
+                    return None;
+                }
+                colors += 1;
+            }
+            _ => return None,
+        }
+        out.push(r);
+    }
+    if colors != patches.len() || !interps.is_empty() {
+        return None;
+    }
+    out[0].width = colors as u32;
+    out[0].packed_xy = values.fp32.into();
+    if report.emit.is_some() {
+        report.analyze(&p, Some(&res));
+    }
+    report.send_graph(&p, Some(&st))?;
+    Some(out)
 }
