@@ -51,9 +51,14 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
     auto bytes = native::read(file);
     native::Coverage stats;
     auto k = native::compile(bytes, constants, native::Reduction::Direct, &stats);
-    if (k.route == native::Route::Fallback)
+    if (k.route == native::Route::Fallback) {
         printf("fallback: %s (%zu instructions, %zu blocks, %zu phis)\n", stats.rejection.c_str(),
                stats.counts["instructions"], stats.counts["blocks"], stats.counts["phis"]);
+        constexpr std::string_view rejected = "flow.reject.";
+        for (const auto &[key, count] : stats.counts)
+            if (count && key.starts_with(rejected))
+                printf("  general flow: %s\n", key.c_str() + rejected.size());
+    }
     if (k.route == native::Route::Invalid)
         throw std::runtime_error("invalid container");
     if (k.route == native::Route::Mesh && device) {

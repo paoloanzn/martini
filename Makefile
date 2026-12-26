@@ -44,7 +44,8 @@ native-scan: .build/native-scan
 WINMAC_SHADER := vendor/WinMac/crates/winmac-shader
 $(WINMAC_LIB): vendor/WinMac/Cargo.lock vendor/WinMac/Cargo.toml $(WINMAC_SHADER)/Cargo.toml $(WINMAC_SHADER)/build.rs $(shell find $(WINMAC_SHADER)/src -name '*.rs' 2>/dev/null) | .build
 	PATH="$(RUST_BIN):$$PATH" CARGO_PROFILE_DEV_OPT_LEVEL=2 cargo build --offline --locked --manifest-path vendor/WinMac/Cargo.toml -p winmac-shader --target-dir .build/winmac
-.build/frontend.a: compiler/frontend.rs compiler/mesh.rs compiler/alpha_extra.rs compiler/vbatch.rs compiler/glare.rs compiler/entity.rs compiler/flow.rs $(WINMAC_LIB)
+FRONTEND := compiler/frontend.rs compiler/mesh.rs compiler/alpha_extra.rs compiler/vbatch.rs compiler/glare.rs compiler/entity.rs compiler/flow.rs
+.build/frontend.a: $(FRONTEND) $(WINMAC_LIB)
 	PATH="$(RUST_BIN):$$PATH" rustc --edition 2024 --crate-type staticlib -O -L dependency=.build/winmac/debug/deps --extern winmac_shader=$(WINMAC_LIB) $< -o $@
 .build/native-flow.o: compiler/flow.cpp compiler/compiler.h compiler/integer.h compiler/floating.h | .build
 	$(OFFLINE_CXX) $(OFFLINE_FLAGS) -c $< -o $@
@@ -177,8 +178,11 @@ replay: .build/replay
 -include .build/inst-replay.d
 
 .PHONY: native-test
-native-test: .build/native-test
+native-test: .build/native-test .build/flow-unit
+	@CONTAINERS="$(CONTAINERS)" .build/flow-unit
 	@$< "$(CONTAINERS)"
+.build/flow-unit: $(FRONTEND) $(WINMAC_LIB)
+	PATH="$(RUST_BIN):$$PATH" rustc --edition 2024 --test -L dependency=.build/winmac/debug/deps --extern winmac_shader=$(WINMAC_LIB) $< -o $@
 .build/native-test: tests/native.cpp compiler/compiler.h $(NATIVE)
 	$(OFFLINE_CXX) $(OFFLINE_FLAGS) $< $(NATIVE) -o $@
 

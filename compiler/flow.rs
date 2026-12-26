@@ -29,15 +29,148 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 use winmac_shader::NativeProgram;
-use winmac_shader::ir::{Program, Value};
+use winmac_shader::ir::{EXEC, Program, VCC, Value};
 use winmac_shader::structure::{Atom, Bool, LaneExit, Structured};
 
+// A VCC branch normally tests a whole wave, not a lane. With unmodified
+// EXEC and a mask made from a scalar comparison, every lane agrees. Track
+// the exact SSA pair (including the high half) separately from scalar data.
+struct UniformMasks {
+    exec: (Value, Value),
+    flags: HashMap<(Value, Value), Value>,
+}
+
+impl UniformMasks {
+    fn pair(regs: &[(Reg, Value)], code: u8) -> Option<(Value, Value)> {
+        let get = |reg| regs.iter().find(|r| r.0 == Reg::S(reg)).map(|r| r.1);
+        Some((get(code)?, get(code.checked_add(1)?)?))
+    }
+
+    fn new(p: &Program) -> Option<Self> {
+        for b in &p.blocks {
+            if b.phis
+                .iter()
+                .any(|phi| matches!(phi.reg, Reg::S(126 | 127)))
+                || b.insts
+                    .iter()
+                    .flat_map(|i| &i.writes)
+                    .any(|(reg, _)| matches!(reg, Reg::S(126 | 127)))
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            exec: Self::pair(&p.inputs, EXEC)?,
+            flags: HashMap::new(),
+        })
+    }
+
+    fn record(&mut self, i: &Inst, available: &mut HashSet<Value>, values: &Values) -> Option<()> {
+        let Fields::Sop {
+            dst: Some(Operand::Scalar { code, dwords: 2 }),
+            src,
+            imm: None,
+        } = &i.fields
+        else {
+            return None;
+        };
+        let [exec, rhs] = src[..] else { return None };
+        if exec != pixel_ops::s(EXEC, 2) || Self::pair(&i.reads, EXEC)? != self.exec {
+            return None;
+        }
+        let flag = match (i.name(), rhs) {
+            ("s_cselect_b64", Operand::Const(128))
+                if *code < VCC
+                    && code.is_multiple_of(2)
+                    && i.reads.len() == 3
+                    && i.writes.len() == 2 =>
+            {
+                i.read(Reg::Scc)?
+            }
+            (
+                "s_and_b64",
+                Operand::Scalar {
+                    code: base,
+                    dwords: 2,
+                },
+            ) if *code == VCC
+                && base < VCC
+                && base.is_multiple_of(2)
+                && i.reads.len() == 4
+                && i.writes.len() == 3
+                && i.write(Reg::Scc).is_some() =>
+            {
+                let pair = Self::pair(&i.reads, base)?;
+                available.contains(&pair.0).then_some(())?;
+                *self.flags.get(&pair)?
+            }
+            _ => return None,
+        };
+        if !values.uniform.contains(&flag) || !available.contains(&flag) {
+            return None;
+        }
+        // Both words are defined together. Intersect availability at joins
+        // just like comparisons, without ever making either word scalar data.
+        let pair = Self::pair(&i.writes, *code)?;
+        available.insert(pair.0);
+        self.flags.insert(pair, flag);
+        Some(())
+    }
+
+    fn polarity(i: &Inst) -> Option<(Bool, Bool)> {
+        match i.name() {
+            "s_cbranch_vccnz" => Some((Bool::FALSE, Bool::TRUE)),
+            "s_cbranch_vccz" => Some((Bool::TRUE, Bool::FALSE)),
+            _ => None,
+        }
+    }
+
+    fn candidate(i: &Inst, st: &Structured, when: Bool) -> bool {
+        let Some((lo, hi)) = Self::polarity(i) else {
+            return false;
+        };
+        matches!(when, Bool::TRUE | Bool::FALSE)
+            || matches!(st.bools.node(when), Some((Atom::Uniform(_), l, h)) if (l, h) == (lo, hi))
+    }
+
+    fn branch(
+        &self,
+        i: &Inst,
+        st: &Structured,
+        block: usize,
+        available: &HashSet<Value>,
+    ) -> Option<()> {
+        let (lo, hi) = Self::polarity(i)?;
+        let pair = Self::pair(&i.reads, VCC)?;
+        let flag = *self.flags.get(&pair)?;
+        if i.reads.len() != 2
+            || !i.writes.is_empty()
+            || !available.contains(&pair.0)
+            || !available.contains(&flag)
+        {
+            return None;
+        }
+        let LaneExit::Branch { when, .. } = st.exits[block] else {
+            return None;
+        };
+        let atom = Atom::Uniform(flag);
+        // WinMac may fold a repeated test to a constant on this incoming path.
+        if when == Bool::TRUE || when == Bool::FALSE {
+            let set = st.bools.decides(&[(st.reach[block], true)], atom)?;
+            return (when == if set { hi } else { lo }).then_some(());
+        }
+        (st.bools.node(when)? == (atom, lo, hi)).then_some(())
+    }
+}
+
+struct Order {
+    blocks: Vec<usize>,
+    loops: Option<Loops>,
+    masks: Option<UniformMasks>,
+}
+
 // Kahn order, not file order: forward progress need not mean increasing PC.
-fn order(
-    p: &Program,
-    st: &Structured,
-    allow_guards: bool,
-) -> Result<(Vec<usize>, Option<Loops>), &'static str> {
+fn order(p: &Program, st: &Structured, allow_guards: bool) -> Result<Order, &'static str> {
     let mut pending: Vec<_> = p.blocks.iter().map(|b| b.preds.len()).collect();
     if pending.first() != Some(&0)
         || st.reach.first() != Some(&Bool::TRUE)
@@ -52,6 +185,7 @@ fn order(
     if guarded && !allow_guards {
         return Err("flow-guard");
     }
+    let mut vcc = false;
     for (block, b) in p.blocks.iter().enumerate() {
         if st.guards[block].len() != b.insts.len() {
             return Err("flow-cfg");
@@ -73,6 +207,21 @@ fn order(
                     last.name(),
                     "s_cbranch_execz" | "s_cbranch_scc0" | "s_cbranch_scc1"
                 ) => {}
+            (
+                Exit::Branch { taken, not_taken },
+                LaneExit::Branch {
+                    taken: t,
+                    not_taken: f,
+                    when,
+                },
+            ) if (taken, not_taken) == (t, f)
+                && allow_guards
+                && !guarded
+                && p.wave64
+                && UniformMasks::candidate(last, st, when) =>
+            {
+                vcc = true;
+            }
             _ if guarded => return Err("flow-guard"),
             _ => return Err("flow-branch"),
         }
@@ -91,13 +240,29 @@ fn order(
         }
     }
     if result.len() == pending.len() {
-        return Ok((result, None));
+        let masks = if vcc {
+            Some(UniformMasks::new(p).ok_or("flow-branch")?)
+        } else {
+            None
+        };
+        return Ok(Order {
+            blocks: result,
+            loops: None,
+            masks,
+        });
     }
     if guarded {
         return Err("flow-guard");
     }
+    if vcc {
+        return Err("flow-loop");
+    }
     let (blocks, loops) = Loops::prove(p, st).ok_or("flow-loop")?;
-    Ok((blocks, Some(loops)))
+    Ok(Order {
+        blocks,
+        loops: Some(loops),
+        masks: None,
+    })
 }
 
 // A reducible graph becomes a DAG when we omit edges to dominating headers.
@@ -845,7 +1010,11 @@ pub(super) fn export(
     {
         return None;
     }
-    let (blocks, loops) = order(p, st, true)
+    let Order {
+        blocks,
+        loops,
+        mut masks,
+    } = order(p, st, true)
         .inspect_err(|&reason| report.reason = reason)
         .ok()?;
     let mut header = Record::new("compute_flow")?;
@@ -932,6 +1101,20 @@ pub(super) fn export(
             r.block = block as u32;
             r.index = index as u32;
             match &i.fields {
+                Fields::Sopp { .. }
+                    if index + 1 == b.insts.len() && UniformMasks::polarity(i).is_some() =>
+                {
+                    report.reason = "flow-branch";
+                    masks.as_ref()?.branch(i, st, block, &conditions)?;
+                    continue;
+                }
+                Fields::Sop { .. }
+                    if masks.is_some() && matches!(i.name(), "s_cselect_b64" | "s_and_b64") =>
+                {
+                    report.reason = "flow-branch";
+                    masks.as_mut()?.record(i, &mut conditions, &values)?;
+                    continue;
+                }
                 Fields::Sopp { .. }
                     if index + 1 == b.insts.len()
                         && matches!(
@@ -1368,7 +1551,9 @@ pub(super) fn pixel(n: &NativeProgram, report: &mut Report) -> Option<Vec<Record
     let [block] = p.blocks.as_slice() else {
         return None;
     };
-    if !block.phis.is_empty() || block.exit != Exit::End || order(&p, &st, false).ok()?.1.is_some()
+    if !block.phis.is_empty()
+        || block.exit != Exit::End
+        || order(&p, &st, false).ok()?.loops.is_some()
     {
         return None;
     }
@@ -1513,7 +1698,7 @@ pub(super) fn vertex(n: &NativeProgram, report: &mut Report) -> Option<Vec<Recor
     let link = [Reg::S(4), Reg::S(5)];
     if !block.phis.is_empty()
         || block.exit != Exit::End
-        || order(&p, &st, false).ok()?.1.is_some()
+        || order(&p, &st, false).ok()?.loops.is_some()
         || fetch.name() != "s_swappc_b64"
         || fetch.fields != sop(pair, &[pair])
         || !fetch.reads.iter().map(|x| x.0).eq(link)
@@ -1618,4 +1803,132 @@ pub(super) fn vertex(n: &NativeProgram, report: &mut Report) -> Option<Vec<Recor
     }
     report.send_graph(&p, Some(&st))?;
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(id: &str) -> (NativeProgram, Program, Structured) {
+        let root = std::env::var_os("CONTAINERS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::home_dir()
+                    .unwrap()
+                    .join("Library/Caches/Martini/shader-containers")
+            });
+        let file = root.join(&id[..2]).join(format!("{id}.bin"));
+        let bytes = std::fs::read(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+        let c = Container::parse(&bytes).unwrap();
+        let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)).unwrap();
+        let [n]: [_; 1] = native_programs(part.data).unwrap().try_into().unwrap();
+        let (p, st) = range::build(&n.code, n.wave64, n.vgprs).unwrap();
+        (n, p, st.unwrap())
+    }
+
+    const UNIFORM: &str = "dfd921deb14c65032d1dd7cdefa093be11a29982b1f22458066cae31b3a75c0e";
+    const MIXED: &str = "2bfdc19dc1f25b3a9d260fe19deb9cc9cac6f76d2e52c6d54f086543b7f8241f";
+
+    fn when(st: &Structured, block: usize) -> Bool {
+        let LaneExit::Branch { when, .. } = st.exits[block] else {
+            panic!("expected branch in b{block}")
+        };
+        when
+    }
+
+    #[test]
+    fn uniform_vcc_and_path_folds() {
+        let (_, p, mut st) = fixture(UNIFORM);
+        let order = order(&p, &st, true).unwrap();
+        assert!(order.loops.is_none());
+        let mut masks = order.masks.unwrap();
+        // The real shader stops at floor before these sites. Exercise the
+        // original mask chain in isolation with the compare's SGPR defined.
+        let [cmp, select, and] = &p.blocks[0].insts[85..88] else {
+            unreachable!()
+        };
+        assert_eq!(cmp.name(), "s_cmp_eq_u32");
+        let mut values = Values::default();
+        values.data.insert(cmp.read(Reg::S(2)).unwrap());
+        scalar(cmp, &mut values, &mut Record::default()).unwrap();
+        let flag = cmp.write(Reg::Scc).unwrap();
+        let mut available = HashSet::from([flag]);
+        assert!(
+            masks
+                .record(select, &mut available, &Values::default())
+                .is_none()
+        );
+        masks.record(select, &mut available, &values).unwrap();
+        let mut split = and.clone();
+        split.reads[3].1 = flag;
+        assert!(masks.record(&split, &mut available, &values).is_none());
+        masks.record(and, &mut available, &values).unwrap();
+        assert_eq!(
+            st.bools.node(when(&st, 0)),
+            Some((Atom::Uniform(flag), Bool::FALSE, Bool::TRUE))
+        );
+        let branch = |b: usize| p.blocks[b].insts.last().unwrap();
+        masks.branch(branch(0), &st, 0, &available).unwrap();
+        for (b, folded) in [(3, Bool::FALSE), (7, Bool::FALSE), (10, Bool::TRUE)] {
+            assert_eq!(when(&st, b), folded);
+            masks.branch(branch(b), &st, b, &available).unwrap();
+        }
+
+        let mut split = branch(0).clone();
+        split.reads[1].1 = select.write(Reg::S(1)).unwrap();
+        assert!(masks.branch(&split, &st, 0, &available).is_none());
+        assert!(masks.branch(branch(3), &st, 0, &available).is_none()); // opposite polarity
+        st.reach[3] = Bool::TRUE; // no fact to justify a constant
+        assert!(masks.branch(branch(3), &st, 3, &available).is_none());
+        available.remove(&flag);
+        assert!(masks.branch(branch(10), &st, 10, &available).is_none());
+    }
+
+    #[test]
+    fn vcc_requires_unguarded_acyclic_wave64_with_entry_exec() {
+        let (_, mut p, mut st) = fixture(UNIFORM);
+        p.wave64 = false;
+        assert_eq!(order(&p, &st, true).err(), Some("flow-branch"));
+        p.wave64 = true;
+        for half in [EXEC, EXEC + 1] {
+            p.blocks[0].insts[0].writes.push((Reg::S(half), Value(999)));
+            assert_eq!(order(&p, &st, true).err(), Some("flow-branch"));
+            p.blocks[0].insts[0].writes.pop();
+        }
+        st.guards[0][20] = Some(Bool::FALSE);
+        assert_eq!(order(&p, &st, true).err(), Some("flow-guard"));
+        st.guards[0][20] = None;
+        // Turn b4's jump to b11 into a self-loop.
+        p.blocks[4].exit = Exit::Jump(4);
+        st.exits[4] = LaneExit::Jump(4);
+        p.blocks[4].preds.push(4);
+        p.blocks[11].preds.retain(|&b| b != 4);
+        assert_eq!(order(&p, &st, true).err(), Some("flow-loop"));
+    }
+
+    #[test]
+    fn general_flow_blockers() {
+        for (id, expected) in [(UNIFORM, "v_floor_f32"), (MIXED, "flow-branch")] {
+            let (n, p, st) = fixture(id);
+            if id == MIXED {
+                assert!(matches!(
+                    st.bools.support(when(&st, 0))[..],
+                    [Atom::Lane(_)]
+                ));
+                assert!(matches!(
+                    st.bools.support(when(&st, 2))[..],
+                    [Atom::Uniform(_)]
+                ));
+            }
+            let res = resource::track(&p, &n.layout, n.stage, Some(&st)).unwrap();
+            let mut report = Report {
+                graph: None,
+                ctx: std::ptr::null_mut(),
+                emit: None,
+                reason: "",
+            };
+            assert!(export(&n, &p, &st, &res, &mut report).is_none());
+            assert_eq!(report.reason, expected, "{id}");
+        }
+    }
 }
