@@ -45,6 +45,10 @@ static void checkFlow(const native::Kernel &k) {
     for (auto &slot : k.flow)
         views.push_back({views.size() + 1, slot.minimumBytes, slot.typed});
     auto launch = [&] { return k.acceptsFlow(dispatch, views); };
+    if (k.flowLoop) {
+        assert(!launch());
+        dispatch.terminates = true;
+    }
     assert(launch());
     assert(!k.accepts(k.threads * k.rows, SIZE_MAX, SIZE_MAX, SIZE_MAX, true));
     for (auto field :
@@ -1599,7 +1603,8 @@ int main(int argc, char **argv) {
         auto flow = native::compile(bytes, roots, native::Reduction::Direct, &ir);
         assert(ir.validSSA() && ir.validSites() && ir.blocks.size() == blocks);
         assert(flow.route == Route::Metal && flow.source.contains("specialized"));
-        assert(flow.threads == threads && flow.rows == 1 && flow.flow.size() == slots.size());
+        assert(!flow.flowLoop && flow.threads == threads && flow.rows == 1 &&
+               flow.flow.size() == slots.size());
         size_t index = 0;
         for (auto &expected : slots) {
             auto &slot = flow.flow[index++];
@@ -1631,6 +1636,39 @@ int main(int argc, char **argv) {
               {{5, 64, 4}, true, true, 4},
               {{5, 0, 4}, true, true, 4},
               {{5, 32, 1}, true, false, 12}});
+    {
+        auto bytes = load("ee4d2ad50581");
+        native::Coverage ir;
+        auto cyclic = native::compile(bytes, {}, native::Reduction::Direct, &ir);
+        assert(ir.validSSA() && ir.validSites() && ir.blocks.size() == 9);
+        assert(ir.counts.at("dfs_back_edges") == 3 && ir.counts.at("uniform_branches") == 3);
+        // Two self-loops repeat on SCC0. The outer loop exits on SCC1 or returns via 7 -> 1 -> 2.
+        for (unsigned id : {3u, 4u, 6u}) {
+            auto &block = ir.blocks[id];
+            auto &root = ir.conditions.at(block.branch);
+            assert(root.uniform && root.atom == native::Condition::Atom::Uniform);
+            assert(root.argument == block.instructions.back().reads.at(0).value);
+            assert(root.low == (id != 4) && root.high == (id == 4));
+            assert((block.successors == std::vector<uint32_t>{id == 4 ? 8u : id, id + 1}));
+        }
+        assert(ir.blocks[7].successors == std::vector<uint32_t>{1});
+        assert((ir.blocks[2].predecessors == std::vector<uint32_t>{0, 1}));
+        for (unsigned id : {2u, 3u, 6u})
+            assert(!ir.blocks[id].joins.empty());
+        auto &header = ir.operations.front();
+        assert(std::string_view(header.name) == "compute_flow" && header.displacement == 1);
+        assert(std::ranges::count_if(ir.operations, [](const native::Record &op) {
+                   return std::string_view(op.name) == "table" && op.table == 4;
+               }) == 1);
+        assert(cyclic.route == Route::Metal && cyclic.flowLoop && cyclic.threads == 1 && cyclic.rows == 1);
+        assert(cyclic.flow.size() == 1 && ir.counts.at("buffer_store_format_xyzw") == 32);
+        auto &slot = cyclic.flow.front();
+        assert(
+            (slot.binding == native::Binding{4, 0, 4} && slot.write && slot.typed && slot.minimumBytes == 4));
+        checkFlow(cyclic);
+        auto plain = native::compile(bytes, {});
+        assert(plain.flowLoop && plain.source == cyclic.source && plain.source.contains("specialized"));
+    }
     auto checkInitializer = [&](const char *id, unsigned lanes, unsigned bytes, unsigned params) {
         auto code = load(id);
         native::Coverage flow;

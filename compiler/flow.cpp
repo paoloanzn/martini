@@ -7,7 +7,7 @@ namespace native {
 bool Kernel::acceptsFlow(const FlowDispatch &d, std::span<const FlowView> views) const {
     if (route != Route::Metal || flow.empty() || flow.size() != views.size() ||
         d.threads != std::array{threads, rows, 1u} || !d.verifiedDescriptors || !d.immutableInputs ||
-        !d.boundedAddresses || !d.exclusiveWrites)
+        !d.boundedAddresses || !d.exclusiveWrites || (flowLoop && !d.terminates))
         return false;
     for (unsigned count : d.groups)
         if (!count || count > 65535)
@@ -37,13 +37,52 @@ void check(bool valid) {
 struct Flow {
     const ShaderIR &ir;
     Kernel kernel{Route::Metal};
-    std::set<uint32_t> defined{};
+    std::set<uint32_t> defined{}, live{};
+    // Follow explicit data operands, not implicit old-register uses of
+    // unguarded writes. Never eliminate a memory access or a branch.
+    void markLive() {
+        std::map<uint32_t, std::vector<uint64_t>> inputs;
+        std::vector<uint64_t> work;
+        for (auto &c : ir.conditions)
+            if (c.atom == Condition::Atom::Lane || c.atom == Condition::Atom::Uniform)
+                work.push_back(c.argument);
+        for (auto &block : ir.blocks)
+            for (auto &phi : block.joins)
+                inputs[phi.result.value].assign(phi.incoming.begin(), phi.incoming.end());
+        for (auto &r : ir.operations) {
+            if (r.block == UINT32_MAX)
+                continue;
+            string_view op = r.name;
+            if (op.starts_with("s_buffer_"))
+                continue;
+            if (op.starts_with("buffer_")) {
+                work.push_back(r.src[0]);
+                if (op.starts_with("buffer_store_")) {
+                    unsigned n = op.contains("_format_") ? 1 : r.width;
+                    check(n <= 4);
+                    work.insert(work.end(), r.src + 1, r.src + 1 + n);
+                }
+            } else {
+                check(r.width <= 3);
+                inputs[r.dst[0]].assign(r.src, r.src + r.width);
+            }
+        }
+        while (!work.empty()) {
+            uint64_t value = work.back();
+            work.pop_back();
+            if (value > UINT32_MAX || !live.insert(uint32_t(value)).second)
+                continue;
+            auto it = inputs.find(uint32_t(value));
+            if (it != inputs.end())
+                work.insert(work.end(), it->second.begin(), it->second.end());
+        }
+    }
     string declarations{}, body{};
     static string name(uint32_t value) { return "v" + to_string(value); }
     string operand(uint64_t value) const {
         if (value >> 32 == 1)
             return to_string(uint32_t(value)) + "u";
-        check(value <= UINT32_MAX && defined.contains(uint32_t(value)));
+        check(value <= UINT32_MAX && (kernel.flowLoop || defined.contains(uint32_t(value))));
         return name(uint32_t(value));
     }
     void define(uint32_t id, const string &expression) {
@@ -53,7 +92,7 @@ struct Flow {
     }
     void input(const Record &r, std::span<const uint32_t> roots) {
         string_view op = r.name;
-        if (op == "table")
+        if (op == "table" || !live.contains(r.dst[0]))
             return;
         if (op == "constant") {
             check(r.table < roots.size());
@@ -98,6 +137,10 @@ struct Flow {
             memory(r, op.starts_with("buffer_store_"), op.starts_with("s_"));
             return;
         }
+        if (!live.contains(r.dst[0]))
+            return;
+        if (op.starts_with("s_cmpk_"))
+            op.erase(5, 1);
         if (op.starts_with("v_cmpx_"))
             op.erase(5, 1); // The EXEC update is represented by the graph edge.
         if (op == "s_movk_i32")
@@ -134,16 +177,61 @@ struct Flow {
         }
         return label(root);
     }
-    Kernel run(std::span<const uint32_t> roots) {
-        kernel.threads = ir.operations[0].width;
-        kernel.rows = ir.operations[0].stride;
-        std::vector<std::vector<const Record *>> records(ir.blocks.size());
-        for (auto &r : std::span(ir.operations).subspan(1)) {
-            if (r.block == UINT32_MAX)
-                input(r, roots);
-            else
-                records[r.block].push_back(&r);
+    void joins(const Block &b, const string &tag) {
+        // Evaluate all incoming values before updating any loop-carried
+        // variable: a backedge may swap two or more live registers.
+        for (auto &phi : b.joins) {
+            auto value = phi.result.value;
+            if (!live.contains(value))
+                continue;
+            string expr;
+            for (size_t j = 0; j < phi.incoming.size(); ++j) {
+                if (j + 1 < phi.incoming.size())
+                    expr += tag + " == " + to_string(j + 1) + "u ? ";
+                expr += operand(phi.incoming[j]);
+                if (j + 1 < phi.incoming.size())
+                    expr += " : ";
+            }
+            check(!expr.empty());
+            body += "        uint next" + name(value) + " = " + expr + ";\n";
         }
+        for (auto &phi : b.joins)
+            if (live.contains(phi.result.value))
+                define(phi.result.value, "next" + name(phi.result.value));
+    }
+    string edge(unsigned from, unsigned to) const {
+        auto &preds = ir.blocks.at(to).predecessors;
+        auto pred = std::ranges::find(preds, from);
+        check(pred != preds.end());
+        return to_string(1 + (pred - preds.begin())) + "u";
+    }
+    void cyclic(const std::vector<std::vector<const Record *>> &records) {
+        body += "    uint pc=0u, incoming=0u;\n    while (true) { switch (pc) {\n";
+        for (unsigned id = 0; id < ir.blocks.size(); ++id) {
+            auto &b = ir.blocks[id];
+            check(!b.indirect && b.successors.size() <= 2);
+            body += "    case " + to_string(id) + "u: {\n";
+            joins(b, "incoming");
+            for (auto *r : records[id])
+                emit(*r);
+            if (b.successors.empty())
+                body += "        return;\n";
+            if (b.successors.size() == 2) {
+                check(ir.conditions.at(b.branch).uniform);
+                auto test = condition(b.branch);
+                body += "        if (" + test + ") ";
+            }
+            for (unsigned j = 0; j < b.successors.size(); ++j) {
+                unsigned next = b.successors[j];
+                if (j)
+                    body += "        else ";
+                body += "{ incoming=" + edge(id, next) + "; pc=" + to_string(next) + "u; }\n";
+            }
+            body += "        break;\n    }\n";
+        }
+        body += "    default: return;\n    }}\n";
+    }
+    void acyclic(const std::vector<std::vector<const Record *>> &records) {
         std::vector<size_t> pending;
         for (auto &b : ir.blocks) {
             check(!b.indirect && b.successors.size() <= 2);
@@ -157,21 +245,7 @@ struct Flow {
             auto &b = ir.blocks[id];
             string tag = "edge" + to_string(id);
             body += "    if (" + tag + ") {\n";
-            for (auto &phi : b.joins) {
-                // Ignore implicit old-register, descriptor and mask joins. A
-                // subsequent operand use of any undefined value fails closed.
-                if (!std::ranges::all_of(phi.incoming, [&](auto v) { return defined.contains(v); }))
-                    continue;
-                string expr;
-                for (size_t j = 0; j < phi.incoming.size(); ++j) {
-                    if (j + 1 < phi.incoming.size())
-                        expr += tag + " == " + to_string(j + 1) + "u ? ";
-                    expr += operand(phi.incoming[j]);
-                    if (j + 1 < phi.incoming.size())
-                        expr += " : ";
-                }
-                define(phi.result.value, expr);
-            }
+            joins(b, tag);
             for (auto *r : records[id])
                 emit(*r);
             if (b.successors.size() == 2) {
@@ -181,19 +255,34 @@ struct Flow {
             for (size_t j = 0; j < b.successors.size(); ++j) {
                 auto next = b.successors[j];
                 check(next < pending.size() && pending[next]);
-                auto &preds = ir.blocks[next].predecessors;
-                auto pred = std::ranges::find(preds, id);
-                check(pred != preds.end());
                 if (j)
                     body += "        else\n";
-                body += "            edge" + to_string(next) + " = " + to_string(1 + (pred - preds.begin())) +
-                        "u;\n";
+                body += "            edge" + to_string(next) + " = " + edge(id, next) + ";\n";
                 if (!--pending[next])
                     order.push_back(next);
             }
             body += "    }\n";
         }
-        check(order.size() == ir.blocks.size() && std::ranges::any_of(kernel.flow, &FlowBinding::write));
+        check(order.size() == ir.blocks.size());
+    }
+    Kernel run(std::span<const uint32_t> roots) {
+        kernel.flowLoop = ir.operations[0].displacement == 1;
+        markLive();
+        kernel.threads = ir.operations[0].width;
+        kernel.rows = ir.operations[0].stride;
+        std::vector<std::vector<const Record *>> records(ir.blocks.size());
+        for (auto &r : std::span(ir.operations).subspan(1)) {
+            if (r.block == UINT32_MAX)
+                input(r, roots);
+            else
+                records[r.block].push_back(&r);
+        }
+        if (kernel.flowLoop)
+            cyclic(records);
+        else
+            acyclic(records);
+        check(std::ranges::all_of(live, [&](auto v) { return defined.contains(v); }) &&
+              std::ranges::any_of(kernel.flow, &FlowBinding::write));
         kernel.source = "#include <metal_stdlib>\nusing namespace metal;\nkernel void specialized(\n";
         for (size_t i = 0; i < kernel.flow.size(); ++i) {
             string slot = to_string(i);

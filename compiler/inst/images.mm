@@ -3102,28 +3102,30 @@ void tileFills(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::files
     printf("%zu tile fills matched exact colors, clipped edges and untouched cells\n", std::size(programs));
 }
 void computeFlow(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
+    constexpr unsigned groups = 2;
     // Descriptor offsets in original memory-site order, not sorted by table position.
     struct Slot {
         native::Binding binding;
         unsigned words;
-        bool write;
+        bool write, typed = false;
     };
     auto check = [&](const char *path, const char *sha, std::span<const uint32_t> constants, unsigned blocks,
                      unsigned threads, std::initializer_list<Slot> slots,
-                     std::initializer_list<unsigned> counts, const auto &reference) {
+                     std::initializer_list<unsigned> counts, const auto &reference,
+                     bool verifiedLoop = false) {
         auto bytes = native::read(root / path);
         if (native::digest(bytes) != sha)
             throw std::runtime_error(std::string("unexpected flow fixture: ") + path);
         native::Coverage graph;
         auto k = native::compile(bytes, constants, native::Reduction::Direct, &graph);
         if (k.route != native::Route::Metal || k.flow.size() != slots.size() || k.threads != threads ||
-            k.rows != 1 || graph.blocks.size() != blocks)
+            k.rows != 1 || graph.blocks.size() != blocks || k.flowLoop != verifiedLoop)
             throw std::runtime_error(std::string("unexpected flow specialization: ") + path);
         auto pipeline = native::compileMetal(device, k.source);
         if (threads > pipeline.state.maxTotalThreadsPerThreadgroup)
             throw std::runtime_error("insufficient flow group capacity");
         // Two whole groups, with space for every lane even where a guard suppresses writes.
-        const native::FlowDispatch dispatch{.groups = {2, 1, 1},
+        const native::FlowDispatch dispatch{.groups = {groups, 1, 1},
                                             .threads = {threads, 1, 1},
                                             .verifiedDescriptors = true,
                                             .immutableInputs = true,
@@ -3133,10 +3135,10 @@ void computeFlow(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::fil
             std::vector<id<MTLBuffer>> buffers;
             std::vector<native::FlowView> views;
             std::vector<std::vector<uint32_t>> expected;
-            for (auto [binding, words, write] : slots) {
+            for (auto [binding, words, write, typed] : slots) {
                 unsigned slot = buffers.size();
                 const auto &actual = k.flow[slot];
-                if (actual.binding != binding || actual.write != write || actual.typed)
+                if (actual.binding != binding || actual.write != write || actual.typed != typed)
                     throw std::runtime_error(std::string("unexpected flow binding: ") + path);
                 auto &data = expected.emplace_back(words);
                 for (unsigned i = 0; i < words; ++i)
@@ -3149,17 +3151,23 @@ void computeFlow(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::fil
                 if (!buffer)
                     throw std::runtime_error("missing flow buffer");
                 buffers.push_back(buffer);
-                views.push_back({buffer.gpuAddress, buffer.length, false});
+                views.push_back({buffer.gpuAddress, buffer.length, typed});
             }
             reference(expected, count);
-            if (!k.acceptsFlow(dispatch, views))
+            auto launch = dispatch;
+            if (verifiedLoop) {
+                if (k.acceptsFlow(launch, views))
+                    throw std::runtime_error("accepted flow loop without termination proof");
+                launch.terminates = true;
+            }
+            if (!k.acceptsFlow(launch, views))
                 throw std::runtime_error(std::string("rejected flow dispatch: ") + path);
             auto cb = [queue commandBuffer];
             auto enc = [cb computeCommandEncoder];
             [enc setComputePipelineState:pipeline.state];
             for (unsigned i = 0; i < buffers.size(); ++i)
                 [enc setBuffer:buffers[i] offset:0 atIndex:i];
-            [enc dispatchThreadgroups:MTLSizeMake(dispatch.groups[0], 1, 1)
+            [enc dispatchThreadgroups:MTLSizeMake(launch.groups[0], 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
             [enc endEncoding];
             [cb commit];
@@ -3214,6 +3222,16 @@ void computeFlow(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::fil
           {{{4, 0, 16}, 544, false}, {{4, 32, 16}, 544, true}}, {roots[7]}, [&](auto &data, unsigned count) {
               std::copy_n(data[0].begin() + 4 * roots[5], 4 * count, data[1].begin() + 4 * roots[6]);
           });
+    // No data inputs. B3 and B6 each start s11 at zero and exit after +4 reaches 16.
+    // B3 handles rows 0,2,4; B4 increments s9 and exits at 5. Otherwise B6 handles
+    // rows 1,3 and B1 increments s9 again. Each inner iteration clears 16 R32Uint
+    // words at 4*(80*group + 16*row + s11), giving disjoint 320-word group ranges.
+    constexpr unsigned cleared = groups * 320;
+    check(
+        "ee/ee4d2ad5058141a18ac2217ea22222dc17655b28b0d698cda6261b289ac5551a.bin",
+        "b3c79306fc683a913f73c180a03b0b8af11bb916e30cc580618a4257b201693c", {}, 9, 1,
+        {{{4, 0, 4}, cleared + 8, true, true}}, {cleared},
+        [](auto &data, unsigned count) { std::fill_n(data[0].begin(), count, 0u); }, true);
 }
 void run(id<MTLDevice> device, const std::filesystem::path &root, unsigned samples) {
     auto queue = [device newCommandQueue];

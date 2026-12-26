@@ -1,9 +1,11 @@
-//! Acyclic, per-lane compute IR. The caller exports the original graph once.
+//! Per-lane compute IR. The caller exports the original graph once.
 //! Use its edge order, branch BDDs and parallel phi assignments, not record
 //! adjacency. Only materialize phis needed by explicit operands: old VGPR
 //! dependencies of unguarded writes need not even have an initialized value.
 //!
-//! compute_flow: width/stride = group X/Y (Z=1). ALU width is source count;
+//! compute_flow: width/stride = group X/Y (Z=1). Header displacement 1
+//! requires cyclic execution and an independent termination proof. ALU width
+//! is source count; s_cmpk retains its opcode and has an extended literal RHS;
 //! compares define one boolean at dst[0], even for Wave64. v_cndmask_b32
 //! sources are false, true, condition; s_cselect_b32 is true, false, SCC.
 //! Memory width is dwords. Scalar reads use displacement bytes. Vector reads
@@ -20,7 +22,7 @@ use winmac_shader::ir::{Program, Value};
 use winmac_shader::structure::{Atom, Bool, LaneExit, Structured};
 
 // Kahn order, not file order: forward progress need not mean increasing PC.
-fn order(p: &Program, st: &Structured) -> Option<Vec<usize>> {
+fn order(p: &Program, st: &Structured) -> Option<(Vec<usize>, Option<Loops>)> {
     let mut pending: Vec<_> = p.blocks.iter().map(|b| b.preds.len()).collect();
     if pending.first() != Some(&0)
         || st.reach.first() != Some(&Bool::TRUE)
@@ -31,11 +33,7 @@ fn order(p: &Program, st: &Structured) -> Option<Vec<usize>> {
     {
         return None;
     }
-    let mut result = vec![0];
-    let mut cursor = 0;
-    while let Some(&block) = result.get(cursor) {
-        cursor += 1;
-        let b = &p.blocks[block];
+    for (block, b) in p.blocks.iter().enumerate() {
         if st.guards[block].len() != b.insts.len() || st.guards[block].iter().any(Option::is_some) {
             // Guarded writes need the previous VGPR along the disabled path.
             return None;
@@ -59,6 +57,12 @@ fn order(p: &Program, st: &Structured) -> Option<Vec<usize>> {
                 ) => {}
             _ => return None,
         }
+    }
+    let mut result = vec![0];
+    let mut cursor = 0;
+    while let Some(&block) = result.get(cursor) {
+        cursor += 1;
+        let b = &p.blocks[block];
         for next in b.exit.successors() {
             let count = pending.get_mut(next)?;
             *count = count.checked_sub(1)?;
@@ -67,7 +71,142 @@ fn order(p: &Program, st: &Structured) -> Option<Vec<usize>> {
             }
         }
     }
-    (result.len() == pending.len()).then_some(result)
+    if result.len() == pending.len() {
+        return Some((result, None));
+    }
+    let (blocks, loops) = Loops::prove(p, st)?;
+    Some((blocks, Some(loops)))
+}
+
+// A reducible graph becomes a DAG when we omit edges to dominating headers.
+// Keep those edges in the exported graph and in every phi's argument list.
+struct Loops {
+    rank: Vec<usize>,
+    parent: Vec<usize>,
+}
+
+impl Loops {
+    fn dominates(&self, a: usize, mut b: usize) -> bool {
+        while self.rank[b] > self.rank[a] {
+            b = self.parent[b];
+        }
+        a == b
+    }
+
+    fn prove(p: &Program, st: &Structured) -> Option<(Vec<usize>, Self)> {
+        let count = p.blocks.len();
+        let mut seen = vec![false; count];
+        let mut work = vec![(0, false)];
+        let mut blocks = Vec::with_capacity(count);
+        while let Some((id, finish)) = work.pop() {
+            if finish {
+                blocks.push(id);
+            } else if !std::mem::replace(seen.get_mut(id)?, true) {
+                let b = &p.blocks[id];
+                // No change to active lanes, including implicit cmpx and
+                // writes to either half of EXEC. WinMac can give ordinary
+                // scalar counter phis a symbolic mask too. Prove data by
+                // origin below; never allow a phi as a predicate or mask.
+                if b.insts
+                    .iter()
+                    .flat_map(|i| &i.writes)
+                    .any(|(reg, _)| matches!(reg, Reg::S(126 | 127)))
+                    || b.phis
+                        .iter()
+                        .any(|phi| !matches!(phi.reg, Reg::V(_) | Reg::S(0..=105)))
+                {
+                    return None;
+                }
+                if let LaneExit::Branch { when, .. } = st.exits[id] {
+                    let last = b.insts.last()?;
+                    let flag = Atom::Uniform(last.read(Reg::Scc)?);
+                    let (lo, hi) = match last.name() {
+                        "s_cbranch_scc0" => (Bool::TRUE, Bool::FALSE),
+                        "s_cbranch_scc1" => (Bool::FALSE, Bool::TRUE),
+                        _ => return None,
+                    };
+                    if st.bools.node(when)? != (flag, lo, hi) {
+                        return None;
+                    }
+                }
+                work.push((id, true));
+                work.extend(b.exit.successors().into_iter().map(|next| (next, false)));
+            }
+        }
+        if blocks.len() != count {
+            return None;
+        }
+        blocks.reverse();
+        let mut rank = vec![0; count];
+        for (index, &id) in blocks.iter().enumerate() {
+            rank[id] = index;
+        }
+        // Intersect dominator paths in the forward DAG. This is sufficient
+        // only if every omitted edge then goes to an ancestor (checked below).
+        let mut parent = vec![0; count];
+        for &id in &blocks[1..] {
+            let mut forward = p.blocks[id]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&pred| rank[pred] < rank[id]);
+            let mut common = forward.next()?;
+            for mut pred in forward {
+                while common != pred {
+                    if rank[common] > rank[pred] {
+                        common = parent[common];
+                    } else {
+                        pred = parent[pred];
+                    }
+                }
+            }
+            parent[id] = common;
+        }
+        let loops = Self { rank, parent };
+        for (id, b) in p.blocks.iter().enumerate() {
+            for next in b.exit.successors() {
+                if loops.rank[next] <= loops.rank[id] && !loops.dominates(next, id) {
+                    return None;
+                }
+            }
+        }
+        Some((blocks, loops))
+    }
+
+    // An initialized forward input is not proof of the next iteration.
+    // Check each admitted phi against the completed data set and require
+    // its source definition to be available at the corresponding edge.
+    fn validate(&self, p: &Program, values: &Values) -> Option<()> {
+        let mut defs = HashMap::new();
+        for &(reg, v) in &p.inputs {
+            defs.insert(v, (reg, 0));
+        }
+        for (id, b) in p.blocks.iter().enumerate() {
+            for phi in &b.phis {
+                defs.insert(phi.value, (phi.reg, id));
+            }
+            for &(reg, v) in b.insts.iter().flat_map(|i| &i.writes) {
+                defs.insert(v, (reg, id));
+            }
+        }
+        for b in &p.blocks {
+            for phi in &b.phis {
+                if !values.data.contains(&phi.value) {
+                    continue;
+                }
+                for (&arg, &pred) in phi.args.iter().zip(&b.preds) {
+                    let &(reg, origin) = defs.get(&arg)?;
+                    if reg != phi.reg
+                        || !values.data.contains(&arg)
+                        || !self.dominates(origin, pred)
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(())
+    }
 }
 
 // Descriptor bits, saved masks, unused SCC results and uninitialized inputs
@@ -269,11 +408,27 @@ fn scalar(i: &Inst, values: &mut Values, r: &mut Record) -> Option<()> {
         return None;
     };
     let name = i.name();
-    if let Some(test) = name.strip_prefix("s_cmp_") {
-        if !comparison(test) || dst.is_some() || imm.is_some() {
+    if let Some(test) = name
+        .strip_prefix("s_cmp_")
+        .or_else(|| name.strip_prefix("s_cmpk_"))
+    {
+        if !comparison(test) || dst.is_some() {
             return None;
         }
-        values.arguments(r, i, src, 2)?;
+        match (name.starts_with("s_cmpk_"), imm, src.as_slice()) {
+            (false, None, _) => values.arguments(r, i, src, 2)?,
+            (true, Some(k), [lhs @ Operand::Scalar { .. }]) => {
+                let bits = if test.ends_with("_i32") {
+                    *k as i16 as i32 as u32
+                } else {
+                    u32::from(*k)
+                };
+                r.width = 2;
+                r.src[0] = values.operand(i, *lhs)?;
+                r.src[1] = (1u64 << 32) | u64::from(bits);
+            }
+            _ => return None,
+        }
         let cond = i.write(Reg::Scc)?;
         values.uniform.insert(cond);
         r.dst[0] = cond.0;
@@ -497,8 +652,9 @@ pub(super) fn export(
     {
         return None;
     }
-    let blocks = order(p, st)?;
+    let (blocks, loops) = order(p, st)?;
     let mut header = Record::new("compute_flow")?;
+    header.displacement = u32::from(loops.is_some());
     header.width = threads;
     header.stride = rows;
     let mut out = vec![header];
@@ -542,9 +698,15 @@ pub(super) fn export(
     for block in blocks {
         let b = &p.blocks[block];
         let mut conditions = HashSet::new();
-        if let Some((&first, rest)) = b.preds.split_first() {
+        let forward = |pred: usize| {
+            loops
+                .as_ref()
+                .is_none_or(|cfg| cfg.rank[pred] < cfg.rank[block])
+        };
+        let mut incoming = b.preds.iter().copied().filter(|&pred| forward(pred));
+        if let Some(first) = incoming.next() {
             conditions.clone_from(&defined[first]);
-            for &pred in rest {
+            for pred in incoming {
                 conditions.retain(|v| defined[pred].contains(v));
             }
         }
@@ -560,7 +722,13 @@ pub(super) fn export(
             if phi.args.len() != b.preds.len() || phi.args.is_empty() {
                 return None;
             }
-            if phi.args.iter().all(|v| values.data.contains(v))
+            // Provisional loop data: forward edges must already be initialized.
+            // Backedge operands are checked after all definitions are known.
+            if phi
+                .args
+                .iter()
+                .zip(&b.preds)
+                .all(|(v, &pred)| !forward(pred) || values.data.contains(v))
                 && (matches!(phi.reg, Reg::V(_))
                     || b.preds.iter().all(|&pred| {
                         uniform(st.reach[pred])
@@ -658,7 +826,7 @@ pub(super) fn export(
                 Fields::Sop { .. } => scalar(i, &mut values, &mut r)?,
                 _ => return None,
             }
-            if i.name().starts_with("s_cmp_") || i.name().starts_with("v_cmp") {
+            if i.name().starts_with("s_cmp") || i.name().starts_with("v_cmp") {
                 conditions.insert(Value(r.dst[0]));
             }
             out.push(r);
@@ -674,6 +842,10 @@ pub(super) fn export(
             }
         }
         defined[block] = conditions;
+    }
+    if let Some(cfg) = loops {
+        report.reason = "flow-phi";
+        cfg.validate(p, &values)?;
     }
     report.reason = "flow-store";
     // Export in original site order even if PC and topological orders differ.
