@@ -307,12 +307,82 @@ struct Flow {
         check(pred != preds.end());
         return to_string(1 + (pred - preds.begin())) + "u";
     }
+    // Try to place natural loops in lexical order. The proof is local to
+    // each edge: it must be fallthrough, break or continue of the innermost
+    // loop. Other reducible graphs still use the general program counter.
+    bool structured(const std::vector<string> &blocks) {
+        const size_t n = blocks.size();
+        std::vector<unsigned> order;
+        std::vector<bool> visited(n);
+        std::vector<std::pair<unsigned, bool>> stack{{0, false}};
+        while (!stack.empty()) {
+            auto [id, finish] = stack.back();
+            stack.pop_back();
+            if (finish)
+                order.push_back(id);
+            else if (!visited[id]) {
+                visited[id] = true;
+                stack.emplace_back(id, true);
+                auto &succ = ir.blocks[id].successors;
+                for (auto it = succ.rbegin(); it != succ.rend(); ++it)
+                    stack.emplace_back(*it, false);
+            }
+        }
+        if (order.size() != n)
+            return false;
+        std::ranges::reverse(order);
+        std::vector<size_t> rank(n), last(n, n);
+        for (size_t i = 0; i < n; ++i)
+            rank[order[i]] = i;
+        for (size_t i = 0; i < n; ++i)
+            for (unsigned next : ir.blocks[order[i]].successors)
+                if (rank[next] <= i)
+                    last[rank[next]] = i;
+        std::vector<size_t> loops;
+        string result;
+        for (size_t i = 0; i < n; ++i) {
+            unsigned id = order[i];
+            if (last[i] != n) {
+                if (!loops.empty() && last[i] >= last[loops.back()])
+                    return false;
+                loops.push_back(i);
+                result += "    while (true) {\n";
+            }
+            result += "    {\n" + blocks[id];
+            auto &succ = ir.blocks[id].successors;
+            for (size_t j = 0; j < succ.size(); ++j) {
+                unsigned next = succ[j];
+                string jump;
+                if (!loops.empty() && rank[next] == loops.back())
+                    jump = " continue;";
+                else if (!loops.empty() && rank[next] == last[loops.back()] + 1)
+                    jump = " break;";
+                else if (rank[next] != i + 1)
+                    return false;
+                if (j)
+                    result += "        else ";
+                result += "{ incoming=" + edge(id, next) + ";" + jump + " }\n";
+            }
+            result += "    }\n";
+            if (!loops.empty() && last[loops.back()] == i) {
+                result += "    }\n";
+                loops.pop_back();
+            }
+        }
+        if (!loops.empty())
+            return false;
+        body += result;
+        return true;
+    }
     void cyclic(const std::vector<std::vector<const Record *>> &records) {
-        body += "    uint pc=0u, incoming=0u;\n    while (true) { switch (pc) {\n";
+        // Assign resource slots once in original site order, independent of
+        // which layout wins. Give each block a private scope for phi temporaries.
+        auto prefix = std::move(body);
+        std::vector<string> blocks;
         for (unsigned id = 0; id < ir.blocks.size(); ++id) {
             auto &b = ir.blocks[id];
             check(!b.indirect && b.successors.size() <= 2);
-            body += "    case " + to_string(id) + "u: {\n";
+            body.clear();
             joins(b, "incoming");
             for (auto *r : records[id])
                 emit(*r);
@@ -323,8 +393,17 @@ struct Flow {
                 auto test = condition(b.branch);
                 body += "        if (" + test + ") ";
             }
-            for (unsigned j = 0; j < b.successors.size(); ++j) {
-                unsigned next = b.successors[j];
+            blocks.push_back(std::move(body));
+        }
+        body = prefix + "    uint incoming=0u;\n";
+        if (structured(blocks))
+            return;
+        body += "    uint pc=0u;\n    while (true) { switch (pc) {\n";
+        for (unsigned id = 0; id < ir.blocks.size(); ++id) {
+            auto &b = ir.blocks[id];
+            body += "    case " + to_string(id) + "u: {\n" + blocks[id];
+            for (size_t j = 0; j < b.successors.size(); ++j) {
+                auto next = b.successors[j];
                 if (j)
                     body += "        else ";
                 body += "{ incoming=" + edge(id, next) + "; pc=" + to_string(next) + "u; }\n";

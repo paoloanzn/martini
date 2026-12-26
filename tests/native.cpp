@@ -2030,6 +2030,7 @@ int main(int argc, char **argv) {
                    return std::string_view(op.name) == "table" && op.table == 4;
                }) == 1);
         assert(cyclic.route == Route::Metal && cyclic.flowLoop && cyclic.threads == 1 && cyclic.rows == 1);
+        assert(cyclic.source.contains("while (true)") && !cyclic.source.contains("switch (pc)"));
         assert(cyclic.flow.size() == 1 && ir.counts.at("buffer_store_format_xyzw") == 32);
         auto &slot = cyclic.flow.front();
         assert(
