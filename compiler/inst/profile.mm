@@ -51,6 +51,7 @@ struct Profile {
     FILE *frames = nullptr, *commands = nullptr;
     uint64_t dispatches = 0, native = 0;
     unsigned warmup = setting("MARTINI_WARMUP");
+    const bool frameOnly = setting("MARTINI_FRAME_ONLY") == 1;
     const unsigned period = setting("MARTINI_SAMPLE_EVERY");
     const std::string filter = getenv("MARTINI_SHADER") ?: "";
     dispatch_queue_t writer = dispatch_queue_create("martini.profile", DISPATCH_QUEUE_SERIAL);
@@ -150,16 +151,16 @@ void *martini_use(const char *shader, const char *route, MTLSize groups, MTLSize
     if (!state || !shader || !route || !count) {
         return nullptr;
     }
+    std::lock_guard lock(state->mutex);
+    state->dispatches += count;
+    if (std::string_view(route) == "martini")
+        state->native += count;
+    if (state->warmup || state->frameOnly)
+        return nullptr;
     Key key{shader,
             route,
             {groups.width, groups.height, groups.depth},
             {threads.width, threads.height, threads.depth}};
-    std::lock_guard lock(state->mutex);
-    state->dispatches += count;
-    if (key.route == "martini")
-        state->native += count;
-    if (state->warmup)
-        return nullptr;
     auto [entry, inserted] = state->entries.try_emplace(std::move(key));
     auto &totals = entry->second;
     if (inserted)

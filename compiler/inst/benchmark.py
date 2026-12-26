@@ -128,7 +128,8 @@ def run(game, seconds, timeout):
     with (folder / 'game.log').open('wb') as log:
         switches = ('WINMAC_METAL4_CMD', 'WINMAC_METAL_SERIAL_COMPUTE', 'WINMAC_MTL4_TBDR_PIPE',
                     'WINMAC_NATIVE_ATOMICS', 'WINMAC_METAL_SCOPED_BARRIERS', 'WINMAC_METAL_BARRIER_FILTER',
-                    'WINMAC_UPLOAD_ASSIST', 'WINMAC_METAL_BARRIER_AFTER_PIPES', 'MARTINI_TIMELINE',
+                    'WINMAC_UPLOAD_ASSIST', 'WINMAC_METAL_BARRIER_AFTER_PIPES', 'WINMAC_PACKET_WINDOW',
+                    'MARTINI_TIMELINE', 'MARTINI_FRAME_ONLY',
                     'WINMAC_UPSCALER', 'RAYS', 'MARTINI_WARMUP', 'MARTINI_SHADER', 'MARTINI_SAMPLE_EVERY')
         log.write(('Benchmark overrides: ' + ' '.join(f'{k}={env[k]}' for k in switches if k in env) + '\n').encode())
         log.flush()
