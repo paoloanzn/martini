@@ -344,6 +344,7 @@ struct Lower {
     std::string body;
     std::string preservedBody;
     bool bufferSeen = false;
+    bool wholeRawFill = false;
     Reduction mode = Reduction::Direct;
     Coverage *coverage = nullptr;
     std::string guard;
@@ -726,6 +727,15 @@ struct Lower {
         Binding b{r.table, r.offset, uint32_t(step)};
         auto &binding = store ? kernel.output : kernel.input;
         require(!binding.step || binding == b);
+        if (store) {
+            // Exactly one raw store covers [x*step, (x+1)*step). A second
+            // store invalidates the proof, even if it uses the same binding.
+            wholeRawFill = !binding.step && !typed && r.stride == 1 && !r.displacement &&
+                           step == 4 * width &&
+                           std::ranges::all_of(std::span(r.src).subspan(1, width), [&](auto arg) {
+                               return get(arg).kind == Kind::Literal;
+                           });
+        }
         binding = b;
         if (mode == Reduction::Packed) {
             require(kernel.guarded && !store && !packedLoad && step == 4 && width == 1 && !r.displacement);
@@ -1073,6 +1083,20 @@ struct Lower {
             }) == 1)
             kernel.preservedSource = kernel.source + preservedBody + "}\n";
         kernel.source += body + "}\n";
+        // Linear is the original global X. Even the largest legal dispatch
+        // must not wrap its byte address *before* the descriptor bounds test.
+        // Other Y/Z planes only repeat the same literal writes to the same X.
+        if (wholeRawFill && ir.blocks.size() == 1 && !kernel.single && !kernel.initializer &&
+            !kernel.input.step && !u.step && !kernel.atomicBytes && !kernel.scatter && !kernel.guarded &&
+            !kernel.secondOutput.step && (uint64_t(1) << 20) * kernel.threads * s <= UINT32_MAX) {
+            kernel.indirectSource =
+                "#include <metal_stdlib>\nusing namespace metal;\nkernel void specialized("
+                "device uint* out [[buffer(1)]], constant uint &capacity [[buffer(2)]], "
+                "uint3 gid [[thread_position_in_grid]]) {\n"
+                "    if (gid.y || gid.z || gid.x >= capacity) return;\n"
+                "    uint i = gid.x;\n" +
+                body + "}\n";
+        }
         return kernel;
     }
 };

@@ -291,6 +291,11 @@ struct Kernel {
     std::string preservedSource{};
     bool acceptsPreserved(size_t lanes, size_t inBytes, size_t outBytes, uint64_t address,
                           bool exclusiveReadWrite) const;
+    // Optional raw fill for clamped indirect grids (<= 2^20 total groups).
+    // Bind the original view at buffer(1), with the direct store's alignment.
+    // Require whole records: buffer(2) is uint(viewBytes / output.step), not
+    // allocation capacity. A partial trailing record requires fallback.
+    std::string indirectSource{};
     std::string source{};
     bool accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t uniformBytes = 0,
                  bool identityR32Output = false) const;

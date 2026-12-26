@@ -147,7 +147,8 @@ void bridge(const std::filesystem::path &containers, const char *path, const std
                     pipeline.x,
                     pipeline.y,
                     pipeline.z};
-    auto submitAndCheck = [&](std::span<U64> batch, const std::string &route, unsigned samples = 1) {
+    auto submitAndCheck = [&](std::span<U64> batch, const std::string &route, unsigned samples = 1,
+                              unsigned empty = 0) {
         struct {
             U64 stream, words, ok, serial, bad;
         } submit{uintptr_t(batch.data()), batch.size(), 0, 0, 0};
@@ -161,10 +162,17 @@ void bridge(const std::filesystem::path &containers, const char *path, const std
         flush();
         std::ifstream profile(report);
         bool found = false;
-        for (std::string row; std::getline(profile, row);)
-            found |= row.starts_with(route + (std::string_view(getenv("WINMAC_METAL4_CMD") ?: "") == "1"
-                                                  ? std::to_string(samples) + "\t"
-                                                  : "0\t"));
+        for (std::string row; std::getline(profile, row);) {
+            if (!row.starts_with(route))
+                continue;
+            // A GPU-clamped empty batch can have identical timestamps. Invalid
+            // intervals are discarded; nonempty batches must still resolve.
+            if (std::string_view(getenv("WINMAC_METAL4_CMD") ?: "") == "1") {
+                for (unsigned n = samples - empty; n <= samples; ++n)
+                    found |= row.starts_with(route + std::to_string(n) + "\t");
+            } else
+                found |= row.starts_with(route + "0\t");
+        }
         if (!found)
             throw std::runtime_error("missing bridge route: " + route);
     };
@@ -195,10 +203,84 @@ void bridge(const std::filesystem::path &containers, const char *path, const std
     for (auto handle : {output.cpu, pairedOutput.cpu})
         if (memcmp(reinterpret_cast<void *>(handle), expected.data(), output.len))
             throw std::runtime_error("paired Metal dispatch mismatch");
-    if (calls[Release](&pairedOutput.handle) || calls[Release](&alternate.handle))
-        throw std::runtime_error("paired buffer release failed");
     if (calls[Release](&pipeline.handle))
         throw std::runtime_error("raw pipeline release failed");
+
+    const std::string quadName = "9146291b38ea9ce1a9eb99f73eeb4e32903b1deee20171e75e0fcb2a68d51903";
+    auto quad = native::read(containers / "91" / (quadName + ".bin"));
+    dxil = stockDXIL(quad);
+    pipeline = {};
+    pipeline.dxil = uintptr_t(dxil.data());
+    pipeline.len = dxil.size() * 4;
+    pipeline.xbox = uintptr_t(quad.data());
+    pipeline.xboxLen = quad.size();
+    decodeHash(quadName, pipeline.hash);
+    if (calls[MakePipeline](&pipeline) || pipeline.ok != 1 || !pipeline.handle || pipeline.x != 64 ||
+        pipeline.y != 1 || pipeline.z != 1)
+        throw std::runtime_error(std::string("indirect bridge pipeline: ") + pipeline.err);
+
+    constexpr U64 copy = 3 | (6 << 16), indirect = 21 | (17 << 16);
+    uint32_t quadRoots[8] = {0, 0, 0, 0, roots[4], 16};
+    struct Arguments {
+        uint32_t count, padding[3], records[3][4];
+    };
+    auto args = buffer(sizeof(Arguments));
+    unsigned dispatches = 0, batches = 0, empty = 0;
+    auto checkIndirect = [&](uint32_t groups, bool counted) {
+        // Only record 1 runs in the counted case. Record 2 would overwrite the untouched tail.
+        const Arguments seed{2, {}, {{counted ? 0u : groups, 1, 1, 0}, {groups, 1, 1, 0}, {3, 1, 1, 0}}};
+        const unsigned records = counted ? 3 : 1;
+        dispatches += records;
+        empty += !groups;
+        ++batches;
+        auto reference = std::vector<uint32_t>(initial.begin(), initial.end());
+        constexpr uint32_t value[] = {0, 1, 1, 0};
+        for (unsigned lane = 0; lane < groups * 64; ++lane)
+            std::copy_n(value, 4, reference.begin() + 4 + lane * 4);
+        for (bool fallback : {false, true}) {
+            auto dst = fallback ? pairedOutput : output;
+            // The raw UAV starts after a guard quad. Shorten only unused space for stock.
+            entries[0] = {dst.gpu + 16, 0, dst.len - 32 - (fallback ? 4 : 0)};
+            memcpy(reinterpret_cast<void *>(dst.cpu), initial.data(), dst.len);
+            memcpy(reinterpret_cast<void *>(input.cpu + 64), &seed, sizeof seed);
+            // A CPU peek would see one record of one group, even for the zero dispatch.
+            std::fill_n(reinterpret_cast<uint32_t *>(args.cpu), sizeof seed / 4, 1u);
+            U64 packet[] = {copy,
+                            input.handle,
+                            64,
+                            args.handle,
+                            0,
+                            sizeof seed,
+                            indirect,
+                            2,
+                            args.handle,
+                            offsetof(Arguments, records),
+                            sizeof seed.records[0],
+                            records,
+                            counted ? args.handle : 0,
+                            0,
+                            65535,
+                            pipeline.handle,
+                            heap.handle,
+                            0,
+                            uintptr_t(quadRoots),
+                            sizeof quadRoots,
+                            pipeline.x,
+                            pipeline.y,
+                            pipeline.z};
+            auto route = quadName + (fallback ? "\twinmac:indirect" : "\tmartini") + "\t0x0x0\t64x1x1\t";
+            submitAndCheck(packet, route + std::to_string(dispatches) + "\t", batches, empty);
+            if (memcmp(reinterpret_cast<void *>(dst.cpu), reference.data(), dst.len) ||
+                memcmp(reinterpret_cast<void *>(args.cpu), &seed, sizeof seed))
+                throw std::runtime_error("indirect bridge mismatch: " + route + std::to_string(batches));
+        }
+    };
+    checkIndirect(2, false);
+    checkIndirect(0, false);
+    checkIndirect(2, true);
+    for (auto handle : {args.handle, pairedOutput.handle, alternate.handle, pipeline.handle})
+        if (calls[Release](&handle))
+            throw std::runtime_error("indirect bridge release failed");
 
     auto zero = native::read(containers / zeroName.substr(0, 2) / (zeroName + ".bin"));
     dxil = stockDXIL(zero, true);
@@ -245,7 +327,6 @@ void bridge(const std::filesystem::path &containers, const char *path, const std
     entries[0].bytes += 8;
     Entry replacement{output.gpu + second.offset, second.id, second.width * second.bytes};
     memcpy(reinterpret_cast<void *>(input.cpu + 64), &replacement, sizeof replacement);
-    constexpr U64 copy = 3 | (6 << 16);
     std::vector<U64> batch{copy, input.handle, 64, heap.handle, roots[4] / 32 * sizeof(Entry), sizeof(Entry)};
     stream[6] = 2;
     batch.insert(batch.end(), std::begin(stream), std::end(stream));
@@ -333,7 +414,7 @@ void bridge(const std::filesystem::path &containers, const char *path, const std
                         view.handle, pipeline.handle, heap.handle, output.handle, input.handle})
         if (calls[Release](&handle))
             throw std::runtime_error("bridge release failed");
-    puts("WinMac ABI 41 K_DISPATCH native and stock passed");
+    puts("WinMac ABI 41 K_DISPATCH and K_INDIRECT native and stock passed");
 }
 
 void typedZero(const std::filesystem::path &containers, id<MTLDevice> device, id<MTLCommandQueue> queue,
@@ -368,7 +449,7 @@ void typedZero(const std::filesystem::path &containers, id<MTLDevice> device, id
         auto encoder = [cb computeCommandEncoder];
         auto retain = [NSMutableArray array];
         bool ran = martini_dispatch(encoder, stock, heap, roots, sizeof roots, MTLSizeMake(groups, 1, 1),
-                                    MTLSizeMake(64, 1, 1), retain, nullptr);
+                                    MTLSizeMake(64, 1, 1), retain, nullptr, nullptr);
         [encoder endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -499,7 +580,7 @@ void rawFlow(const std::filesystem::path &containers, id<MTLDevice> device, id<M
         auto encoder = [cb computeCommandEncoder];
         auto retain = [NSMutableArray array];
         bool ran = martini_dispatch(encoder, stock, heap, roots, sizeof roots, MTLSizeMake(1, 1, 1),
-                                    MTLSizeMake(32, 1, 1), retain, nullptr);
+                                    MTLSizeMake(32, 1, 1), retain, nullptr, nullptr);
         [encoder endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -616,7 +697,8 @@ void test(const std::filesystem::path &containers, const char *path) {
         [enc setBuffer:output offset:0 atIndex:1];
         auto retained = [NSMutableArray array];
         void *sample = nullptr;
-        bool encoded = martini_dispatch(enc, stock, heap, roots, length, groups, threads, retained, &sample);
+        bool encoded =
+            martini_dispatch(enc, stock, heap, roots, length, groups, threads, retained, &sample, nullptr);
         [enc endEncoding];
         // Submit even on fallback: a rejected call must not have encoded any writes.
         [cb commit];

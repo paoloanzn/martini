@@ -56,15 +56,31 @@
          const char *conc_list = getenv("WINMAC_METAL_CONCURRENT_PIPES");
          const char *shadow = a->len == 3860 && a->threads_x == 8 && a->threads_y == 8 &&
                               a->threads_z == 1 ? getenv("WINMAC_SHADOW_26") : NULL;
-@@ -6669,6 +6678,7 @@
-                     { static int gt_split = -1;
-                       if (gt_split < 0) { const char *e = getenv("WINMAC_METAL_GPU_TIMES"); gt_split = e && atoi(e) >= 2; }
-                       if (gt_split && compute && gt_cur && gt_cur->calls > 0 && gt_cur->last_pipe != o[8]) { END_COMPUTE COMPUTE } }
-+                    martini_indirect(OBJ(o[8]), MTLSizeMake(o[13], o[14], o[15]), records);
-                     if (gt_cur) {
-                         if (gt_cur->calls == 0) {
-                             gt_cur->pipe = o[8]; gt_cur->pipes = 1; gt_cur->last_pipe = o[8];
-@@ -6793,6 +6803,15 @@
+@@ -6682,6 +6691,23 @@
+                         if (profile_cpu) atomic_fetch_add(&bar_auto, 1);
+                         compute_dirty = 0;
+                     }
++                    MTLSize tg = MTLSizeMake(o[13], o[14], o[15]);
++                    if (!direct) {
++                        if (!cb_retain) cb_retain = [NSMutableArray new];
++                        struct MartiniIndirect batch = { scratch, off, records };
++                        if (martini_dispatch(compute, OBJ(o[8]), OBJ(o[9]), (const void *)(uintptr_t)o[11],
++                                             o[12], (MTLSize){0}, tg, cb_retain, NULL, &batch)) {
++                            RESET_COMPUTE_CACHE();
++                            compute_args = (struct bound_args){0};
++                            [compute setComputePipelineState:OBJ(o[8])];
++                            cur_cpipe = o[8];
++                            compute_dirty = 1;
++                            compute_wrote_since_enc = 1;
++                            break;
++                        }
++                    } else {
++                        martini_indirect(OBJ(o[8]), tg, records);
++                    }
+                     if (cur_cpipe != o[8]) {
+                         if (enc_notes && enc_note.length < 512) [enc_note appendFormat:@" indirect=%#llx@%llu", o[8], at];
+                         [compute setComputePipelineState:OBJ(o[8])];
+@@ -6793,6 +6819,15 @@
                          gt_cur->tx = (uint32_t)o[8]; gt_cur->ty = (uint32_t)o[9]; gt_cur->tz = (uint32_t)o[10];
                          gt_cur->pipes = 1; gt_cur->last_pipe = o[0];
                      } else if (gt_cur->last_pipe != o[0]) { gt_cur->pipes++; gt_cur->last_pipe = o[0]; }
@@ -73,14 +89,14 @@
 +                if (!cb_retain) cb_retain = [NSMutableArray new];
 +                if (martini_dispatch(compute, OBJ(o[0]), OBJ(o[1]), (const void *)(uintptr_t)o[3], o[4],
 +                                     MTLSizeMake(o[5], o[6], o[7]), MTLSizeMake(o[8], o[9], o[10]),
-+                                     cb_retain, NULL)) {
++                                     cb_retain, NULL, NULL)) {
 +                    compute_args = (struct bound_args){0};
 +                    END_COMPUTE
 +                    break;
                  }
                  if (cur_cpipe != o[0]) {
                      if (enc_notes && enc_note.length < 512) [enc_note appendFormat:@" direct=%#llx@%llu", o[0], at];
-@@ -7375,6 +7394,7 @@
+@@ -7375,6 +7410,7 @@
                  if (len != 6) { ok = 0; break; }
                  FP_COUNT(o[2] | 1);
                  BLIT
@@ -88,7 +104,7 @@
                  gt_pre[0]++; gt_pre_bytes += o[4];
                  [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] toBuffer:OBJ(o[2]) destinationOffset:o[3] size:o[4]];
                  break;
-@@ -9066,6 +9086,7 @@
+@@ -9066,6 +9102,7 @@
              t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];
          }
          if (!t) return 0;
@@ -96,7 +112,7 @@
          a->resource_id = t.gpuResourceID._impl;
          a->handle = hand_out(t);
          a->ok = 1;
-@@ -9160,6 +9181,7 @@
+@@ -9160,6 +9197,7 @@
              atomic_fetch_add(&mem_buf, (long long)a->len);
              if (!deferred) make_resident(b);
          }
@@ -104,7 +120,7 @@
          a->handle = hand_out(b);
          a->gpu = b.gpuAddress;
          a->cpu = (u64)(uintptr_t)b.contents;
-@@ -9417,6 +9439,11 @@
+@@ -9417,6 +9455,11 @@
      hdr_display,
  };
  OBJC

@@ -51,7 +51,7 @@
 +                if (martini_dispatch4(ce4, at_c, OBJ(o[0]), OBJ(o[1]), (const void *)(uintptr_t)o[3], o[4],
 +                                      MTLSizeMake(o[5], o[6], o[7]), MTLSizeMake(o[8], o[9], o[10]),
 +                                      cb_retain, &sample, &cb_post_done,
-+                                      (struct MartiniUpload){tlab_ptr, tlab_gpu, tlab_cap, &tlab_used})) {
++                                      (struct MartiniUpload){tlab_ptr, tlab_gpu, tlab_cap, &tlab_used}, NULL)) {
 +                    M4_RESET_C();
 +                    // Restore the stock PSO so cur_cpipe still identifies the dispatch phase
 +                    // for pipeline barriers and indirect fences, without reusing native slots.
@@ -141,10 +141,38 @@
                  u64 slo = sb.gpuAddress + o[1], shi = slo + o[4];
                  u64 dlo = db.gpuAddress + o[3], dhi = dlo + o[4];
                  if (!blit_coal || blit_untracked
-@@ -1220,16 +1247,20 @@
+@@ -1196,6 +1223,26 @@
+                         if (profile_cpu && serial_compute == 2) atomic_fetch_add(&bar_auto, 1);
+                         compute_dirty = 0;
+                     }
++                    // Use the original GPU-clamped records, after the clamp encoder's fence.
++                    MTLSize tg = MTLSizeMake(o[13], o[14], o[15]);
++                    void *indirect_sample = NULL;
++                    if (!direct) {
++                        if (!cb_retain) cb_retain = [NSMutableArray new];
++                        struct MartiniIndirect batch = { scratch, off, records };
++                        if (martini_dispatch4(ce4, at_c, OBJ(o[8]), OBJ(o[9]), (const void *)(uintptr_t)o[11],
++                                              o[12], (MTLSize){0}, tg, cb_retain, &indirect_sample, &cb_post_done,
++                                              (struct MartiniUpload){tlab_ptr, tlab_gpu, tlab_cap, &tlab_used}, &batch)) {
++                            M4_RESET_C();
++                            [ce4 setComputePipelineState:OBJ(o[8])];
++                            cur_cpipe = o[8];
++                            ce4_stages_dirty |= MTLStageDispatch;
++                            compute_dirty = 1;
++                            compute_wrote_since_enc = 1;
++                            break;
++                        }
++                    } else {
++                        indirect_sample = martini_indirect(OBJ(o[8]), tg, records);
++                    }
+                     if (cur_cpipe != o[8]) {
+                         [ce4 setComputePipelineState:OBJ(o[8])];
+                         cur_cpipe = o[8];
+@@ -1219,17 +1266,18 @@
+                             cur_ctlab = 0;
                          }
                      }
-                     MTLSize tg = MTLSizeMake((NSUInteger)o[13], (NSUInteger)o[14], (NSUInteger)o[15]);
+-                    MTLSize tg = MTLSizeMake((NSUInteger)o[13], (NSUInteger)o[14], (NSUInteger)o[15]);
 -                    if (direct) {
 -                        uint64_t iaddr = ((id<MTLBuffer>)OBJ(o[1])).gpuAddress + o[2];
 -                        [ce4 dispatchThreadgroupsWithIndirectBuffer:iaddr threadsPerThreadgroup:tg];
@@ -153,8 +181,6 @@
 -                        for (u64 r = 0; r < records; r++) {
 -                            [ce4 dispatchThreadgroupsWithIndirectBuffer:(sgpu + off + 20 * r)
 -                                                  threadsPerThreadgroup:tg];
-+                    // Clamp batches and any encoder restarts are complete. Count even without a heap.
-+                    void *indirect_sample = martini_indirect(OBJ(o[8]), tg, records);
 +                    martini_measure4(device, ce4, indirect_sample, &cb_post_done, ^{
 +                        if (direct) {
 +                            uint64_t iaddr = ((id<MTLBuffer>)OBJ(o[1])).gpuAddress + o[2];
@@ -171,7 +197,7 @@
                      ce4_stages_dirty |= MTLStageDispatch;
                      compute_dirty = 1;
                      previous_indirect_buffer = direct ? ind_addr : 0;
-@@ -3098,6 +3129,7 @@
+@@ -3098,6 +3146,7 @@
                              u64 mfx_commit_ns = now_ns();
                              [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                  atomic_fetch_sub(&cb_inflight, 1);
@@ -179,7 +205,7 @@
                                  mtl4_slow_note(encoded_fsr4 ? "fsr4 on the Metal 3 queue" : "metalfx on the Metal 3 queue", mfx_commit_ns,
                                                 done.kernelStartTime, done.kernelEndTime, done.GPUStartTime, done.GPUEndTime);
                                  if (done.status == MTLCommandBufferStatusError) {
-@@ -3384,6 +3416,25 @@
+@@ -3384,6 +3433,25 @@
                  ok = 0;
              }
              if (!ok) break;
@@ -205,7 +231,7 @@
              at += len;
          }
 
-@@ -3458,8 +3509,10 @@
+@@ -3458,8 +3526,10 @@
          uint32_t cb_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
          MTL4CommitOptions *opts = [MTL4CommitOptions new];
          u64 end_commit_ns = now_ns();

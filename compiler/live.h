@@ -11,10 +11,18 @@ void martini_buffer(id<MTLBuffer> buffer, bool add);
 void martini_view(id<MTLTexture> view, bool add);
 // Keep pending GPU descriptor copies visible to dispatch guards through completion.
 void martini_copy(id<MTLBuffer> destination, size_t offset, size_t bytes, NSMutableArray *__strong *retain);
+// After WinMac's clamp/fence, GPU-owned records are 20 bytes apart. A null
+// batch means direct dispatch. Never inspect GPU-written arguments on the CPU.
+struct MartiniIndirect {
+    __unsafe_unretained id<MTLBuffer> buffer;
+    size_t offset;
+    uint64_t count;
+};
 // Returns true only after encoding the dispatch. Otherwise WinMac encodes it.
 bool martini_dispatch(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> stock,
                       id<MTLBuffer> heap, const void *arguments, size_t length, MTLSize groups,
-                      MTLSize threads, NSMutableArray *retain, void **sample);
+                      MTLSize threads, NSMutableArray *retain, void **sample,
+                      const struct MartiniIndirect *batch);
 #if __has_include(<Metal/MTL4Compiler.h>)
 // Borrowed Metal 4 command-buffer upload space. No new allocations or GPU waits.
 struct MartiniUpload {
@@ -25,8 +33,8 @@ struct MartiniUpload {
 bool martini_dispatch4(id<MTL4ComputeCommandEncoder> encoder, id<MTL4ArgumentTable> table,
                        id<MTLComputePipelineState> stock, id<MTLBuffer> heap, const void *arguments,
                        size_t length, MTLSize groups, MTLSize threads, NSMutableArray *retain, void **sample,
-                       NSMutableArray<void (^)(int)> *__strong *completions, struct MartiniUpload upload)
-    API_AVAILABLE(macos(26.0));
+                       NSMutableArray<void (^)(int)> *__strong *completions, struct MartiniUpload upload,
+                       const struct MartiniIndirect *batch) API_AVAILABLE(macos(26.0));
 // The block always encodes exactly once, even when counters are unavailable.
 void martini_measure4(id<MTLDevice> device, id<MTL4ComputeCommandEncoder> encoder, void *token,
                       NSMutableArray<void (^)(int)> *__strong *completions, void (^encode)(void))

@@ -1988,7 +1988,7 @@ int main(int argc, char **argv) {
     assert(!dispatch.acceptsPreserved(large, large * 8, large * 32, 16, false));
     assert(!dispatch.acceptsPreserved(large, large * 8, large * 32 - 1, 16, true));
     assert(!dispatch.acceptsPreserved(large / 4, large * 8, large * 32, 16, true));
-    auto quad = load("9146291b38");
+    auto quad = load("9146291b38ea");
     assert(native::compile({}, {}).route == Route::Invalid);
     assert(native::compile(std::span(quad).first(31), {}).route == Route::Invalid);
     assert(native::compile(quad, {}).route == Route::Fallback);
@@ -2000,10 +2000,23 @@ int main(int argc, char **argv) {
     constants[5] = 16;
     auto k = native::compile(quad, constants);
     assert(k.source.contains("uint4(") && k.accepts(64, 0, 1024));
+    assert(!k.accepts(64, 0, 1023) && !k.source.contains("capacity"));
+    assert((k.output == native::Binding{4, 0, 16} && k.threads == 64));
+    const auto &fill = k.indirectSource;
+    assert(fill.contains("out [[buffer(1)]]") && !fill.contains("buffer(0)"));
+    assert(fill.contains("constant uint &capacity [[buffer(2)]]"));
+    assert(fill.contains("uint3 gid [[thread_position_in_grid]]"));
+    auto fillGuard = fill.find("if (gid.y || gid.z || gid.x >= capacity) return;");
+    auto fillStore = fill.find("((device uint4*)out)[i] = uint4(0u, 1u, 1u, 0u);");
+    assert(fillGuard < fill.find("uint i = gid.x;") && fill.find("uint i = gid.x;") < fillStore &&
+           fillStore != std::string::npos);
     constants[5] = 20;
     auto padded = native::compile(quad, constants);
     assert(padded.accepts(64, 0, 1280) && !padded.source.contains("uint4"));
     assert(!padded.accepts(64, 0, 1279));
+    assert(padded.indirectSource.empty() && dispatch.indirectSource.empty());
+    auto partial = native::compile(load("e4918eaa6752"), {});
+    assert(partial.accepts(32, 0, 256) && partial.output.step == 8 && partial.indirectSource.empty());
     auto args = native::compile(load("d03e92d301"), {});
     assert(args.accepts(64, 512, 2048));
     assert(!args.accepts(64, 511, 2048));
@@ -2195,6 +2208,7 @@ int main(int argc, char **argv) {
     auto typedCode = load("654ee96fe022");
     auto typed = native::compile(typedCode, {});
     assert(typed.r32Output && typed.single && !typed.accepts(1, 0, 44));
+    assert(typed.indirectSource.empty() && paired.indirectSource.empty());
     assert(typed.accepts(1, 0, 44, 0, true) && !typed.accepts(1, 0, 43, 0, true));
     std::array<uint32_t, 12> sparse;
     sparse.fill(7);
@@ -2361,6 +2375,7 @@ int main(int argc, char **argv) {
     auto guarded = native::compile(load("05e074ad67"), {});
     assert(guarded.guarded && guarded.accepts(256, 0, 1024, 60));
     assert(!guarded.accepts(256, 0, 1024, 59));
+    assert(guarded.indirectSource.empty());
     auto sum = load("61d8a116e5");
     uint32_t roots[9] = {0, 0, 0, 0, 0, 55, 3, 0, 4};
     for (auto mode : {native::Reduction::Direct, native::Reduction::SIMD, native::Reduction::Group}) {
@@ -2378,6 +2393,7 @@ int main(int argc, char **argv) {
     auto increment = load("f6678ddd3d0a");
     auto atomic = native::compile(increment, atomicRoots);
     assert(atomic.single && !atomic.guarded && atomic.atomicBytes == 68);
+    assert(atomic.indirectSource.empty());
     assert(atomic.accepts(1, 0, 68, 4) && !atomic.accepts(2, 0, 68, 4));
     assert(!atomic.accepts(1, 0, 67, 4) && !atomic.accepts(1, 0, 68, 3));
     for (auto mode : {native::Reduction::SIMD, native::Reduction::Group, native::Reduction::Tiled})
