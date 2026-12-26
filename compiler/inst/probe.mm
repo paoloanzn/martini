@@ -923,6 +923,50 @@ void d16Copies(Device device, id<MTLCommandQueue> queue, const std::filesystem::
         }
     puts("4 D16 copies matched raw bits, guarded tails and view padding");
 }
+void d16Zero(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
+    auto bytes =
+        native::read(root / "6a/6a04b371a8e268536803c5935e56aafebd35d671528a393e3fa27d9249cf8a32.bin");
+    if (native::digest(bytes) != "37b45fdcc94a33f6a137acc7d916ef4b73cb359f13105deb38ebe0cbd1eb2bde")
+        throw std::runtime_error("unexpected D16 zero program");
+    auto k = native::compile(bytes, {});
+    if (k.route != native::Route::Metal || k.d16ZeroRoot != 5 || k.output != native::Binding{4, 0, 8})
+        throw std::runtime_error("unexpected D16 zero kernel");
+    auto pipeline = native::compileMetal(device, k.source);
+    if (pipeline.state.maxTotalThreadsPerThreadgroup < 64)
+        throw std::runtime_error("insufficient D16 group capacity");
+    std::mt19937_64 rng(16);
+    for (unsigned limit : {33u, 67u, 129u}) {
+        std::vector<uint64_t> expected(256);
+        for (auto &word : expected)
+            word = rng();
+        auto out = [device newBufferWithBytes:expected.data()
+                                       length:expected.size() * 8
+                                      options:MTLResourceStorageModeShared];
+        if (!out)
+            throw std::runtime_error("D16 allocation failed");
+        native::CopyView dst{out.gpuAddress, 256, 134 * 8, out.length, true};
+        uint32_t roots[] = {0, 0, 0, 0, 32, 3, limit};
+        auto range = k.d16ZeroRange({2, 1, 1}, dst, roots);
+        if (!range)
+            throw std::runtime_error("unsupported D16 zero range");
+        // Replay the original unsigned predicate and address, including the view offset.
+        for (unsigned x = 0; x < 128; ++x)
+            if (roots[6] > x)
+                expected[dst.offset / 8 + (((roots[5] << 3) + (x << 2)) >> 2)] = 0;
+        auto cb = [queue commandBuffer];
+        auto enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pipeline.state];
+        [enc setBuffer:out offset:dst.offset atIndex:1];
+        [enc setBytes:range->data() length:sizeof(*range) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || memcmp(out.contents, expected.data(), out.length))
+            throw std::runtime_error("D16 zero or padding mismatch");
+    }
+    puts("D16 zero matched raw bits, guarded tails and view padding");
+}
 void r32Outputs(Device device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
     enum Writes { ClearOne, ResetFour, Sparse, CopyCount, ClearAll, RootLimit, ProductLimit };
     struct Program {
@@ -1344,6 +1388,7 @@ int main(int argc, char **argv) try {
         }
         pairedOutputs(device, queue, argv[1]);
         d16Copies(device, queue, argv[1]);
+        d16Zero(device, queue, argv[1]);
         r32Outputs(device, queue, argv[1]);
         singleLane(device, queue, argv[1]);
         for (unsigned test = 0; test < std::size(fixtures); ++test)

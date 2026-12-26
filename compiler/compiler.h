@@ -191,6 +191,13 @@ struct Kernel {
     unsigned d16Copy = 0;
     bool acceptsCopy(unsigned groupsX, unsigned groupsY, CopyView src, CopyView dst,
                      std::span<const uint32_t> params) const;
+    // Guarded packed zero store. Resolve output from the same frozen roots.
+    // Verify a resident identity RGBA16Uint UAV (no shadow or stand-in), bind
+    // it at its 16-byte aligned offset at buffer(1) and the returned {first
+    // element, active lanes} at buffer(2). Direct 64x1x1 groups only.
+    unsigned d16ZeroRoot = 0;
+    std::optional<std::array<uint32_t, 2>> d16ZeroRange(std::array<unsigned, 3> groups, CopyView dst,
+                                                        std::span<const uint32_t> roots) const;
     // RGBA16Uint or center-sampled RGBA8Unorm: source components 0..3, or 4 for constant zero.
     bool image = false;
     // Immutable identity R32Uint tile list at buffer(0), disjoint from

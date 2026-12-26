@@ -1806,15 +1806,32 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
     }
     return threadsNeeded;
 }
+static bool validD16View(CopyView view) {
+    return view.allocation && view.identityRGBA16Uint && !(view.offset % 8) && !(view.bytes % 8) &&
+           view.offset <= view.allocationBytes && view.bytes <= view.allocationBytes - view.offset;
+}
+std::optional<std::array<uint32_t, 2>> Kernel::d16ZeroRange(std::array<unsigned, 3> groups, CopyView dst,
+                                                            std::span<const uint32_t> roots) const {
+    if (route != Route::Metal || !d16ZeroRoot || threads != 64 || rows != 1 || !groups[0] ||
+        groups[0] > 65535 || groups[1] != 1 || groups[2] != 1 || !validD16View(dst) ||
+        output.table >= roots.size() || roots[output.table] % 32 || roots.size() < size_t(d16ZeroRoot) + 2)
+        return {};
+    // WinMac can substitute a stand-in for an unaligned typed UAV.
+    uint32_t count = std::min(groups[0] * 64, roots[d16ZeroRoot + 1]);
+    if (dst.offset % 16 || !count)
+        return {};
+    // Original element index: ((base << 3) + (x << 2)) >> 2. Bound both
+    // the pre-shift sum and the final eight-byte element's byte offset.
+    uint64_t base = 8ull * roots[d16ZeroRoot], last = base + 4ull * (count - 1);
+    if (last > UINT32_MAX || last / 4 > UINT32_MAX / 8 || last / 4 >= dst.bytes / 8)
+        return {};
+    return std::array{uint32_t(base / 4), count};
+}
 bool Kernel::acceptsCopy(unsigned groupsX, unsigned groupsY, CopyView src, CopyView dst,
                          std::span<const uint32_t> p) const {
-    auto valid = [](CopyView view) {
-        return view.allocation && view.identityRGBA16Uint && !(view.offset % 8) && !(view.bytes % 8) &&
-               view.offset <= view.allocationBytes && view.bytes <= view.allocationBytes - view.offset;
-    };
     if (route != Route::Metal || !d16Copy || d16Copy > 4 || !groupsX || groupsX > 65535 || !groupsY ||
-        groupsY > (d16Copy == 4 ? 65535u : 1u) || p.size() < (d16Copy == 4 ? 9u : 4u) || !valid(src) ||
-        !valid(dst) || src.allocation == dst.allocation)
+        groupsY > (d16Copy == 4 ? 65535u : 1u) || p.size() < (d16Copy == 4 ? 9u : 4u) || !validD16View(src) ||
+        !validD16View(dst) || src.allocation == dst.allocation)
         return false;
     uint64_t limit = d16Copy == 3 ? 2ull * p[1] : (uint64_t(p[d16Copy == 4 ? 3 : 2]) + 3) / 4;
     if (!limit || limit > UINT32_MAX)
@@ -2048,7 +2065,7 @@ bool Kernel::acceptsPreserved(size_t lanes, size_t inBytes, size_t outBytes, uin
 }
 bool Kernel::accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t uniformBytes,
                      bool identityR32Output) const {
-    if (isFlow() || d16Copy || secondOutput.step || (r32Output && !identityR32Output))
+    if (isFlow() || d16Copy || d16ZeroRoot || secondOutput.step || (r32Output && !identityR32Output))
         return false;
     auto fits = [&](unsigned step, size_t length) {
         return !step || (lanes <= UINT32_MAX / step && lanes <= length / step);
@@ -2107,10 +2124,10 @@ bool ShaderIR::validSites() const {
                          op == "local_z" || op == "group" || op == "group_y" || op == "group_z";
             if (&r == &operations.front()
                     ? (op != "compute" && op != "compute_flow" && op != "tile_fill" && op != "d16_copy" &&
-                       op != "mesh_position" && op != "mesh_cascade" && op != "mesh_linear" &&
-                       op != "vertex_flow" && op != "mesh_depth" && !selectedStage(op) && !skinStage(op) &&
-                       op != "vertex" && op != "attribute_vertex" && op != "attribute_affine" &&
-                       op != "tile_vertex" && op != "vbatch" && !pixelStage(op))
+                       op != "d16_zero" && op != "mesh_position" && op != "mesh_cascade" &&
+                       op != "mesh_linear" && op != "vertex_flow" && op != "mesh_depth" &&
+                       !selectedStage(op) && !skinStage(op) && op != "vertex" && op != "attribute_vertex" &&
+                       op != "attribute_affine" && op != "tile_vertex" && op != "vbatch" && !pixelStage(op))
                     : !input)
                 return false;
             continue;
@@ -2505,6 +2522,29 @@ float4 legacy(float4 a, float b) {
         k.source = emitMesh(selected);
         if (!selected && !cascade && !linear && !skin)
             k.meshIndirectSource = emitMesh(true);
+        return k;
+    }
+    if (stage == "d16_zero") {
+        const auto &h = ir.operations.front(), &store = ir.operations.back();
+        if (mode != Reduction::Direct || ir.blocks.size() != 3 || count != 2 || h.width != 64 ||
+            h.stride != 1 || h.table != 5 || std::string_view(store.name) != "buffer_store_format_d16_xyzw" ||
+            store.block != 1 || store.index != 7 || store.width != 2 || store.table != 4 || store.offset ||
+            store.stride != 4 || store.displacement) {
+            ir.rejection = "lower:d16-zero";
+            return {Route::Fallback};
+        }
+        Kernel k{Route::Metal};
+        k.threads = h.width;
+        k.guarded = true;
+        k.d16ZeroRoot = h.table;
+        k.output = {store.table, store.offset, 8};
+        k.source = R"MSL(#include <metal_stdlib>
+using namespace metal;
+kernel void specialized(device uint2 *dst [[buffer(1)]], constant uint2 &range [[buffer(2)]],
+                        uint x [[thread_position_in_grid]]) {
+    if (x < range.y) dst[range.x + x] = uint2(0u);
+}
+)MSL";
         return k;
     }
     if (std::string_view(ir.operations.front().name) == "d16_copy") {

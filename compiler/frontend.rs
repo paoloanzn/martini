@@ -725,7 +725,7 @@ fn specialized_compute(
     if n.wave64 {
         let specialized = match (cs.threads, cs.rsrc2) {
             ([4, 16, 1], 2444) => tile_fill::export(n, p, st, tracked),
-            ([64, 1, 1], 138 | 2442) => d16_copy::export(n, p, st, tracked),
+            ([64, 1, 1], 138 | 142 | 2442) => d16::export(n, p, st, tracked),
             _ => None,
         };
         if let Some(out) = specialized {
@@ -1426,7 +1426,7 @@ mod pixel_ops {
 
 // D16 is register packing, not a byte-copy guarantee. A blit requires
 // independently verified identity integer views and nonwrapping ranges.
-mod d16_copy {
+mod d16 {
     use super::*;
     use Operand::Const;
     use pixel_ops::{check, load, s, sop, v, valu};
@@ -1443,8 +1443,7 @@ mod d16_copy {
         Rows = 4,   // 4x < C3; (4x + 8*(C1,C0) + ((C6+y)*C5+C7,y*C3)) >> 2
     }
 
-    fn code(p: &Program, st: &Structured, variant: Variant) -> Option<()> {
-        use Variant::*;
+    fn guarded(p: &Program, st: &Structured) -> Option<()> {
         let [entry, body, end] = p.blocks.as_slice() else {
             return None;
         };
@@ -1478,6 +1477,145 @@ mod d16_copy {
         {
             return None;
         }
+        let cmp = entry.insts.iter().rev().nth(1)?;
+        let active = Atom::Lane(cmp.write(Reg::S(126))?);
+        if st.bools.node(*when)? != (active, Bool::TRUE, Bool::FALSE)
+            || st.bools.node(st.reach[1])? != (active, Bool::FALSE, Bool::TRUE)
+        {
+            return None;
+        }
+        for exec in [Reg::S(126), Reg::S(127)] {
+            let mask = cmp.write(exec)?;
+            if entry.insts.last()?.read(exec)? != mask
+                || body.insts.iter().any(|i| {
+                    matches!(i.fields, Fields::Buffer { .. }) && i.read(exec) != Some(mask)
+                })
+            {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn access(data: u8, addr: u8, base: u8) -> Fields {
+        Fields::Buffer {
+            data: Some(Operand::Vector {
+                reg: data,
+                dwords: 2,
+            }),
+            addr: v(addr),
+            rsrc: s(base, 4),
+            soffset: Const(128),
+            offset: 0,
+            offen: false,
+            idxen: true,
+            format: None,
+            lds: false,
+            tfe: false,
+            cache: Default::default(),
+        }
+    }
+
+    // A single zero store. Save the base before s5 becomes the high half
+    // of the table address. The limit is in lanes, not bytes or blocks.
+    fn zero(n: &winmac_shader::NativeProgram, p: &Program, res: &Resources) -> Option<Vec<Record>> {
+        let [entry, body, end] = p.blocks.as_slice() else {
+            return None;
+        };
+        let setup = [
+            ("v_lshl_add_u32", valu(v(0), &[s(7, 1), Const(134), v(0)])),
+            ("s_mov_b32", sop(s(2, 1), &[s(5, 1)])),
+            ("v_cmpx_gt_u32", valu(s(126, 2), &[s(6, 1), v(0)])),
+            ("s_cbranch_execz", Fields::Sopp { imm: 12 }),
+        ];
+        let ops = [
+            ("s_mov_b32", sop(s(5, 1), &[Const(128)])),
+            ("v_lshlrev_b32", valu(v(0), &[Const(130), v(0)])),
+            ("s_load_dwordx4", load(s(4, 4), s(4, 2), 0)),
+            ("v_mov_b32", valu(v(1), &[Const(128)])),
+            ("v_lshl_add_u32", valu(v(0), &[s(2, 1), Const(131), v(0)])),
+            ("v_lshrrev_b32", valu(v(2), &[Const(130), v(0)])),
+            ("v_mov_b32", valu(v(0), &[Const(128)])),
+            ("buffer_store_format_d16_xyzw", access(0, 2, 4)),
+        ];
+        let inputs = p.inputs.iter().copied().collect();
+        let defs = check(&entry.insts, &setup, inputs)?;
+        let defs = check(&body.insts, &ops, defs)?;
+        check(&end.insts, &[("s_endpgm", Fields::Sopp { imm: 0 })], defs)?;
+        let store = &body.insts[7];
+        for (reg, site) in [(0, 6), (1, 3), (2, 5)] {
+            if store.read(Reg::V(reg))? != body.insts[site].write(Reg::V(reg))? {
+                return None;
+            }
+        }
+        let [table, roots] = n.layout.as_slice() else {
+            return None;
+        };
+        let [dst, cb] = n.used.as_slice() else {
+            return None;
+        };
+        for (root, used, kind, ty, user, words, stride) in [
+            (table, dst, ResourceType::Uav, RootType::Table, 4, 1, 4),
+            (roots, cb, ResourceType::Cbv, RootType::Constants, 5, 2, 0),
+        ] {
+            if (
+                root.root,
+                root.user_data,
+                root.sgprs,
+                root.table_offset_dwords,
+            ) != (ty, user, words, 0)
+                || (
+                    used.kind,
+                    used.root,
+                    used.user_data,
+                    used.table_offset_dwords,
+                ) != (kind, ty, user, 0)
+                || (used.slot, used.lower_bound, used.stride, used.dwords)
+                    != (root.slot, root.base_register, stride, 4)
+            {
+                return None;
+            }
+        }
+        let io = io::raise(p, n).ok()?;
+        let input = |reg| p.inputs.iter().find(|(r, _)| *r == reg).map(|(_, id)| *id);
+        if io.inputs
+            != [
+                (input(Reg::S(7))?, io::Input::GroupId(0)),
+                (input(Reg::V(0))?, io::Input::ThreadIdInGroup(0)),
+            ]
+            || !io.exports.is_empty()
+            || !io.interps.is_empty()
+            || table.slot == roots.slot
+            || res.params
+                != [
+                    (input(Reg::S(4))?, 0, 0),
+                    (input(Reg::S(5))?, 1, 0),
+                    (input(Reg::S(6))?, 1, 1),
+                ]
+            || res.scalar.len() != 1
+            || res.scalar[0].0 != (1, 2)
+            || res.descriptors.len() != 1
+            || !store.writes.is_empty()
+        {
+            return None;
+        }
+        let mut header = Record::new("d16_zero")?;
+        header.width = 64;
+        header.stride = 1;
+        header.table = roots.user_data.into();
+        let mut out = Record::new(store.name())?;
+        binding(&mut out, n, res, (1, 7), ResourceType::Uav, 4)?;
+        out.block = 1;
+        out.index = 7;
+        out.width = 2;
+        Some(vec![header, out])
+    }
+
+    fn code(p: &Program, variant: Variant) -> Option<()> {
+        use Variant::*;
+        let [entry, body, end] = p.blocks.as_slice() else {
+            return None;
+        };
         let scalar = |name, dst, a, b| (name, sop(s(dst, 1), &[s(a, 1), b]));
         let mov = |dst, src| ("s_mov_b32", sop(s(dst, 1), &[s(src, 1)]));
         let desc = |dst, offset| ("s_load_dwordx4", load(s(dst, 4), s(4, 2), offset));
@@ -1514,37 +1652,9 @@ mod d16_copy {
             ("s_cbranch_execz", Fields::Sopp { imm: skip }),
         ]);
         let defs = check(&entry.insts, &setup, p.inputs.iter().copied().collect())?;
-        let cmp = &entry.insts[setup.len() - 2];
-        let active = Atom::Lane(cmp.write(Reg::S(126))?);
-        if st.bools.node(*when)? != (active, Bool::TRUE, Bool::FALSE)
-            || st.bools.node(st.reach[1])? != (active, Bool::FALSE, Bool::TRUE)
-        {
-            return None;
-        }
         let data = if variant == Pairs { 0 } else { 1 };
-        let access = |name, addr, base| {
-            (
-                name,
-                Fields::Buffer {
-                    data: Some(Operand::Vector {
-                        reg: data,
-                        dwords: 2,
-                    }),
-                    addr: v(addr),
-                    rsrc: s(base, 4),
-                    soffset: Const(128),
-                    offset: 0,
-                    offen: false,
-                    idxen: true,
-                    format: None,
-                    lds: false,
-                    tfe: false,
-                    cache: Default::default(),
-                },
-            )
-        };
-        let read = |addr, base| access("buffer_load_format_d16_xyzw", addr, base);
-        let write = |addr, base| access("buffer_store_format_d16_xyzw", addr, base);
+        let read = |addr, base| ("buffer_load_format_d16_xyzw", access(data, addr, base));
+        let write = |addr, base| ("buffer_store_format_d16_xyzw", access(data, addr, base));
         let quarter = |r| ("v_lshrrev_b32", valu(v(r), &[Const(130), v(r)]));
         let add = |dst, src| ("v_add_nc_u32", valu(v(dst), &[s(src, 1), v(0)]));
         let scaled = |dst, src, x| {
@@ -1615,12 +1725,7 @@ mod d16_copy {
         }
         for half in 0..2 {
             let reg = Reg::V(data + half);
-            let exec = Reg::S(126 + half);
-            if store.read(reg)? != load.write(reg)?
-                || [entry.insts.last()?, load, store]
-                    .iter()
-                    .any(|i| i.read(exec) != cmp.write(exec))
-            {
+            if store.read(reg)? != load.write(reg)? {
                 return None;
             }
         }
@@ -1702,15 +1807,19 @@ mod d16_copy {
         st: &Structured,
         tracked: Option<&Resources>,
     ) -> Option<Vec<Record>> {
-        let [dst, src, cb] = n.used.as_slice() else {
-            return None;
-        };
         let StageIo::Cs(cs) = &n.io else {
             return None;
         };
         if n.vgprs != 3 {
             return None;
         }
+        guarded(p, st)?;
+        if cs.rsrc2 == 142 {
+            return zero(n, p, tracked?);
+        }
+        let [dst, src, cb] = n.used.as_slice() else {
+            return None;
+        };
         let variant = match (cs.rsrc2, cb.lower_bound) {
             (138, 3) => Variant::Bytes,
             (138, 2) => Variant::Blocks,
@@ -1747,7 +1856,7 @@ mod d16_copy {
                 return None;
             }
         }
-        code(p, st, variant)?;
+        code(p, variant)?;
         let io = io::raise(p, n).ok()?;
         let input = |reg| p.inputs.iter().find(|(r, _)| *r == reg).map(|(_, id)| *id);
         let mut expected = vec![(input(Reg::S(5))?, io::Input::GroupId(0))];

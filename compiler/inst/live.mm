@@ -138,8 +138,8 @@ static bool dispatchProgram(id<MTLComputePipelineState> stock, id<MTLBuffer> hea
     auto &k = *p->kernel;
     if (k.route != native::Route::Metal)
         return record("winmac:compiler");
-    if (k.isFlow() || k.d16Copy || k.image || k.scatter || k.columns || k.tileFill || k.r32Input ||
-        k.r32Output)
+    if (k.isFlow() || k.d16Copy || k.d16ZeroRoot || k.image || k.scatter || k.columns || k.tileFill ||
+        k.r32Input || k.r32Output)
         return record("winmac:contract");
     if (!groups.width || groups.width > 65535 || groups.height != 1 || groups.depth != 1 || k.rows != 1 ||
         threads.width != k.threads || threads.height != 1 || threads.depth != 1)

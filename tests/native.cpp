@@ -1935,6 +1935,74 @@ int main(int argc, char **argv) {
         assert(pair(texel, consumer).route == Route::Fallback);
     }
     {
+        auto program = load("6a04b371a8e2");
+        native::Coverage ir;
+        auto zero = native::compile(program, {}, native::Reduction::Direct, &ir);
+        assert(zero.route == Route::Metal && zero.d16ZeroRoot == 5 && zero.guarded && !zero.d16Copy);
+        assert((zero.output == native::Binding{4, 0, 8}) && !zero.input.step && !zero.uniform.step);
+        assert(ir.validSSA() && ir.validSites() && ir.blocks.size() == 3 && ir.operations.size() == 2);
+        assert(ir.counts.at("buffer_store_format_d16_xyzw") == 1 && ir.operations.back().width == 2);
+        assert(!zero.accepts(64, 0, SIZE_MAX, 0, true));
+        assert(native::compile(program, {}, native::Reduction::Packed).route == Route::Fallback);
+        assert(!native::compile(load("13c8daa0bad7"), {}).d16ZeroRoot); // Same guard, arithmetic on loads.
+        uint32_t roots[] = {0, 0, 0, 0, 32, 3, 67};
+        native::CopyView dst{1, 16, 73 * 8, 608, true};
+        auto range = zero.d16ZeroRange({2, 1, 1}, dst, roots);
+        assert(range && (*range)[0] == 6 && (*range)[1] == 67);
+        assert(!zero.d16ZeroRange({2, 1, 1}, dst, std::span(roots).first(6)));
+        for (auto grid : {std::array{0u, 1u, 1u}, {65536u, 1u, 1u}, {1u, 2u, 1u}, {1u, 1u, 2u}})
+            assert(!zero.d16ZeroRange(grid, dst, roots));
+        for (auto invalid : {native::CopyView{0, 16, 584, 608, true},
+                             {1, 16, 584, 608, false},
+                             {1, 8, 584, 608, true},
+                             {1, 12, 584, 608, true},
+                             {1, 16, 585, 608, true},
+                             {1, 16, 584, 599, true},
+                             {1, 16, 576, 608, true}})
+            assert(!zero.d16ZeroRange({2, 1, 1}, invalid, roots));
+        roots[4]++;
+        assert(!zero.d16ZeroRange({2, 1, 1}, dst, roots));
+        roots[4]--;
+        roots[6] = 0;
+        assert(!zero.d16ZeroRange({2, 1, 1}, dst, roots));
+        // The last eight-byte element fits; the next one wraps the effective byte offset.
+        native::CopyView large{1, 0, 1ull << 34, 1ull << 34, true};
+        roots[5] = UINT32_MAX >> 4;
+        roots[6] = 2;
+        assert(zero.d16ZeroRange({1, 1, 1}, large, roots));
+        roots[6]++;
+        assert(!zero.d16ZeroRange({1, 1, 1}, large, roots));
+        roots[5] = UINT32_MAX >> 3; // Original add wraps as well.
+        assert(!zero.d16ZeroRange({1, 1, 1}, large, roots));
+        roots[5]++;
+        roots[6] = 1;
+        assert(!zero.d16ZeroRange({1, 1, 1}, large, roots));
+
+        // Compare the validated Metal range to the original per-lane shifts and both packed words.
+        for (unsigned groups : {1u, 8u, 61u}) {
+            unsigned lanes = 64 * groups;
+            for (unsigned limit : {1u, 31u, 32u, 33u, 65u, lanes - 1, lanes, UINT32_MAX}) {
+                roots[5] = 7;
+                roots[6] = limit;
+                dst.bytes = (lanes + 14) * 8;
+                dst.allocationBytes = dst.offset + dst.bytes + 16;
+                auto args = zero.d16ZeroRange({groups, 1, 1}, dst, roots);
+                assert(args && (*args)[0] + (*args)[1] <= dst.bytes / 8);
+                std::vector<uint32_t> expected(dst.allocationBytes / 4, 0x7c018000u);
+                auto actual = expected;
+                for (unsigned x = 0; x < lanes; ++x) {
+                    if (x < limit) {
+                        auto index = ((roots[5] << 3) + (x << 2)) >> 2;
+                        auto word = dst.offset / 4 + 2 * index;
+                        expected[word] = expected[word + 1] = 0;
+                    }
+                }
+                std::fill_n(actual.begin() + dst.offset / 4 + 2 * (*args)[0], 2 * (*args)[1], 0u);
+                assert(actual == expected);
+            }
+        }
+    }
+    {
         native::CopyView src{1, 16, 512, 528, true}, dst{2, 0, 512, 512, true};
         auto bytes = native::compile(load("7dfd9a07e164"), {});
         uint32_t params[] = {4, 8, 248, 0};
