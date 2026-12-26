@@ -362,9 +362,15 @@ void rawFlow(const std::filesystem::path &containers, id<MTLDevice> device, id<M
             throw std::runtime_error("wrong live flow route");
         for (size_t i = 0; i < 3; ++i) {
             std::vector<uint32_t> reference(320, 0xa5a5a5a5u);
-            for (size_t x = 0; expected && x < (i == 1 ? 2 : 32); ++x) {
-                reference[4 + x * 8] = 0;
-                reference[5 + x * 8] = reference[6 + x * 8] = 1;
+            for (size_t j = 0; expected && j < 3; ++j) {
+                auto offset = entries[j].gpuAddress - buffers[i].gpuAddress;
+                if (offset >= buffers[i].length)
+                    continue;
+                for (size_t x = 0; x < (j == 1 ? 2 : 32); ++x) {
+                    size_t first = offset / 4 + x * 8;
+                    reference.at(first) = 0;
+                    reference.at(first + 1) = reference.at(first + 2) = 1;
+                }
             }
             if (memcmp(reference.data(), buffers[i].contents, buffers[i].length))
                 throw std::runtime_error("flow store or padding mismatch");
@@ -378,6 +384,12 @@ void rawFlow(const std::filesystem::path &containers, id<MTLDevice> device, id<M
     check(false);
     entries[2].gpuAddress = buffers[2].gpuAddress + 16;
     check(true);
+    // Real free-roam layout: two output descriptors in one backing allocation.
+    entries[2].bytes = 1024;
+    entries[1] = {entries[2].gpuAddress + 1024, 0, 64};
+    check(true);
+    entries[1].gpuAddress -= 4;
+    check(false); // The overlap is in padding; full descriptors must still be disjoint.
     for (auto buffer : buffers)
         martini_buffer(buffer, false);
 }

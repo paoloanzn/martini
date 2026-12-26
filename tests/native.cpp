@@ -119,6 +119,17 @@ static void checkRawFlow(std::span<const uint8_t> program) {
         ++view.bytes;
     }
     auto original = views[0];
+    views[0] = {2, 1004, false, 1004};
+    assert(launch()); // Adjacent suballocations, higher offset visited first.
+    views[0].offset -= 4;
+    assert(!launch());
+    views[0] = original;
+    auto shortView = views[2];
+    views[2] = {1, 44, false, 1008};
+    assert(launch());
+    views[2].offset -= 4;
+    assert(!launch());
+    views[2] = shortView;
     for (auto invalid : {native::FlowView{0, 1004, false},
                          {2, 1004, false},
                          {1, 1004, false, 2},

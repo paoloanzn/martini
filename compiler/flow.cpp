@@ -22,11 +22,19 @@ bool Kernel::acceptsFlow(const FlowDispatch &d, std::span<const FlowView> views,
             return false;
     for (size_t i = 0; i < views.size(); ++i) {
         auto &v = views[i];
-        if (!v.allocation || v.bytes < flow[i].minimumBytes || (flow[i].typed && !v.identityR32Uint))
+        if (!v.allocation || v.bytes < flow[i].minimumBytes || v.bytes > SIZE_MAX - v.offset ||
+            (flow[i].typed && !v.identityR32Uint))
             return false;
-        for (auto &previous : views.first(i))
-            if (previous.allocation == v.allocation)
+        for (size_t j = 0; j < i; ++j) {
+            auto &previous = views[j];
+            if (previous.allocation != v.allocation)
+                continue;
+            // WinMac suballocates independent raw UAVs from the same buffer.
+            // Only the raw-store proof supplies exact view offsets and extents.
+            if (!flow[i].laneStride || !flow[j].laneStride ||
+                (previous.offset < v.offset + v.bytes && v.offset < previous.offset + previous.bytes))
                 return false;
+        }
     }
     for (size_t i = 0; i < textures.size(); ++i) {
         auto &tex = textures[i];
@@ -48,8 +56,7 @@ bool Kernel::acceptsRawFlow(FlowDispatch d, std::span<const FlowView> views) con
         auto &slot = flow[i];
         auto &view = views[i];
         if (!slot.write || slot.typed || slot.binding.step != 1 || !slot.laneStride || slot.laneStride % 4 ||
-            slot.minimumBytes > slot.laneStride || view.identityR32Uint || view.offset % 4 ||
-            view.bytes > SIZE_MAX - view.offset)
+            slot.minimumBytes > slot.laneStride || view.identityR32Uint || view.offset % 4)
             return false;
         auto count = std::min<uint64_t>(lanes, slot.laneLimit);
         if (!count)
