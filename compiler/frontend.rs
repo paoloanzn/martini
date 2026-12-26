@@ -8,11 +8,17 @@ use winmac_shader::{
     Container, FourCC, HwStage, ResourceType, RootType, io, native_programs, range, resource,
 };
 
+#[path = "pixel/alpha_extra.rs"]
 mod alpha_extra;
+#[path = "pixel/entity.rs"]
 mod entity;
+#[path = "flow/flow.rs"]
 mod flow;
+#[path = "pixel/glare.rs"]
 mod glare;
+#[path = "mesh/mesh.rs"]
 mod mesh;
+#[path = "vertex/vbatch.rs"]
 mod vbatch;
 
 // Mirror of Record in compiler.h. Source operands are SSA numbers or
