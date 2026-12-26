@@ -1423,6 +1423,11 @@ fragment float4 probeZ(float4 p [[position]]) { return float4(p.z); }
         auto fragment = compile("95/9563f2de8e846c9388941ccf4225491076180ad6047c91839c58d12a9eb0365f.bin",
                                 "19c0d50279a508ad14a4c11e61ee7d23da883418da27ab5f01c93f4deb33838f",
                                 native::Route::EntityMask, @"specialized");
+        auto direct = compile("0d/0df87774f7865ac49be915e6e89e1959bd6d5bc0e7ac3c9912fec64ec9714cc8.bin",
+                              "19d1400c1017add78e73796cc5b669af27d829d140ecb4e73cad6763fcff8d7f",
+                              native::Route::EntityMask, @"specialized");
+        if (fragment.kernel.entityDirect || !direct.kernel.entityDirect)
+            throw std::runtime_error("unexpected entity mask specialization");
         const native::EntityDraw draw{.width = width,
                                       .height = height,
                                       .vertexCount = 3,
@@ -1441,27 +1446,28 @@ fragment float4 probeZ(float4 p [[position]]) { return float4(p.z); }
         constexpr unsigned rows = (quadH + 15) / 16, maskW = 37, maskH = 2;
         std::array<uint32_t, 6> ids{};
         std::array<uint32_t, 28> flags{};
-        std::array<uint32_t, 36> indices{};
+        constexpr unsigned entity = 0x0102;
+        std::array<uint32_t, (entity + 1) * 12> indices{};
         std::array<uint32_t, 32> records{};
         std::array<uint32_t, 227> dimensions{};
-        ids[5] = 2;
+        ids[5] = entity;
         flags[27] = 6;
-        indices[2 * 12 + 3] = 0x00030001;
+        indices[entity * 12 + 3] = 0x00030001;
         records[3 * 8 + 4] = 0xffc97f03;
         records[3 * 8] = 0xbafead35;
         dimensions[225] = maskW;
         dimensions[226] = maskH;
-        const native::EntityBindings bindings{.ids = ids,
-                                              .flags = flags,
-                                              .indices = indices,
-                                              .records = records,
-                                              .dimensions = dimensions,
-                                              .extents = {{{quadW, quadH}, {quadW, quadH}, {quadW, quadH},
-                                                           {quadW, rows}, {quadW, rows}}},
-                                              .verifiedViews = true,
-                                              .immutable = true,
-                                              .disjoint = true,
-                                              .depthAllZero = true};
+        const native::EntityBindings bindings{
+            .ids = ids,
+            .flags = flags,
+            .indices = indices,
+            .records = records,
+            .dimensions = dimensions,
+            .extents = {{{quadW, quadH}, {quadW, quadH}, {quadW, quadH}, {quadW, rows}, {quadW, rows}}},
+            .verifiedViews = true,
+            .immutable = true,
+            .disjoint = true,
+            .depthAllZero = true};
         auto maskDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
                                                                            width:quadW
                                                                           height:rows
@@ -1485,19 +1491,49 @@ fragment float4 probeZ(float4 p [[position]]) { return float4(p.z); }
                         mipmapLevel:0
                           withBytes:t ? b.data() : a.data()
                         bytesPerRow:quadW * 4];
-        for (const auto &vertex : vertices) {
-            auto packed = native::entityMask(vertex.kernel, fragment.kernel, draw, bindings);
-            if (packed.has_value() != vertex.kernel.fullscreenUV)
-                throw std::runtime_error(std::string("unexpected entity mask link: ") + vertex.path);
-            if (!packed)
-                continue;
-            auto shortView = bindings;
-            shortView.extents[2][1] = height;
-            if (native::entityMask(vertex.kernel, fragment.kernel, draw, shortView))
-                throw std::runtime_error("accepted truncated entity WQM view");
+        // Direct reads use covered pixels, not the padded helper extent. Vary each ID byte
+        // independently and include equality at both fullscreen depths (zero and one).
+        std::array<uint32_t, width * height> ba{};
+        std::array<uint8_t, width * height> exclusion{};
+        std::array<float, width * height> depth{};
+        for (unsigned i = 0; i < ba.size(); ++i) {
+            unsigned id = i % 3 == 0 ? entity : i % 3 == 1 ? entity ^ 1u : entity ^ 0x100u;
+            ba[i] = (id << 16) | 0x7fa5u;
+            exclusion[i] = i % 5 == 0 ? 1 : 0;
+            depth[i] = float(i % 4) * 0.5f;
+        }
+        auto input = [&](MTLPixelFormat format, const auto &data) {
+            MTLTextureDescriptor *d = [desc copy];
+            d.pixelFormat = format;
+            d.usage = MTLTextureUsageShaderRead;
+            auto texture = [device newTextureWithDescriptor:d];
+            if (!texture)
+                throw std::runtime_error("missing direct entity texture");
+            [texture replaceRegion:region
+                       mipmapLevel:0
+                         withBytes:data.data()
+                       bytesPerRow:width * sizeof(data[0])];
+            return texture;
+        };
+        auto raw = input(MTLPixelFormatRGBA8Uint, ba);
+        auto excluded = input(MTLPixelFormatR8Unorm, exclusion);
+        auto depths = input(MTLPixelFormatR32Float, depth);
+        auto compare = [&](const Stage &vertex, const Stage &shader, std::span<const uint32_t> params) {
+            // No value means discard: both seeded targets must survive, even on mask disagreement.
+            auto scaleAt = [&](unsigned pixel) -> std::optional<float> {
+                if (!shader.kernel.entityDirect)
+                    return splat;
+                bool same = ba[pixel] >> 16 == entity;
+                uint8_t alpha = records[3 * 8 + 1] >> 16;
+                bool behind = !same && (vertex.kernel.fullscreenFar ? 1.f : 0.f) < depth[pixel];
+                if ((same && (flags[27] & 1)) || (alpha && exclusion[pixel]) || (behind && !alpha))
+                    return std::nullopt;
+                float fade = behind ? splat * float(alpha) : 0.f;
+                return splat * (1.f - fade);
+            };
             auto pipeline = [MTLRenderPipelineDescriptor new];
             pipeline.vertexFunction = vertex.function;
-            pipeline.fragmentFunction = fragment.function;
+            pipeline.fragmentFunction = shader.function;
             auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
             for (unsigned t = 0; t < 2; ++t) {
                 pipeline.colorAttachments[t].pixelFormat = targets[t].pixelFormat;
@@ -1516,7 +1552,9 @@ fragment float4 probeZ(float4 p [[position]]) { return float4(p.z); }
                 for (unsigned t = 0; t < 2; ++t) {
                     for (unsigned i = 0; i < pixels.size(); ++i)
                         pixels[i] = seed(t, i);
-                    [targets[t] replaceRegion:region mipmapLevel:0 withBytes:pixels.data()
+                    [targets[t] replaceRegion:region
+                                  mipmapLevel:0
+                                    withBytes:pixels.data()
                                   bytesPerRow:width * (t ? 8 : 16)];
                 }
                 auto cb = [queue commandBuffer];
@@ -1525,9 +1563,14 @@ fragment float4 probeZ(float4 p [[position]]) { return float4(p.z); }
                 [enc setCullMode:MTLCullModeNone];
                 if (!full)
                     [enc setScissorRect:scissor];
-                [enc setFragmentBytes:packed->data() length:sizeof(*packed) atIndex:0];
+                [enc setFragmentBytes:params.data() length:params.size_bytes() atIndex:0];
                 for (unsigned t = 0; t < 2; ++t)
                     [enc setFragmentTexture:masks[t] atIndex:t];
+                if (shader.kernel.entityDirect) {
+                    [enc setFragmentTexture:raw atIndex:2];
+                    [enc setFragmentTexture:excluded atIndex:3];
+                    [enc setFragmentTexture:depths atIndex:4];
+                }
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 [enc endEncoding];
                 [cb commit];
@@ -1543,20 +1586,52 @@ fragment float4 probeZ(float4 p [[position]]) { return float4(p.z); }
                     for (unsigned i = 0; i < width * height * channels; ++i) {
                         unsigned x = i / channels % width, y = i / channels / width;
                         uint32_t expected = seed(t, i);
-                        if (full || inScissor(x, y)) {
+                        if (auto scale = scaleAt(i / channels); scale && (full || inScissor(x, y))) {
                             unsigned j = std::min(y / 16, maskH - 1) * quadW + std::min(x, maskW - 1);
                             bool equal = ((a[j] ^ b[j]) & (1u << (y % 16))) == 0;
                             uint8_t byte = records[3 * 8 + (t ? 0 : 4)] >> (8 * (i % channels));
-                            expected = equal ? std::bit_cast<uint32_t>(float(byte) * splat) : 0u;
+                            expected = equal ? std::bit_cast<uint32_t>(float(byte) * *scale) : 0u;
                         }
                         if (pixels[i] != expected)
-                            throw std::runtime_error("entity mask MRT" + std::to_string(t) +
-                                                     " mismatch at word " + std::to_string(i));
+                            throw std::runtime_error(std::string(shader.path) + " entity mask MRT" +
+                                                     std::to_string(t) + " mismatch at word " +
+                                                     std::to_string(i));
                     }
                 }
             }
+        };
+        for (const auto &vertex : vertices) {
+            auto packed = native::entityMask(vertex.kernel, fragment.kernel, draw, bindings);
+            if (packed.has_value() != vertex.kernel.fullscreenUV)
+                throw std::runtime_error(std::string("unexpected entity mask link: ") + vertex.path);
+            if (!packed)
+                continue;
+            auto shortView = bindings;
+            shortView.extents[2][1] = height;
+            if (native::entityMask(vertex.kernel, fragment.kernel, draw, shortView))
+                throw std::runtime_error("accepted truncated entity WQM view");
+            compare(vertex, fragment, *packed);
         }
-        puts("Entity mask matched both targets byte-for-byte with clamping and partial scissor");
+        auto exact = bindings;
+        for (unsigned i = 0; i < 3; ++i)
+            exact.extents[i] = {width, height};
+        exact.depthAllZero = false;
+        exact.safeDepth = exact.exactBA = true;
+        for (unsigned alpha : {0u, 103u}) {
+            records[3 * 8 + 1] = 0xc3007e45u | (alpha << 16);
+            for (unsigned bits : {4u, 5u}) {
+                flags[27] = bits;
+                for (const auto &vertex : vertices) {
+                    auto packed = native::directEntityMask(vertex.kernel, direct.kernel, draw, exact);
+                    if (!packed)
+                        throw std::runtime_error(std::string("unexpected direct entity mask link: ") +
+                                                 vertex.path);
+                    compare(vertex, direct, *packed);
+                }
+            }
+        }
+        puts("Entity masks matched both targets byte-for-byte with clamping, discards, fade and partial "
+             "scissor");
     }
     constexpr struct {
         const char *path, *sha;

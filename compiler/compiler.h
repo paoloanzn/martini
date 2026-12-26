@@ -99,6 +99,7 @@ struct Kernel {
     // SRV spans required by canLinkDepth, not Metal arguments.
     Binding depthFrame{}, depthThreshold{};
     Binding entityID{}, entityFlags{};
+    bool entityDirect = false;
     unsigned colorWords = 0;
     std::array<uint32_t, 4> colorBits{}; // Exact R32Float or RGBA32Float bits.
     std::array<unsigned, 4> attributeWidths{};
@@ -290,6 +291,8 @@ struct EntityBindings {
     std::span<const uint32_t> ids{}, flags{}, indices{}, records{}, dimensions{};
     std::array<std::array<unsigned, 2>, 5> extents{};
     bool verifiedViews = false, immutable = false, disjoint = false, depthAllZero = false;
+    // Direct only: normal finite or zero depth; original BA conversion recovers the raw bytes.
+    bool safeDepth = false, exactBA = false;
 };
 struct EntityDraw {
     unsigned width = 0, height = 0, firstVertex = 0, vertexCount = 0;
@@ -301,6 +304,11 @@ struct EntityDraw {
 // buffer(0) and the two frozen R32Uint masks at textures 0 and 1.
 std::optional<std::array<uint32_t, 4>> entityMask(const Kernel &vertex, const Kernel &fragment,
                                                   const EntityDraw &draw, const EntityBindings &bindings);
+// Direct path: first four words as above followed by ID, flags, record byte 6, zero.
+// Also bind raw RGBA8Uint BA, R8Unorm exclusion and R32Float depth at textures 2–4.
+std::optional<std::array<uint32_t, 8>> directEntityMask(const Kernel &vertex, const Kernel &fragment,
+                                                        const EntityDraw &draw,
+                                                        const EntityBindings &bindings);
 // Two distinct RGBA32Float targets; raster XY must address the same pixels
 // as the original draw. No target may alias the immutable SRV snapshot.
 struct ParityDraw {

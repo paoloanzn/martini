@@ -138,9 +138,10 @@ static int one(id<MTLDevice> device, const fs::path &root, std::string_view pref
     }
     if (k.route == native::Route::EntityMask && device) {
         verifyGraphics(device, k);
-        printf(
-            "entityMask: ID and flags at table 9 + %u/%u; packed uint4 at buffer(0), masks at textures 0/1\n",
-            k.entityID.offset, k.entityFlags.offset);
+        printf("%s: ID and flags at table 9 + %u/%u; params at buffer(0), masks at textures 0/1\n",
+               k.entityDirect ? "directEntityMask" : "entityMask", k.entityID.offset, k.entityFlags.offset);
+        if (k.entityDirect)
+            puts("  bind raw BA, exclusion and depth at textures 2–4");
         puts(k.source.c_str());
         return 0;
     }
@@ -248,7 +249,7 @@ int main(int argc, char **argv) try {
         unsigned pixels = 0, pixelFallback = 0, uniforms = 0, parity = 0, radial = 0, alpha = 0,
                  materials = 0, depths = 0, entities = 0;
         std::string verifiedFragment, verifiedVertices[2];
-        bool verifiedMesh[2][5]{}, verifiedUniform[2]{};
+        bool verifiedMesh[2][5]{}, verifiedUniform[2]{}, verifiedEntity[2]{};
         unsigned vertices = 0, attributes = 0, tileVertices = 0, vertexFallback = 0, meshes = 0,
                  meshCandidates = 0;
         fs::create_directories(".build/native");
@@ -297,7 +298,7 @@ int main(int argc, char **argv) try {
                         label = k.radialBypass ? "radial-bypass" : "radial-depth";
                         break;
                     case native::Route::EntityMask:
-                        label = "entity-mask";
+                        label = k.entityDirect ? "entity-direct" : "entity-mask";
                         break;
                     case native::Route::Parity:
                         label = "parity";
@@ -405,8 +406,10 @@ int main(int argc, char **argv) try {
                     ++radial;
                     continue;
                 case native::Route::EntityMask:
-                    if (!entities)
+                    if (!verifiedEntity[k.entityDirect]) {
                         verifyGraphics(device, k);
+                        verifiedEntity[k.entityDirect] = true;
+                    }
                     ++entities;
                     continue;
                 case native::Route::Parity:
