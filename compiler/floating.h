@@ -12,6 +12,12 @@ int fpKey(int x) { return x ^ ((x >> 31) & 0x7fffffff); }
 int fpKey(float x) { return fpKey(as_type<int>(x)); }
 uint fpMin(float a,float b) { return as_type<uint>(fpKey(min(fpKey(a),fpKey(b)))); }
 uint fpMax(float a,float b) { return as_type<uint>(fpKey(max(fpKey(a),fpKey(b)))); }
+uint fpMin3(float a,float b,float c) {
+    return as_type<uint>(fpKey(min(min(fpKey(a),fpKey(b)),fpKey(c))));
+}
+uint fpMax3(float a,float b,float c) {
+    return as_type<uint>(fpKey(max(max(fpKey(a),fpKey(b)),fpKey(c))));
+}
 uint fpMedian(float a,float b,float c) {
     int x=fpKey(a), y=fpKey(b), z=fpKey(c);
     return as_type<uint>(fpKey(max(min(x,y),min(max(x,y),z))));
@@ -56,6 +62,9 @@ inline std::optional<std::string> floatExpression(std::string_view op, std::span
 
     const auto a = source(0), b = source(1);
     if (args.size() == 3) {
+        if (op == "v_min3_f32" || op == "v_max3_f32")
+            return std::string(op == "v_min3_f32" ? "fpMin3(" : "fpMax3(") + a + ", " + b + ", " +
+                   source(2) + ")";
         if (op == "v_med3_f32")
             return "fpMedian(" + a + ", " + b + ", " + source(2) + ")";
         if (op == "v_fma_f32" || (op == "v_fmac_f32" && !((absMask | negMask) & 4u)) ||

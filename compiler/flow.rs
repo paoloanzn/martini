@@ -503,7 +503,7 @@ fn vector(i: &Inst, v: &Valu, wave64: bool, values: &mut Values, r: &mut Record)
         "v_cvt_i32_f32" | "v_cvt_u32_f32" => Some((1, 1)),
         "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
         | "v_fmac_f32" => Some((2, 3)),
-        "v_fma_f32" | "v_med3_f32" => Some((3, 7)),
+        "v_fma_f32" | "v_med3_f32" | "v_min3_f32" | "v_max3_f32" => Some((3, 7)),
         "v_max_f32" | "v_min_f32" => Some((2, 3)),
         _ if matches!(
             test,
@@ -729,7 +729,7 @@ fn descriptor(
     base: Operand,
     r: &mut Record,
     store: bool,
-) -> Option<()> {
+) -> Option<ResourceType> {
     let site = (r.block as usize, r.index as usize);
     let Operand::Scalar { code, dwords } = base else {
         return None;
@@ -786,7 +786,7 @@ fn descriptor(
     {
         return None;
     }
-    Some(())
+    Some(u.kind)
 }
 
 // XY can be contiguous or two independent VGPR operands. Resolve both
@@ -821,21 +821,24 @@ fn memory(
             offset,
             soffset,
             cache,
-        } if (matches!(
+        } if matches!(
             (i.name(), *dwords),
             ("s_buffer_load_dword", 1)
                 | ("s_buffer_load_dwordx2", 2)
                 | ("s_buffer_load_dwordx4", 4)
-        ) || (n.stage == HwStage::Vs
-            && matches!(
-                (i.name(), *dwords),
-                ("s_buffer_load_dwordx8", 8) | ("s_buffer_load_dwordx16", 16)
-            )))
-            && *offset >= 0
+                | ("s_buffer_load_dwordx8", 8)
+                | ("s_buffer_load_dwordx16", 16)
+        ) && *offset >= 0
             && offset % 4 == 0
             && *cache == Default::default() =>
         {
-            descriptor(n, p, res, i, *base, r, false)?;
+            let kind = descriptor(n, p, res, i, *base, r, false)?;
+            if *dwords > 4 {
+                let static_cbv = kind == ResourceType::Cbv && *soffset == pixel_ops::s(125, 1);
+                if !(n.stage == HwStage::Vs || (n.stage == HwStage::Cs && static_cbv)) {
+                    return None;
+                }
+            }
             // Resolve before defining the result: the offset register may
             // also be the first destination of this very load.
             match *soffset {
@@ -859,7 +862,7 @@ fn memory(
                 if code > 105 {
                     return None;
                 }
-                // Wide vertex reads use graph writes in register order, not
+                // Wide reads use graph writes in register order, not
                 // arithmetic on SSA numbers. Keep the first four in dst.
                 let &(reg, value) = i.writes.get(j as usize)?;
                 if reg != Reg::S(code) || i.writes.len() != usize::from(*dwords) {

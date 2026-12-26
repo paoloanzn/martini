@@ -199,7 +199,8 @@ struct Flow {
     string preamble() const {
         string src = "#include <metal_stdlib>\nusing namespace metal;\n";
         if (std::ranges::any_of(ir.opcodes, [](string_view op) {
-                return op == "v_med3_f32" || op == "v_min_f32" || op == "v_max_f32";
+                return op == "v_med3_f32" || op == "v_min3_f32" || op == "v_max3_f32" ||
+                       op == "v_min_f32" || op == "v_max_f32";
             }))
             src += orderedFloatHelpers;
         return src;

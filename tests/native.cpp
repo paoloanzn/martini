@@ -69,6 +69,17 @@ static void checkFloatExpression() {
     assert(floatExpression("v_fmac_f32", fmac, 1, 1, 0, false) ==
            "as_type<uint>(fma(as_type<float>(((0x80000000u) & 0x7fffffffu) ^ 0x80000000u), "
            "as_type<float>((b)), as_type<float>((old))))");
+    // The third min/max source is explicit and takes both ABS and NEG, unlike FMAC.
+    for (auto op : {"v_min3_f32", "v_max3_f32"}) {
+        assert(!floatExpression(op, two, 0, 0, 0, false));
+        assert(!floatExpression(op, three, 8, 0, 0, false));
+        assert(!floatExpression(op, three, 0, 0, 1, false));
+        assert(!floatExpression(op, three, 0, 0, 0, true));
+        auto expr = floatExpression(op, three, 5, 6, 0, false);
+        assert(expr && expr->ends_with("(as_type<float>((a) & 0x7fffffffu), "
+                                      "as_type<float>(((b)) ^ 0x80000000u), "
+                                      "as_type<float>(((old) & 0x7fffffffu) ^ 0x80000000u))"));
+    }
     auto less = floatExpression("v_cmp_lt_f32", two, 0, 0, 0, false);
     assert(less && less->contains("as_type<float>((a)) < as_type<float>((b))"));
     assert(!floatExpression("v_cmp_lt_f32", three, 0, 0, 0, false));
@@ -2264,6 +2275,8 @@ int main(int argc, char **argv) {
     rejectedFlow("df11dcd012cd", "front:control-flow", "flow.reject.flow-guard", 31);
     rejectedFlow("0deb101f3fa1", "front:control-flow", "flow.reject.flow-branch", 5);
     rejectedFlow("0dec87e3f4dc", "front:control-flow", "flow.reject.flow-loop", 37);
+    // The static eight-word CBV read now passes; the two-channel image load still fails.
+    rejectedFlow("ddff4833d895", "front:s_buffer_load_dwordx8", "flow.reject.image_load", 5);
     // Slots follow first use, not descriptor offset. Repeated CBV loads and stores reuse their slots.
     checkRawFlow(load("6a00f3f2f351"));
     flowCase("6a00f3f2f351", 32, 7,
@@ -2358,6 +2371,22 @@ int main(int argc, char **argv) {
     textureFlow("16a299aaa23d", false, 5, {{0, false}, {64, true}, {32, true}});
     textureFlow("f4ec8e2b4d24", false, 5, {{96, true}, {32, true}, {64, true}, {0, true}});
     textureFlow("40652a3ede00", true, 4, {{0, false}, {32, true}});
+    {
+        // The straight-line specialization fails on coordinate arithmetic. General flow
+        // must keep the original 25 taps and lower both three-input extrema.
+        auto bytes = load("773e5dd5d74e");
+        native::Coverage ir;
+        auto k = native::compile(bytes, {}, native::Reduction::Direct, &ir);
+        assert(k.isFlow() && k.flowFP32 && !k.flowLoop && ir.rejection.empty());
+        assert(ir.validSSA() && ir.validSites() && ir.blocks.size() == 1);
+        assert(k.threads == 8 && k.rows == 8 && k.flow.empty() && k.flowTextures.size() == 2);
+        assert(ir.counts.at("image_load") == 25 && ir.counts.at("v_min3_f32") == 4 &&
+               ir.counts.at("v_max3_f32") == 3);
+        assert(k.source.starts_with("// native:math-safe") && k.source.contains(" = fpMin3(") &&
+               k.source.contains(" = fpMax3("));
+        assert(k.source == native::compile(bytes, {}).source);
+        checkFlow(k);
+    }
     auto checkInitializer = [&](const char *id, unsigned lanes, unsigned bytes, unsigned params) {
         auto code = load(id);
         native::Coverage flow;
