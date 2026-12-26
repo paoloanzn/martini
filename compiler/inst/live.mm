@@ -214,7 +214,9 @@ static bool dispatchProgram(id<MTLComputePipelineState> stock, id<MTLBuffer> hea
     auto &k = *p->kernel;
     if (k.route != native::Route::Metal)
         return record("winmac:compiler");
-    if (k.d16Copy || k.image || k.scatter || k.columns || k.tileFill || k.r32Input || k.r32Output)
+    bool typedCopy = k.d16Copy == 1;
+    if ((k.d16Copy && !typedCopy) || k.image || k.scatter || k.columns || k.tileFill || k.r32Input ||
+        k.r32Output)
         return record("winmac:contract");
     if (!groups.width || groups.width > 65535 || groups.height != 1 || groups.depth != 1 || k.rows != 1 ||
         threads.width != k.threads || threads.height != 1 || threads.depth != 1)
@@ -229,8 +231,9 @@ static bool dispatchProgram(id<MTLComputePipelineState> stock, id<MTLBuffer> hea
             bindings[i] = k.flow[i].binding;
     }
     for (size_t i = 0; i < slots.size(); ++i) {
-        if (!resolve(bindings[i], roots, heap, slots[i], k.d16ZeroRoot && i == 1))
-            return record(k.d16ZeroRoot ? "winmac:typed-view" : "winmac:descriptor");
+        bool typed = (k.d16ZeroRoot && i == 1) || (typedCopy && i < 2);
+        if (!resolve(bindings[i], roots, heap, slots[i], typed))
+            return record(typed ? "winmac:typed-view" : "winmac:descriptor");
         for (size_t j = 0; j < i; ++j)
             if (slots[i].object && slots[j].object && overlaps(slots[i], slots[j]))
                 return record("winmac:alias");
@@ -263,6 +266,10 @@ static bool dispatchProgram(id<MTLComputePipelineState> stock, id<MTLBuffer> hea
             }
             return record("winmac:bounds");
         }
+    } else if (typedCopy) {
+        if (!(slots[0].texture.usage & MTLTextureUsageShaderRead) || slots[0].object == slots[1].object ||
+            slots[2].bytes < k.uniform.step || slots[2].offset % 16 || roots.size() < 10)
+            return record("winmac:bounds");
     } else if (k.d16ZeroRoot) {
         const auto &dst = slots[1];
         auto range =
@@ -272,7 +279,6 @@ static bool dispatchProgram(id<MTLComputePipelineState> stock, id<MTLBuffer> hea
             return record("winmac:bounds");
         if (!prepare(dst.texture, *range))
             return record("winmac:upload");
-        [retain addObject:dst.texture];
     } else if (k.secondOutput.step ? lanes != 1 || !k.acceptsPair(slots[1].bytes, slots[3].bytes)
                                    : !k.accepts(lanes, slots[0].bytes, slots[1].bytes, slots[2].bytes))
         return record("winmac:bounds");
@@ -280,7 +286,8 @@ static bool dispatchProgram(id<MTLComputePipelineState> stock, id<MTLBuffer> hea
         NSError *error = nil;
         auto options = [MTLCompileOptions new];
         options.mathMode = MTLMathModeSafe;
-        auto library = [stock.device newLibraryWithSource:@(k.source.c_str()) options:options error:&error];
+        const char *source = typedCopy ? k.typedCopySource().data() : k.source.c_str();
+        auto library = [stock.device newLibraryWithSource:@(source) options:options error:&error];
         auto function = [library newFunctionWithName:@"specialized"];
         if (function)
             p->pipeline = [stock.device newComputePipelineStateWithFunction:function error:&error];
@@ -292,9 +299,12 @@ static bool dispatchProgram(id<MTLComputePipelineState> stock, id<MTLBuffer> hea
         fprintf(stderr, "martini: native compute %s\n", p->shader.c_str());
     }
     [retain addObject:p->pipeline];
-    for (auto &slot : slots)
+    for (auto &slot : slots) {
         if (slot.object)
             [retain addObject:slot.object];
+        if (slot.texture)
+            [retain addObject:slot.texture];
+    }
     record("martini");
     encode(p->pipeline, slots);
     return true;
@@ -312,6 +322,10 @@ bool martini_dispatch(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelin
         },
         [&](id<MTLComputePipelineState> pipeline, const auto &slots) {
             [encoder setComputePipelineState:pipeline];
+            if (slots[0].texture) {
+                [encoder setTexture:slots[0].texture atIndex:0];
+                [encoder setTexture:slots[1].texture atIndex:1];
+            }
             for (size_t i = 0; i < slots.size(); ++i)
                 if (slots[i].object && !slots[i].texture)
                     [encoder setBuffer:slots[i].object offset:slots[i].offset atIndex:i];
@@ -341,6 +355,10 @@ bool martini_dispatch4(id<MTL4ComputeCommandEncoder> encoder, id<MTL4ArgumentTab
         },
         [&](id<MTLComputePipelineState> pipeline, const auto &slots) {
             [encoder setComputePipelineState:pipeline];
+            if (slots[0].texture) {
+                [table setTexture:slots[0].texture.gpuResourceID atIndex:0];
+                [table setTexture:slots[1].texture.gpuResourceID atIndex:1];
+            }
             for (size_t i = 0; i < slots.size(); ++i)
                 if (slots[i].object && !slots[i].texture)
                     [table setAddress:slots[i].object.gpuAddress + slots[i].offset atIndex:i];

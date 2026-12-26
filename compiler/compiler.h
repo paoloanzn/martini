@@ -197,6 +197,8 @@ struct Kernel {
     unsigned threads = 0, rows = 1, depth = 1;
     // D16 copies use view-relative eight-byte elements and frozen CBV words.
     unsigned d16Copy = 0;
+    // Live typed views, with the original CBV evaluated by the GPU at dispatch.
+    std::string_view typedCopySource() const;
     bool acceptsCopy(unsigned groupsX, unsigned groupsY, CopyView src, CopyView dst,
                      std::span<const uint32_t> params) const;
     // Guarded packed zero store. Resolve output from the same frozen roots.

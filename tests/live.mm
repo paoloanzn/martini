@@ -255,8 +255,82 @@ void bridge(const std::filesystem::path &containers, const char *path, const std
     submitAndCheck(batch, zeroName + "\twinmac:typed-view\t2x1x1\t64x1x1\t1\t");
     if (memcmp(reinterpret_cast<void *>(output.cpu), reference.data(), output.len))
         throw std::runtime_error("GPU descriptor replacement mismatch");
-    for (auto handle :
-         {second.handle, view.handle, pipeline.handle, heap.handle, output.handle, input.handle})
+    if (calls[Release](&pipeline.handle))
+        throw std::runtime_error("typed zero pipeline release failed");
+
+    const std::string copyName = "7dfd9a07e164f0119b807c5f75c64c5c02e244b1d06bc13fa1c7a02c759bb7a8";
+    auto bytes = native::read(containers / "7d" / (copyName + ".bin"));
+    dxil = stockDXIL(bytes, true);
+    pipeline = {};
+    pipeline.dxil = uintptr_t(dxil.data());
+    pipeline.len = dxil.size() * 4;
+    pipeline.xbox = uintptr_t(bytes.data());
+    pipeline.xboxLen = bytes.size();
+    decodeHash(copyName, pipeline.hash);
+    if (calls[MakePipeline](&pipeline) || pipeline.ok != 1 || !pipeline.handle || pipeline.x != 64 ||
+        pipeline.y != 1 || pipeline.z != 1)
+        throw std::runtime_error(std::string("D16 copy pipeline: ") + pipeline.err);
+
+    // Reuse the second RGBA16Uint output view. Both UAVs have nonzero FirstElement.
+    auto source = buffer(data.size_bytes()), cbv = buffer(512);
+    memcpy(reinterpret_cast<void *>(source.cpu), data.data(), data.size_bytes());
+    decltype(view) srcView{source.handle, 256, 144, MTLPixelFormatRGBA16Uint, 8, 0, 0, 0};
+    if (calls[BufferView](&srcView) || !srcView.ok || !srcView.id || !srcView.handle)
+        throw std::runtime_error("D16 copy source view");
+    const auto base = roots[4] / 32;
+    auto copyHeap = buffer((base + 3) * sizeof(Entry));
+    auto descriptors = reinterpret_cast<Entry *>(copyHeap.cpu) + base;
+    descriptors[0] = {output.gpu + second.offset, second.id, second.width * second.bytes};
+    descriptors[1] = {source.gpu + srcView.offset, srcView.id, srcView.width * srcView.bytes};
+    descriptors[2] = {cbv.gpu + 256, 0, 256};
+    auto strides = reinterpret_cast<uint32_t *>(input.cpu);
+    strides[base] = strides[base + 1] = 0x80000008u;
+    // Eight constants followed by the full 64-bit stride SRV, even though only root 4 is used.
+    uint32_t copyRoots[] = {0, 0, 0, 0, roots[4], 0, 0, 0, uint32_t(input.gpu), uint32_t(input.gpu >> 32)};
+    static_assert(std::size(copyRoots) == 10);
+    stream[1] = pipeline.handle;
+    stream[2] = copyHeap.handle;
+    stream[4] = uintptr_t(copyRoots);
+    stream[5] = sizeof copyRoots;
+    stream[6] = 2;
+    // K_COPY produces the parameters, not a descriptor. A stale CPU snapshot would copy nothing.
+    constexpr uint32_t params[] = {12, 28, 265, 0};
+    memcpy(reinterpret_cast<void *>(input.cpu + 64), params, sizeof params);
+    batch = {copy, input.handle, 64, cbv.handle, 256, sizeof params};
+    batch.insert(batch.end(), std::begin(stream), std::end(stream));
+    reference.assign(initial.begin(), initial.end());
+    // 4*x < 265 activates 67 lanes, each transferring a full eight-byte element.
+    std::copy_n(data.begin() + srcView.offset / 4 + 2 * 7, 2 * 67,
+                reference.begin() + second.offset / 4 + 2 * 3);
+    auto copyCheck = [&](bool fallback, unsigned samples) {
+        descriptors[1].bytes = srcView.width * srcView.bytes - (fallback ? 8 : 0);
+        memset(reinterpret_cast<void *>(cbv.cpu), 0, cbv.len);
+        memcpy(reinterpret_cast<void *>(output.cpu), initial.data(), output.len);
+        submitAndCheck(batch,
+                       copyName + (fallback ? "\twinmac:typed-view" : "\tmartini") + "\t2x1x1\t64x1x1\t" +
+                           std::to_string(samples) + "\t",
+                       samples);
+        if (memcmp(reinterpret_cast<void *>(output.cpu), reference.data(), output.len) ||
+            memcmp(reinterpret_cast<void *>(source.cpu), data.data(), data.size_bytes()))
+            throw std::runtime_error(std::string("D16 copy mismatch: ") + (fallback ? "stock " : "native ") +
+                                     std::to_string(samples));
+    };
+    for (bool fallback : {true, false}) {
+        copyCheck(fallback, 1);
+        if (memcmp(reinterpret_cast<void *>(cbv.cpu + 256), params, sizeof params))
+            throw std::runtime_error("D16 copy parameters mismatch");
+    }
+    // Distinguish the typed view boundary from the backing allocation. The
+    // first unavailable element is still safely inside the source buffer.
+    constexpr uint32_t tail[] = {4, 4 * (144 - 1), 8, 0};
+    memcpy(reinterpret_cast<void *>(input.cpu + 64), tail, sizeof tail);
+    reference.assign(initial.begin(), initial.end());
+    std::copy_n(data.begin() + srcView.offset / 4 + 2 * 143, 2, reference.begin() + second.offset / 4 + 2);
+    std::fill_n(reference.begin() + second.offset / 4 + 4, 2, 0u);
+    for (bool fallback : {true, false})
+        copyCheck(fallback, 2);
+    for (auto handle : {srcView.handle, source.handle, cbv.handle, copyHeap.handle, second.handle,
+                        view.handle, pipeline.handle, heap.handle, output.handle, input.handle})
         if (calls[Release](&handle))
             throw std::runtime_error("bridge release failed");
     puts("WinMac ABI 41 K_DISPATCH native and stock passed");

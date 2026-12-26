@@ -1827,6 +1827,25 @@ std::optional<std::array<uint32_t, 2>> Kernel::d16ZeroRange(std::array<unsigned,
         return {};
     return std::array{uint32_t(base / 4), count};
 }
+std::string_view Kernel::typedCopySource() const {
+    if (route != Route::Metal || d16Copy != 1)
+        return {};
+    // This is the byte-offset variant. The title adds before shifting, with
+    // unsigned 32-bit wrap. Never hoist the shifts across GPU-produced offsets.
+    return R"(#include <metal_stdlib>
+using namespace metal;
+kernel void specialized(texture_buffer<uint, access::read> src [[texture(0)]],
+                        texture_buffer<uint, access::write> dst [[texture(1)]],
+                        constant uint *p [[buffer(2)]], uint x [[thread_position_in_grid]]) {
+    uint offset = x << 2;
+    if (offset >= p[2]) return;
+    uint from = (p[1] + offset) >> 2;
+    uint to = (p[0] + offset) >> 2;
+    if (to < dst.get_width())
+        dst.write(from < src.get_width() ? src.read(from) : uint4(0), to);
+}
+)";
+}
 bool Kernel::acceptsCopy(unsigned groupsX, unsigned groupsY, CopyView src, CopyView dst,
                          std::span<const uint32_t> p) const {
     if (route != Route::Metal || !d16Copy || d16Copy > 4 || !groupsX || groupsX > 65535 || !groupsY ||
