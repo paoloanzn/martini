@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <objc/runtime.h>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -214,6 +215,8 @@ struct API_AVAILABLE(macos(26.0)) CounterPool {
         id<MTL4CounterHeap> heap;
         uint64_t frequency;
         Slot *next;
+        std::array<void *, 64> tokens;
+        size_t used;
 
         bool prepare(id<MTLDevice> target) {
             if (device != target) {
@@ -226,15 +229,18 @@ struct API_AVAILABLE(macos(26.0)) CounterPool {
             if (!heap) {
                 auto descriptor = [MTL4CounterHeapDescriptor new];
                 descriptor.type = MTL4CounterHeapTypeTimestamp;
-                descriptor.count = 2;
+                descriptor.count = 2 * tokens.size();
                 heap = [device newCounterHeapWithDescriptor:descriptor error:nullptr];
             }
+            used = 0;
+            if (heap)
+                [heap invalidateCounterRange:NSMakeRange(0, 2 * tokens.size())];
             return heap != nil;
         }
     };
 
     std::mutex mutex;
-    std::array<Slot, 256> slots{};
+    std::array<Slot, 64> slots{};
     size_t used = 0;
     Slot *idle = nullptr;
 
@@ -273,31 +279,49 @@ void martini_measure4(id<MTLDevice> device, id<MTL4ComputeCommandEncoder> encode
         encode();
         return;
     }
-    // Like profile(), the pool outlives asynchronous feedback. If a submission is
-    // abandoned before commit, disposing the uncalled block returns its slot.
+    // The bridge creates a fresh completion list at each command-buffer
+    // boundary, including mid-stream flushes. Lease one heap per list.
     static auto *const pool = new CounterPool;
-    __block auto pending = pool->acquire();
-    if (!pending || !pending->prepare(device)) {
+    static char key;
+    NSValue *active = *completions ? objc_getAssociatedObject(*completions, &key) : nil;
+    auto *slot = static_cast<CounterPool::Slot *>(active.pointerValue);
+    if (!slot) {
+        __block auto pending = pool->acquire();
+        if (!pending || !pending->prepare(device)) {
+            encode();
+            return;
+        }
+        slot = pending.get();
+        if (!*completions)
+            *completions = [NSMutableArray new];
+        objc_setAssociatedObject(*completions, &key, [NSValue valueWithPointer:slot],
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        // The block owns the lease even if the submission is abandoned.
+        [*completions addObject:[^(int ok) {
+                        auto done = std::move(pending);
+                        if (!ok || !done)
+                            return;
+                        NSData *bytes = [done->heap resolveCounterRange:NSMakeRange(0, 2 * done->used)];
+                        if (bytes.length < 2 * done->used * sizeof(uint64_t))
+                            return;
+                        auto *ticks = static_cast<const uint64_t *>(bytes.bytes);
+                        for (size_t i = 0; i < done->used; ++i) {
+                            auto start = ticks[2 * i], end = ticks[2 * i + 1];
+                            if (start && end > start && end != UINT64_MAX)
+                                martini_timing(done->tokens[i], (end - start) * (1e9 / done->frequency));
+                        }
+                      } copy]];
+    }
+    if (slot->used == slot->tokens.size() || slot->device != device) {
         encode();
         return;
     }
-    auto heap = pending->heap;
-    [heap invalidateCounterRange:NSMakeRange(0, 2)];
-    [encoder writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:heap atIndex:0];
+    size_t i = slot->used++;
+    slot->tokens[i] = token;
+    [encoder writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:slot->heap atIndex:2 * i];
     encode();
-    [encoder writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:heap atIndex:1];
-    if (!*completions)
-        *completions = [NSMutableArray new];
-    [*completions addObject:[^(int ok) {
-                    auto slot = std::move(pending);
-                    if (!ok || !slot)
-                        return;
-                    NSData *bytes = [slot->heap resolveCounterRange:NSMakeRange(0, 2)];
-                    if (bytes.length < 2 * sizeof(uint64_t))
-                        return;
-                    auto *ticks = static_cast<const uint64_t *>(bytes.bytes);
-                    if (ticks[0] && ticks[1] > ticks[0] && ticks[1] != UINT64_MAX)
-                        martini_timing(token, (ticks[1] - ticks[0]) * (1e9 / slot->frequency));
-                  } copy]];
+    [encoder writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                                  intoHeap:slot->heap
+                                   atIndex:2 * i + 1];
 }
 #endif
