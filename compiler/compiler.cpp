@@ -1205,6 +1205,16 @@ std::optional<uint32_t> parityMask(const Kernel &vertex, const Kernel &fragment,
     }
     return mask;
 }
+bool Kernel::canSkipParity(std::span<const uint32_t> params, bool immutableIdentitySrv,
+                           bool noExternalEffects) const {
+    if (!parityReject || route != Route::PixelFallback || !immutableIdentitySrv || !noExternalEffects ||
+        params.size() < 8)
+        return false;
+    return std::ranges::all_of(params.subspan(4, 4), [](uint32_t bits) {
+        float value = std::bit_cast<float>(bits);
+        return std::isfinite(value) && value < 1.f;
+    });
+}
 bool canClearParity(const Kernel &vertex, const Kernel &fragment, const ParityDraw &draw,
                     std::span<const uint32_t> params, const ClearPass &pass) {
     return pass.fullOverwrite() && parityMask(vertex, fragment, draw, params) == 15u;
@@ -1370,11 +1380,13 @@ bool ClearPass::fullOverwrite() const {
 }
 unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geometry,
                              std::span<const uint32_t> vertices, std::span<const float> object,
-                             std::span<const float> view, MeshRemap mapping) const {
-    if (route != Route::Mesh || (meshCascade && !draw.unobservedParameters) || !draw.groups ||
+                             std::span<const float> view, MeshRemap mapping,
+                             std::span<const uint32_t> origin) const {
+    if (route != Route::Mesh || ((meshCascade || meshLinear) && !draw.unobservedParameters) || !draw.groups ||
         draw.groups > 65535 || !draw.directGrid || !draw.verifiedBindings || !draw.immutable ||
         !draw.depthOnly || !draw.noFragment || !draw.matchingRaster || !draw.preciseMath ||
-        geometry.size() < 3 || vertices.size() < 32 || object.size() < 16 || view.size() < 104)
+        geometry.size() < 3 || vertices.size() < 32 || object.size() < 16 ||
+        view.size() < (meshLinear ? 132u : 104u) || (meshLinear && origin.size() < 56))
         return 0;
     size_t records = geometry[0] & 0x1ffffu, base = 3 + 4 * records;
     if (!records || geometry.size() < base)
@@ -1393,7 +1405,26 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
     // Reject denormals and nonfinite values at each rounding point. The legacy
     // multiply returns positive zero for a zero operand. Keep translation separate.
     auto safe = [](float x) { return std::bit_cast<uint32_t>(x) == 0 || std::isnormal(x); };
-    view = view.subspan(88, 16);
+    std::array<float, 3> camera{}, shift{};
+    std::array<float, 2> tile{}, delta{};
+    if (meshLinear) {
+        for (unsigned j = 0; j < 3; ++j) {
+            camera[j] = view[100 + j];
+            shift[j] = std::bit_cast<float>(origin[52 + j]);
+            if (!safe(camera[j]) || !safe(shift[j]))
+                return 0;
+            if (j < 2) {
+                float scaled = camera[j] / 32.f;
+                tile[j] = std::trunc(scaled);
+                delta[j] = tile[j] - float(int16_t(origin[55] >> (16 * j)));
+                if (!safe(scaled) || !safe(tile[j]) || !safe(delta[j]))
+                    return 0;
+            }
+        }
+        if (!safe(camera[2] - shift[2]))
+            return 0;
+    }
+    view = view.subspan(meshLinear ? 116 : 88, 16);
     if (!std::ranges::all_of(object.first(16), safe) || !std::ranges::all_of(view, safe))
         return 0;
     std::array<float, 3> scale, bias;
@@ -1472,8 +1503,10 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
                 return ((header >> 9) & 0x7fffff) + id * ((header >> 5) & 15);
             };
             // Even dead parameter exports require proof that their original fetches were valid.
-            if (meshCascade && (address(vertices[3]) + ((vertices[3] & 15) == 2 ? 2 : 1) > vertices.size() ||
-                                address(vertices[1]) + ((vertices[1] & 15) == 6 ? 1 : 4) > vertices.size()))
+            if ((meshCascade || meshLinear) &&
+                address(vertices[3]) + ((vertices[3] & 15) == 2 ? 2 : 1) > vertices.size())
+                return 0;
+            if (meshCascade && address(vertices[1]) + ((vertices[1] & 15) == 6 ? 1 : 4) > vertices.size())
                 return 0;
             size_t pos = address(vertices[0]);
             if (pos + 2 > vertices.size())
@@ -1490,7 +1523,21 @@ unsigned Kernel::meshThreads(const MeshDraw &draw, std::span<const uint32_t> geo
                 std::swap(v[0], v[2]);
             else if (vertices[27] == 1)
                 std::rotate(v.begin(), v.begin() + 1, v.begin() + 3);
-            if (!transform(object, v, true) || !transform(view, v, false))
+            if (!transform(object, v, true))
+                return 0;
+            if (meshLinear) {
+                for (unsigned j = 0; j < 2; ++j) {
+                    float world = shift[j] + v[j], relative = world - camera[j];
+                    float adjusted = std::fma(32.f, tile[j], relative);
+                    v[j] = std::fma(-32.f, delta[j], adjusted);
+                    if (!safe(world) || !safe(relative) || !safe(adjusted) || !safe(v[j]))
+                        return 0;
+                }
+                v[2] -= camera[2] - shift[2];
+                if (!safe(v[2]))
+                    return 0;
+            }
+            if (!transform(view, v, false))
                 return 0;
         }
     }
@@ -1764,8 +1811,9 @@ std::vector<uint8_t> read(const std::filesystem::path &path) {
 }
 static bool pixelStage(std::string_view stage) {
     return stage == "pixel" || stage == "uniform_pixel" || stage == "parity_pixel" ||
-           stage == "raster_material" || stage == "material_pixel" || stage == "immediate_alpha" ||
-           stage == "alpha_depth" || stage == "radial_depth" || stage == "bypass_depth" || stage == "depth";
+           stage == "parity_reject" || stage == "raster_material" || stage == "material_pixel" ||
+           stage == "immediate_alpha" || stage == "alpha_depth" || stage == "radial_depth" ||
+           stage == "bypass_depth" || stage == "depth";
 }
 bool ShaderIR::validSites() const {
     if (blocks.empty() || operations.empty() || operations.front().block != UINT32_MAX)
@@ -1783,7 +1831,8 @@ bool ShaderIR::validSites() const {
                          op == "local_z" || op == "group" || op == "group_y" || op == "group_z";
             if (&r == &operations.front()
                     ? (op != "compute" && op != "tile_fill" && op != "d16_copy" && op != "mesh_position" &&
-                       op != "mesh_cascade" && op != "vertex" && op != "attribute_vertex" && !pixelStage(op))
+                       op != "mesh_cascade" && op != "mesh_linear" && op != "vertex" &&
+                       op != "attribute_vertex" && !pixelStage(op))
                     : !input)
                 return false;
             continue;
@@ -1818,7 +1867,7 @@ static int recordsFor(std::span<const uint8_t> container, Coverage &ir, bool dia
     if (count > 1 && !ir.validSites()) {
         ir.rejection = "lower:sites";
         std::string_view stage = ir.operations.front().name;
-        if (stage == "mesh_position" || stage == "mesh_cascade")
+        if (stage == "mesh_position" || stage == "mesh_cascade" || stage == "mesh_linear")
             return -4;
         return (stage == "vertex" || stage == "attribute_vertex") ? -3 : pixelStage(stage) ? -2 : 1;
     }
@@ -1923,7 +1972,8 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
     if (count == 1)
         return {Route::Fallback};
     bool cascade = std::string_view(ir.operations.front().name) == "mesh_cascade";
-    if (cascade || std::string_view(ir.operations.front().name) == "mesh_position") {
+    bool linear = std::string_view(ir.operations.front().name) == "mesh_linear";
+    if (linear || cascade || std::string_view(ir.operations.front().name) == "mesh_position") {
         auto &h = ir.operations.front();
         auto descriptor = [&](unsigned i, unsigned block, unsigned index, unsigned stride,
                               unsigned displacement) {
@@ -1933,18 +1983,22 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
                    r.block == block && r.index == index;
         };
         bool affine = h.displacement == 1, compact = h.table == 10;
-        unsigned object = affine ? 3 : 2, view = affine ? 2 : 3;
+        unsigned object = affine ? 3 : 2, view = linear ? 4 : affine ? 2 : 3;
         unsigned transform = cascade ? 12 : 6;
-        if (mode != Reduction::Direct || count != 4 || ir.blocks.size() != (cascade ? 23u : 17u) ||
-            h.width != 128 || (cascade && (!compact || !affine)) || h.displacement > 1 ||
-            (h.table != 11 && !(compact && affine)) || h.offset != h.table + 2 ||
-            !descriptor(1, 0,
-                        cascade   ? 6
-                        : compact ? 4
-                                  : 7,
-                        1, 0) ||
-            !descriptor(object, transform, object - 2, 64, 0) ||
-            !descriptor(view, transform, view - 2, 0, 352)) {
+        bool layout = linear ? (count == 5 && ir.blocks.size() == 20 && !compact && affine &&
+                                descriptor(1, 0, 9, 1, 0) && descriptor(2, 9, 0, 0, 208) &&
+                                descriptor(3, 9, 4, 64, 0) && descriptor(4, 9, 5, 0, 400))
+                             : (count == 4 && ir.blocks.size() == (cascade ? 23u : 17u) &&
+                                (!cascade || (compact && affine)) &&
+                                descriptor(1, 0,
+                                           cascade   ? 6
+                                           : compact ? 4
+                                                     : 7,
+                                           1, 0) &&
+                                descriptor(object, transform, object - 2, 64, 0) &&
+                                descriptor(view, transform, view - 2, 0, 352));
+        if (mode != Reduction::Direct || !layout || h.width != 128 || h.displacement > 1 ||
+            (h.table != 11 && !(compact && affine)) || h.offset != h.table + 2) {
             ir.rejection = "lower:mesh-position";
             return {Route::MeshFallback};
         }
@@ -1952,12 +2006,15 @@ Kernel compile(std::span<const uint8_t> container, std::span<const uint32_t> con
         k.threads = h.width;
         k.meshAffine = affine;
         k.meshCascade = cascade;
+        k.meshLinear = linear;
+        if (linear)
+            k.meshOrigin = {9, ir.operations[2].offset, 224};
         k.meshVertexRoot = h.table;
         k.meshConstantRoot = h.offset;
         k.meshlets = {9, ir.operations[1].offset, 1};
         k.meshObject = {9, ir.operations[object].offset, 64};
-        k.meshView = {9, ir.operations[view].offset, 416};
-        auto emitMesh = [affine](bool indirect) {
+        k.meshView = {9, ir.operations[view].offset, linear ? 528u : 416u};
+        auto emitMesh = [affine, linear](bool indirect) {
             std::string source = R"MSL(#include <metal_stdlib>
 using namespace metal;
 struct Vertex { float4 position [[position]]; };
@@ -1969,6 +2026,8 @@ float4 legacy(float4 a, float b) {
     device const uint *v [[buffer(1)]], constant float4 *object [[buffer(2)]],
     constant float4 *view [[buffer(3)]], uint i [[thread_index_in_threadgroup]],
 )MSL";
+            if (linear)
+                source += "    constant uint4 *origin [[buffer(4)]],\n";
             if (indirect)
                 source += "    device const uint *remap [[buffer(4)]],\n";
             source += "    uint3 group [[threadgroup_position_in_grid]]) {\n";
@@ -1990,6 +2049,19 @@ float4 legacy(float4 a, float b) {
         float3 t = v[27]==0 ? xyz.zyx : v[27]==1 ? xyz.yzx : xyz;
         float4 r = fma(object[1],t.y,legacy(object[0],t.x));
         r = fma(object[2],t.z,r) + object[3];
+)MSL";
+            if (linear)
+                source += R"MSL(
+        float3 camera = view[25].xyz;
+        float3 shift = as_type<float4>(origin[13]).xyz;
+        float2 cell = float2(as_type<short2>(origin[13].w));
+        float2 tile = trunc(camera.xy * 0.03125f);
+        float2 relative = (shift.xy + r.xy) - camera.xy;
+        r.xy = fma(float2(-32),tile-cell,fma(float2(32),tile,relative));
+        r.z = r.z - (camera.z - shift.z);
+        view += 7;
+)MSL";
+            source += R"MSL(
         float4 pos = fma(view[23],r.y,legacy(view[22],r.x));
         pos = fma(view[24],r.z,pos);
 )MSL";
@@ -2008,7 +2080,7 @@ float4 legacy(float4 a, float b) {
             return source;
         };
         k.source = emitMesh(false);
-        if (!cascade)
+        if (!cascade && !linear)
             k.meshIndirectSource = emitMesh(true);
         return k;
     }
@@ -2255,6 +2327,18 @@ struct Result { float depth [[depth(any)]]; };
 fragment Result specialized(float4 position [[position]]) { return Result{position.z}; }
 )";
         return depth;
+    }
+    if (std::string_view(ir.operations.front().name) == "parity_reject") {
+        const auto &load = ir.operations[1];
+        Kernel k{Route::PixelFallback};
+        if (count == 2 && mode == Reduction::Direct &&
+            std::string_view(load.name) == "s_buffer_load_dwordx4" && load.width == 4 && load.stride == 128 &&
+            load.table == 9 && !load.offset && load.displacement == 16) {
+            k.parityReject = true;
+            k.uniform = {9, 0, 32};
+            ir.rejection = "front:parity-survivors";
+        }
+        return k;
     }
     if (std::string_view(ir.operations.front().name) == "parity_pixel") {
         const auto &load = ir.operations[1];

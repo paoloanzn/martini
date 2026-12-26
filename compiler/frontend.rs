@@ -233,7 +233,9 @@ impl Report {
     // Mesh diagnostics: counts refer to static sites, not emitted geometry.
     fn mesh(&mut self, n: &winmac_shader::NativeProgram) -> Option<Vec<Record>> {
         use winmac_shader::structure::Bool;
-        if self.emit.is_none() && (!matches!(n.vgprs, 9 | 15 | 16) || n.used.len() != 5) {
+        if self.emit.is_none()
+            && (!matches!(n.vgprs, 9 | 15 | 16) || !matches!(n.used.len(), 5 | 6))
+        {
             return None;
         }
         self.add("vgprs", usize::from(n.vgprs));
@@ -4023,6 +4025,35 @@ mod material {
     }
 }
 
+// Both parity programs use the same four-way selector. Save EXEC over
+// s[0:1] only after consuming the first two words of the parameter load.
+fn parity_select(
+    index: Operand,
+    selected: Operand,
+    descriptor: Operand,
+    words: u8,
+) -> [(&'static str, Fields); 10] {
+    use Operand::Const;
+    use pixel_ops::{load, s, sop, valu};
+    let exec = s(126, words);
+    let vcc = s(106, words);
+    let saved = s(0, words);
+    let mov = if words == 2 { "s_mov_b64" } else { "s_mov_b32" };
+    [
+        ("v_cmp_eq_u32", valu(vcc, &[Const(129), index])),
+        ("s_buffer_load_dwordx4", load(s(0, 4), descriptor, 16)),
+        ("v_mov_b32", valu(selected, &[s(1, 1)])),
+        ("v_cndmask_b32", valu(selected, &[s(0, 1), selected, vcc])),
+        ("v_cmp_eq_u32", valu(vcc, &[Const(130), index])),
+        (mov, sop(saved, &[exec])),
+        ("v_cndmask_b32", valu(selected, &[selected, s(2, 1), vcc])),
+        ("v_cmp_eq_u32", valu(vcc, &[Const(131), index])),
+        ("v_cndmask_b32", valu(index, &[selected, s(3, 1), vcc])),
+        // Ordered 1.0 > selected kills the lane. Equality survives.
+        ("v_cmpx_gt_f32", valu(exec, &[Const(242), index])),
+    ]
+}
+
 // Wave size changes both halves of the mask protocol, not the selector.
 fn parity_code(
     p: &winmac_shader::ir::Program,
@@ -4036,10 +4067,9 @@ fn parity_code(
         (1, "s_mov_b32", "s_andn2_b32", "s_and_b32")
     };
     let exec = s(126, words);
-    let vcc = s(106, words);
     let mask = s(4, words);
     let saved = s(0, words);
-    let entry = [
+    let mut entry = vec![
         ("s_mov_b32", sop(s(2, 1), &[s(9, 1)])),
         ("s_mov_b32", sop(s(3, 1), &[Const(128)])),
         ("v_cvt_u32_f32", valu(v(0), &[v(3)])),
@@ -4050,20 +4080,12 @@ fn parity_code(
         ("v_lshlrev_b32", valu(v(0), &[Const(129), v(0)])),
         ("v_and_b32", valu(v(1), &[Const(129), v(1)])),
         ("v_and_or_b32", valu(v(0), &[v(0), Const(130), v(1)])),
-        ("v_cmp_eq_u32", valu(vcc, &[Const(129), v(0)])),
-        ("s_buffer_load_dwordx4", load(s(0, 4), s(0, 4), 16)),
-        ("v_mov_b32", valu(v(1), &[s(1, 1)])),
-        ("v_cndmask_b32", valu(v(1), &[s(0, 1), v(1), vcc])),
-        ("v_cmp_eq_u32", valu(vcc, &[Const(130), v(0)])),
-        (mov, sop(saved, &[exec])),
-        ("v_cndmask_b32", valu(v(1), &[v(1), s(2, 1), vcc])),
-        ("v_cmp_eq_u32", valu(vcc, &[Const(131), v(0)])),
-        ("v_cndmask_b32", valu(v(0), &[v(1), s(3, 1), vcc])),
-        // Ordered 1.0 > selected kills the lane. Equality survives.
-        ("v_cmpx_gt_f32", valu(exec, &[Const(242), v(0)])),
+    ];
+    entry.extend(parity_select(v(0), v(1), s(0, 4), words));
+    entry.extend([
         (remove, sop(mask, &[mask, exec])),
         ("s_cbranch_scc0", Fields::Sopp { imm: 16 }),
-    ];
+    ]);
     let exp = |target, value, done| Fields::Exp {
         target,
         src: [value; 4],
@@ -4085,6 +4107,49 @@ fn parity_code(
         ("s_endpgm", Fields::Sopp { imm: 0 }),
     ];
     discard_code(p, st, &entry, &live, &empty)
+}
+
+// Only the parameter load is an operation for the consumer.
+fn parity_params(
+    n: &winmac_shader::NativeProgram,
+    res: &Resources,
+    entry: &[Inst],
+    descriptor_site: usize,
+    index: usize,
+    base: u8,
+) -> Option<Record> {
+    let load = &entry[index];
+    let mut params = Record::new(load.name())?;
+    binding(&mut params, n, res, (0, index), ResourceType::Srv, 4)?;
+    let desc = res
+        .descriptors
+        .iter()
+        .find(|d| d.site == (0, index) && d.role == Role::Resource)?;
+    if desc.source
+        != (Source::Loaded {
+            load: (0, descriptor_site),
+            first: 0,
+        })
+        || (params.table, params.offset, params.stride) != (9, 0, 128)
+    {
+        return None;
+    }
+    params.block = 0;
+    params.index = index as u32;
+    params.width = 4;
+    params.displacement = 16;
+    for (j, dst) in params.dst.iter_mut().enumerate() {
+        let reg = Reg::S(j as u8);
+        let descriptor = Reg::S(base + j as u8);
+        let word = load.write(reg)?;
+        if load.read(descriptor)? != entry[descriptor_site].write(descriptor)?
+            || entry[index + [2, 1, 5, 7][j]].read(reg)? != word
+        {
+            return None;
+        }
+        *dst = word.0;
+    }
+    Some(params)
 }
 
 fn export_parity(n: &winmac_shader::NativeProgram, report: &mut Report) -> Option<Vec<Record>> {
@@ -4153,28 +4218,9 @@ fn export_parity(n: &winmac_shader::NativeProgram, report: &mut Report) -> Optio
         return None;
     }
     let res = resource::track(&p, &n.layout, n.stage, Some(&st)).ok()?;
-    let mut params = Record::new(entry[10].name())?;
-    binding(&mut params, n, &res, (0, 10), ResourceType::Srv, 4)?;
-    if res.scalar.len() != 1
-        || res.descriptors.len() != 1
-        || res.scalar[0].0 != (0, 3)
-        || (params.table, params.offset, params.stride) != (9, 0, 128)
-    {
+    let params = parity_params(n, &res, entry, 3, 10, 0)?;
+    if res.scalar.len() != 1 || res.descriptors.len() != 1 {
         return None;
-    }
-    params.block = 0;
-    params.index = 10;
-    params.width = 4;
-    params.displacement = 16;
-    for (j, dst) in params.dst.iter_mut().enumerate() {
-        let reg = Reg::S(j as u8);
-        let word = entry[10].write(reg)?;
-        if entry[10].read(reg)? != entry[3].write(reg)?
-            || entry[[12, 11, 15, 17][j]].read(reg)? != word
-        {
-            return None;
-        }
-        *dst = word.0;
     }
     if report.emit.is_some() {
         report.analyze(&p, Some(&res));
@@ -4183,6 +4229,291 @@ fn export_parity(n: &winmac_shader::NativeProgram, report: &mut Report) -> Optio
     // and the null exit in the graph, never as unconditional operations.
     report.send_graph(&p, Some(&st))?;
     Some(vec![Record::new("parity_pixel")?, params])
+}
+
+// Conditional skip only. The caller must freeze the identity SRV and prove
+// all four floats at +16 are finite and strictly below 1, with no external
+// effects (including depth/stencil, queries, other stages or pass actions).
+// Otherwise run the original shader; we do not lower the survivor program.
+mod parity_reject {
+    use super::*;
+    use Operand::Const;
+    use pixel_ops::{check, load, s, sop, v, valu};
+    use winmac_shader::ir::Program;
+    use winmac_shader::structure::{Atom, Bool, LaneExit, Structured};
+
+    fn gate(p: &Program, st: &Structured) -> Option<u8> {
+        let entry = p.blocks.first()?;
+        let code = &entry.insts;
+        let taken = p.blocks.len() - 1;
+        let empty = &p.blocks[taken];
+        if code.len() != 23
+            || !entry.phis.is_empty()
+            || !entry.preds.is_empty()
+            || entry.exit
+                != (Exit::Branch {
+                    taken,
+                    not_taken: 1,
+                })
+            || st.exits[0]
+                != (LaneExit::Branch {
+                    when: Bool::FALSE,
+                    taken,
+                    not_taken: 1,
+                })
+            || empty.exit != Exit::End
+            || st.exits[taken] != LaneExit::End
+            || st.guards.iter().flatten().any(Option::is_some)
+        {
+            return None;
+        }
+        // Read scratch assignments from SSA, then require the decoded
+        // operands below to agree. Keep them disjoint from the live masks.
+        let Reg::S(table @ 72..=80) = code[2].writes.first()?.0 else {
+            return None;
+        };
+        let Reg::S(base @ 56..=68) = code[4].writes.first()?.0 else {
+            return None;
+        };
+        let Reg::V(y @ 13..=15) = code[5].writes.first()?.0 else {
+            return None;
+        };
+        let Reg::S(spare @ 72..=82) = code[7].writes.first()?.0 else {
+            return None;
+        };
+        let exec = s(126, 2);
+        let mask = s(18, 2);
+        let descriptor = s(base, 4);
+        let mut prefix = vec![
+            // WQM adds helpers, but the mask being cleared is original coverage.
+            ("s_mov_b64", sop(mask, &[exec])),
+            ("s_wqm_b64", sop(exec, &[exec])),
+            ("s_mov_b32", sop(s(table, 1), &[s(9, 1)])),
+            ("s_mov_b32", sop(s(table + 1, 1), &[Const(128)])),
+            ("s_load_dwordx4", load(descriptor, s(table, 2), 0)),
+            ("v_cvt_u32_f32", valu(v(y), &[v(3)])),
+            ("v_cvt_u32_f32", valu(v(y + 1), &[v(2)])),
+            ("s_mov_b32", sop(s(spare, 1), &[s(15, 1)])),
+            ("v_lshlrev_b32", valu(v(5), &[Const(129), v(y)])),
+            ("v_and_b32", valu(v(6), &[Const(129), v(y + 1)])),
+            ("v_and_or_b32", valu(v(5), &[v(5), Const(130), v(6)])),
+        ];
+        prefix.extend(parity_select(v(5), v(6), descriptor, 2));
+        let delta = empty.offset.checked_sub(code[22].machine.offset + 4)?;
+        let imm = i16::try_from(delta / 4).ok()? as u16;
+        prefix.extend([
+            ("s_andn2_b64", sop(mask, &[mask, exec])),
+            ("s_cbranch_scc0", Fields::Sopp { imm }),
+        ]);
+        let mut defs = check(code, &prefix, p.inputs.iter().copied().collect())?;
+        let killed = code[20].write(Reg::S(126))?;
+        let discard = *st.discards.get(&(0, 21))?;
+        if st.bools.node(discard)? != (Atom::Lane(killed), Bool::FALSE, Bool::TRUE)
+            || code[22].read(Reg::Scc)? != code[21].write(Reg::Scc)?
+        {
+            return None;
+        }
+        // Later kills share this exit. Follow just the entry edge through
+        // both dwords of each phi, not the masks from the survivor subgraph.
+        let edge = empty.preds.iter().position(|&b| b == 0)?;
+        for phi in &empty.phis {
+            if defs.insert(phi.reg, phi.value)? != *phi.args.get(edge)? {
+                return None;
+            }
+        }
+        check(
+            &empty.insts,
+            &[
+                ("s_and_b64", sop(exec, &[exec, mask])),
+                ("s_mov_b64", sop(exec, &[mask])),
+                (
+                    "exp",
+                    Fields::Exp {
+                        target: 9,
+                        src: [None; 4],
+                        compr: false,
+                        done: true,
+                        vm: true,
+                    },
+                ),
+                ("s_endpgm", Fields::Sopp { imm: 0 }),
+            ],
+            defs,
+        )?;
+        Some(base)
+    }
+
+    // With no survivors, the SCC branch bypasses this entire region. Also
+    // exclude memory writes, atomics, messages and indirect transfers globally.
+    fn read_only(i: &Inst) -> bool {
+        match i.fields {
+            Fields::Valu(_) | Fields::Vintrp { .. } | Fields::Exp { .. } => true,
+            Fields::Image { .. } => {
+                i.name() == "image_load" || i.name().starts_with("image_sample")
+            }
+            Fields::Smem { .. } => {
+                i.name().starts_with("s_load_dword") || i.name().starts_with("s_buffer_load_dword")
+            }
+            Fields::Ds { gds: false, .. } => i.name() == "ds_swizzle_b32",
+            Fields::Sop { .. } => matches!(
+                i.name(),
+                "s_mov_b32"
+                    | "s_mov_b64"
+                    | "s_movk_i32"
+                    | "s_wqm_b64"
+                    | "s_and_saveexec_b64"
+                    | "s_and_b32"
+                    | "s_and_b64"
+                    | "s_andn2_b64"
+                    | "s_or_b32"
+                    | "s_or_b64"
+                    | "s_xor_b64"
+                    | "s_lshl_b32"
+                    | "s_lshr_b32"
+                    | "s_add_i32"
+                    | "s_mul_i32"
+                    | "s_cmp_eq_u32"
+                    | "s_cmp_lg_u32"
+                    | "s_cselect_b32"
+                    | "s_cselect_b64"
+            ),
+            Fields::Sopp { .. } => matches!(
+                i.name(),
+                "s_branch"
+                    | "s_cbranch_execz"
+                    | "s_cbranch_scc0"
+                    | "s_cbranch_scc1"
+                    | "s_cbranch_vccnz"
+                    | "s_endpgm"
+            ),
+            _ => false,
+        }
+    }
+
+    pub(super) fn export(
+        n: &winmac_shader::NativeProgram,
+        report: &mut Report,
+    ) -> Option<Vec<Record>> {
+        // Kill enabled, no depth/stencil/mask export or DEPTH_BEFORE_SHADER.
+        let StageIo::Ps {
+            input_addr: 0x702,
+            db_shader_control: 0x50,
+            patches,
+            ..
+        } = &n.io
+        else {
+            return None;
+        };
+        let [patch] = patches.as_slice() else {
+            return None;
+        };
+        if !n.wave64
+            || !matches!(n.vgprs, 44 | 55)
+            || patch.mrt != 0
+            || patch.code.len() != 6
+            || n.used.iter().any(|u| {
+                !matches!(
+                    u.kind,
+                    ResourceType::Srv | ResourceType::Cbv | ResourceType::Sampler
+                )
+            })
+        {
+            return None;
+        }
+        let (p, st) = range::build(&n.patched_code(), n.wave64, n.vgprs).ok()?;
+        let st = st.ok()?;
+        let base = gate(&p, &st)?;
+        // The full-format patch must replace only packing and a color
+        // export. Don't let patching hide a store or another exit.
+        let start = patch.offset as usize * 4;
+        let original = winmac_shader::gfx10::decode(n.code.get(start..start + 28)?).ok()?;
+        let [pad0, pad1, rg, ba, packed, end] = original.as_slice() else {
+            return None;
+        };
+        if [pad0, pad1].iter().any(|i| i.name() != Some("s_nop"))
+            || [rg, ba]
+                .iter()
+                .any(|i| i.name() != Some("v_cvt_pkrtz_f16_f32"))
+            || !matches!(
+                packed.fields(true),
+                Fields::Exp {
+                    target: 0,
+                    compr: true,
+                    done: true,
+                    vm: true,
+                    ..
+                }
+            )
+            || end.name() != Some("s_endpgm")
+        {
+            return None;
+        }
+        let entry = &p.blocks[0].insts;
+        let io = io::raise(&p, n).ok()?;
+        let [color, null] = io.exports.as_slice() else {
+            return None;
+        };
+        let end = p.blocks.len() - 1;
+        let output = &p.blocks[end - 1];
+        let [.., exp, stop] = output.insts.as_slice() else {
+            return None;
+        };
+        if !io
+            .inputs
+            .contains(&(entry[5].read(Reg::V(3))?, io::Input::Position(1)))
+            || !io
+                .inputs
+                .contains(&(entry[6].read(Reg::V(2))?, io::Input::Position(0)))
+            || color.site != (end - 1, output.insts.len() - 2)
+            || color.target != io::Target::Color(0)
+            || color.values.iter().any(Option::is_none)
+            || color.compressed
+            || !color.done
+            || !matches!(exp.fields, Fields::Exp { vm: true, .. })
+            || exp.machine.offset != (patch.offset as usize + 4) * 4
+            || stop.name() != "s_endpgm"
+            || null.site != (end, 2)
+            || null.target != io::Target::Null
+            || p.blocks.iter().enumerate().any(|(b, block)| {
+                (block.exit == Exit::End) != (b >= end - 1)
+                    || block.exit == Exit::Indirect
+                    || !block.insts.iter().all(read_only)
+            })
+        {
+            return None;
+        }
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).ok()?;
+        let params = parity_params(n, &res, entry, 4, 12, base)?;
+        let (_, addr) = res.scalar.iter().find(|(site, _)| *site == (0, 4))?;
+        // Tracking identifies the table via any of its ranges. Resolve
+        // the actual descriptor by byte offset, not declaration order.
+        let table = n.layout.get(addr.param)?;
+        let mut ranges = n.layout.iter().filter(|r| {
+            r.root == RootType::Table && r.user_data == 9 && r.table_offset_dwords == 0
+        });
+        let root = ranges.next()?;
+        let mut used = n
+            .used
+            .iter()
+            .filter(|u| u.user_data == 9 && u.table_offset_dwords == 0);
+        let u = used.next()?;
+        if table.slot != 1
+            || table.sgprs != 1
+            || root.slot != 1
+            || root.sgprs != 1
+            || root.base_register != u.lower_bound
+            || ranges.next().is_some()
+            || u.kind != ResourceType::Srv
+            || used.next().is_some()
+        {
+            return None;
+        }
+        if report.emit.is_some() {
+            report.analyze(&p, Some(&res));
+        }
+        report.send_graph(&p, Some(&st))?;
+        Some(vec![Record::new("parity_reject")?, params])
+    }
 }
 
 // With bounded row-1 XYZ (including helpers), scale and bias in [1,2],
@@ -5510,6 +5841,7 @@ pub unsafe extern "C" fn winmac_ssa(
                     .or_else(|| export_radial(n, &mut report))
                     .or_else(|| export_alpha(n, &mut report))
                     .or_else(|| material::export(n, &mut report))
+                    .or_else(|| parity_reject::export(n, &mut report))
                 else {
                     return -2;
                 };

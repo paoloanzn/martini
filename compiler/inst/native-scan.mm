@@ -205,7 +205,7 @@ int main(int argc, char **argv) try {
         unsigned pixels = 0, pixelFallback = 0, uniforms = 0, parity = 0, radial = 0, alpha = 0,
                  materials = 0, depths = 0;
         std::string verifiedFragment, verifiedVertices[2];
-        bool verifiedMesh[2]{};
+        bool verifiedMesh[3]{};
         unsigned vertices = 0, attributes = 0, vertexFallback = 0, meshes = 0, meshCandidates = 0;
         fs::create_directories(".build/native");
         // Fixed offline specialization. Only root constants, not table addresses.
@@ -271,9 +271,10 @@ int main(int argc, char **argv) try {
                         label = "vertex";
                         break;
                     case native::Route::Mesh:
-                        label = k.meshCascade  ? "mesh-cascade"
-                                : k.meshAffine ? "mesh-affine"
-                                               : "mesh-position";
+                        label = k.meshLinear    ? "mesh-linear"
+                                : k.meshCascade ? "mesh-cascade"
+                                : k.meshAffine  ? "mesh-affine"
+                                                : "mesh-position";
                         break;
                     case native::Route::MeshFallback:
                         label = "mesh-fallback";
@@ -295,9 +296,9 @@ int main(int argc, char **argv) try {
                 }
                 switch (k.route) {
                 case native::Route::Mesh:
-                    if (!verifiedMesh[k.meshAffine]) {
+                    if (!verifiedMesh[k.meshLinear ? 2 : k.meshAffine]) {
                         verifyGraphics(device, k);
-                        verifiedMesh[k.meshAffine] = true;
+                        verifiedMesh[k.meshLinear ? 2 : k.meshAffine] = true;
                     }
                     ++meshCandidates;
                     continue;

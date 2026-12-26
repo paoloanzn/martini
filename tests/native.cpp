@@ -49,11 +49,13 @@ static void checkMesh(const native::Kernel &k, bool cascade = false) {
     vertices[35] = 2u << 16; // Z=2 becomes X in mode zero.
     vertices[36] = 1;        // Y=1.
     std::array<float, 16> object{};
-    std::array<float, 104> view{};
+    const unsigned projection = k.meshLinear ? 116 : 88;
+    std::vector<float> view(projection + 16);
+    std::vector<uint32_t> origin(k.meshLinear ? 56 : 0);
     for (unsigned j = 0; j < 16; j += 5)
-        object[j] = view[88 + j] = 1.f;
-    auto accepts = [&] { return k.meshThreads(draw, geometry, vertices, object, view); };
-    if (cascade) {
+        object[j] = view[projection + j] = 1.f;
+    auto accepts = [&] { return k.meshThreads(draw, geometry, vertices, object, view, {}, origin); };
+    if (cascade || k.meshLinear) {
         assert(!accepts()); // The shorter draw state does not exclude parameter consumers.
         draw.unobservedParameters = true;
         // Only ID 2 reaches the end of the view. Move each read one word past it.
@@ -68,14 +70,43 @@ static void checkMesh(const native::Kernel &k, bool cascade = false) {
         };
         boundary(3, 2, 8);
         boundary(3, 10, 4);
-        boundary(1, 6, 4);
-        boundary(1, 14, 16);
+        if (cascade) {
+            boundary(1, 6, 4);
+            boundary(1, 14, 16);
+        }
+    }
+    if (k.meshLinear) {
+        vertices[1] = UINT32_MAX; // LinearDepth reads UV only, not the cascade's second attribute.
+        assert(!k.meshThreads(draw, geometry, vertices, object, view));
+        assert(!k.meshThreads(draw, geometry, vertices, object, view, {}, std::span(origin).first(55)));
+        // Packed (-2,-1) is a NaN as float. Correct sign extension keeps both axes
+        // within [1,3]; a one-cell error on either axis overflows projection.
+        constexpr float largest = std::numeric_limits<float>::max();
+        view[100] = -65.f;
+        view[101] = -33.f;
+        view[116] = view[121] = largest / 4;
+        origin[55] = 0xfffffffeu;
+        assert(accepts() == 32);
+        origin[55] = 0xffffffffu;
+        assert(!accepts());
+        origin[55] = 0xfffefffeu;
+        assert(!accepts());
+        origin[55] = 0;
+        view[116] = view[121] = 1.f;
+        view[100] = view[101] = 0.f;
+        // Finite inputs, but camera.z - origin.z overflows before projection.
+        view[102] = largest;
+        origin[54] = std::bit_cast<uint32_t>(-largest);
+        assert(!accepts());
+        origin[54] = 0;
+        view[102] = 0.f;
     }
     assert(accepts() == 32);
-    assert(!k.meshThreads(draw, std::span(geometry).first(9), vertices, object, view));
-    assert(!k.meshThreads(draw, geometry, std::span(vertices).first(37), object, view));
-    assert(!k.meshThreads(draw, geometry, vertices, std::span(object).first(15), view));
-    assert(!k.meshThreads(draw, geometry, vertices, object, std::span(view).first(103)));
+    assert(!k.meshThreads(draw, std::span(geometry).first(9), vertices, object, view, {}, origin));
+    assert(!k.meshThreads(draw, geometry, std::span(vertices).first(37), object, view, {}, origin));
+    assert(!k.meshThreads(draw, geometry, vertices, std::span(object).first(15), view, {}, origin));
+    assert(
+        !k.meshThreads(draw, geometry, vertices, object, std::span(view).first(view.size() - 1), {}, origin));
     for (auto field :
          {&native::MeshDraw::directGrid, &native::MeshDraw::verifiedBindings, &native::MeshDraw::immutable,
           &native::MeshDraw::depthOnly, &native::MeshDraw::noFragment, &native::MeshDraw::matchingRaster,
@@ -88,7 +119,8 @@ static void checkMesh(const native::Kernel &k, bool cascade = false) {
     assert(!accepts());
     std::array<uint32_t, 1> ids{0};
     native::MeshRemap mapping{k.meshConstantRoot + 2, 0, 32, true, ids};
-    assert(k.meshThreads(draw, geometry, vertices, object, view, mapping) == (cascade ? 0u : 32u));
+    assert(k.meshThreads(draw, geometry, vertices, object, view, mapping, origin) ==
+           (cascade || k.meshLinear ? 0u : 32u));
     draw.root = 0;
     geometry[7] |= 1u << 14; // Index 3 equals the vertex count.
     assert(!accepts());
@@ -106,9 +138,9 @@ static void checkMesh(const native::Kernel &k, bool cascade = false) {
     object[5] = std::numeric_limits<float>::infinity();
     assert(!accepts());
     object[5] = 1.f;
-    view[88] = std::numeric_limits<float>::max(); // Finite inputs, overflowing clip X.
+    view[projection] = std::numeric_limits<float>::max(); // Finite inputs, overflowing clip X.
     assert(!accepts());
-    view[88] = 1.f;
+    view[projection] = 1.f;
     assert(accepts());
     draw.groups = 0;
     assert(!accepts());
@@ -123,20 +155,20 @@ static void checkMesh(const native::Kernel &k, bool cascade = false) {
         many[3 + 4 * i] = 2;
     std::copy_n(geometry.begin() + 7, 3, many.end() - 3);
     draw.groups = n - 1;
-    assert(k.meshThreads(draw, many, vertices, object, view));
+    assert(k.meshThreads(draw, many, vertices, object, view, {}, origin));
     // The reuse map must not hide an invalid vertex sharing the same bit in
     // another word, or skip a late primitive check after repeated geometry.
     many[4 + 4 * (n - 2)] = 3;
     many.back() |= 64u << 16;
     many.push_back(0);
-    assert(!k.meshThreads(draw, many, vertices, object, view));
+    assert(!k.meshThreads(draw, many, vertices, object, view, {}, origin));
     many.back() = 3u << 7;
     many[4 + 4 * (n - 2)] = 3u << 16;
-    assert(!k.meshThreads(draw, many, vertices, object, view));
+    assert(!k.meshThreads(draw, many, vertices, object, view, {}, origin));
     many[4 + 4 * (n - 2)] = 0;
-    assert(k.meshThreads(draw, many, vertices, object, view));
+    assert(k.meshThreads(draw, many, vertices, object, view, {}, origin));
     draw.groups = n;
-    assert(!k.meshThreads(draw, many, vertices, object, view));
+    assert(!k.meshThreads(draw, many, vertices, object, view, {}, origin));
 }
 
 // Read-only corpus checks. The GPU validation drivers separately pin their inputs.
@@ -183,6 +215,16 @@ int main(int argc, char **argv) {
     assert(cascade.meshAffine && cascade.meshIndirectSource.empty());
     assert(meshIR.validSSA() && meshIR.validSites());
     checkMesh(cascade, true);
+    auto linearBytes = load("9e1ee0dd6f5c");
+    auto linear = native::compile(linearBytes, {}, native::Reduction::Direct, &meshIR);
+    assert(linear.meshLinear && linear.meshIndirectSource.empty() && meshIR.validSSA() &&
+           meshIR.validSites());
+    assert(linear.meshVertexRoot == 11 && linear.meshConstantRoot == 13);
+    assert((linear.meshlets == native::Binding{9, 32, 1} && linear.meshObject == native::Binding{9, 64, 64} &&
+            linear.meshView == native::Binding{9, 96, 528} &&
+            linear.meshOrigin == native::Binding{9, 128, 224}));
+    checkMesh(linear);
+    assert(native::compile(linearBytes, {}).meshLinear);
     assert(native::compile(load("d7f0c4d4434b"), {}).route == Route::MeshFallback);
     auto pixel = load("612ac8dd504c");
     native::Coverage fragmentIR;
@@ -273,6 +315,19 @@ int main(int argc, char **argv) {
             assert(!native::canLinkUniform(near, cbv, rgba, color));
             assert(!native::uniformClear(near, cbv, rgba, pass, color));
         }
+    }
+    {
+        auto skip = native::compile(load("5a869132dd0e"), {});
+        assert(skip.route == Route::PixelFallback && skip.parityReject);
+        uint32_t params[8] = {0, 0, 0, 0, 0xbf800000, 0x3f7fffff, 0, 0};
+        assert(skip.canSkipParity(params, true, true));
+        assert(!skip.canSkipParity(params, false, true) && !skip.canSkipParity(params, true, false));
+        assert(!skip.canSkipParity(std::span(params).first(7), true, true));
+        for (auto bits : {0x3f800000u, 0xff800000u, 0x7fc00000u}) {
+            params[7] = bits;
+            assert(!skip.canSkipParity(params, true, true));
+        }
+        assert(!native::compile(load("0d2c2c0253c2"), {}).parityReject);
     }
     for (auto prefix : {"61839024e1b3", "59a1c8de5ac9"}) {
         native::Coverage graph;

@@ -72,10 +72,14 @@ enum Variant {
     Affine,
     CompactAffine,
     Cascade,
+    Linear,
 }
 impl Variant {
     fn affine(self) -> bool {
         self != Self::Projective
+    }
+    fn parameters(self) -> bool {
+        matches!(self, Self::Cascade | Self::Linear)
     }
     fn compact(self) -> bool {
         matches!(self, Self::CompactAffine | Self::Cascade)
@@ -85,6 +89,7 @@ impl Variant {
     }
     fn meshlet_site(self) -> usize {
         match self {
+            Self::Linear => 9,
             Self::Cascade => 6,
             Self::CompactAffine => 4,
             _ => 7,
@@ -93,27 +98,44 @@ impl Variant {
     fn meshlet_base(self) -> u8 {
         match self {
             Self::Projective => 32,
-            Self::Affine => 16,
+            Self::Affine | Self::Linear => 16,
             Self::CompactAffine | Self::Cascade => 24,
         }
     }
     fn object_base(self) -> u8 {
         match self {
-            Self::Projective => 4,
+            Self::Projective | Self::Linear => 4,
             Self::Affine => 20,
             Self::CompactAffine | Self::Cascade => 16,
         }
     }
-    // Cascade keeps v1..v6 live for parameters and inserts six blocks
-    // before the transform. The allocation and culling suffix is shared.
+    // Each attribute format diamond adds three blocks before the transform.
     fn extra(self) -> usize {
-        if self == Self::Cascade { 6 } else { 0 }
+        match self {
+            Self::Linear => 3,
+            Self::Cascade => 6,
+            _ => 0,
+        }
     }
     fn position_base(self) -> u8 {
-        if self == Self::Cascade { 7 } else { 1 }
+        match self {
+            Self::Linear => 9,
+            Self::Cascade => 7,
+            _ => 1,
+        }
+    }
+    // Packed primitive, temporary indices (second, third, first), and
+    // destination for the masked third index during unpacking.
+    fn primitive_regs(self) -> [u8; 5] {
+        match self {
+            Self::Linear => [3, 4, 8, 13, 14],
+            Self::Cascade => [11, 12, 13, 14, 13],
+            _ => [5, 6, 7, 8, 7],
+        }
     }
     fn heap_offset(self) -> u8 {
         match self {
+            Self::Linear => 2,
             Self::Cascade => 0,
             Self::CompactAffine => 4,
             _ => 6,
@@ -141,15 +163,21 @@ fn code(p: &Program, variant: Variant, [geometry, object, view]: [i32; 3]) -> Op
     let meshlets = scalar(variant.meshlet_base(), 4);
     let vertices = scalar(0, 4);
     let saved = match variant {
+        Variant::Linear => 44,
         Variant::Projective => 36,
         Variant::Affine => 24,
         Variant::CompactAffine | Variant::Cascade => 20,
     };
     let vertex_count = s(saved + 2);
     let stream_base = s(saved + 3);
-    let triangles = if variant.affine() { 28 } else { 40 };
+    let linear = variant == Variant::Linear;
+    let triangles = match variant {
+        Variant::Linear => 48,
+        Variant::Projective => 40,
+        _ => 28,
+    };
     let triangle_count = s(triangles);
-    let limit = if variant == Variant::Affine {
+    let limit = if linear || variant == Variant::Affine {
         s(6)
     } else {
         s(14)
@@ -159,8 +187,8 @@ fn code(p: &Program, variant: Variant, [geometry, object, view]: [i32; 3]) -> Op
     // Two Wave64 waves. v5 is the group base, s3[27:24] the wave index.
     // Preserve the root SRV pointer and build its raw-buffer descriptor.
     let cascade = variant == Variant::Cascade;
-    if cascade {
-        cascade_inputs(p, geometry)?;
+    if variant.parameters() {
+        parameter_inputs(p, variant, geometry)?;
     } else if variant.compact() {
         block(
             0,
@@ -211,10 +239,14 @@ fn code(p: &Program, variant: Variant, [geometry, object, view]: [i32; 3]) -> Op
         )?;
     }
     // Direct indexing selects meshlet zero (not an empty group) on overflow.
-    let first = if cascade { 0 } else { 4 };
+    let first = if variant.parameters() { 0 } else { 4 };
     let index = s(first);
-    let group = if cascade { s(4) } else { s(12) };
-    let relative = if cascade { s(5) } else { s(8) };
+    let (group, relative, heap_base) = match variant {
+        Variant::Linear => (s(6), s(4), 0),
+        Variant::Cascade => (s(4), s(5), 22),
+        Variant::CompactAffine => (s(12), s(8), 22),
+        _ => (s(12), s(8), 4),
+    };
     let indirect_index = if cascade { group } else { relative };
     block(
         1,
@@ -223,12 +255,11 @@ fn code(p: &Program, variant: Variant, [geometry, object, view]: [i32; 3]) -> Op
             ("s_and_b32", sop(index, &[index, lit(0x1ffff)])),
             ("s_cmp_gt_u32", cmp(index, group)),
             ("s_cselect_b32", sop(index, &[group, k(0)])),
-            ("s_branch", control(19)),
+            ("s_branch", control(if linear { 18 } else { 19 })),
         ],
     )?;
     // The alternate arm indexes the resource heap. Check it too, but do
     // not turn a dynamic descriptor into a static binding in the candidate.
-    let heap_base = if variant.compact() { 22 } else { 4 };
     let offset = s(variant.heap_offset());
     block(
         2,
@@ -252,6 +283,7 @@ fn code(p: &Program, variant: Variant, [geometry, object, view]: [i32; 3]) -> Op
     // Header at 12 + 16 * meshlet. Bits 0..6 and 7..13 are counts
     // minus one. Bits 14 and 15 extend the two stream offsets.
     let header = first + 2;
+    let address = if linear { 14 } else { header };
     let lo = s(header);
     let hi = s(header + 1);
     let tmp = s(first + 4);
@@ -261,11 +293,11 @@ fn code(p: &Program, variant: Variant, [geometry, object, view]: [i32; 3]) -> Op
         &[
             ("s_lshl_b32", sop(lo, &[index, k(4)])),
             ("s_buffer_load_dwordx2", load(pair(first), meshlets, 0)),
-            ("s_or_b32", sop(lo, &[lo, k(12)])),
+            ("s_or_b32", sop(s(address), &[lo, k(12)])),
             ("s_mov_b64", sop(pair(saved), &[exec])),
             (
                 "s_buffer_load_dwordx2",
-                indirect(pair(header), meshlets, header),
+                indirect(pair(header), meshlets, address),
             ),
             ("s_lshl_b32", sop(tmp, &[index, k(4)])),
             ("s_mov_b32", sop(index, &[lit(1 << 16)])),
@@ -280,7 +312,9 @@ fn code(p: &Program, variant: Variant, [geometry, object, view]: [i32; 3]) -> Op
             ("v_cmpx_gt_u32", valu(exec, &[vertex_count, lane])),
             (
                 "s_cbranch_execz",
-                control(if cascade {
+                control(if linear {
+                    169
+                } else if cascade {
                     148
                 } else if variant.affine() {
                     113
@@ -290,7 +324,7 @@ fn code(p: &Program, variant: Variant, [geometry, object, view]: [i32; 3]) -> Op
             ),
         ],
     )?;
-    if !cascade {
+    if !variant.parameters() {
         // Read a 16-bit vertex remap, then the packed position. SDWA picks
         // the unsigned high word; the permutation and FMAs are not generic casts.
         block(
@@ -364,14 +398,16 @@ fn code(p: &Program, variant: Variant, [geometry, object, view]: [i32; 3]) -> Op
         )?;
     }
     let extra = variant.extra();
-    let transforms = if variant.affine() {
+    let transforms = if linear {
+        linear_transform()
+    } else if variant.affine() {
         affine_transform(variant, object, view)
     } else {
         projective_transform(object, view)
     };
     let block = |b: usize, ops: &[(&str, Fields)]| check_block(p, b + extra, ops);
-    let shift = variant.position_base() - 1;
-    let v = |index: u8| v(index + shift);
+    let packed = variant.primitive_regs()[0];
+    let [tri, y, z, x, high] = variant.primitive_regs().map(v);
     block(6, &transforms)?;
     block(
         7,
@@ -388,18 +424,18 @@ fn code(p: &Program, variant: Variant, [geometry, object, view]: [i32; 3]) -> Op
     block(
         8,
         &[
-            ("v_add_nc_u32", valu(v(5), &[s(2), lane])),
-            ("v_lshl_add_u32", valu(v(5), &[v(5), k(2), stream_base])),
+            ("v_add_nc_u32", valu(tri, &[s(2), lane])),
+            ("v_lshl_add_u32", valu(tri, &[tri, k(2), stream_base])),
             (
                 "buffer_load_dword",
-                buffer(5 + shift, 1, 5 + shift, variant.meshlet_base(), false),
+                buffer(packed, 1, packed, variant.meshlet_base(), false),
             ),
-            ("v_lshlrev_b32", valu(v(6), &[k(3), v(5)])),
-            ("v_lshlrev_b32", valu(v(7), &[k(6), v(5)])),
-            ("v_and_b32", valu(v(5), &[lit(127), v(5)])),
-            ("v_and_b32", valu(v(6), &[lit(127 << 10), v(6)])),
-            ("v_and_b32", valu(v(7), &[lit(127 << 20), v(7)])),
-            ("v_or3_b32", valu(v(5), &[v(5), v(6), v(7)])),
+            ("v_lshlrev_b32", valu(y, &[k(3), tri])),
+            ("v_lshlrev_b32", valu(z, &[k(6), tri])),
+            ("v_and_b32", valu(tri, &[lit(127), tri])),
+            ("v_and_b32", valu(y, &[lit(127 << 10), y])),
+            ("v_and_b32", valu(high, &[lit(127 << 20), z])),
+            ("v_or3_b32", valu(tri, &[tri, y, high])),
         ],
     )?;
     // Both counts are in 1..=128 by construction. Check the otherwise
@@ -427,20 +463,17 @@ fn code(p: &Program, variant: Variant, [geometry, object, view]: [i32; 3]) -> Op
             ("s_or_b64", sop(pair(0), &[pair(0), pair(2)])),
             ("s_or_b64", sop(pair(2), &[pair(4), pair(6)])),
             ("s_or_b64", sop(pair(0), &[pair(2), pair(0)])),
-            ("v_cndmask_b32", valu(v(6), &[k(0), k(1), pair(0)])),
-            ("v_readfirstlane_b32", valu(s(0), &[v(6)])),
+            ("v_cndmask_b32", valu(y, &[k(0), k(1), pair(0)])),
+            ("v_readfirstlane_b32", valu(s(0), &[y])),
             ("s_and_b32", sop(s(0), &[k(1), s(0)])),
             ("s_cmp_eq_u32", cmp(s(0), k(1))),
             ("s_mov_b64", sop(pair(0), &[exec])),
             ("s_cselect_b64", sop(pair(2), &[exec, k(0)])),
-            ("v_cndmask_b32", valu(v(6), &[vertex_count, k(1), pair(2)])),
-            (
-                "v_cndmask_b32",
-                valu(v(7), &[triangle_count, k(1), pair(2)]),
-            ),
+            ("v_cndmask_b32", valu(y, &[vertex_count, k(1), pair(2)])),
+            ("v_cndmask_b32", valu(z, &[triangle_count, k(1), pair(2)])),
             ("s_xor_b64", sop(pair(4), &[pair(2), ALL])),
-            ("v_readfirstlane_b32", valu(s(6), &[v(6)])),
-            ("v_readfirstlane_b32", valu(s(7), &[v(7)])),
+            ("v_readfirstlane_b32", valu(s(6), &[y])),
+            ("v_readfirstlane_b32", valu(s(7), &[z])),
             ("v_cmpx_eq_u32", valu(exec, &[k(0), lane])),
             ("s_cbranch_execz", control(13)),
         ],
@@ -456,14 +489,14 @@ fn code(p: &Program, variant: Variant, [geometry, object, view]: [i32; 3]) -> Op
             ("s_cbranch_vccnz", control(6)),
         ],
     )?;
-    let primitive = |r| exp(20, [Some(v(r)), None, None, None]);
+    let primitive = |r| exp(20, [Some(r), None, None, None]);
     block(
         11,
         &[
             ("s_barrier", control(0)),
-            ("v_bfrev_b32", valu(v(6), &[k(1)])),
+            ("v_bfrev_b32", valu(y, &[k(1)])),
             ("exp", exp(12, [None; 4])),
-            ("exp", primitive(6)),
+            ("exp", primitive(y)),
         ],
     )?;
     block(
@@ -481,16 +514,16 @@ fn code(p: &Program, variant: Variant, [geometry, object, view]: [i32; 3]) -> Op
     block(
         13,
         &[
-            ("v_bfe_u32", valu(v(6), &[v(5), k(10), k(10)])),
-            ("v_bfe_u32", valu(v(7), &[v(5), k(20), k(10)])),
-            ("v_and_b32", valu(v(8), &[lit(1023), v(5)])),
-            ("v_cmp_le_u32", valu(vcc, &[vertex_count, v(6)])),
-            ("v_cmp_le_u32", valu(pair(2), &[vertex_count, v(7)])),
-            ("v_cmp_le_u32", valu(pair(0), &[vertex_count, v(8)])),
+            ("v_bfe_u32", valu(y, &[tri, k(10), k(10)])),
+            ("v_bfe_u32", valu(z, &[tri, k(20), k(10)])),
+            ("v_and_b32", valu(x, &[lit(1023), tri])),
+            ("v_cmp_le_u32", valu(vcc, &[vertex_count, y])),
+            ("v_cmp_le_u32", valu(pair(2), &[vertex_count, z])),
+            ("v_cmp_le_u32", valu(pair(0), &[vertex_count, x])),
             ("s_or_b64", sop(pair(2), &[vcc, pair(2)])),
             ("s_or_b64", sop(pair(0), &[pair(0), pair(2)])),
-            ("v_cndmask_b32", valu(v(5), &[v(5), lit(1 << 31), pair(0)])),
-            ("exp", primitive(5)),
+            ("v_cndmask_b32", valu(tri, &[tri, lit(1 << 31), pair(0)])),
+            ("exp", primitive(tri)),
         ],
     )?;
     block(
@@ -502,12 +535,18 @@ fn code(p: &Program, variant: Variant, [geometry, object, view]: [i32; 3]) -> Op
             ("s_and_saveexec_b64", sop(pair(0), &[pair(0)])),
             (
                 "s_cbranch_execz",
-                control(if variant == Variant::Cascade { 6 } else { 2 }),
+                control(if variant.parameters() { 6 } else { 2 }),
             ),
         ],
     )?;
-    let position = ("exp", exp(12, [1, 2, 3, 4].map(|i| Some(v(i)))));
-    if variant == Variant::Cascade {
+    let position = (
+        "exp",
+        exp(
+            12,
+            [0, 1, 2, 3].map(|i| Some(v(variant.position_base() + i))),
+        ),
+    );
+    if variant.parameters() {
         let param = |target, src| {
             (
                 "exp",
@@ -520,24 +559,24 @@ fn code(p: &Program, variant: Variant, [geometry, object, view]: [i32; 3]) -> Op
                 },
             )
         };
-        let reg = |i| Some(super::pixel_ops::v(i));
-        block(
-            15,
-            &[
-                position,
-                param(32, [reg(1), reg(2), None, None]),
-                param(33, [3, 4, 5, 6].map(reg)),
-            ],
-        )?;
+        let reg = |i| Some(v(i));
+        let uv = [reg(1), reg(2), None, None];
+        let [a, b] = if linear {
+            [[reg(5), reg(6), reg(7), None], uv]
+        } else {
+            [uv, [3, 4, 5, 6].map(reg)]
+        };
+        block(15, &[position, param(32, a), param(33, b)])?;
     } else {
         block(15, &[position])?;
     }
     block(16, &[("s_endpgm", control(0))])
 }
 
-// Cascade uses the compact roots, but builds the raw descriptor in s8:11.
-// v3 retains the selected 16-bit remap through both attribute addresses.
-fn cascade_inputs(p: &Program, geometry: i32) -> Option<()> {
+// Linear and Cascade build a raw descriptor in s8:11. Both select the
+// UV format with the low nibble of raw[3] and use raw[31] as SNORM scale.
+fn parameter_inputs(p: &Program, variant: Variant, geometry: i32) -> Option<()> {
+    let linear = variant == Variant::Linear;
     let block = |b, ops: &[(&str, Fields)]| check_block(p, b, ops);
     let raw = scalar(8, 4);
     let setreg = |imm, value| {
@@ -557,58 +596,130 @@ fn cascade_inputs(p: &Program, geometry: i32) -> Option<()> {
         }
         op
     };
-    block(
-        0,
-        &[
-            setreg(63508, 0),
-            setreg(63509, 1024),
-            ("s_mov_b32", sop(s(12), &[s(17)])),
-            ("s_mov_b64", sop(pair(126), &[ALL])),
-            ("s_mov_b32", sop(s(13), &[k(0)])),
-            ("v_mbcnt_lo_u32_b32", valu(v(0), &[ALL, k(0)])),
-            ("s_load_dwordx4", load(scalar(24, 4), pair(12), geometry)),
-            ("v_readfirstlane_b32", valu(s(0), &[v(5)])),
-            ("s_bfe_u32", sop(s(1), &[s(3), lit(0x40018)])),
-            ("s_mov_b32", sop(s(8), &[s(18)])),
-            ("v_mbcnt_hi_u32_b32", valu(v(0), &[ALL, v(0)])),
-            ("s_mov_b32", sop(s(10), &[ALL])),
-            ("s_lshr_b32", sop(s(4), &[s(0), k(7)])),
-            ("s_or_b32", sop(s(9), &[s(19), lit(1 << 16)])),
-            ("s_and_b32", sop(s(0), &[s(20), lit(1 << 28)])),
-            ("v_lshl_add_u32", valu(v(0), &[s(1), k(6), v(0)])),
-            ("s_cmp_eq_u32", cmp(s(0), k(0))),
-            ("s_mov_b32", sop(s(11), &[lit(285298604)])),
-            ("s_cbranch_scc0", control(9)),
-        ],
-    )?;
-    block(
-        4,
-        &[
-            ("s_lshl_b32", sop(s(16), &[s(1), k(2)])),
-            ("s_lshl_b32", sop(s(1), &[s(2), k(2)])),
-            ("s_and_b32", sop(s(17), &[s(3), lit(65535)])),
-            ("s_and_b32", sop(s(18), &[s(1), s(0)])),
-            ("s_buffer_load_dwordx2", load(pair(14), raw, 0)),
-            ("s_or_b32", sop(s(17), &[s(18), s(17)])),
-            ("s_buffer_load_dwordx8", load(scalar(0, 8), raw, 96)),
-            ("s_lshl_b32", sop(s(17), &[s(17), k(1)])),
-            ("s_add_i32", sop(s(17), &[s(17), s(23)])),
-            ("s_add_i32", sop(s(17), &[s(17), s(16)])),
-            ("v_lshl_add_u32", valu(v(1), &[v(0), k(1), s(17)])),
-            ("v_and_b32", valu(v(2), &[lit(0x7ffffffc), v(1)])),
-            ("v_lshrrev_b32", valu(v(1), &[k(1), v(1)])),
-            ("buffer_load_dword", buffer(2, 1, 2, 24, false)),
-            ("v_and_b32", valu(v(1), &[k(1), v(1)])),
-            ("s_lshr_b32", sop(s(16), &[s(14), k(3)])),
-            ("s_lshr_b32", sop(s(17), &[s(14), k(7)])),
-            ("s_and_b32", sop(s(14), &[s(16), k(60)])),
-            ("s_and_b32", sop(s(16), &[s(17), lit(0x1fffffc)])),
-            ("v_cmp_eq_u32", valu(pair(106), &[k(1), v(1)])),
-            ("s_cmp_eq_u32", cmp(s(3), k(0))),
-            ("v_lshrrev_b32", valu(v(3), &[k(16), v(2)])),
-            ("v_and_b32", valu(v(2), &[lit(65535), v(2)])),
+    if linear {
+        block(
+            0,
+            &[
+                setreg(63508, 0),
+                setreg(63509, 1024),
+                ("s_mov_b32", sop(s(0), &[s(23)])),
+                ("s_mov_b32", sop(s(12), &[s(17)])),
+                ("s_mov_b32", sop(s(5), &[s(20)])),
+                ("s_mov_b32", sop(s(4), &[s(19)])),
+                ("s_mov_b64", sop(pair(126), &[ALL])),
+                ("s_mov_b32", sop(s(13), &[k(0)])),
+                ("v_mbcnt_lo_u32_b32", valu(v(0), &[ALL, k(0)])),
+                ("s_load_dwordx4", load(scalar(16, 4), pair(12), geometry)),
+                ("v_readfirstlane_b32", valu(s(1), &[v(5)])),
+                ("s_bfe_u32", sop(s(2), &[s(3), lit(0x40018)])),
+                ("s_mov_b32", sop(s(8), &[s(4)])),
+                ("v_mbcnt_hi_u32_b32", valu(v(0), &[ALL, v(0)])),
+                ("s_mov_b32", sop(s(10), &[ALL])),
+                ("s_lshr_b32", sop(s(6), &[s(1), k(7)])),
+                ("s_or_b32", sop(s(9), &[s(20), lit(1 << 16)])),
+                ("s_and_b32", sop(s(1), &[s(21), lit(1 << 28)])),
+                ("v_lshl_add_u32", valu(v(0), &[s(2), k(6), v(0)])),
+                ("s_cmp_eq_u32", cmp(s(1), k(0))),
+                ("s_mov_b32", sop(s(11), &[lit(285298604)])),
+                ("s_cbranch_scc0", control(9)),
+            ],
+        )?;
+    } else {
+        block(
+            0,
+            &[
+                setreg(63508, 0),
+                setreg(63509, 1024),
+                ("s_mov_b32", sop(s(12), &[s(17)])),
+                ("s_mov_b64", sop(pair(126), &[ALL])),
+                ("s_mov_b32", sop(s(13), &[k(0)])),
+                ("v_mbcnt_lo_u32_b32", valu(v(0), &[ALL, k(0)])),
+                ("s_load_dwordx4", load(scalar(24, 4), pair(12), geometry)),
+                ("v_readfirstlane_b32", valu(s(0), &[v(5)])),
+                ("s_bfe_u32", sop(s(1), &[s(3), lit(0x40018)])),
+                ("s_mov_b32", sop(s(8), &[s(18)])),
+                ("v_mbcnt_hi_u32_b32", valu(v(0), &[ALL, v(0)])),
+                ("s_mov_b32", sop(s(10), &[ALL])),
+                ("s_lshr_b32", sop(s(4), &[s(0), k(7)])),
+                ("s_or_b32", sop(s(9), &[s(19), lit(1 << 16)])),
+                ("s_and_b32", sop(s(0), &[s(20), lit(1 << 28)])),
+                ("v_lshl_add_u32", valu(v(0), &[s(1), k(6), v(0)])),
+                ("s_cmp_eq_u32", cmp(s(0), k(0))),
+                ("s_mov_b32", sop(s(11), &[lit(285298604)])),
+                ("s_cbranch_scc0", control(9)),
+            ],
+        )?;
+    }
+    let (stride, base, ext, stream) = if linear {
+        (s(15), s(20), s(21), s(47))
+    } else {
+        (s(16), s(17), s(18), s(23))
+    };
+    let mut decode = vec![
+        ("s_lshl_b32", sop(stride, &[s(1), k(2)])),
+        ("s_lshl_b32", sop(s(1), &[s(2), k(2)])),
+        ("s_and_b32", sop(base, &[s(3), lit(65535)])),
+        ("s_and_b32", sop(ext, &[s(1), s(0)])),
+        if linear {
+            ("s_buffer_load_dword", load(s(14), raw, 0))
+        } else {
+            ("s_buffer_load_dwordx2", load(pair(14), raw, 0))
+        },
+        ("s_or_b32", sop(base, &[ext, base])),
+        ("s_buffer_load_dwordx8", load(scalar(0, 8), raw, 96)),
+        ("s_lshl_b32", sop(base, &[base, k(1)])),
+        ("s_add_i32", sop(base, &[base, stream])),
+        ("s_add_i32", sop(base, &[base, stride])),
+        ("v_lshl_add_u32", valu(v(1), &[v(0), k(1), base])),
+        ("v_and_b32", valu(v(2), &[lit(0x7ffffffc), v(1)])),
+        ("v_lshrrev_b32", valu(v(1), &[k(1), v(1)])),
+        (
+            "buffer_load_dword",
+            buffer(2, 1, 2, variant.meshlet_base(), false),
+        ),
+        ("v_and_b32", valu(v(1), &[k(1), v(1)])),
+        ("s_lshr_b32", sop(stride, &[s(14), k(3)])),
+        ("s_lshr_b32", sop(base, &[s(14), k(7)])),
+        ("s_and_b32", sop(s(14), &[stride, k(60)])),
+        ("s_and_b32", sop(stride, &[base, lit(0x1fffffc)])),
+        ("v_cmp_eq_u32", valu(pair(106), &[k(1), v(1)])),
+        ("s_cmp_eq_u32", cmp(s(3), k(0))),
+        ("v_lshrrev_b32", valu(v(3), &[k(16), v(2)])),
+        ("v_and_b32", valu(v(2), &[lit(65535), v(2)])),
+    ];
+    if linear {
+        decode.extend([
+            ("v_cndmask_b32", valu(v(1), &[v(2), v(3), pair(106)])),
+            ("v_mad_u32_u24", valu(v(2), &[s(14), v(1), s(15)])),
+            ("buffer_load_dwordx2", buffer(2, 2, 2, 8, false)),
+            ("v_lshlrev_b32", valu(v(4), &[k(8), v(3)])),
+            ("v_lshrrev_b32", valu(v(5), &[k(8), v(2)])),
+            ("v_perm_b32", valu(v(2), &[v(4), v(2), lit(201721088)])),
+            ("v_cvt_f32_u32", valu(v(4), &[v(5)])),
+            (
+                "v_cvt_f32_u32",
+                Fields::Valu(Valu {
+                    dst: Some(v(5)),
+                    src: vec![v(3)],
+                    sdwa: Some(Sdwa {
+                        dst_sel: 6,
+                        dst_unused: 0,
+                        src_sel: [5, 0],
+                        sext: 0,
+                    }),
+                    ..Valu::default()
+                }),
+            ),
+            ("v_cvt_f32_u32", valu(v(2), &[v(2)])),
+            ("v_fma_f32", valu(v(3), &[v(4), s(4), s(0)])),
+            ("v_fma_f32", valu(v(14), &[v(5), s(6), s(2)])),
+            ("v_fma_f32", valu(v(4), &[v(2), s(5), s(1)])),
+            ("s_cbranch_scc1", control(9)),
+        ]);
+    } else {
+        decode.extend([
             ("v_cndmask_b32", valu(v(3), &[v(2), v(3), pair(106)])),
-            ("v_mad_u32_u24", valu(v(1), &[s(14), v(3), s(16)])),
+            ("v_mad_u32_u24", valu(v(1), &[s(14), v(3), stride])),
             ("buffer_load_dwordx2", buffer(1, 2, 1, 8, false)),
             ("v_lshlrev_b32", valu(v(4), &[k(8), v(2)])),
             ("v_lshrrev_b32", valu(v(5), &[k(8), v(1)])),
@@ -633,17 +744,23 @@ fn cascade_inputs(p: &Program, geometry: i32) -> Option<()> {
             ("v_fma_f32", valu(v(7), &[v(4), s(4), s(0)])),
             ("v_fma_f32", valu(v(8), &[v(1), s(5), s(1)])),
             ("s_cbranch_scc1", control(9)),
-        ],
-    )?;
+        ]);
+    }
+    block(4, &decode)?;
+    let (x, y, z, tmp) = if linear {
+        (v(3), v(4), v(14), v(2))
+    } else {
+        (v(7), v(8), v(9), v(1))
+    };
     block(
         5,
         &[
             ("s_cmp_eq_u32", cmp(s(3), k(1))),
             ("s_cselect_b64", sop(pair(0), &[pair(126), k(0)])),
-            ("v_cndmask_b32", valu(v(1), &[v(7), v(8), pair(0)])),
-            ("v_cndmask_b32", valu(v(8), &[v(8), v(9), pair(0)])),
-            ("v_cndmask_b32", valu(v(7), &[v(9), v(7), pair(0)])),
-            ("v_mov_b32", valu(v(9), &[v(1)])),
+            ("v_cndmask_b32", valu(tmp, &[x, y, pair(0)])),
+            ("v_cndmask_b32", valu(y, &[y, z, pair(0)])),
+            ("v_cndmask_b32", valu(x, &[z, x, pair(0)])),
+            ("v_mov_b32", valu(z, &[tmp])),
         ],
     )?;
     // For word w at +12 (XY) or +4 (XYZW), byte address is
@@ -658,7 +775,10 @@ fn cascade_inputs(p: &Program, geometry: i32) -> Option<()> {
             ("s_and_b32", sop(s(1), &[s(1), k(60)])),
             ("s_and_b32", sop(s(2), &[s(2), lit(0x1fffffc)])),
             ("s_and_b32", sop(s(0), &[s(0), k(15)])),
-            ("v_mad_u32_u24", valu(v(1), &[s(1), v(3), s(2)])),
+            (
+                "v_mad_u32_u24",
+                valu(v(1), &[s(1), if linear { v(1) } else { v(3) }, s(2)]),
+            ),
             ("s_cmp_lg_u32", cmp(s(0), k(2))),
             ("s_cbranch_scc1", control(3)),
         ],
@@ -678,6 +798,9 @@ fn cascade_inputs(p: &Program, geometry: i32) -> Option<()> {
             ("v_mul_legacy_f32", valu(v(2), &[s(7), v(2)])),
         ],
     )?;
+    if linear {
+        return Some(());
+    }
     block(
         9,
         &[
@@ -699,6 +822,95 @@ fn cascade_inputs(p: &Program, geometry: i32) -> Option<()> {
         ],
     )?;
     block(11, &[("buffer_load_dwordx4", buffer(3, 4, 3, 8, false))])
+}
+
+// Linear depth uses an affine object transform, then translates to a
+// camera-relative cell before the final affine projection. s23 here is
+// the fourth dword of the +208 load, NOT the incoming heap pointer.
+// XY: t=trunc(camera/32); fma(-32,t-signedCell,fma(32,t,(obj+origin)-camera)).
+// Z: obj-(camera-origin). Preserve the two independent rounding steps.
+fn linear_transform() -> Vec<(&'static str, Fields)> {
+    vec![
+        ("s_load_dwordx4", load(scalar(0, 4), pair(12), 128)),
+        (
+            "s_buffer_load_dwordx4",
+            load(scalar(20, 4), scalar(0, 4), 208),
+        ),
+        ("s_bfe_i32", sop(s(0), &[s(23), lit(0x100000)])),
+        ("v_cvt_f32_i32", valu(v(5), &[s(0)])),
+        ("s_load_dwordx4", load(scalar(4, 4), pair(12), 64)),
+        ("s_load_dwordx4", load(scalar(0, 4), pair(12), 96)),
+        (
+            "s_buffer_load_dwordx4",
+            load(scalar(24, 4), scalar(4, 4), 0),
+        ),
+        (
+            "s_buffer_load_dwordx4",
+            load(scalar(28, 4), scalar(4, 4), 16),
+        ),
+        (
+            "s_buffer_load_dwordx4",
+            load(scalar(32, 4), scalar(4, 4), 32),
+        ),
+        (
+            "s_buffer_load_dwordx4",
+            load(scalar(36, 4), scalar(4, 4), 48),
+        ),
+        (
+            "s_buffer_load_dwordx4",
+            load(scalar(40, 4), scalar(0, 4), 400),
+        ),
+        (
+            "s_buffer_load_dwordx16",
+            load(scalar(0, 16), scalar(0, 4), 464),
+        ),
+        ("v_mul_legacy_f32", valu(v(6), &[s(24), v(14)])),
+        ("v_mul_legacy_f32", valu(v(8), &[lit(0x3d00_0000), s(40)])),
+        ("v_fmac_f32", valu(v(6), &[s(28), v(4)])),
+        ("v_mul_legacy_f32", valu(v(9), &[lit(0x3d00_0000), s(41)])),
+        ("v_trunc_f32", valu(v(8), &[v(8)])),
+        ("v_fmac_f32", valu(v(6), &[s(32), v(3)])),
+        ("v_trunc_f32", valu(v(9), &[v(9)])),
+        ("v_sub_f32", valu(v(11), &[v(8), v(5)])),
+        ("v_add_f32", valu(v(6), &[s(36), v(6)])),
+        ("v_add_f32", valu(v(6), &[s(20), v(6)])),
+        ("v_subrev_f32", valu(v(5), &[s(40), v(6)])),
+        ("v_mul_legacy_f32", valu(v(6), &[s(25), v(14)])),
+        ("v_fmac_f32", valu(v(5), &[lit(0x4200_0000), v(8)])),
+        ("v_fmac_f32", valu(v(6), &[s(29), v(4)])),
+        ("v_fmac_f32", valu(v(5), &[lit(0xc200_0000), v(11)])),
+        ("v_fmac_f32", valu(v(6), &[s(33), v(3)])),
+        ("v_mul_legacy_f32", valu(v(8), &[s(0), v(5)])),
+        ("v_add_f32", valu(v(6), &[s(37), v(6)])),
+        ("s_bfe_i32", sop(s(0), &[s(23), lit(0x100010)])),
+        ("v_mul_legacy_f32", valu(v(13), &[s(1), v(5)])),
+        ("v_cvt_f32_i32", valu(v(10), &[s(0)])),
+        ("v_add_f32", valu(v(6), &[s(21), v(6)])),
+        ("v_subrev_f32", valu(v(6), &[s(41), v(6)])),
+        ("v_fmac_f32", valu(v(6), &[lit(0x4200_0000), v(9)])),
+        ("v_sub_f32", valu(v(9), &[v(9), v(10)])),
+        ("v_mul_legacy_f32", valu(v(10), &[s(26), v(14)])),
+        ("v_fmac_f32", valu(v(6), &[lit(0xc200_0000), v(9)])),
+        ("v_fmac_f32", valu(v(10), &[s(30), v(4)])),
+        ("v_sub_f32", valu(v(4), &[s(42), s(22)])),
+        ("v_fmac_f32", valu(v(13), &[s(5), v(6)])),
+        ("v_fmac_f32", valu(v(10), &[s(34), v(3)])),
+        ("v_fmac_f32", valu(v(8), &[s(4), v(6)])),
+        ("v_add_f32", valu(v(3), &[s(38), v(10)])),
+        ("v_sub_f32", valu(v(7), &[v(3), v(4)])),
+        ("v_fmac_f32", valu(v(13), &[s(9), v(7)])),
+        ("v_fmac_f32", valu(v(8), &[s(8), v(7)])),
+        ("v_add_f32", valu(v(10), &[s(13), v(13)])),
+        ("v_mul_legacy_f32", valu(v(13), &[s(2), v(5)])),
+        ("v_add_f32", valu(v(9), &[s(12), v(8)])),
+        ("v_fmac_f32", valu(v(13), &[s(6), v(6)])),
+        ("v_fmac_f32", valu(v(13), &[s(10), v(7)])),
+        ("v_add_f32", valu(v(11), &[s(14), v(13)])),
+        ("v_mul_legacy_f32", valu(v(13), &[s(3), v(5)])),
+        ("v_fmac_f32", valu(v(13), &[s(7), v(6)])),
+        ("v_fmac_f32", valu(v(13), &[s(11), v(7)])),
+        ("v_add_f32", valu(v(12), &[s(15), v(13)])),
+    ]
 }
 
 fn projective_transform(object: i32, view: i32) -> Vec<(&'static str, Fields)> {
@@ -849,15 +1061,11 @@ fn flow(p: &Program, st: &Structured, variant: Variant) -> Option<()> {
         branch(6, 5),
         Jump(6),
     ];
+    if variant.parameters() {
+        exits.extend([branch(8, 7), Jump(9), Jump(9)]);
+    }
     if variant == Variant::Cascade {
-        exits.extend([
-            branch(8, 7),
-            Jump(9),
-            Jump(9),
-            branch(11, 10),
-            Jump(12),
-            Jump(12),
-        ]);
+        exits.extend([branch(11, 10), Jump(12), Jump(12)]);
     }
     exits.extend([
         Jump(7 + d),
@@ -904,10 +1112,10 @@ fn flow(p: &Program, st: &Structured, variant: Variant) -> Option<()> {
                     0 => (
                         Atom::Uniform(write(
                             0,
-                            if variant == Variant::CompactAffine {
-                                14
-                            } else {
-                                16
+                            match variant {
+                                Variant::CompactAffine => 14,
+                                Variant::Linear => 19,
+                                _ => 16,
                             },
                             Reg::Scc,
                         )?),
@@ -945,26 +1153,31 @@ fn flow(p: &Program, st: &Structured, variant: Variant) -> Option<()> {
     Some(())
 }
 
-// Both attribute diamonds execute inside the vertex mask. Trace their
-// actual SSA values through the joins and out of the active arm of #13.
-// The only instructions consuming the joined attributes are PARAM exports.
-fn cascade_exports(p: &Program) -> Option<[io::Export; 2]> {
+// Follow both branches of the UV format test, then follow each live
+// component through the join with inactive lanes before position export.
+fn parameter_exports(p: &Program, variant: Variant) -> Option<[io::Export; 2]> {
+    let linear = variant == Variant::Linear;
+    let transform = 6 + variant.extra();
+    let merge = transform + 1;
+    let export = transform + 9;
     let write = |b: usize, i: usize, r| p.blocks[b].insts[i].write(V(r));
     let join = |b: usize, r| p.blocks[b].phis.iter().find(|f| f.reg == V(r));
     if p.blocks[9].preds != [7, 8]
-        || p.blocks[12].preds != [10, 11]
-        || p.blocks[13].preds != [3, 12]
+        || (!linear && p.blocks[12].preds != [10, 11])
+        || p.blocks[merge].preds != [3, transform]
     {
         return None;
     }
-    let remap = write(4, 23, 3)?;
-    for (b, i) in [(4, 24), (6, 6), (9, 4)] {
-        if p.blocks[b].insts[i].read(V(3))? != remap {
-            return None;
-        }
+    let reg = if linear { 1 } else { 3 };
+    let remap = write(4, 23, reg)?;
+    if p.blocks[4].insts[24].read(V(reg))? != remap
+        || p.blocks[6].insts[6].read(V(reg))? != remap
+        || (!linear && p.blocks[9].insts[4].read(V(reg))? != remap)
+    {
+        return None;
     }
     let mut params = [1, 2].map(|row| io::Export {
-        site: (21, row as usize),
+        site: (export, row as usize),
         target: io::Target::Param {
             usage: winmac_shader::native::Usage::Generic,
             row,
@@ -973,33 +1186,47 @@ fn cascade_exports(p: &Program) -> Option<[io::Export; 2]> {
         compressed: false,
         done: false,
     });
-    for r in 1..=10 {
-        let phi = join(13, r)?;
-        let (source, site) = if r <= 6 {
-            let (block, site, args) = if r <= 2 {
-                let mul = &p.blocks[8].insts[r as usize];
-                if mul.read(V(r))? != write(8, 0, r)?
-                    || mul.read(S(7))? != p.blocks[4].insts[6].write(S(7))?
-                {
-                    return None;
-                }
-                (9, 1, [write(7, 0, r)?, write(8, r as usize, r)?])
-            } else {
-                (12, 2, [write(10, 0, r)?, write(11, 0, r)?])
-            };
-            let attr = join(block, r)?;
-            if attr.args != args {
-                return None;
-            }
-            params[site - 1].values[if site == 1 { r - 1 } else { r - 3 } as usize] =
-                Some(phi.value);
-            (attr.value, site)
-        } else {
-            (write(12, [25, 33, 28, 34][(r - 7) as usize], r)?, 0)
-        };
-        if *phi.args.get(1)? != source || p.blocks[21].insts[site].read(V(r))? != phi.value {
+    let output = |r, site: usize, source| {
+        let phi = join(merge, r)?;
+        (*phi.args.get(1)? == source && p.blocks[export].insts[site].read(V(r))? == phi.value)
+            .then_some(phi.value)
+    };
+    let uv = usize::from(linear);
+    for r in 1..=2 {
+        let mul = &p.blocks[8].insts[r as usize];
+        let attr = join(9, r)?;
+        if mul.read(V(r))? != write(8, 0, r)?
+            || mul.read(S(7))? != p.blocks[4].insts[6].write(S(7))?
+            || attr.args != [write(7, 0, r)?, write(8, r as usize, r)?]
+        {
             return None;
         }
+        params[uv].values[(r - 1) as usize] = Some(output(r, uv + 1, attr.value)?);
+    }
+    let clips = if linear {
+        let ops = &p.blocks[9].insts;
+        let cell = ops[1].write(S(23))?;
+        if ops[2].read(S(23))? != cell || ops[30].read(S(23))? != cell {
+            return None;
+        }
+        for (i, site) in [26, 38, 45].into_iter().enumerate() {
+            let r = 5 + i as u8;
+            params[0].values[i] = Some(output(r, 1, write(9, site, r)?)?);
+        }
+        [50, 48, 53, 57]
+    } else {
+        for r in 3..=6 {
+            let attr = join(12, r)?;
+            if attr.args != [write(10, 0, r)?, write(11, 0, r)?] {
+                return None;
+            }
+            params[1].values[(r - 3) as usize] = Some(output(r, 2, attr.value)?);
+        }
+        [25, 33, 28, 34]
+    };
+    for (i, site) in clips.into_iter().enumerate() {
+        let r = variant.position_base() + i as u8;
+        output(r, 0, write(transform, site, r)?)?;
     }
     Some(params)
 }
@@ -1042,12 +1269,12 @@ fn outputs(n: &NativeProgram, p: &Program, variant: Variant) -> Option<()> {
     let position = [0, 1, 2, 3].map(|i| p.blocks[15 + d].insts[0].read(V(pos + i)));
     let mut expected = vec![
         export((11 + d, 2), Position(0), [None; 4]),
-        primitive(11 + d, 1, 3, pos + 5)?,
-        primitive(13 + d, 8, 9, pos + 4)?,
+        primitive(11 + d, 1, 3, variant.primitive_regs()[1])?,
+        primitive(13 + d, 8, 9, variant.primitive_regs()[0])?,
         export((15 + d, 0), Position(0), position),
     ];
-    if variant == Variant::Cascade {
-        expected.extend(cascade_exports(p)?);
+    if variant.parameters() {
+        expected.extend(parameter_exports(p, variant)?);
     }
     (position.iter().all(Option::is_some) && io.exports == expected).then_some(())
 }
@@ -1089,36 +1316,46 @@ fn provenance(
         params[i] = index;
     }
     let [table, raw, high, _, heap] = params;
-    if res.params.len() != 5 || raw != high || res.scalar.len() != 4 {
+    if res.params.len() != 5 || raw != high {
         return None;
     }
     let [geometry, object, view] = offsets.map(|x| x as u32);
-    let (first, second) = if variant.affine() {
-        (view, object)
-    } else {
-        (object, view)
-    };
+    let linear = variant == Variant::Linear;
     let direct = |param, offset| Address {
         param,
         offset,
         dynamic: None,
     };
     let transform = 6 + variant.extra();
-    if res.scalar
-        != [
-            (geometry_site, direct(table, geometry)),
-            (
-                (2, 4),
-                Address {
-                    param: heap,
-                    offset: 0,
-                    dynamic: Some(p.blocks[2].insts[2].write(S(variant.heap_offset()))?),
-                },
-            ),
+    let mut loads = vec![
+        (geometry_site, direct(table, geometry)),
+        (
+            (2, 4),
+            Address {
+                param: heap,
+                offset: 0,
+                dynamic: Some(p.blocks[2].insts[2].write(S(variant.heap_offset()))?),
+            },
+        ),
+    ];
+    if linear {
+        loads.extend([
+            ((9, 0), direct(table, view)),
+            ((9, 4), direct(table, object)),
+            ((9, 5), direct(table, 96)),
+        ]);
+    } else {
+        let (first, second) = if variant.affine() {
+            (view, object)
+        } else {
+            (object, view)
+        };
+        loads.extend([
             ((transform, 0), direct(table, first)),
             ((transform, 1), direct(table, second)),
-        ]
-    {
+        ]);
+    }
+    if res.scalar != loads {
         return None;
     }
     let loaded = |load| Source::Loaded { load, first: 0 };
@@ -1133,19 +1370,26 @@ fn provenance(
         ((3, 1), loaded(geometry_site)),
         ((3, 4), loaded(geometry_site)),
     ];
-    let cascade = variant == Variant::Cascade;
+    let params = variant.parameters();
     accesses.extend([
-        ((4, if cascade { 4 } else { 5 }), built.clone()),
-        ((4, if cascade { 6 } else { 10 }), built.clone()),
+        ((4, if params { 4 } else { 5 }), built.clone()),
+        ((4, if params { 6 } else { 10 }), built.clone()),
         ((4, 13), loaded(geometry_site)),
         ((4, 25), built.clone()),
     ]);
-    if cascade {
-        accesses.extend([6, 7, 8, 10, 11].map(|b| ((b, 0), built.clone())));
+    if params {
+        accesses.extend([6, 7, 8].map(|b| ((b, 0), built.clone())));
+        if !linear {
+            accesses.extend([10, 11].map(|b| ((b, 0), built.clone())));
+        }
     } else {
         accesses.push(((4, 26), built));
     }
-    if variant.affine() {
+    if linear {
+        accesses.push(((9, 1), loaded((9, 0))));
+        accesses.extend((6..=9).map(|i| ((9, i), loaded((9, 4)))));
+        accesses.extend((10..=11).map(|i| ((9, i), loaded((9, 5)))));
+    } else if variant.affine() {
         accesses.extend((2..=5).map(|i| ((transform, i), loaded((transform, 1)))));
         accesses.push(((transform, 15), loaded((transform, 0))));
     } else {
@@ -1162,13 +1406,17 @@ fn provenance(
     }
     // Match the exact used ranges to their root entries, not just the
     // table base. Shader register numbers vary with the root signature.
-    for (root, kind, user, slot, offset, stride) in [
+    let mut bindings = vec![
         (Table, Srv, 9, 1, geometry, 1),
         (Table, Srv, 9, 1, object, 64),
         (Table, Cbv, 9, 1, view, 0),
         (Descriptor, Srv, user, slot, 0, 1),
         (Constants, Cbv, user + 2, slot + 1, 0, 0),
-    ] {
+    ];
+    if linear {
+        bindings.push((Table, Cbv, 9, 1, 96, 0));
+    }
+    for (root, kind, user, slot, offset, stride) in bindings {
         let mut used = n.used.iter().filter(|u| {
             u.root == root
                 && u.user_data == user
@@ -1196,11 +1444,11 @@ fn provenance(
     Some(())
 }
 
-/// Four records: header (group width, root SRV and constants user dwords),
-/// then descriptor loads in program order. Header displacement 0 means
-/// meshlet/object/view; 1 means affine meshlet/view/object. The view starts
-/// 352 bytes into its buffer. The original CFG still gates both matrices.
-/// mesh_cascade requires no parameter consumers AND bounds for both
+/// Header (group width, raw SRV and constants user dwords), then static
+/// descriptor loads in program order. Displacement 1 selects affine math.
+/// Linear needs four loads: meshlets, origin, object, camera/projection.
+/// Its last descriptor covers BOTH +400 (16 bytes) and +464 (64 bytes).
+/// Parameter-bearing routes require no observers and bounds for all
 /// attribute reads per active remap, even when those reads are elided.
 pub(super) fn export(n: &NativeProgram, p: &Program, st: &Structured) -> Option<Vec<Record>> {
     let StageIo::Ms(ms) = &n.io else { return None };
@@ -1208,7 +1456,6 @@ pub(super) fn export(n: &NativeProgram, p: &Program, st: &Structured) -> Option<
         || !n.wave64
         || !p.wave64
         || p.thread_counts
-        || n.used.len() != 5
         || ms.clip_cntl != 0
         || ms.threads != 128
         || ms.max_vertices != 128
@@ -1226,12 +1473,14 @@ pub(super) fn export(n: &NativeProgram, p: &Program, st: &Structured) -> Option<
         (9, 204) => Variant::Affine,
         (9, 202) => Variant::CompactAffine,
         (15, 230) => Variant::Cascade,
+        (15, 245) => Variant::Linear,
         _ => return None,
     };
-    if p.blocks.len() != 17 + variant.extra() {
+    let linear = variant == Variant::Linear;
+    if p.blocks.len() != 17 + variant.extra() || n.used.len() != 5 + usize::from(linear) {
         return None;
     }
-    if variant == Variant::Cascade {
+    if variant.parameters() {
         use winmac_shader::native::{Usage, VsOutput};
         if ms.outputs
             != [0, 1].map(|param| VsOutput {
@@ -1253,54 +1502,64 @@ pub(super) fn export(n: &NativeProgram, p: &Program, st: &Structured) -> Option<
         _ => None,
     };
     let meshlet_index = variant.meshlet_site();
-    let offsets = [
-        offset(0, meshlet_index)?,
-        offset(transform, 0)?,
-        offset(transform, 1)?,
-    ];
-    if offsets[0] == offsets[1] || offsets[0] == offsets[2] || offsets[1] == offsets[2] {
+    let geometry = offset(0, meshlet_index)?;
+    let (object, view) = if linear {
+        // Unlike the shared matrix schedules these byte offsets are
+        // fixed by the exact linear transform and its table layout.
+        if geometry != 32 {
+            return None;
+        }
+        (64, 128)
+    } else {
+        (
+            offset(transform, usize::from(variant.affine()))?,
+            offset(transform, usize::from(!variant.affine()))?,
+        )
+    };
+    if geometry == object || geometry == view || object == view {
         return None;
     }
-    let mut semantic = offsets;
-    if variant.affine() {
-        semantic.swap(1, 2);
-    }
+    let semantic = [geometry, object, view];
     code(p, variant, semantic)?;
     flow(p, st, variant)?;
     outputs(n, p, variant)?;
     provenance(n, p, st, semantic, variant)?;
-    let mut header = Record::new(if variant == Variant::Cascade {
-        "mesh_cascade"
-    } else {
-        "mesh_position"
+    let mut header = Record::new(match variant {
+        Variant::Linear => "mesh_linear",
+        Variant::Cascade => "mesh_cascade",
+        _ => "mesh_position",
     })?;
     header.width = 128;
     header.table = variant.raw_user().into();
     header.offset = header.table + 2;
     header.displacement = u32::from(variant.affine());
     let mut out = vec![header];
-    let meshlets = (0, meshlet_index, variant.meshlet_base(), 1, 0);
-    let object = (
-        transform,
-        usize::from(variant.affine()),
-        variant.object_base(),
-        64,
-        0,
-    );
-    let view = (transform, usize::from(!variant.affine()), 0, 0, 352);
-    let descriptors = if variant.affine() {
-        [meshlets, view, object]
+    let mut descriptors = vec![(0, meshlet_index, variant.meshlet_base(), 1, 0)];
+    if linear {
+        descriptors.extend([(9, 0, 0, 0, 208), (9, 4, 4, 64, 0), (9, 5, 0, 0, 400)]);
     } else {
-        [meshlets, object, view]
-    };
-    for ((b, i, base, stride, displacement), offset) in descriptors.into_iter().zip(offsets) {
+        let object = (
+            transform,
+            usize::from(variant.affine()),
+            variant.object_base(),
+            64,
+            0,
+        );
+        let view = (transform, usize::from(!variant.affine()), 0, 0, 352);
+        descriptors.extend(if variant.affine() {
+            [view, object]
+        } else {
+            [object, view]
+        });
+    }
+    for (b, i, base, stride, displacement) in descriptors {
         let inst = &p.blocks[b].insts[i];
         let mut r = Record::new(inst.name())?;
         r.block = b as u32;
         r.index = i as u32;
         r.width = 4;
         r.table = 9;
-        r.offset = offset as u32;
+        r.offset = offset(b, i)? as u32;
         r.stride = stride;
         r.displacement = displacement;
         for (j, id) in r.dst.iter_mut().enumerate() {

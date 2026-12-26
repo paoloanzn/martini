@@ -66,15 +66,16 @@ struct MeshRemap {
 };
 struct Kernel {
     Route route;
-    Binding meshlets{}, meshObject{}, meshView{};
-    bool meshAffine = false, meshCascade = false;
+    Binding meshlets{}, meshObject{}, meshView{}, meshOrigin{};
+    bool meshAffine = false, meshCascade = false, meshLinear = false;
     // For root bit 28 bind the remap starting at ((root >> 6) & 0x1ffff0) words at slot 4.
     std::string meshIndirectSource{};
     unsigned meshVertexRoot = 0, meshConstantRoot = 0;
     // Zero rejects the draw. Dispatch the returned width, never fewer threads.
     unsigned meshThreads(const MeshDraw &draw, std::span<const uint32_t> geometry,
                          std::span<const uint32_t> vertices, std::span<const float> object,
-                         std::span<const float> view, MeshRemap remap = {}) const;
+                         std::span<const float> view, MeshRemap remap = {},
+                         std::span<const uint32_t> origin = {}) const;
     // Depth is a candidate only. Bindings describe the original immutable
     // SRV spans required by canLinkDepth, not Metal arguments.
     Binding depthFrame{}, depthThreshold{};
@@ -86,6 +87,10 @@ struct Kernel {
     // addresses alphaIndices; the texture/sampler heaps follow it in order.
     unsigned alphaIndexWord = 0;
     Binding alphaIndices{}, alphaScale{}, alphaThreshold{}, alphaSampler{}, alphaTextures{};
+    // A skip-only proof on an otherwise unsupported pixel program.
+    bool parityReject = false;
+    bool canSkipParity(std::span<const uint32_t> params, bool immutableIdentitySrv,
+                       bool noExternalEffects) const;
     bool radialBypass = false;  // Require a uniform branch around all dynamic sampling.
     bool fullscreenUV2 = false; // Row 1 is clip position, row 2 is UV.
     bool rasterMaterial = false;

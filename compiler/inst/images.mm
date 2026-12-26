@@ -1751,7 +1751,8 @@ void checkMeshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const nativ
         return state;
     };
     auto mesh = pipeline(k.source);
-    auto remapped = k.meshCascade ? nil : pipeline(k.meshIndirectSource);
+    const bool directOnly = k.meshCascade || k.meshLinear;
+    auto remapped = directOnly ? nil : pipeline(k.meshIndirectSource);
     auto vd = [MTLRenderPipelineDescriptor new];
     vd.vertexFunction = function(@R"(#include <metal_stdlib>
 using namespace metal;
@@ -1809,7 +1810,26 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
                           .noFragment = true,
                           .matchingRaster = true,
                           .preciseMath = true};
-    draw.unobservedParameters = k.meshCascade;
+    draw.unobservedParameters = directOnly;
+    // Linear depth uses the original camera and origin CBVs. Both truncated camera cells
+    // differ from the packed signed cells, and the large X subtraction loses low bits.
+    constexpr std::array<float, 3> camera{65571.25f, -99.5f, 64.125f};
+    constexpr std::array<float, 3> offset{35.283f, -35.516f, 64.0625f};
+    constexpr int16_t cellX = 2048, cellY = -2;
+    std::vector<uint32_t> origin(k.meshLinear ? 56 : 0);
+    std::vector<float> view(k.meshLinear ? 132 : 104);
+    std::array<float, 16> transform{1, 0.125f, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -0.03125f, 0, 0.12713f, 1};
+    if (k.meshLinear) {
+        std::copy(camera.begin(), camera.end(), view.begin() + 400 / 4);
+        for (unsigned j = 0; j < 3; ++j)
+            origin[208 / 4 + j] = std::bit_cast<uint32_t>(offset[j]);
+        origin[220 / 4] = uint16_t(cellX) | (uint32_t(uint16_t(cellY)) << 16);
+        // Make both relative axes visible in the exact depth comparison.
+        transform[2] = 0.06371f;
+        transform[6] = -0.03419f;
+        transform[10] = 0.95213f;
+    }
+    std::copy(transform.begin(), transform.end(), view.begin() + (k.meshLinear ? 464 : 352) / 4);
     // Two disjoint grids: 9 vertices/8 triangles, then 81/128 (both waves).
     // Local triangle triplets precede the halfword vertex IDs, starting on an odd halfword.
     constexpr unsigned base = 3 + 4 * 2, triangles = 8 + 128, count = 9 + 81;
@@ -1840,7 +1860,19 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
                       rz = std::fma(w, 0.47351f, v * 0.03457f) + 0.5f;
                 // Keep varying object W in the buffer even when the shader must ignore it.
                 float rw = 1.f + u / 16;
-                if (k.meshAffine)
+                if (k.meshLinear) {
+                    auto relative = [](float r, float origin, float cam, int16_t cell) {
+                        float t = std::trunc(cam * 0.03125f);
+                        float h = (origin + r) - cam;
+                        return std::fma(-32.f, t - cell, std::fma(32.f, t, h));
+                    };
+                    float x = relative(rx, offset[0], camera[0], cellX);
+                    float y = relative(ry, offset[1], camera[1], cellY);
+                    float z = rz - (camera[2] - offset[2]);
+                    float depth = std::fma(-0.03419f, y, 0.06371f * x);
+                    depth = std::fma(0.95213f, z, depth) + 0.12713f;
+                    positions.push_back({x - 0.03125f, std::fma(1.f, y, x * 0.125f), depth, 1.f});
+                } else if (k.meshAffine)
                     positions.push_back({rx - 0.03125f, ry + rx / 8, rz + 0.12713f, 1.f});
                 else
                     positions.push_back({rx - 0.03125f * rw, ry + rx / 8, std::fma(0.12713f, rw, rz), rw});
@@ -1861,9 +1893,6 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
     }
     const std::array<float, 16> object{1, 0, 0,        0.0625f, 0.0625f, 0.5f,    0.03457f, 0,
                                        0, 0, 0.47351f, 0,       0.0625f, -0.125f, 0.5f,     1};
-    const std::array<float, 16> transform{1, 0.125f, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -0.03125f, 0, 0.12713f, 1};
-    std::array<float, 104> view{};
-    std::copy(transform.begin(), transform.end(), view.begin() + 352 / 4);
     auto badIndex = geometry;
     badIndex[base + triangles - 1] = 81; // First invalid local ID in group 1's last triangle.
     auto pos = buffer(positions), idx = buffer(indices);
@@ -1874,7 +1903,8 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
     words[64] = words[65] = 0xabc00000u;
     words[128] = 0xffff0001u;
     words[129] = 0x12340000u;
-    auto ids = k.meshCascade ? nil : buffer(words);
+    auto ids = directOnly ? nil : buffer(words);
+    auto originBuffer = k.meshLinear ? buffer(origin) : nil;
     auto repeated = draw, reversed = draw;
     constexpr unsigned descriptor = 0x145;
     repeated.root = (1u << 28) | (64u << 6) | descriptor;
@@ -1904,7 +1934,9 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
             [enc setMeshBuffer:vertices offset:0 atIndex:1];
             [enc setMeshBuffer:a offset:0 atIndex:2];
             [enc setMeshBuffer:b offset:0 atIndex:3];
-            if (indirect) {
+            if (k.meshLinear)
+                [enc setMeshBuffer:originBuffer offset:0 atIndex:4];
+            else if (indirect) {
                 unsigned start = (grid.root >> 6) & 0x1ffff0u;
                 [enc setMeshBuffer:ids offset:start * sizeof(uint32_t) atIndex:4];
             }
@@ -1938,9 +1970,9 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
     auto small = draw;
     small.groups = 1;
     auto first = render(small, nil, 0);
-    auto second = k.meshCascade ? std::vector<uint32_t>{} : render(draw, nil, 0, indexCounts[0]);
+    auto second = directOnly ? std::vector<uint32_t>{} : render(draw, nil, 0, indexCounts[0]);
     auto expected = render(draw, nil, 0);
-    if (!k.meshCascade && (second == expected || second[height / 2 * width + 3 * width / 4] >= 0x3f800000u))
+    if (!directOnly && (second == expected || second[height / 2 * width + 3 * width / 4] >= 0x3f800000u))
         throw std::runtime_error("invalid large mesh reference");
     if (first == expected || first[height / 2 * width + width / 4] >= 0x3f800000u)
         throw std::runtime_error("invalid small mesh reference");
@@ -1978,42 +2010,53 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
             vertices[off] = (x << 8) | (y & 255u);
             vertices[off + 1] = (y >> 8) | (z << 16);
         }
-        if (k.meshCascade) {
+        if (directOnly) {
             // Place each elided read for ID count-1 exactly at the end of the original view.
             auto attribute = [&](unsigned stride, unsigned bytes, unsigned format) {
                 uint32_t base = vertices.size() * sizeof(uint32_t) - (count - 1) * stride - bytes;
                 return (base << 7) | (stride << 3) | format;
             };
             vertices[3] = mode == 0 ? attribute(8, 8, 2) : attribute(8, 4, 0);
-            vertices[1] = mode == 1 ? attribute(4, 4, 6) : attribute(4, 16, 0);
+            if (k.meshCascade)
+                vertices[1] = mode == 1 ? attribute(4, 4, 6) : attribute(4, 16, 0);
+            else
+                vertices[1] = UINT32_MAX; // Linear depth only fetches the UV stream.
             auto observed = draw, indirectGrid = draw;
             observed.unobservedParameters = false;
             indirectGrid.directGrid = false;
-            if (k.meshThreads(observed, geometry, vertices, object, view) ||
-                k.meshThreads(indirectGrid, geometry, vertices, object, view))
-                throw std::runtime_error("accepted unsafe cascade draw");
-            for (unsigned slot : {1u, 3u}) {
+            if (k.meshThreads(observed, geometry, vertices, object, view, {}, origin) ||
+                k.meshThreads(indirectGrid, geometry, vertices, object, view, {}, origin) ||
+                k.meshThreads(reversed, geometry, vertices, object, view, remap, origin))
+                throw std::runtime_error("accepted unsafe direct-only mesh draw");
+            if (k.meshLinear &&
+                k.meshThreads(draw, geometry, vertices, object, view, {}, std::span(origin).first(55)))
+                throw std::runtime_error("accepted truncated linear origin");
+            for (unsigned slot = k.meshLinear ? 3 : 1; slot <= 3; slot += 2) {
                 auto outside = vertices;
                 outside[slot] += 4u << 7;
-                if (k.meshThreads(draw, geometry, outside, object, view))
-                    throw std::runtime_error("accepted out-of-bounds cascade attribute");
+                if (k.meshThreads(draw, geometry, outside, object, view, {}, origin))
+                    throw std::runtime_error("accepted out-of-bounds mesh attribute");
             }
         }
-        auto smallThreads = k.meshThreads(small, geometry, vertices, object, view);
-        auto mixedThreads = k.meshThreads(draw, geometry, vertices, object, view);
+        auto smallThreads = k.meshThreads(small, geometry, vertices, object, view, {}, origin);
+        auto mixedThreads = k.meshThreads(draw, geometry, vertices, object, view, {}, origin);
         if (smallThreads != 32 || mixedThreads != 128 ||
-            (!k.meshCascade && k.meshThreads(reversed, geometry, vertices, object, view)) ||
-            k.meshThreads(draw, badIndex, vertices, object, view) ||
-            k.meshThreads(draw, geometry, vertices, std::span(object).first(15), view) ||
-            k.meshThreads(draw, std::span(geometry).first(geometry.size() - 1), vertices, object, view) ||
-            k.meshThreads(draw, geometry, std::span(vertices).first(vertices.size() - 2), object, view) ||
-            k.meshThreads(draw, geometry, vertices, object, std::span(view).first(103)))
+            k.meshThreads(reversed, geometry, vertices, object, view, {}, origin) ||
+            k.meshThreads(draw, badIndex, vertices, object, view, {}, origin) ||
+            k.meshThreads(draw, geometry, vertices, std::span(object).first(15), view, {}, origin) ||
+            k.meshThreads(draw, std::span(geometry).first(geometry.size() - 1), vertices, object, view, {},
+                          origin) ||
+            k.meshThreads(draw, geometry, std::span(vertices).first(vertices.size() - 2), object, view, {},
+                          origin) ||
+            k.meshThreads(draw, geometry, vertices, object, std::span(view).first(view.size() - 1), {}, origin))
             throw std::runtime_error("unexpected mesh draw contract");
         auto packed = buffer(vertices);
         if (render(small, packed, smallThreads) != first)
             throw std::runtime_error("small mesh depth mismatch for mode " + std::to_string(mode));
         if (render(draw, packed, mixedThreads) != expected)
             throw std::runtime_error("mixed mesh depth mismatch for mode " + std::to_string(mode));
+        if (k.meshLinear)
+            continue;
         if (k.meshCascade) {
             for (auto linked : {small, draw}) {
                 linked.noFragment = false;
@@ -2072,7 +2115,7 @@ vertex float4 indexed(device const float4 *positions [[buffer(0)]], uint i [[ver
 void meshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
     constexpr struct {
         const char *path, *sha;
-        bool affine, cascade = false;
+        bool affine, cascade = false, linear = false;
     } programs[] = {
         {"0d/0d437e1790b1959ed921d29e0ee2677920c0038d5c63163fe0025a44b30b8fce.bin",
          "b1935b3570dd4d0b9aceb3d341687e7750df32ea20568089d23c7614cec91844", false},
@@ -2082,24 +2125,27 @@ void meshDepth(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::files
          "4c635f7d813053e02d0aa61f60a40f7b2adab2d16b075a9f1b1e94abed335f8a", true},
         {"32/32f670d4894b0ecd41b45f57f38d89ff5a5c70c196e7e43d5610ccb07496a904.bin",
          "26b853a4d7b751759b4556ef2b3bea632220268e4b0b126351e07f629768295d", true, true},
+        {"9e/9e1ee0dd6f5cfd3da787d02fffa8dd27551b050690cbdb576c1af4a5c36087d3.bin",
+         "51302acab3a8a0c9bf0055b76157b4489031b22ffbbabec5930f467b87c4e01b", true, false, true},
     };
-    for (auto [path, sha, affine, cascade] : programs)
+    for (auto [path, sha, affine, cascade, linear] : programs)
         @autoreleasepool {
             auto bytes = native::read(root / path);
             if (native::digest(bytes) != sha)
                 throw std::runtime_error(std::string("unexpected mesh fixture: ") + path);
             auto k = native::compile(bytes, {});
-            // Affine programs load the view descriptor before the object descriptor.
             unsigned meshlets = affine && !cascade ? 32u : 64u;
             unsigned object = meshlets + (affine ? 32u : 64u);
             if (k.route != native::Route::Mesh || k.meshAffine != affine || k.meshCascade != cascade ||
-                k.meshIndirectSource.empty() != cascade || k.meshlets != native::Binding{9, meshlets, 1} ||
+                k.meshLinear != linear || k.meshIndirectSource.empty() != (cascade || linear) ||
+                k.meshlets != native::Binding{9, meshlets, 1} ||
                 k.meshObject != native::Binding{9, object, 64} ||
-                k.meshView != native::Binding{9, object + 32, 416})
+                k.meshView != native::Binding{9, object + 32, linear ? 528u : 416u} ||
+                (linear && k.meshOrigin != native::Binding{9, 128, 224}))
                 throw std::runtime_error(std::string("unexpected mesh specialization: ") + path);
             checkMeshDepth(device, queue, k, root);
             printf("%.12s: direct%s 32/128-thread draws matched indexed depth in all modes\n", path + 3,
-                   cascade ? " and sampled alpha (922686a34c7b)" : " and remapped");
+                   cascade ? " and sampled alpha (922686a34c7b)" : linear ? " linear" : " and remapped");
         }
 }
 void tileFills(id<MTLDevice> device, id<MTLCommandQueue> queue, const std::filesystem::path &root) {
