@@ -128,14 +128,18 @@ void check(bool valid) {
 struct Flow {
     const ShaderIR &ir;
     Kernel kernel{Route::Metal};
+    bool bounded = false;
     std::set<uint32_t> defined{}, live{};
-    // A masked VGPR write must carry its old value on the disabled path.
-    // WinMac records that implicit read using the physical register number.
-    static uint32_t previousValue(const Instruction &inst, const Record &r) {
-        check(inst.writes.size() == 1 && inst.writes[0].value == r.dst[0]);
-        auto reg = inst.writes[0].reg;
-        auto old = std::ranges::find(inst.reads, reg, &RegisterValue::reg);
-        check(reg >= 256 && reg < 512 && old != inst.reads.end());
+    static bool vectorLoad(string_view op) { return op.starts_with("buffer_load_") || op == "image_load"; }
+    // WinMac records each masked write's previous value as an implicit read
+    // of the same physical VGPR. SSA IDs need not be consecutive.
+    static uint32_t previousValue(const Instruction &inst, const Record &r, unsigned j = 0) {
+        unsigned width = vectorLoad(r.name) ? r.width : 1;
+        check(width <= 4 && j < width && inst.writes.size() == width);
+        auto dst = inst.writes[j];
+        check(dst.value == r.dst[j] && dst.reg >= 256 && dst.reg < 512 && dst.reg == inst.writes[0].reg + j);
+        auto old = std::ranges::find(inst.reads, dst.reg, &RegisterValue::reg);
+        check(old != inst.reads.end());
         return old->value;
     }
     // Follow explicit data operands, not implicit old-register uses of
@@ -153,6 +157,13 @@ struct Flow {
             if (r.block == UINT32_MAX)
                 continue;
             string_view op = r.name;
+            if (vectorLoad(op)) {
+                auto &inst = ir.blocks[r.block].instructions[r.index];
+                // Loads are retained even if only a later component is live.
+                if (inst.guard != 1)
+                    for (unsigned j = 0; j < r.width; ++j)
+                        work.push_back(previousValue(inst, r, j));
+            }
             if (op == "image_load" || op == "image_store" || op == "image_sample_lz") {
                 work.insert(work.end(), r.src, r.src + (op == "image_store" ? 3 : 2));
                 continue;
@@ -199,8 +210,8 @@ struct Flow {
     string preamble() const {
         string src = "#include <metal_stdlib>\nusing namespace metal;\n";
         if (std::ranges::any_of(ir.opcodes, [](string_view op) {
-                return op == "v_med3_f32" || op == "v_min3_f32" || op == "v_max3_f32" ||
-                       op == "v_min_f32" || op == "v_max_f32";
+                return op == "v_med3_f32" || op == "v_min3_f32" || op == "v_max3_f32" || op == "v_min_f32" ||
+                       op == "v_max_f32";
             }))
             src += orderedFloatHelpers;
         return src;
@@ -230,6 +241,15 @@ struct Flow {
         string axis = op.ends_with("_y") ? ".y" : op.ends_with("_z") ? ".z" : ".x";
         define(r.dst[0], (op.starts_with("local") ? "tid" : "gid") + axis);
     }
+    void load(uint32_t dst, const string &expr, const string &valid) {
+        define(dst, valid.empty() ? expr : valid + " ? " + expr + " : 0u");
+    }
+    void write(const string &statement, const string &valid) {
+        body += "        ";
+        if (!valid.empty())
+            body += "if (" + valid + ") ";
+        body += statement + ";\n";
+    }
     void memory(const Record &r, bool store, bool scalar) {
         bool typed = string_view(r.name).contains("_format_");
         bool wide = scalar && (r.width == 8 || r.width == 16);
@@ -257,13 +277,36 @@ struct Flow {
             address += " + " + operand(r.src[0]); // SGPR offsets are bytes, not elements.
         else if (!scalar)
             address += " + " + operand(r.src[0]) + " * " + to_string(r.stride) + "u";
-        for (unsigned j = 0; j < width; ++j) {
-            string elem = "buf" + to_string(slot) + "[((" + address + ") >> 2) + " + to_string(j) + "u]";
-            if (store)
-                body += "        " + elem + " = " + operand(r.src[j + 1]) + ";\n";
-            else
-                define(wide ? inst.writes[j].value : r.dst[j], elem);
+        if (bounded) {
+            // WinMac uses dword-aligned raw accesses, including table CBVs. Keep
+            // uint byte arithmetic, but never let a wrapped element index alias
+            // the start of a structured or typed view.
+            string bytes = "viewBytes[" + to_string(slot) + "]";
+            body += "        {\n        uint addr = " + address + ";\n";
+            body += "        bool valid = (addr & 3u) == 0u";
+            if (!scalar && r.stride > 1) {
+                body += " && " + operand(r.src[0]) + " < " + bytes + " / " + to_string(r.stride) + "u";
+                if (r.displacement)
+                    body += " && addr >= " + to_string(r.displacement) + "u";
+            }
+            body += ";\n        uint words = " + bytes + " >> 2;\n";
+            address = "addr";
         }
+        for (unsigned j = 0; j < width; ++j) {
+            // Vector accesses keep the in-range prefix. Dynamic scalar loads
+            // instead form each dword's byte offset separately in uint32.
+            string word = "((" + address + ") >> 2) + " + to_string(j) + "u";
+            if (bounded && scalar && r.packedXY && j)
+                word = "((addr + " + to_string(4 * j) + "u) >> 2)";
+            string valid = bounded ? "valid && " + word + " < words" : "";
+            string elem = "buf" + to_string(slot) + "[" + word + "]";
+            if (store)
+                write(elem + " = " + operand(r.src[j + 1]), valid);
+            else
+                load(wide ? inst.writes[j].value : r.dst[j], elem, valid);
+        }
+        if (bounded)
+            body += "        }\n";
     }
     string texture(const Record &r, bool store) {
         Binding b{r.table, r.offset, r.stride};
@@ -292,11 +335,15 @@ struct Flow {
     void image(const Record &r, bool store) {
         check(kernel.route == Route::Metal && r.stride == 4 && r.width == (store ? 4u : 1u));
         string name = texture(r, store);
-        string xy = "uint2(" + operand(r.src[0]) + ", " + operand(r.src[1]) + ")";
+        string x = operand(r.src[0]), y = operand(r.src[1]);
+        string xy = "uint2(" + x + ", " + y + ")";
+        string valid;
+        if (bounded)
+            valid = x + " < " + name + ".get_width() && " + y + " < " + name + ".get_height()";
         if (store)
-            body += "        " + name + ".write(uint4(" + operand(r.src[2]) + "), " + xy + ");\n";
+            write(name + ".write(uint4(" + operand(r.src[2]) + "), " + xy + ")", valid);
         else
-            define(r.dst[0], name + ".read(" + xy + ").x");
+            load(r.dst[0], name + ".read(" + xy + ").x", valid);
     }
     void emit(const Record &r) {
         string op = r.name;
@@ -510,15 +557,22 @@ struct Flow {
                 }
                 string_view op = r->name;
                 bool store = op.starts_with("buffer_store_") || op == "image_store";
-                if (!store && !live.contains(r->dst[0]))
+                bool load = vectorLoad(op);
+                if (!store && !load && !live.contains(r->dst[0]))
                     continue;
                 auto test = condition(inst.guard);
-                auto old = store ? string{} : operand(previousValue(inst, *r));
+                string fallback;
+                if (!store) {
+                    unsigned width = load ? r->width : 1;
+                    check(width && width <= 4);
+                    for (unsigned j = 0; j < width; ++j)
+                        fallback += " " + name(r->dst[j]) + " = " + operand(previousValue(inst, *r, j)) + ";";
+                }
                 body += "        if (" + test + ") {\n";
                 emit(*r);
                 body += "        }";
                 if (!store)
-                    body += " else { " + name(r->dst[0]) + " = " + old + "; }";
+                    body += " else {" + fallback + " }";
                 body += "\n";
             }
             if (b.successors.size() == 2) {
@@ -746,6 +800,41 @@ struct Flow {
                 slot->laneLimit = limits.at(c.argument);
         }
     }
+    string computeSource(std::span<const uint32_t> roots,
+                         const std::vector<std::vector<const Record *>> &records) {
+        // Both variants use the same live set and first-use binding tables.
+        defined.clear();
+        declarations.clear();
+        body.clear();
+        for (auto &r : std::span(ir.operations).subspan(1))
+            if (r.block == UINT32_MAX)
+                input(r, roots);
+        if (kernel.flowLoop)
+            cyclic(records);
+        else
+            acyclic(records);
+        check(std::ranges::all_of(live, [&](auto v) { return defined.contains(v); }) &&
+              (std::ranges::any_of(kernel.flow, &FlowBinding::write) ||
+               std::ranges::any_of(kernel.flowTextures, &FlowBinding::write)));
+        string src = kernel.flowFP32 ? "// native:math-safe\n" : "";
+        src += preamble() + "kernel void specialized(\n";
+        for (size_t i = 0; i < kernel.flow.size(); ++i) {
+            string slot = to_string(i);
+            src += string("    device ") + (kernel.flow[i].write ? "" : "const ") + "uint *buf" + slot +
+                   " [[buffer(" + slot + ")]],\n";
+        }
+        if (bounded && !kernel.flow.empty())
+            src += "    constant uint *viewBytes [[buffer(7)]],\n";
+        for (size_t i = 0; i < kernel.flowTextures.size(); ++i) {
+            string slot = to_string(i);
+            string access = kernel.flowTextures[i].write ? "write" : "read";
+            src += "    texture2d<uint,access::" + access + "> tex" + slot + " [[texture(" + slot + ")]],\n";
+        }
+        src += "    uint3 tid [[thread_position_in_threadgroup]], uint3 gid "
+               "[[threadgroup_position_in_grid]]) {\n" +
+               declarations + body + "}\n";
+        return src;
+    }
     Kernel run(std::span<const uint32_t> roots) {
         kernel.flowLoop = ir.operations[0].displacement == 1;
         kernel.flowFP32 = ir.operations[0].packedXY == 1;
@@ -759,37 +848,15 @@ struct Flow {
         kernel.depth = ir.operations[0].offset;
         check(validFlowGeometry(kernel.threads, kernel.rows, kernel.depth));
         std::vector<std::vector<const Record *>> records(ir.blocks.size());
-        for (auto &r : std::span(ir.operations).subspan(1)) {
-            if (r.block == UINT32_MAX)
-                input(r, roots);
-            else
+        for (auto &r : std::span(ir.operations).subspan(1))
+            if (r.block != UINT32_MAX)
                 records[r.block].push_back(&r);
-        }
-        if (kernel.flowLoop)
-            cyclic(records);
-        else
-            acyclic(records);
-        check(std::ranges::all_of(live, [&](auto v) { return defined.contains(v); }) &&
-              (std::ranges::any_of(kernel.flow, &FlowBinding::write) ||
-               std::ranges::any_of(kernel.flowTextures, &FlowBinding::write)));
+        kernel.source = computeSource(roots, records);
         proveRawStores();
-        if (kernel.flowFP32)
-            kernel.source = "// native:math-safe\n";
-        kernel.source += preamble() + "kernel void specialized(\n";
-        for (size_t i = 0; i < kernel.flow.size(); ++i) {
-            string slot = to_string(i);
-            kernel.source += string("    device ") + (kernel.flow[i].write ? "" : "const ") + "uint *buf" +
-                             slot + " [[buffer(" + slot + ")]],\n";
+        if (!kernel.flowLoop && kernel.flow.size() <= 7 && kernel.flowTextures.size() <= 8) {
+            bounded = true;
+            kernel.boundedSource = computeSource(roots, records);
         }
-        for (size_t i = 0; i < kernel.flowTextures.size(); ++i) {
-            string slot = to_string(i);
-            string access = kernel.flowTextures[i].write ? "write" : "read";
-            kernel.source +=
-                "    texture2d<uint,access::" + access + "> tex" + slot + " [[texture(" + slot + ")]],\n";
-        }
-        kernel.source += "    uint3 tid [[thread_position_in_threadgroup]], uint3 gid "
-                         "[[threadgroup_position_in_grid]]) {\n" +
-                         declarations + body + "}\n";
         return std::move(kernel);
     }
 };

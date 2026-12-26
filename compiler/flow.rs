@@ -1,7 +1,8 @@
 //! Per-lane compute IR. The caller exports the original graph once.
 //! Use its edge order, branch BDDs and parallel phi assignments, not record
-//! adjacency. Guarded ALU writes also consume the old VGPR from the site's
-//! reads; unguarded writes need no initialized value for that implicit read.
+//! adjacency. Guarded ALU writes and loads consume the old value of every
+//! destination VGPR from the site's reads. Keep memory accesses inside the
+//! guard. Unguarded writes need no initialized value for that implicit read.
 //!
 //! compute_flow: width/stride/offset = group X/Y/Z. Header displacement 1
 //! requires cyclic execution and an independent termination proof. ALU width
@@ -20,8 +21,8 @@
 //! and writes address src[0]*stride + displacement bytes; store data starts
 //! at src[1], load results at dst[0]. Typed X loads / XYZW stores require
 //! identity R32Uint views (retain all four store operands; only X is stored).
-//! Sampler-free 2D images take integer XY in src[0..2]. X loads define
-//! dst[0]; XYZW stores keep src[2..6]. The binding stride is metadata,
+//! Sampler-free 2D images take integer XY in src[0..2]. Loads define an
+//! XYZW prefix in dst; XYZW stores keep src[2..6]. The binding stride is metadata,
 //! not a multiplier for texel coordinates.
 //! Require original full groups, frozen tables/constants and immutable inputs,
 //! linear resident views, aligned in-bounds nonwrapping accesses and disjoint,
@@ -32,105 +33,178 @@ use winmac_shader::NativeProgram;
 use winmac_shader::ir::{EXEC, Program, VCC, Value};
 use winmac_shader::structure::{Atom, Bool, LaneExit, Structured};
 
-// A VCC branch normally tests a whole wave, not a lane. With unmodified
-// EXEC and a mask made from a scalar comparison, every lane agrees. Track
-// the exact SSA pair (including the high half) separately from scalar data.
+// VCC branches test a whole wave. Prove the mask was made from full
+// entry EXEC and a scalar comparison. Guarded regions elsewhere are fine;
+// only a proven save/restore can make a modified EXEC full again. Keep
+// exact SSA pairs (the same value twice for Wave32) out of scalar data.
 struct UniformMasks {
-    exec: (Value, Value),
-    flags: HashMap<(Value, Value), Value>,
+    wave64: bool,
+    full: HashSet<(Value, Value)>,
+    flags: HashMap<(Value, Value), Bool>,
 }
 
 impl UniformMasks {
-    fn pair(regs: &[(Reg, Value)], code: u8) -> Option<(Value, Value)> {
+    fn pair(&self, regs: &[(Reg, Value)], code: u8) -> Option<(Value, Value)> {
         let get = |reg| regs.iter().find(|r| r.0 == Reg::S(reg)).map(|r| r.1);
-        Some((get(code)?, get(code.checked_add(1)?)?))
+        let lo = get(code)?;
+        let hi = if self.wave64 {
+            get(code.checked_add(1)?)?
+        } else {
+            lo
+        };
+        Some((lo, hi))
     }
 
     fn new(p: &Program) -> Option<Self> {
-        for b in &p.blocks {
-            if b.phis
+        // Even a single half-write must not preserve a Wave64 pair.
+        if p.wave64
+            && p.blocks
                 .iter()
-                .any(|phi| matches!(phi.reg, Reg::S(126 | 127)))
-                || b.insts
-                    .iter()
-                    .flat_map(|i| &i.writes)
-                    .any(|(reg, _)| matches!(reg, Reg::S(126 | 127)))
-            {
-                return None;
-            }
+                .flat_map(|b| &b.insts)
+                .any(|i| i.write(Reg::S(EXEC)).is_some() != i.write(Reg::S(EXEC + 1)).is_some())
+        {
+            return None;
         }
-        Some(Self {
-            exec: Self::pair(&p.inputs, EXEC)?,
+        let mut masks = Self {
+            wave64: p.wave64,
+            full: HashSet::new(),
             flags: HashMap::new(),
-        })
+        };
+        masks.full.insert(masks.pair(&p.inputs, EXEC)?);
+        Some(masks)
     }
 
-    fn record(&mut self, i: &Inst, available: &mut HashSet<Value>, values: &Values) -> Option<()> {
+    // Called only after mask() validates the save or restore. A saveexec
+    // copies the old EXEC, not the narrowed EXEC written at the same site.
+    fn copy_exec(&mut self, i: &Inst, dst: u8, src: u8) -> Option<()> {
+        if self.full.contains(&self.pair(&i.reads, src)?) {
+            self.full.insert(self.pair(&i.writes, dst)?);
+        }
+        Some(())
+    }
+
+    fn handles(&self, i: &Inst) -> bool {
+        let supported = if self.wave64 {
+            matches!(
+                i.name(),
+                "s_cselect_b64" | "s_and_b64" | "s_andn2_b64" | "s_or_b64"
+            )
+        } else {
+            matches!(
+                i.name(),
+                "s_cselect_b32" | "s_and_b32" | "s_andn2_b32" | "s_or_b32"
+            )
+        };
+        // Ordinary scalar integer operations use these same Wave32 opcodes.
+        supported
+            && i.reads.iter().any(|&(reg, _)| match reg {
+                Reg::S(EXEC) => true,
+                Reg::S(code) => self
+                    .pair(&i.reads, code)
+                    .is_some_and(|k| self.flags.contains_key(&k)),
+                _ => false,
+            })
+    }
+
+    fn record(
+        &mut self,
+        i: &Inst,
+        available: &mut HashSet<Value>,
+        values: &Values,
+        st: &Structured,
+    ) -> Option<()> {
         let Fields::Sop {
-            dst: Some(Operand::Scalar { code, dwords: 2 }),
+            dst: Some(Operand::Scalar { code, dwords }),
             src,
             imm: None,
         } = &i.fields
         else {
             return None;
         };
-        let [exec, rhs] = src[..] else { return None };
-        if exec != pixel_ops::s(EXEC, 2) || Self::pair(&i.reads, EXEC)? != self.exec {
+        let [lhs, rhs] = src[..] else { return None };
+        let width = if self.wave64 { 2 } else { 1 };
+        if *code > VCC || !code.is_multiple_of(width) || *dwords != width {
             return None;
         }
-        let flag = match (i.name(), rhs) {
-            ("s_cselect_b64", Operand::Const(128))
-                if *code < VCC
-                    && code.is_multiple_of(2)
-                    && i.reads.len() == 3
-                    && i.writes.len() == 2 =>
-            {
-                i.read(Reg::Scc)?
-            }
-            (
-                "s_and_b64",
-                Operand::Scalar {
-                    code: base,
-                    dwords: 2,
-                },
-            ) if *code == VCC
-                && base < VCC
-                && base.is_multiple_of(2)
-                && i.reads.len() == 4
-                && i.writes.len() == 3
-                && i.write(Reg::Scc).is_some() =>
-            {
-                let pair = Self::pair(&i.reads, base)?;
-                available.contains(&pair.0).then_some(())?;
-                *self.flags.get(&pair)?
-            }
-            _ => return None,
-        };
-        if !values.uniform.contains(&flag) || !available.contains(&flag) {
+        let words = usize::from(width);
+        let pair = self.pair(&i.writes, *code)?;
+        let result = *st.masks.get(&pair.0)?;
+        if self.wave64 && st.highs.get(&pair.1) != Some(&pair.0) {
             return None;
+        }
+        let operand = |arg| {
+            let Operand::Scalar { code, dwords } = arg else {
+                return None;
+            };
+            if dwords != width || !code.is_multiple_of(width) || (code > VCC && code != EXEC) {
+                return None;
+            }
+            let key = self.pair(&i.reads, code)?;
+            if self.full.contains(&key) {
+                return Some(Bool::TRUE);
+            }
+            available.contains(&key.0).then_some(())?;
+            self.flags.get(&key).copied()
+        };
+        let a = operand(lhs)?;
+        if i.name().starts_with("s_cselect_") {
+            let flag = i.read(Reg::Scc)?;
+            if a != Bool::TRUE
+                || rhs != Operand::Const(128)
+                || i.reads.len() != words + 1
+                || i.writes.len() != words
+                || !values.uniform.contains(&flag)
+                || !available.contains(&flag)
+                || st.bools.node(result)? != (Atom::Uniform(flag), Bool::FALSE, Bool::TRUE)
+            {
+                return None;
+            }
+        } else {
+            let b = operand(rhs)?;
+            if i.writes.len() != words + 1 || i.write(Reg::Scc).is_none() {
+                return None;
+            }
+            // Verify WinMac's result against the complete truth table, not
+            // just its support. A meet that exhausts its budget rejects.
+            for x in [false, true] {
+                for y in [false, true] {
+                    let expected = match i.name() {
+                        "s_and_b64" | "s_and_b32" => x && y,
+                        "s_andn2_b64" | "s_andn2_b32" => x && !y,
+                        "s_or_b64" | "s_or_b32" => x || y,
+                        _ => return None,
+                    };
+                    if st.bools.meet(&[(a, x), (b, y), (result, !expected)]) {
+                        return None;
+                    }
+                }
+            }
         }
         // Both words are defined together. Intersect availability at joins
         // just like comparisons, without ever making either word scalar data.
-        let pair = Self::pair(&i.writes, *code)?;
         available.insert(pair.0);
-        self.flags.insert(pair, flag);
+        self.flags.insert(pair, result);
         Some(())
     }
 
-    fn polarity(i: &Inst) -> Option<(Bool, Bool)> {
+    fn polarity(i: &Inst) -> Option<bool> {
         match i.name() {
-            "s_cbranch_vccnz" => Some((Bool::FALSE, Bool::TRUE)),
-            "s_cbranch_vccz" => Some((Bool::TRUE, Bool::FALSE)),
+            "s_cbranch_vccnz" => Some(true),
+            "s_cbranch_vccz" => Some(false),
             _ => None,
         }
     }
 
-    fn candidate(i: &Inst, st: &Structured, when: Bool) -> bool {
-        let Some((lo, hi)) = Self::polarity(i) else {
+    fn candidate(i: &Inst, st: &Structured, when: Bool, wave64: bool) -> bool {
+        if i.reads.len() != 1 + usize::from(wave64) || !i.writes.is_empty() {
             return false;
-        };
-        matches!(when, Bool::TRUE | Bool::FALSE)
-            || matches!(st.bools.node(when), Some((Atom::Uniform(_), l, h)) if (l, h) == (lo, hi))
+        }
+        Self::polarity(i).is_some()
+            && st
+                .bools
+                .support(when)
+                .iter()
+                .all(|a| matches!(a, Atom::Uniform(_)))
     }
 
     fn branch(
@@ -140,26 +214,32 @@ impl UniformMasks {
         block: usize,
         available: &HashSet<Value>,
     ) -> Option<()> {
-        let (lo, hi) = Self::polarity(i)?;
-        let pair = Self::pair(&i.reads, VCC)?;
-        let flag = *self.flags.get(&pair)?;
-        if i.reads.len() != 2
-            || !i.writes.is_empty()
-            || !available.contains(&pair.0)
-            || !available.contains(&flag)
+        let nz = Self::polarity(i)?;
+        let pair = self.pair(&i.reads, VCC)?;
+        let mask = *self.flags.get(&pair)?;
+        if !available.contains(&pair.0)
+            || !st
+                .bools
+                .support(mask)
+                .iter()
+                .all(|a| matches!(a, Atom::Uniform(v) if available.contains(v)))
         {
             return None;
         }
         let LaneExit::Branch { when, .. } = st.exits[block] else {
             return None;
         };
-        let atom = Atom::Uniform(flag);
-        // WinMac may fold a repeated test to a constant on this incoming path.
-        if when == Bool::TRUE || when == Bool::FALSE {
-            let set = st.bools.decides(&[(st.reach[block], true)], atom)?;
-            return (when == if set { hi } else { lo }).then_some(());
+        // A repeated test may have folded on this path. Neither direction
+        // of a disagreement with the original mask may be reachable.
+        for set in [false, true] {
+            if st
+                .bools
+                .meet(&[(st.reach[block], true), (mask, set), (when, set != nz)])
+            {
+                return None;
+            }
         }
-        (st.bools.node(when)? == (atom, lo, hi)).then_some(())
+        Some(())
     }
 }
 
@@ -185,6 +265,29 @@ fn order(p: &Program, st: &Structured, allow_guards: bool) -> Result<Order, &'st
     if guarded && !allow_guards {
         return Err("flow-guard");
     }
+    let mut result = vec![0];
+    let mut cursor = 0;
+    while let Some(&block) = result.get(cursor) {
+        cursor += 1;
+        let b = &p.blocks[block];
+        for next in b.exit.successors() {
+            let count = pending.get_mut(next).ok_or("flow-cfg")?;
+            *count = count.checked_sub(1).ok_or("flow-cfg")?;
+            if *count == 0 {
+                result.push(next);
+            }
+        }
+    }
+    // A guarded loop needs loop-carried inactive values, not just a
+    // forward-path definition. Diagnose it before inspecting its exits.
+    if guarded && result.len() != pending.len() {
+        return Err("flow-guard-loop");
+    }
+    let branch_error = if guarded {
+        "flow-guard-branch"
+    } else {
+        "flow-branch"
+    };
     let mut vcc = false;
     for (block, b) in p.blocks.iter().enumerate() {
         if st.guards[block].len() != b.insts.len() {
@@ -205,7 +308,7 @@ fn order(p: &Program, st: &Structured, allow_guards: bool) -> Result<Order, &'st
             ) if (taken, not_taken) == (t, f)
                 && matches!(
                     last.name(),
-                    "s_cbranch_execz" | "s_cbranch_scc0" | "s_cbranch_scc1"
+                    "s_cbranch_execz" | "s_cbranch_execnz" | "s_cbranch_scc0" | "s_cbranch_scc1"
                 ) => {}
             (
                 Exit::Branch { taken, not_taken },
@@ -216,32 +319,16 @@ fn order(p: &Program, st: &Structured, allow_guards: bool) -> Result<Order, &'st
                 },
             ) if (taken, not_taken) == (t, f)
                 && allow_guards
-                && !guarded
-                && p.wave64
-                && UniformMasks::candidate(last, st, when) =>
+                && UniformMasks::candidate(last, st, when, p.wave64) =>
             {
                 vcc = true;
             }
-            _ if guarded => return Err("flow-guard"),
-            _ => return Err("flow-branch"),
-        }
-    }
-    let mut result = vec![0];
-    let mut cursor = 0;
-    while let Some(&block) = result.get(cursor) {
-        cursor += 1;
-        let b = &p.blocks[block];
-        for next in b.exit.successors() {
-            let count = pending.get_mut(next).ok_or("flow-cfg")?;
-            *count = count.checked_sub(1).ok_or("flow-cfg")?;
-            if *count == 0 {
-                result.push(next);
-            }
+            _ => return Err(branch_error),
         }
     }
     if result.len() == pending.len() {
         let masks = if vcc {
-            Some(UniformMasks::new(p).ok_or("flow-branch")?)
+            Some(UniformMasks::new(p).ok_or(branch_error)?)
         } else {
             None
         };
@@ -250,9 +337,6 @@ fn order(p: &Program, st: &Structured, allow_guards: bool) -> Result<Order, &'st
             loops: None,
             masks,
         });
-    }
-    if guarded {
-        return Err("flow-guard");
     }
     if vcc {
         return Err("flow-loop");
@@ -421,20 +505,66 @@ impl Values {
         Some(())
     }
 
-    // Check before vector() defines the result. In a DAG, data includes a
-    // VGPR phi only if every incoming value was initialized.
-    fn guarded_write(&self, i: &Inst) -> Option<()> {
-        match (&i.fields, i.writes.as_slice()) {
-            (Fields::Valu(v), [(dst @ Reg::V(_), _)])
-                if i.name().starts_with("v_") && reg(v.dst?)? == *dst =>
-            {
-                self.data.contains(&i.read(*dst)?).then_some(())
-            }
+    // Check before vector() or memory() defines any results. An address or
+    // ALU operand may alias a destination. The read is still its old value.
+    fn guarded_write(&self, i: &Inst, vgprs: u16) -> Result<(), &'static str> {
+        let dst = match &i.fields {
+            Fields::Valu(_) if i.name().starts_with("v_cmp") => return Err("flow-guard-compare"),
+            Fields::Valu(v) if i.name().starts_with("v_") && i.writes.len() == 1 => v.dst,
+            Fields::Buffer { data, .. } if i.name().starts_with("buffer_load_") => *data,
+            Fields::Image { data, .. } if i.name() == "image_load" => Some(*data),
             // memory() still checks the exact opcode, operands and binding.
-            (Fields::Buffer { .. }, []) if i.name().starts_with("buffer_store_") => Some(()),
-            (Fields::Image { .. }, []) if i.name() == "image_store" => Some(()),
-            _ => None,
+            Fields::Buffer { .. }
+                if i.name().starts_with("buffer_store_") && i.writes.is_empty() =>
+            {
+                return Ok(());
+            }
+            Fields::Image { .. } if i.name() == "image_store" && i.writes.is_empty() => {
+                return Ok(());
+            }
+            _ => return Err(i.name()),
+        };
+        let Some(Operand::Vector { reg, dwords }) = dst else {
+            return Err("flow-guard-write");
+        };
+        Self::vgpr_range(i, reg, dwords, vgprs).ok_or("flow-guard-write")?;
+        for &(dst, _) in &i.writes {
+            if !i.read(dst).is_some_and(|old| self.data.contains(&old)) {
+                return Err("flow-guard-old");
+            }
         }
+        Ok(())
+    }
+
+    fn vgpr_range(i: &Inst, reg: u8, dwords: u8, vgprs: u16) -> Option<()> {
+        if !(1..=4).contains(&dwords)
+            || i.writes.len() != usize::from(dwords)
+            || u16::from(reg) + u16::from(dwords) > vgprs
+        {
+            return None;
+        }
+        for (j, &(dst, _)) in (0..dwords).zip(&i.writes) {
+            if dst != Reg::V(reg.checked_add(j)?) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn load_results(
+        &mut self,
+        r: &mut Record,
+        i: &Inst,
+        reg: u8,
+        dwords: u8,
+        vgprs: u16,
+    ) -> Option<()> {
+        Self::vgpr_range(i, reg, dwords, vgprs)?;
+        for (dst, &(_, value)) in r.dst.iter_mut().zip(&i.writes) {
+            self.data.insert(value);
+            *dst = value.0;
+        }
+        Some(())
     }
 
     fn operand(&self, i: &Inst, o: Operand) -> Option<u64> {
@@ -608,7 +738,12 @@ fn vector(i: &Inst, v: &Valu, wave64: bool, values: &mut Values, r: &mut Record)
 // Only save/restore a complete EXEC, or narrow it with a comparison.
 // WinMac has already propagated these operations into exits and guards.
 // Never let an SGPR used for a saved mask become an integer by accident.
-fn mask(i: &Inst, wave64: bool, values: &mut Values) -> Option<()> {
+fn mask(
+    i: &Inst,
+    wave64: bool,
+    values: &mut Values,
+    masks: Option<&mut UniformMasks>,
+) -> Option<()> {
     let Fields::Sop {
         dst: Some(Operand::Scalar { code: dst, dwords }),
         src,
@@ -635,16 +770,21 @@ fn mask(i: &Inst, wave64: bool, values: &mut Values) -> Option<()> {
     } else {
         None
     };
-    match i.name() {
-        "s_mov_b32" | "s_mov_b64" if *dst == 126 => {
-            return (values.saved.get(&low) == Some(&high)).then_some(());
+    let copy_from = match i.name() {
+        "s_mov_b32" | "s_mov_b64" if *dst == EXEC && values.saved.get(&low) == Some(&high) => src,
+        "s_mov_b32" | "s_mov_b64" if src == EXEC && *dst <= VCC => EXEC,
+        "s_and_saveexec_b32" | "s_and_saveexec_b64"
+            if *dst <= VCC && values.lanes.get(&low) == Some(&high) =>
+        {
+            EXEC
         }
-        "s_mov_b32" | "s_mov_b64" if src == 126 => (),
-        "s_and_saveexec_b32" | "s_and_saveexec_b64" if values.lanes.get(&low) == Some(&high) => (),
         _ => return None,
     };
-    if *dst > 106 {
-        return None;
+    if let Some(masks) = masks {
+        masks.copy_exec(i, *dst, copy_from)?;
+    }
+    if *dst == EXEC {
+        return Some(());
     }
     let saved = i.write(Reg::S(*dst))?;
     let high = if wave64 {
@@ -891,7 +1031,10 @@ fn memory(
             cache,
         } if *cache == Default::default() => {
             let store = match (i.name(), *dmask, *dwords) {
-                ("image_load", 1, 1) => false,
+                ("image_load", 1, 1)
+                | ("image_load", 3, 2)
+                | ("image_load", 7, 3)
+                | ("image_load", 15, 4) => false,
                 ("image_store", 15, 4) if i.writes.is_empty() => true,
                 _ => return None,
             };
@@ -904,7 +1047,7 @@ fn memory(
                     r.src[2 + usize::from(j)] = source(reg.checked_add(j)?)?;
                 }
             } else {
-                values.result(r, i, Reg::V(*reg))?;
+                values.load_results(r, i, *reg, *dwords, n.vgprs)?;
             }
             Some(store)
         }
@@ -925,17 +1068,15 @@ fn memory(
             && (1..=4).contains(dwords)
             && *cache == Default::default() =>
         {
-            let store = match i.name() {
-                "buffer_load_dword"
-                | "buffer_load_dwordx2"
-                | "buffer_load_dwordx3"
-                | "buffer_load_dwordx4"
-                | "buffer_load_format_x" => false,
-                "buffer_store_dword"
-                | "buffer_store_dwordx2"
-                | "buffer_store_dwordx3"
-                | "buffer_store_dwordx4"
-                | "buffer_store_format_xyzw" => true,
+            let store = match (i.name(), *dwords) {
+                ("buffer_load_dword" | "buffer_load_format_x", 1)
+                | ("buffer_load_dwordx2", 2)
+                | ("buffer_load_dwordx3", 3)
+                | ("buffer_load_dwordx4", 4) => false,
+                ("buffer_store_dword", 1)
+                | ("buffer_store_dwordx2", 2)
+                | ("buffer_store_dwordx3", 3)
+                | ("buffer_store_dwordx4" | "buffer_store_format_xyzw", 4) => true,
                 _ => return None,
             };
             descriptor(n, p, res, i, *rsrc, r, store)?;
@@ -953,16 +1094,13 @@ fn memory(
             } else {
                 1u64 << 32
             };
-            for j in 0..*dwords {
-                let v = reg.checked_add(j)?;
-                if store {
-                    r.src[1 + j as usize] =
-                        values.operand(i, Operand::Vector { reg: v, dwords: 1 })?;
-                } else {
-                    let value = i.write(Reg::V(v))?;
-                    values.data.insert(value);
-                    r.dst[j as usize] = value.0;
+            if store {
+                for j in 0..*dwords {
+                    r.src[1 + usize::from(j)] =
+                        values.operand(i, pixel_ops::v(reg.checked_add(j)?))?;
                 }
+            } else {
+                values.load_results(r, i, *reg, *dwords, n.vgprs)?;
             }
             Some(store)
         }
@@ -1095,9 +1233,12 @@ pub(super) fn export(
         }
         for (index, i) in b.insts.iter().enumerate() {
             if let Some(guard) = st.guards[block][index] {
-                report.reason = "flow-guard";
+                report.reason = "flow-guard-predicate";
                 values.predicate(st, guard, &conditions)?;
-                values.guarded_write(i)?;
+                values
+                    .guarded_write(i, n.vgprs)
+                    .inspect_err(|&reason| report.reason = reason)
+                    .ok()?;
             }
             report.reason = i.name();
             let mut r = Record::new(i.name())?;
@@ -1111,11 +1252,9 @@ pub(super) fn export(
                     masks.as_ref()?.branch(i, st, block, &conditions)?;
                     continue;
                 }
-                Fields::Sop { .. }
-                    if masks.is_some() && matches!(i.name(), "s_cselect_b64" | "s_and_b64") =>
-                {
+                Fields::Sop { .. } if masks.as_ref().is_some_and(|m| m.handles(i)) => {
                     report.reason = "flow-branch";
-                    masks.as_mut()?.record(i, &mut conditions, &values)?;
+                    masks.as_mut()?.record(i, &mut conditions, &values, st)?;
                     continue;
                 }
                 Fields::Sopp { .. }
@@ -1125,7 +1264,10 @@ pub(super) fn export(
                             ("s_branch", Exit::Jump(_))
                                 | ("s_endpgm", Exit::End)
                                 | (
-                                    "s_cbranch_execz" | "s_cbranch_scc0" | "s_cbranch_scc1",
+                                    "s_cbranch_execz"
+                                        | "s_cbranch_execnz"
+                                        | "s_cbranch_scc0"
+                                        | "s_cbranch_scc1",
                                     Exit::Branch { .. }
                                 )
                         ) =>
@@ -1200,7 +1342,7 @@ pub(super) fn export(
                     {
                         return None;
                     }
-                    mask(i, n.wave64, &mut values)?;
+                    mask(i, n.wave64, &mut values, masks.as_mut())?;
                     continue;
                 }
                 Fields::Sop { .. } => scalar(i, &mut values, &mut r)?,
@@ -1858,14 +2000,14 @@ mod tests {
         let mut available = HashSet::from([flag]);
         assert!(
             masks
-                .record(select, &mut available, &Values::default())
+                .record(select, &mut available, &Values::default(), &st)
                 .is_none()
         );
-        masks.record(select, &mut available, &values).unwrap();
+        masks.record(select, &mut available, &values, &st).unwrap();
         let mut split = and.clone();
         split.reads[3].1 = flag;
-        assert!(masks.record(&split, &mut available, &values).is_none());
-        masks.record(and, &mut available, &values).unwrap();
+        assert!(masks.record(&split, &mut available, &values, &st).is_none());
+        masks.record(and, &mut available, &values, &st).unwrap();
         assert_eq!(
             st.bools.node(when(&st, 0)),
             Some((Atom::Uniform(flag), Bool::FALSE, Bool::TRUE))
@@ -1888,7 +2030,7 @@ mod tests {
     }
 
     #[test]
-    fn vcc_requires_unguarded_acyclic_wave64_with_entry_exec() {
+    fn vcc_allows_independent_guards_but_not_partial_exec_or_loops() {
         let (_, mut p, mut st) = fixture(UNIFORM);
         p.wave64 = false;
         assert_eq!(order(&p, &st, true).err(), Some("flow-branch"));
@@ -1899,13 +2041,14 @@ mod tests {
             p.blocks[0].insts[0].writes.pop();
         }
         st.guards[0][20] = Some(Bool::FALSE);
-        assert_eq!(order(&p, &st, true).err(), Some("flow-guard"));
-        st.guards[0][20] = None;
+        assert!(order(&p, &st, true).unwrap().masks.is_some());
         // Turn b4's jump to b11 into a self-loop.
         p.blocks[4].exit = Exit::Jump(4);
         st.exits[4] = LaneExit::Jump(4);
         p.blocks[4].preds.push(4);
         p.blocks[11].preds.retain(|&b| b != 4);
+        assert_eq!(order(&p, &st, true).err(), Some("flow-guard-loop"));
+        st.guards[0][20] = None;
         assert_eq!(order(&p, &st, true).err(), Some("flow-loop"));
     }
 
@@ -1932,6 +2075,190 @@ mod tests {
             };
             assert!(export(&n, &p, &st, &res, &mut report).is_none());
             assert_eq!(report.reason, expected, "{id}");
+        }
+    }
+    #[test]
+    fn compound_vcc_requires_full_exec() {
+        let (n, p, st) =
+            fixture("3b471c122be79b3e884b68faccfc2d6ed55d7abf59841d5efba8b0446fd684b4");
+        assert!(st.guards.iter().flatten().any(Option::is_some));
+        let mut masks = order(&p, &st, true).unwrap().masks.unwrap();
+        let block = &p.blocks[17];
+        // This select reads a cmpx-narrowed EXEC. Even uniform support on
+        // the branch does not prove a uniform wave mask.
+        let mut values = Values::default();
+        let flag = block.insts[0].write(Reg::Scc).unwrap();
+        values.uniform.insert(flag);
+        assert!(
+            masks
+                .record(&block.insts[1], &mut HashSet::from([flag]), &values, &st)
+                .is_none()
+        );
+
+        // Decode the same two scalar selects, OR, and AND at full entry
+        // EXEC, with the branch targeting a second exit.
+        let mut code = n.code[block.offset..block.insts[5].machine.offset + 4].to_vec();
+        for word in [0xbf87_0001_u32, 0xbf81_0000, 0xbf81_0000] {
+            code.extend(word.to_le_bytes());
+        }
+        let (p, st) = range::build(&code, n.wave64, n.vgprs).unwrap();
+        let st = st.unwrap();
+        let mut masks = order(&p, &st, true).unwrap().masks.unwrap();
+        let mut values = Values::default();
+        let mut available = HashSet::new();
+        let block = &p.blocks[0];
+        for i in &block.insts[..6] {
+            if i.name() == "s_cmp_eq_u32" {
+                values.data.insert(i.read(Reg::S(37)).unwrap());
+                scalar(i, &mut values, &mut Record::default()).unwrap();
+                available.insert(i.write(Reg::Scc).unwrap());
+            } else {
+                assert!(masks.handles(i));
+                masks.record(i, &mut available, &values, &st).unwrap();
+            }
+        }
+        assert_eq!(st.bools.support(when(&st, 0)).len(), 2);
+        masks
+            .branch(block.insts.last().unwrap(), &st, 0, &available)
+            .unwrap();
+    }
+
+    #[test]
+    fn wave32_save_guard_restore_then_vcc() {
+        let words = [
+            0xbe89_037e_u32, // s_mov_b32 s9, exec_lo
+            0x7da4_0080,     // v_cmpx_eq_u32 exec_lo, 0, v0
+            0x7e00_0280,     // v_mov_b32 v0, 0
+            0xbefe_0309,     // s_mov_b32 exec_lo, s9
+            0xbf06_8000,     // s_cmp_eq_u32 s0, 0
+            0x8503_807e,     // s_cselect_b32 s3, exec_lo, 0
+            0x876a_037e,     // s_and_b32 vcc_lo, exec_lo, s3
+            0xbf87_0001,     // s_cbranch_vccnz
+            0xbf81_0000,
+            0xbf81_0000,
+        ];
+        let (p, st) = range::build(&words.map(u32::to_le_bytes).concat(), false, 1).unwrap();
+        let st = st.unwrap();
+        let mut masks = order(&p, &st, true).unwrap().masks.unwrap();
+        let ops = &p.blocks[0].insts;
+        assert!(st.guards[0][2].is_some());
+        let mut values = Values::default();
+        values.data.insert(ops[4].read(Reg::S(0)).unwrap());
+        scalar(&ops[4], &mut values, &mut Record::default()).unwrap();
+        let mut available = HashSet::from([ops[4].write(Reg::Scc).unwrap()]);
+        assert!(
+            masks
+                .record(&ops[5], &mut available, &values, &st)
+                .is_none()
+        );
+        for i in [&ops[0], &ops[3]] {
+            mask(i, false, &mut values, Some(&mut masks)).unwrap();
+        }
+        for i in &ops[5..7] {
+            assert!(masks.handles(i));
+            masks.record(i, &mut available, &values, &st).unwrap();
+        }
+        masks.branch(&ops[7], &st, 0, &available).unwrap();
+    }
+
+    #[test]
+    fn every_guarded_load_word_needs_an_old_vgpr() {
+        // Exercise the guard proof separately from descriptor and loop support.
+        for (id, sites) in [
+            (
+                "008f3e09ac72b1e032ef5e43541615614501df07ba52ff263af5662a5020c46a",
+                [(128, 1), (126, 2), (186, 3)],
+            ),
+            (
+                "1f1fbd86759b3da288e1d6a9af6b9d1917d89113deb21df05410f14028996772",
+                [(8, 1), (35, 3), (33, 4)],
+            ),
+        ] {
+            let (n, p, st) = fixture(id);
+            for (b, width) in sites {
+                let i = &p.blocks[b].insts[3];
+                assert!(st.guards[b][3].is_some());
+                assert!(i.name().starts_with("buffer_load_") || i.name() == "image_load");
+                assert_eq!(i.writes.len(), width);
+                let mut values = Values::default();
+                for &(dst, _) in &i.writes {
+                    values.data.insert(i.read(dst).unwrap());
+                }
+                values.guarded_write(i, n.vgprs).unwrap();
+                for &(dst, _) in &i.writes {
+                    let old = i.read(dst).unwrap();
+                    values.data.remove(&old);
+                    assert_eq!(values.guarded_write(i, n.vgprs), Err("flow-guard-old"));
+                    values.data.insert(old);
+                }
+                // The backend needs the exact SSA IDs, even when only a
+                // later component will be live.
+                let Reg::V(base) = i.writes[0].0 else {
+                    unreachable!()
+                };
+                let mut out = Record::default();
+                values
+                    .load_results(&mut out, i, base, width as u8, n.vgprs)
+                    .unwrap();
+                for (j, &(_, v)) in i.writes.iter().enumerate() {
+                    assert_eq!(out.dst[j], v.0);
+                    assert!(values.data.contains(&v));
+                }
+                let mut broken = i.clone();
+                broken.writes.pop();
+                assert_eq!(
+                    values.guarded_write(&broken, n.vgprs),
+                    Err("flow-guard-write")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_load_export_preserves_original_site_and_alias() {
+        for (id, b, j) in [
+            (
+                "90cde7f4b4620dfed7819ed44abc0105580e38f56c082de01470f144b1d9bf1f",
+                1,
+                7,
+            ),
+            (
+                "40652a3ede00185a48eed428e1f171dda4c7e838b92d82a5138924e8c938c7a8",
+                0,
+                15,
+            ),
+        ] {
+            let (n, p, mut st) = fixture(id);
+            let res = resource::track(&p, &n.layout, n.stage, Some(&st)).unwrap();
+            let mut report = Report {
+                graph: None,
+                ctx: std::ptr::null_mut(),
+                emit: None,
+                reason: "",
+            };
+            // Supply a guard on a load that overwrites its own address. The
+            // image's comparison is later in the block and cannot guard it.
+            st.guards[b][j] = Some(when(&st, 0));
+            if b == 0 {
+                assert!(export(&n, &p, &st, &res, &mut report).is_none());
+                assert_eq!(report.reason, "flow-guard-predicate");
+                st.guards[b][j] = Some(Bool::FALSE);
+            }
+            let out = export(&n, &p, &st, &res, &mut report).unwrap();
+            let site = out
+                .iter()
+                .find(|r| (r.block, r.index) == (b as u32, j as u32))
+                .unwrap();
+            let i = &p.blocks[b].insts[j];
+            let (dst, value) = i.writes[0];
+            assert_eq!(site.dst[0], value.0);
+            assert_eq!(site.src[0], u64::from(i.read(dst).unwrap().0));
+            if b == 1 {
+                // The earlier x2 load writes uninitialized VGPRs.
+                st.guards[b][5] = st.guards[b][j];
+                assert!(export(&n, &p, &st, &res, &mut report).is_none());
+                assert_eq!(report.reason, "flow-guard-old");
+            }
         }
     }
 }

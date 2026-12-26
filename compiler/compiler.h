@@ -297,6 +297,12 @@ struct Kernel {
     // allocation capacity. A partial trailing record requires fallback.
     std::string indirectSource{};
     std::string source{};
+    // Optional acyclic compute Flow variant: same slots (up to 7 buffers, 8 textures).
+    // When buffers are present, bind their exact uint byte lengths in flow order at
+    // buffer(7). Bind word-aligned, resident view bases, not allocation bases.
+    // Bounds checks do not prove descriptor identity, FP32 safety or race freedom;
+    // the original grid, immutable inputs and disjoint, exclusive outputs still apply.
+    std::string boundedSource{};
     bool accepts(size_t lanes, size_t inBytes, size_t outBytes, size_t uniformBytes = 0,
                  bool identityR32Output = false) const;
 };

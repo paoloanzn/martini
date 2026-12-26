@@ -77,8 +77,8 @@ static void checkFloatExpression() {
         assert(!floatExpression(op, three, 0, 0, 0, true));
         auto expr = floatExpression(op, three, 5, 6, 0, false);
         assert(expr && expr->ends_with("(as_type<float>((a) & 0x7fffffffu), "
-                                      "as_type<float>(((b)) ^ 0x80000000u), "
-                                      "as_type<float>(((old) & 0x7fffffffu) ^ 0x80000000u))"));
+                                       "as_type<float>(((b)) ^ 0x80000000u), "
+                                       "as_type<float>(((old) & 0x7fffffffu) ^ 0x80000000u))"));
     }
     auto less = floatExpression("v_cmp_lt_f32", two, 0, 0, 0, false);
     assert(less && less->contains("as_type<float>((a)) < as_type<float>((b))"));
@@ -212,6 +212,18 @@ static void checkFlow(const native::Kernel &k) {
         textures.push_back({views.size() + i + 1, 64, 32, true, true});
     auto launch = [&] { return k.acceptsFlow(dispatch, views, textures); };
     assert(k.isFlow());
+    const bool bounded = !k.flowLoop && k.flow.size() <= 7 && k.flowTextures.size() <= 8;
+    assert(bounded == !k.boundedSource.empty());
+    if (bounded) {
+        assert(k.boundedSource.contains("constant uint *viewBytes [[buffer(7)]]") == !k.flow.empty());
+        for (size_t i = 0; i < k.flow.size(); ++i)
+            assert(k.boundedSource.contains("viewBytes[" + std::to_string(i) + "]"));
+        for (size_t i = 0; i < k.flowTextures.size(); ++i) {
+            auto tex = "tex" + std::to_string(i);
+            assert(k.boundedSource.contains(tex + ".get_width()") &&
+                   k.boundedSource.contains(tex + ".get_height()"));
+        }
+    }
     if (k.flowLoop || k.flowFP32 || !textures.empty() ||
         std::ranges::any_of(k.flow, [](auto &b) { return !b.write || b.typed; }))
         assert(!k.acceptsRawFlow(dispatch, views));
@@ -2270,13 +2282,13 @@ int main(int argc, char **argv) {
     };
     // The specialized path still requires depth one. General flow reaches
     // instruction guards even for CS_ShadeAlpha (4x4x2) and the 4x4x4 case.
-    rejectedFlow("b80cd30e37e3", "front:geometry", "flow.reject.flow-guard", 533);
-    rejectedFlow("a64f464c720e", "front:geometry", "flow.reject.flow-guard", 62);
-    rejectedFlow("df11dcd012cd", "front:control-flow", "flow.reject.flow-guard", 31);
+    rejectedFlow("b80cd30e37e3", "front:geometry", "flow.reject.flow-guard-loop", 533);
+    rejectedFlow("a64f464c720e", "front:geometry", "flow.reject.flow-guard-loop", 62);
+    rejectedFlow("df11dcd012cd", "front:control-flow", "flow.reject.flow-guard-loop", 31);
     rejectedFlow("0deb101f3fa1", "front:control-flow", "flow.reject.flow-branch", 5);
     rejectedFlow("0dec87e3f4dc", "front:control-flow", "flow.reject.flow-loop", 37);
-    // The static eight-word CBV read now passes; the two-channel image load still fails.
-    rejectedFlow("ddff4833d895", "front:s_buffer_load_dwordx8", "flow.reject.image_load", 5);
+    // The static eight-word CBV and two-channel image load now pass.
+    rejectedFlow("ddff4833d895", "front:s_buffer_load_dwordx8", "flow.reject.s_cselect_b64", 5);
     // Slots follow first use, not descriptor offset. Repeated CBV loads and stores reuse their slots.
     checkRawFlow(load("6a00f3f2f351"));
     flowCase("6a00f3f2f351", 32, 7,

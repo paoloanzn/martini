@@ -730,11 +730,9 @@ struct Lower {
         if (store) {
             // Exactly one raw store covers [x*step, (x+1)*step). A second
             // store invalidates the proof, even if it uses the same binding.
-            wholeRawFill = !binding.step && !typed && r.stride == 1 && !r.displacement &&
-                           step == 4 * width &&
-                           std::ranges::all_of(std::span(r.src).subspan(1, width), [&](auto arg) {
-                               return get(arg).kind == Kind::Literal;
-                           });
+            wholeRawFill = !binding.step && !typed && r.stride == 1 && !r.displacement && step == 4 * width &&
+                           std::ranges::all_of(std::span(r.src).subspan(1, width),
+                                               [&](auto arg) { return get(arg).kind == Kind::Literal; });
         }
         binding = b;
         if (mode == Reduction::Packed) {
@@ -2196,11 +2194,20 @@ bool ShaderIR::validSites() const {
             if (op.starts_with("buffer_store_") || op == "image_store") {
                 if (!inst.writes.empty())
                     return false;
-            } else if (!op.starts_with("v_") || op.starts_with("v_cmp") || inst.writes.size() != 1 ||
-                       inst.writes[0].reg < 256 || inst.writes[0].reg >= 512 ||
-                       inst.writes[0].value != r.dst[0] ||
-                       !std::ranges::contains(inst.reads, inst.writes[0].reg, &RegisterValue::reg))
-                return false;
+            } else {
+                bool load = op.starts_with("buffer_load_") || op == "image_load";
+                size_t width = load ? r.width : 1;
+                if ((!load && (!op.starts_with("v_") || op.starts_with("v_cmp"))) || !width || width > 4 ||
+                    inst.writes.size() != width)
+                    return false;
+                for (size_t j = 0; j < width; ++j) {
+                    const auto &dst = inst.writes[j];
+                    if (dst.reg < 256 || dst.reg >= 512 || dst.reg != inst.writes.front().reg + j ||
+                        dst.value != r.dst[j] ||
+                        !std::ranges::contains(inst.reads, dst.reg, &RegisterValue::reg))
+                        return false;
+                }
+            }
         }
         started = true;
         previous = site;
