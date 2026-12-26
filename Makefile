@@ -140,7 +140,10 @@ live live-profile: export WINMAC_FAST_LEGACY_MUL ?= 0
 live live-profile: export WINMAC_DXIL_FAST_MATH ?= 0
 live live-profile: export WINMAC_METAL_BARRIER_FILTER ?= 0
 live live-profile: export WINMAC_METAL_SCOPED_BARRIERS ?= 0
-live live-profile: export WINMAC_METAL_SERIAL_COMPUTE ?= 1
+# Keep WinMac's targeted exposure barrier when allowing the title's dispatches to overlap.
+live live-profile: export WINMAC_METAL_SERIAL_COMPUTE ?= 0
+live live-profile: export WINMAC_METAL_BARRIER_AFTER_PIPES ?= d511f57ab09c0a90
+live live-profile: export WINMAC_UPLOAD_ASSIST ?= 1
 live live-profile: export WINMAC_METAL_CONCURRENT_RUN ?= 0
 live live-profile: export WINMAC_LIVE_BUDGET ?= 0
 live live-profile: live-game live-build

@@ -14,7 +14,7 @@ make live-profile GAME="/path/to/game.exe"
 make hot
 ```
 
-`live` and `live-profile` default to Series X, 1920×1080 output, the title’s own upscaler at its original render scale, full crowd and traffic density, full draw distance, all texture mips, hardware rays and conservative light-grid coverage. The ray-tracing position pool is 512 MiB to accommodate dense scenes. Both use stricter shader math, serial compute, unfiltered barriers and WinMac’s longer pipeline wait. These choices can increase GPU time, memory use and startup stutter. Override individual defaults for comparisons, e.g. `RAYS=0 make live GAME="/path/to/game.exe"`.
+`live` and `live-profile` default to Series X, 1920×1080 output, the title’s own upscaler at its original render scale, full crowd and traffic density, full draw distance, all texture mips, hardware rays and conservative light-grid coverage. The ray-tracing position pool is 512 MiB to accommodate dense scenes. Both use stricter shader math, concurrent compute with WinMac’s targeted exposure barrier, unfiltered title barriers, parallel texture upload preparation and WinMac’s longer pipeline wait. These choices can increase GPU time, memory use and startup stutter. Override individual defaults for comparisons, e.g. `RAYS=0 make live GAME="/path/to/game.exe"`.
 
 Both launches disable frame generation and optional GPU-deferred late entries. WinMac can still queue a resource-heap replacement when retiring a backing allocation. The bridge keeps affected slots on WinMac until that copy completes. They use a separate Wine prefix under `.build` but WinMac shares saves by default. Set `WINMAC_SAVES_FOLDER=0` to keep saves in that prefix. `make run` and `make budget` still use stock WinMac.
 
@@ -61,9 +61,9 @@ One of our goals is to **spend more compute** to **move less data**. Sometimes i
 
 ## What have our live game tests told us so far?
 
-We’re mostly GPU-bound. We tried optimizing the CPU JIT, but it barely moved the frame rate. In our baseline run, the GPU took about 36 ms per frame. To hit 30 real FPS, we have just over 33 ms for the whole frame.
+The original 36 ms GPU estimate used frame generation. With it off, the M6 free-roam scene at 1920×1080 output (1280×720 scene viewport) needs substantially more than our 33.33 ms frame budget. Forcing serial compute on Metal 4 produced repeated GPU timeouts; the concurrent runs kept the exposure barrier and finished without reported GPU errors.
 
-Those tests ran with frame generation enabled, so we still need to measure how close we are to our goal with it turned off.
+Two stationary pairs, reversing the order, measured 10.66 and 9.55 real FPS with `WINMAC_UPLOAD_ASSIST=0`, versus 13.64 and 11.88 with `1`. Each pair used the same compiler and no shader counters. The switch lets the calling thread share texture preparation with dedicated workers while preserving upload order. This is a working default, not a guarantee of the same speedup in motion or proof of visual parity.
 
 ## Hardware optimizations
 
