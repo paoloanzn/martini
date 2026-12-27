@@ -141,6 +141,109 @@ id<MTLBuffer> allocateBuffer(id<MTLDevice> device, const std::shared_ptr<Events>
                                     options:MTLResourceStorageModeShared
                                 deallocator:^(void*, NSUInteger) { (void)pages; }];
 }
+// Command-list uploads use graphics addresses, not host malloc pointers. Keep
+// free links in host memory, away from late writes by completed command lists.
+class UploadBlocks {
+    static constexpr size_t page = 64 << 10, chunk = 64 << 20, large = 1 << 20;
+    static constexpr auto sizes = [] {
+        std::array<size_t, 64> result{};
+        size_t index = 0;
+        for (size_t size = 16; size <= 256; size += 16) {
+            result[index++] = size;
+        }
+        for (size_t size = 256; size < large; size *= 2) {
+            for (size_t i = 1; i <= 4; ++i) {
+                result[index++] = size + size / 4 * i;
+            }
+        }
+        return result;
+    }();
+    struct Span {
+        uint16_t first, slot;
+    };
+    struct Chunk {
+        id<MTLBuffer> buffer;
+        std::array<Span, chunk / page> spans{};
+        size_t used = 0;
+    };
+    std::mutex lock_;
+    std::vector<Chunk> chunks_;
+    std::array<std::vector<uint64_t>, sizes.size()> free_;
+    std::map<uint64_t, id<MTLBuffer>> big_;
+    template <class Create> bool carve(size_t slot, Create& create) {
+        auto size = sizes[slot];
+        auto span = (size * 4 + page - 1) & ~(page - 1);
+        if (chunks_.empty() || chunks_.back().used + span > chunk) {
+            auto buffer = create(chunk, page);
+            if (!buffer) {
+                return false;
+            }
+            chunks_.push_back({buffer});
+        }
+        auto& current = chunks_.back();
+        auto at = reinterpret_cast<uint64_t>(current.buffer.contents) + current.used;
+        auto first = current.used / page;
+        std::fill_n(current.spans.begin() + first, span / page,
+                    Span{uint16_t(first), uint16_t(slot)});
+        current.used += span;
+        auto& blocks = free_[slot];
+        for (auto n = span / size; n; --n) {
+            blocks.push_back(at + (n - 1) * size);
+        }
+        return true;
+    }
+
+  public:
+    template <class Create> void* take(size_t length, size_t alignment, Create create) {
+        alignment = std::max<size_t>(16, alignment);
+        length = std::max<size_t>(1, length);
+        if (!std::has_single_bit(alignment) || alignment > (2 << 20) ||
+            length > SIZE_MAX - std::max(page, alignment)) {
+            return nullptr;
+        }
+        std::scoped_lock lock(lock_);
+        auto need = length + alignment - 16;
+        if (need > large) {
+            auto buffer =
+                create((length + page - 1) & ~(page - 1), alignment > page ? 2 << 20 : page);
+            if (!buffer) {
+                return nullptr;
+            }
+            big_.emplace(reinterpret_cast<uint64_t>(buffer.contents), buffer);
+            return buffer.contents;
+        }
+        auto slot = std::lower_bound(sizes.begin(), sizes.end(), need) - sizes.begin();
+        auto& blocks = free_[slot];
+        if (blocks.empty() && !carve(slot, create)) {
+            return nullptr;
+        }
+        auto next = blocks.back();
+        blocks.pop_back();
+        return reinterpret_cast<void*>((next + alignment - 1) & ~(alignment - 1));
+    }
+    bool release(void* ptr) {
+        auto address = reinterpret_cast<uint64_t>(ptr);
+        std::scoped_lock lock(lock_);
+        for (const auto& current : chunks_) {
+            auto base = reinterpret_cast<uint64_t>(current.buffer.contents);
+            auto offset = address - base;
+            if (offset >= current.used) {
+                continue;
+            }
+            auto [first, slot] = current.spans[offset / page];
+            auto start = base + first * page;
+            free_[slot].push_back(start + ((address - start) / sizes[slot]) * sizes[slot]);
+            return true;
+        }
+        return big_.erase(address) != 0;
+    }
+    struct Return {
+        std::shared_ptr<UploadBlocks> pool;
+        void operator()(void* ptr) const {
+            pool->release(ptr);
+        }
+    };
+};
 struct DescriptorDesc {
     uint32_t kind, count, flags, nodes;
 };
@@ -341,7 +444,7 @@ struct Payload {
     std::shared_ptr<GraphicsObject> allocator, pipeline;
     uint64_t generation = 0, allocationCallback = 0;
     bool closed = false, invalidCommands = false;
-    std::vector<id<MTLBuffer>> uploads;
+    std::vector<std::unique_ptr<void, UploadBlocks::Return>> uploads;
     std::mutex lock;
     std::map<Iid, std::vector<uint8_t>> metadata;
     std::u16string name;
@@ -457,6 +560,7 @@ class GraphicsDevice {
     id<MTLDevice> metal_ = nil;
     std::atomic_bool newer_ = false, removed_ = false;
     std::shared_ptr<Events> events_;
+    std::shared_ptr<UploadBlocks> uploadBlocks_ = std::make_shared<UploadBlocks>();
     std::shared_ptr<PresentPlanes> presenter_ = std::make_shared<PresentPlanes>();
     std::atomic_bool initial_ = true;
     std::stop_source shutdown_;
@@ -912,29 +1016,27 @@ class GraphicsDevice {
         return makeList(device, desc[2], desc[0], allocator, pipeline, iid, out);
     }
     static void* allocateUpload(Object* list, size_t length, size_t alignment) {
-        alignment = std::max<size_t>(16, alignment);
-        if (!std::has_single_bit(alignment) || length > SIZE_MAX - alignment) {
-            return nullptr;
-        }
         auto& p = list->data();
         auto& self = *p.device;
         std::scoped_lock listLock(p.lock);
         auto& owner = p.allocator->data();
         Interval interval(self.events_.get(), Stage::upload, self.frame_.load());
-        auto buffer = self.trackBuffer(
-            allocateBuffer(self.metal_, self.events_, Owner::upload, length + alignment));
-        if (!buffer) {
+        auto create = [&](size_t bytes, size_t align) {
+            return self.trackBuffer(
+                allocateBuffer(self.metal_, self.events_, Owner::upload, bytes, align));
+        };
+        auto* address = self.uploadBlocks_->take(length, alignment, create);
+        if (!address) {
             return nullptr;
         }
-        auto address = reinterpret_cast<uint64_t>(buffer.contents);
         {
             std::scoped_lock guard(owner.lock);
-            owner.uploads.push_back(buffer);
+            owner.uploads.emplace_back(address, UploadBlocks::Return{self.uploadBlocks_});
         }
         if (self.events_) {
             self.events_->upload(length);
         }
-        return reinterpret_cast<void*>((address + alignment - 1) & ~(alignment - 1));
+        return address;
     }
     static void setHeaps(Object* list, uint32_t count, Object* const* objects) {
         auto& payload = list->data();
