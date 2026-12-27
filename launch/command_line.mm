@@ -257,9 +257,10 @@ int probeLibraries(const fs::path& pe, const fs::path& units) {
     std::cout << "initialized=" << host.libraryCount() << " diagnostic only\n";
     return 0;
 }
-int runEntry(xbox::Host& host, const xbox::Image& image, bool diagnostic, Interval& startup) {
+int runEntry(xbox::Host& host, uint32_t entry, std::span<const uint32_t> callbacks, bool diagnostic,
+             Interval& startup) {
     host.startLibraries();
-    for (auto rva : image.callbacks) {
+    for (auto rva : callbacks) {
         std::array<uint64_t, 3> args{host.address(0), 1, 0};
         if (!host.invoke(rva, args)) {
             host.stopThreads();
@@ -271,7 +272,7 @@ int runEntry(xbox::Host& host, const xbox::Image& image, bool diagnostic, Interv
         std::cerr << "main TLS complete; calling guest entry\n";
     }
     startup.end();
-    auto result = host.invoke(image.entry);
+    auto result = host.invoke(entry);
     host.stopThreads();
     host.stopLibraries();
     if (auto code = host.exitCode()) {
@@ -375,9 +376,14 @@ int launchGuest(const fs::path& pe, const fs::path& path, const fs::path& units,
         return 0;
     }
     host.installMissingImports(image, policy, diagnostic);
+    // The host owns the mapped image, TLS templates, exports and import traps.
+    // Release the raw PE and link metadata before starting any guest code.
+    const auto entry = image.entry;
+    auto callbacks = std::move(image.callbacks);
+    image = {};
     loading.end();
     auto deadline = limitRun(host, seconds);
-    return runEntry(host, image, diagnostic, startup);
+    return runEntry(host, entry, callbacks, diagnostic, startup);
 }
 class GameMouse {
     id monitor_ = nil;
