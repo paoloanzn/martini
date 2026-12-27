@@ -11,6 +11,7 @@
 #include <set>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 namespace martini::xbox {
 namespace {
@@ -601,6 +602,75 @@ class ProcessStartup {
                 +[](uint64_t, uint64_t, uint64_t* out) { return unsupportedMedia(out); });
         }
     }
+    // These are Windows signal numbers and guest targets, never Darwin signals.
+    std::array<uint64_t, 32> signals_{};
+    static bool validSignal(int signal) {
+        constexpr std::array supported{2, 4, 6, 8, 11, 15, 21, 22};
+        if (std::ranges::contains(supported, signal)) {
+            return true;
+        }
+        guestErrno = 22;
+        return false;
+    }
+    static uint64_t setSignal(int signal, uint64_t handler) {
+        if (!validSignal(signal)) {
+            return UINT64_MAX;
+        }
+        auto& self = current();
+        std::scoped_lock guard(self.lock_);
+        return std::exchange(self.signals_[signal], handler);
+    }
+    static int raiseSignal(int signal) {
+        if (!validSignal(signal)) {
+            return -1;
+        }
+        auto& self = current();
+        uint64_t handler;
+        {
+            std::scoped_lock guard(self.lock_);
+            if (self.signals_[signal] == 1) { // SIG_IGN persists across raises.
+                return 0;
+            }
+            handler = std::exchange(self.signals_[signal], 0);
+        }
+        if (!handler) {
+            stop(3);
+            return 0;
+        }
+        ThreadEnvironment::currentHost().invokeAddress(handler, std::array{uint64_t(signal)});
+        return 0;
+    }
+    static void bindFailure(Host& host) {
+        host.bind("signal", "wi>i", setSignal);
+        host.bind("raise", "w>w", raiseSignal);
+        host.bind("_getpid", ">w", +[] { return getpid(); });
+        host.bind("_set_abort_behavior", "ww>w", +[](uint32_t, uint32_t) { return 0u; });
+        host.bind("_set_error_mode", "w>w", +[](int) { return 0; });
+        for (auto name : {"_wassert", "_assert"}) {
+            host.bind(name, "iiw>v", +[](uint64_t, uint64_t, uint32_t) { stop(3); });
+        }
+        // Both spellings access the same per-process slot in the reference host.
+        for (auto name :
+             {"_set_invalid_parameter_handler", "_set_thread_local_invalid_parameter_handler"}) {
+            host.bind(name, "i>i", +[](uint64_t f) { return current().invalid_.exchange(f); });
+        }
+        for (auto name :
+             {"_get_invalid_parameter_handler", "_get_thread_local_invalid_parameter_handler"}) {
+            host.bind(name, ">i", +[] { return current().invalid_.load(); });
+        }
+        host.bind(
+            "_invalid_parameter", "iiiwi>v",
+            +[](uint64_t, uint64_t, uint64_t, uint32_t, uint64_t) { invalid(); });
+        host.bind(
+            "_invoke_watson", "iiiwi>v",
+            +[](uint64_t, uint64_t, uint64_t, uint32_t, uint64_t) { stop(0xc0000417); });
+        host.bind("_invalid_parameter_noinfo", ">v", invalid);
+        host.bind(
+            "_invalid_parameter_noinfo_noreturn", ">v", +[] {
+                invalid();
+                stop(0xc0000417);
+            });
+    }
     static void bindHandlers(Host& host) {
         host.bind(
             "EncodePointer", "i>i",
@@ -616,12 +686,6 @@ class ProcessStartup {
         host.bind("terminate", ">v", terminate);
         host.bind(
             "set_terminate", "i>i", +[](uint64_t n) { return current().terminate_.exchange(n); });
-        host.bind("_invalid_parameter_noinfo", ">v", invalid);
-        host.bind(
-            "_invalid_parameter_noinfo_noreturn", ">v", +[] {
-                invalid();
-                stop(0xc0000417);
-            });
     }
 
   public:
@@ -641,6 +705,7 @@ class ProcessStartup {
         bindTermination(host);
         bindRandom(host);
         bindHandlers(host);
+        bindFailure(host);
         host.bind(
             "_initterm_e", "ii>w",
             +[](uint64_t* a, uint64_t* b) { return runInitializers(a, b, true); });
@@ -648,15 +713,12 @@ class ProcessStartup {
             "_initterm", "ii>v", +[](uint64_t* a, uint64_t* b) { runInitializers(a, b, false); });
         bindExit(host);
         // Continue the SEH search: neither CRT filter handles the exception.
-        for (auto name : {"_seh_filter_dll", "_seh_filter_exe"}) {
+        for (auto name : {"_seh_filter_dll", "_seh_filter_exe", "_XcptFilter"}) {
             host.bind(name, "wi>w", +[](uint32_t, uint64_t) { return 0u; });
         }
         host.bind(
             "_set_purecall_handler", "i>i",
             +[](uint64_t f) { return current().pure_.exchange(f); });
-        host.bind(
-            "_set_invalid_parameter_handler", "i>i",
-            +[](uint64_t f) { return current().invalid_.exchange(f); });
         host.bind("__setusermatherr", "i>v", +[](uint64_t f) { current().math_.store(f); });
     }
 };
