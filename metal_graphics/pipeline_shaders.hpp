@@ -4,6 +4,7 @@
 #include <array>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 
 namespace martini::xbox {
@@ -14,9 +15,14 @@ struct Bytecode {
 std::vector<uint8_t> computeContainer(std::span<const Bytecode, 4> codes, shader::Bytes root);
 std::vector<uint8_t> graphicsContainer(bool pixel, shader::Bytes code, shader::Bytes meta,
                                        shader::Bytes image, shader::Bytes root);
+struct RasterStage;
 struct PipelineShader {
     std::vector<uint8_t> container;
     std::vector<shader::Program> stages;
+    // A ShaderCache belongs to one device. Variants share translations but
+    // their attachment formats, depth and blend state are still per pipeline.
+    mutable std::once_flag compileRaster;
+    mutable std::array<std::shared_ptr<const RasterStage>, 2> raster;
     explicit PipelineShader(shader::Bytes bytes);
 };
 struct GraphicsSettings {

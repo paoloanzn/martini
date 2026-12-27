@@ -84,16 +84,20 @@ class DescriptorViews {
             return {};
         }
         std::scoped_lock guard(lock_);
-        uint32_t data[3];
-        std::memcpy(data, reinterpret_cast<const void*>(at), sizeof(data));
-        if (data[0] != tag || data[1] >= slots_.size()) {
-            return {};
+        return lookupLocked(at);
+    }
+    // A heap can be populated by guest memcpy. Resolve the generation of
+    // each live slot under one lock, then drop it before looking up objects.
+    using Snapshot = std::vector<std::pair<uint32_t, View>>;
+    Snapshot snapshot(uint64_t at, uint32_t count, size_t stride = 32) {
+        std::scoped_lock guard(lock_);
+        Snapshot result;
+        for (uint32_t n = 0; n < count; ++n) {
+            if (auto view = lookupLocked(at + stride * n)) {
+                result.emplace_back(n, *view);
+            }
         }
-        auto& slot = slots_[data[1]];
-        if (!slot.view || slot.generation != data[2]) {
-            return {};
-        }
-        return *slot.view;
+        return result;
     }
     struct Ranges {
         uint32_t remaining;
@@ -141,6 +145,18 @@ class DescriptorViews {
     std::vector<Entry> slots_;
     std::vector<uint32_t> free_;
     std::map<uint64_t, std::set<uint32_t>> byObject_;
+    std::optional<View> lookupLocked(uint64_t at) const {
+        uint32_t data[3];
+        std::memcpy(data, reinterpret_cast<const void*>(at), sizeof(data));
+        if (data[0] != tag || data[1] >= slots_.size()) {
+            return {};
+        }
+        auto& slot = slots_[data[1]];
+        if (!slot.view || slot.generation != data[2]) {
+            return {};
+        }
+        return *slot.view;
+    }
     uint32_t allocate(const View* view) {
         uint32_t index = slots_.size();
         if (free_.empty()) {

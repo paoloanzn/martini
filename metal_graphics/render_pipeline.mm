@@ -251,6 +251,7 @@ ComputePipeline::ComputePipeline(id<MTLDevice> device, const Pipeline& pipeline,
         }
     }
     Interval timer(events, Stage::pipeline, frame);
+    std::string{}.swap(translated.source);
     auto function = [library newFunctionWithName:@"guest_compute"];
     if (!function) {
         throw Error("missing compute function");
@@ -267,46 +268,109 @@ ComputePipeline::ComputePipeline(id<MTLDevice> device, const Pipeline& pipeline,
     samplers = staticSamplers(device, translated);
     group = MTLSizeMake(t[0], t[1], t[2]);
 }
-void RenderPipeline::compile(id<MTLDevice> device, const shader::Program& stage) {
-    bool mesh = stage.stage == shader::Program::ms;
-    if (!mesh && stage.stage != shader::Program::ps && stage.stage != shader::Program::vs) {
-        throw Error("unsupported raster stage");
+struct RasterStage {
+    shader::MetalProgram program;
+    id<MTLLibrary> library = nil;
+    std::vector<id<MTLSamplerState>> samplers;
+    unsigned meshThreads = 0;
+
+    RasterStage(id<MTLDevice> device, const shader::Program& stage,
+                shader::RasterWidths* link = nullptr) {
+        bool mesh = stage.stage == shader::Program::ms;
+        if (!mesh && stage.stage != shader::Program::ps && stage.stage != shader::Program::vs) {
+            throw Error("unsupported raster stage");
+        }
+        auto values = shader::buildValues(stage.code, stage.waveSize == 64, stage.vectorRegisters);
+        if (mesh) {
+            meshThreads = stage.mesh.threads;
+        }
+        program = mesh ? shader::computeProgram(stage, values, link)
+                       : shader::metalProgram(stage.stage, values, stage.roots, stage.pixelAddress,
+                                              stage.attributes, stage.pixelInputs,
+                                              stage.depthControl, shader::earlyDepthEnabled(),
+                                              shader::quadMaskEnabled(), stage.outputs, link);
+        // gfx.rs::mesh_pipeline: even a depth-only Metal mesh pass requires
+        // a fragment function. Keep the empty entry in the mesh library so
+        // a variant with a real pixel shader can still bind its own library.
+        if (mesh) {
+            program.source += "\nfragment void guest_fragment() {}\n";
+        }
+        auto options = [MTLCompileOptions new];
+        options.mathMode = MTLMathModeSafe;
+        NSError* failure = nil;
+        library =
+            [device newLibraryWithSource:[NSString stringWithUTF8String:program.source.c_str()]
+                                 options:options
+                                   error:&failure];
+        if (!library) {
+            throw Error(failure.localizedDescription.UTF8String ?: "Metal shader");
+        }
+        std::string{}.swap(program.source);
+        samplers = staticSamplers(device, program);
     }
-    auto slot = unsigned(stage.stage == shader::Program::ps);
-    auto values = shader::buildValues(stage.code, stage.waveSize == 64, stage.vectorRegisters);
-    auto& program = translated_[slot];
-    if (mesh) {
-        meshThreads_ = stage.mesh.threads;
+};
+unsigned RenderPipeline::meshThreads() const {
+    return stages_[0]->meshThreads;
+}
+const shader::MetalProgram& RenderPipeline::stage(bool fragment) const {
+    static const shader::MetalProgram empty{};
+    return stages_[fragment] ? stages_[fragment]->program : empty;
+}
+// emit::link: compile the consumer first if the declared mesh signature
+// exceeds Metal's 32 KiB limit. Narrow the producer to the channels actually
+// read, never the packing of the original PARAM or ATTR instructions.
+static bool linkWideMesh(id<MTLDevice> device, const Pipeline& pipeline,
+                         std::array<std::shared_ptr<const RasterStage>, 2>& stages) {
+    const shader::Program* mesh = nullptr;
+    const shader::Program* pixel = nullptr;
+    for (const auto& obj : pipeline.shaders) {
+        if (!obj) {
+            continue;
+        }
+        for (const auto& part : obj->stages) {
+            if (part.stage == shader::Program::ms) {
+                mesh = &part;
+            } else if (part.stage == shader::Program::ps) {
+                pixel = &part;
+            }
+        }
     }
-    program = mesh ? shader::computeProgram(stage, values)
-                   : shader::metalProgram(stage.stage, values, stage.roots, stage.pixelAddress,
-                                          stage.attributes, stage.pixelInputs, stage.depthControl,
-                                          shader::earlyDepthEnabled());
-    auto options = [MTLCompileOptions new];
-    options.mathMode = MTLMathModeSafe;
-    NSError* failure = nil;
-    libraries_[slot] =
-        [device newLibraryWithSource:[NSString stringWithUTF8String:program.source.c_str()]
-                             options:options
-                               error:&failure];
-    if (!libraries_[slot]) {
-        throw Error(failure.localizedDescription.UTF8String ?: "Metal shader");
+    if (!mesh || (mesh->outputs.size() + 1) * 16 * mesh->mesh.vertices <= 32768) {
+        return false;
+    }
+    shader::RasterWidths widths{};
+    if (pixel) {
+        stages[1] = std::make_shared<RasterStage>(device, *pixel, &widths);
+    }
+    stages[0] = std::make_shared<RasterStage>(device, *mesh, &widths);
+    return true;
+}
+static void translateRaster(id<MTLDevice> device, const Pipeline& pipeline,
+                            std::array<std::shared_ptr<const RasterStage>, 2>& stages) {
+    for (auto& obj : pipeline.shaders) {
+        if (!obj) {
+            continue;
+        }
+        std::call_once(obj->compileRaster, [&] {
+            for (const auto& part : obj->stages) {
+                auto slot = part.stage == shader::Program::ps;
+                obj->raster[slot] = std::make_shared<RasterStage>(device, part);
+            }
+        });
+        for (size_t i = 0; i < stages.size(); ++i) {
+            if (obj->raster[i]) {
+                stages[i] = obj->raster[i];
+            }
+        }
     }
 }
 RenderPipeline::RenderPipeline(id<MTLDevice> device, const Pipeline& pipeline, Events* events,
                                uint64_t frame) {
     Interval timer(events, Stage::shader, frame);
-    for (auto& obj : pipeline.shaders) {
-        if (!obj) {
-            continue;
-        }
-        for (auto& part : obj->stages) {
-            compile(device, part);
-        }
+    if (!linkWideMesh(device, pipeline, stages_)) {
+        translateRaster(device, pipeline, stages_);
     }
-    geometrySamplers_ = staticSamplers(device, translated_[0]);
-    samplers_ = staticSamplers(device, translated_[1]);
-    if (!libraries_[0] || (translated_[1].attributes & ~translated_[0].parameters)) {
+    if (!stages_[0] || (stage(true).attributes & ~stage(false).parameters)) {
         throw Error("unmatched raster stages");
     }
     depth_ = depthState(device, pipeline.settings);
@@ -340,20 +404,21 @@ id<MTLRenderPipelineState> RenderPipeline::variant(id<MTLDevice> device,
     Interval timer(events, Stage::pipeline, frame);
     NSError* failure = nil;
     id<MTLRenderPipelineState> state;
-    if (meshThreads_) {
+    auto fragment = stages_[1] ? stages_[1]->library : nil;
+    if (meshThreads()) {
         auto d = [MTLMeshRenderPipelineDescriptor new];
-        d.meshFunction = [libraries_[0] newFunctionWithName:@"guest_mesh"];
-        d.maxTotalThreadsPerMeshThreadgroup = meshThreads_;
-        configureRaster(d, libraries_[1], settings, variant);
+        d.meshFunction = [stages_[0]->library newFunctionWithName:@"guest_mesh"];
+        d.maxTotalThreadsPerMeshThreadgroup = meshThreads();
+        configureRaster(d, fragment ?: stages_[0]->library, settings, variant);
         state = [device newRenderPipelineStateWithMeshDescriptor:d
                                                          options:MTLPipelineOptionNone
                                                       reflection:nil
                                                            error:&failure];
     } else {
         auto d = [MTLRenderPipelineDescriptor new];
-        d.vertexFunction = [libraries_[0]
+        d.vertexFunction = [stages_[0]->library
             newFunctionWithName:variant.rectangle ? @"guest_rectangle" : @"guest_vertex"];
-        configureRaster(d, libraries_[1], settings, variant);
+        configureRaster(d, fragment, settings, variant);
         state = [device newRenderPipelineStateWithDescriptor:d error:&failure];
     }
     if (!state) {
@@ -364,14 +429,17 @@ id<MTLRenderPipelineState> RenderPipeline::variant(id<MTLDevice> device,
 }
 void RenderPipeline::bind(id<MTLRenderCommandEncoder> enc, const GraphicsSettings& settings) const {
     auto& p = settings.raster;
-    for (size_t i = 0; i < samplers_.size(); i++) {
-        [enc setFragmentSamplerState:samplers_[i] atIndex:i];
+    if (auto& fragment = stages_[1]) {
+        for (size_t i = 0; i < fragment->samplers.size(); i++) {
+            [enc setFragmentSamplerState:fragment->samplers[i] atIndex:i];
+        }
     }
-    for (size_t i = 0; i < geometrySamplers_.size(); i++) {
-        if (meshThreads_) {
-            [enc setMeshSamplerState:geometrySamplers_[i] atIndex:i];
+    auto& samplers = stages_[0]->samplers;
+    for (size_t i = 0; i < samplers.size(); i++) {
+        if (meshThreads()) {
+            [enc setMeshSamplerState:samplers[i] atIndex:i];
         } else {
-            [enc setVertexSamplerState:geometrySamplers_[i] atIndex:i];
+            [enc setVertexSamplerState:samplers[i] atIndex:i];
         }
     }
     [enc setDepthStencilState:depth_];

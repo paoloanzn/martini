@@ -15,7 +15,9 @@
 
 #include <algorithm>
 #include <bit>
+#include <cctype>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <mach/mach_time.h>
 #include <mach/mach_vm.h>
@@ -481,6 +483,31 @@ struct TextureProbe {
         return true;
     }
 };
+// textures.rs::Budget counts physical allocations, not descriptor views.
+// A command and its parent share one charge until the GPU retires it, even
+// when a new placement replaces the parent while the command is executing.
+struct TextureCharge {
+    std::shared_ptr<std::atomic_uint64_t> live;
+    uint64_t bytes;
+    std::shared_ptr<Events> events;
+    std::unique_ptr<Allocation> token;
+    TextureCharge(const std::shared_ptr<std::atomic_uint64_t>& counter, uint64_t size,
+                  const std::shared_ptr<Events>& telemetry)
+        : live(counter), bytes(size), events(telemetry) {
+        if (events && events->enabled()) {
+            token = std::make_unique<Allocation>(*events, Owner::target, bytes);
+        }
+        live->fetch_add(bytes, std::memory_order_relaxed);
+    }
+    void defer() {
+        if (token) {
+            token->defer();
+        }
+    }
+    ~TextureCharge() {
+        live->fetch_sub(bytes, std::memory_order_relaxed);
+    }
+};
 struct Payload {
     uint32_t stride = 0;
     std::vector<IndirectArgument> arguments;
@@ -499,10 +526,13 @@ struct Payload {
     id<MTLTexture> texture = nil;
     std::map<std::array<unsigned, 4>, id<MTLTexture>> targetViews;
     std::map<std::array<NSUInteger, 7>, id<MTLTexture>> imageViews;
-    std::unique_ptr<Allocation> textureBytes;
+    std::shared_ptr<TextureCharge> textureBytes;
+    uint64_t used = 0, heapRead = 0;
+    bool everUnordered = false;
     std::atomic_bool gpuOwned = false;
     TextureProbe probe;
     bool sampledPlacement = false;
+    unsigned droppedLevels = 0;
     DescriptorDesc descriptors{};
     uint64_t address = 0;
     id<MTLBuffer> buffer = nil;
@@ -712,7 +742,10 @@ class GraphicsDevice {
                          dispatches.load());
         }
     } recorded_, encoded_;
-    bool inspectWork_ = std::getenv("MARTINI_INSPECT_PLANES") != nullptr;
+    // A boot probe needs to distinguish an empty guest stream from missing
+    // Metal commands without enabling plane readbacks on every probe.
+    bool inspectWork_ =
+        std::getenv("MARTINI_INSPECT_PLANES") || std::getenv("MARTINI_FAILED_BATCH");
     void inspectWork(uint64_t frame) const {
         if (inspectWork_ && host_.diagnostic() && frame % 64 == 0) {
             recorded_.report(frame, "recorded");
@@ -1005,17 +1038,21 @@ class GraphicsDevice {
             trackCompletion(events_, command, nil, frame, callbacks_, ++command_, false);
         }
     }
-    struct CancelWait {
-        id<MTLSharedEvent> event;
-        uint64_t target;
-        void operator()() const noexcept {
-            // Release the Metal command solely for draining. Do not publish a
-            // guest fence value or notify successful guest completion.
-            if (event.signaledValue < target) {
-                event.signaledValue = target;
-            }
+    void commandFailed(id<MTLCommandBuffer> work) {
+        if (removed_.exchange(true)) {
+            return;
         }
-    };
+        if (host_.diagnostic()) {
+            auto error = work.error;
+            std::fprintf(stderr, "Metal guest command failed %s status=%lu error=%ld %.240s\n",
+                         work.label.UTF8String ?: "unlabeled", (unsigned long)work.status,
+                         (long)error.code,
+                         error.localizedDescription.UTF8String ?: "queue dependency");
+        }
+        // Blocking CPU fence waits must also wake if a different command
+        // buffer fails before the signal can reach the GPU.
+        shutdown_.request_stop();
+    }
     static uint32_t queueEvent(Object* queue, Object* obj, uint64_t value, bool write) {
         auto& self = *queue->data().device;
         auto fence = self.keep(obj);
@@ -1028,28 +1065,26 @@ class GraphicsDevice {
             if (!command) {
                 return fail;
             }
-            std::shared_ptr<std::stop_callback<CancelWait>> cancellation;
             if (write) {
                 [command encodeSignalEvent:fence->data().event value:value];
-            } else {
-                [command encodeWaitForEvent:fence->data().event value:value];
-                cancellation = std::make_shared<std::stop_callback<CancelWait>>(
-                    self.shutdown_.get_token(), CancelWait{fence->data().event, value});
             }
             self.track(command, self.frame_.load());
             auto callbacks = self.callbacks_;
             dispatch_group_enter(callbacks);
             [command addCompletedHandler:^(id<MTLCommandBuffer> work) {
-                (void)cancellation;
                 if (work.status != MTLCommandBufferStatusCompleted) {
-                    fence->data().device->removed_ = true;
+                    fence->data().device->commandFailed(work);
                     fence->data().reached.notify_all();
                 } else if (write) {
                     publish(fence.get(), value);
                 }
                 dispatch_group_leave(callbacks);
             }];
-            [command commit];
+            if (write) {
+                self.dependencies_.submit(command);
+            } else {
+                self.dependencies_.wait(command, fence->data().event, value);
+            }
         }
         return 0;
     }
@@ -2077,6 +2112,22 @@ class GraphicsDevice {
         std::array<uint32_t, 14> desc;
         auto operator<=>(const TexturePlacement&) const = default;
     };
+    static uint64_t textureLimit() {
+        auto value = std::getenv("BAREMETAL_METAL_TEXTURE_BUDGET_MB");
+        if (!value) {
+            return 0;
+        }
+        char* end = nullptr;
+        auto amount = std::strtoull(value, &end, 10);
+        while (*end && std::isspace(static_cast<unsigned char>(*end))) {
+            ++end;
+        }
+        return *end || amount > (UINT64_MAX >> 20) ? 0 : amount << 20;
+    }
+    const uint64_t textureLimit_ = textureLimit();
+    std::shared_ptr<std::atomic_uint64_t> liveTextures_ = std::make_shared<std::atomic_uint64_t>();
+    std::atomic_uint64_t syncSerial_ = 0;
+    uint64_t lastBudgetFrame_ = 0, nextBudgetCheck_ = 0;
     std::map<TexturePlacement, std::shared_ptr<Record>> placed_;
     // Guarded by lock_, like objects_. Values are in creation order; avoid
     // holding resources alive after an object or its memory pool is released.
@@ -2143,6 +2194,124 @@ class GraphicsDevice {
         existing->address = key.address;
         existing->device = this;
         return existing;
+    }
+    DescriptorViews::Snapshot snapshotHeap(const Payload& heap) {
+        auto count = heap.descriptors.count;
+        auto stride = increment(nullptr, heap.descriptors.kind);
+        if (heap.buffer) {
+            return views_.snapshot(heap.address, count, stride);
+        }
+        // A placed descriptor heap can span unmapped pages in guest VA.
+        // A hole must not invalidate readable descriptors farther along.
+        std::vector<uint8_t> slots(size_t(count) * stride);
+        TextureProbe::read(heap.address, slots);
+        return views_.snapshot(reinterpret_cast<uint64_t>(slots.data()), count, stride);
+    }
+    // textures.rs::evictable. A pending command shares the physical charge;
+    // a texture with a live heap entry must stay in memory even when idle.
+    static bool evictable(const Payload& data, uint64_t serial) {
+        if (!data.texture || !data.textureBytes || data.textureBytes.use_count() != 1 ||
+            data.gpuOwned || data.everUnordered || (data.resource.flags & 7)) {
+            return false;
+        }
+        auto format = data.texture.pixelFormat;
+        if (format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth16Unorm ||
+            format == MTLPixelFormatDepth32Float_Stencil8) {
+            return false;
+        }
+        return data.used < serial && (!data.heapRead || data.heapRead + 512 < serial);
+    }
+    struct Eviction {
+        uint64_t used, address;
+        Payload* data;
+    };
+    using Candidates = std::vector<Eviction>;
+    static void candidate(Candidates& candidates, Payload& data, uint64_t serial) {
+        std::unique_lock lock(data.lock, std::try_to_lock);
+        if (lock && evictable(data, serial)) {
+            candidates.push_back({data.used, data.address, &data});
+        }
+    }
+    Candidates textureCandidates(uint64_t serial) {
+        Candidates candidates;
+        for (auto& [key, record] : placed_) {
+            if (record.use_count() == 1) {
+                candidate(candidates, *record, serial);
+            }
+        }
+        for (auto& [obj, owner] : objects_) {
+            if (obj->methods == resources_.data() && owner.use_count() == 1 &&
+                obj->data().resource.dimension > 1) {
+                candidate(candidates, obj->data(), serial);
+            }
+        }
+        return candidates;
+    }
+    void noteShown(std::set<uint64_t>& addresses, const DescriptorViews::View& view) {
+        if (view.placed()) {
+            if (view.words[0] > 1) {
+                addresses.insert(view.placementAddress());
+            }
+            return;
+        }
+        auto obj = reinterpret_cast<Object*>(view.resource);
+        if (obj && objects_.contains(obj) && obj->data().resource.dimension > 1) {
+            addresses.insert(obj->data().address);
+        }
+    }
+    std::set<uint64_t> shownTextures() {
+        std::set<uint64_t> addresses;
+        for (auto& [obj, owner] : objects_) {
+            if (obj->methods != descriptors_.data() || obj->data().descriptors.kind != 0) {
+                continue;
+            }
+            for (auto& [slot, view] : snapshotHeap(obj->data())) {
+                noteShown(addresses, view);
+            }
+        }
+        return addresses;
+    }
+    void evictTextures(Candidates& candidates, uint64_t serial) {
+        auto shown = shownTextures();
+        std::ranges::sort(candidates, {},
+                          [](const Eviction& e) { return std::pair{e.used, e.address}; });
+        auto low = textureLimit_ / 10 * 9 + textureLimit_ % 10 * 9 / 10;
+        for (auto& item : candidates) {
+            auto& data = *item.data;
+            std::unique_lock lock(data.lock, std::try_to_lock);
+            if (!lock || !evictable(data, serial)) {
+                continue;
+            }
+            if (shown.contains(item.address)) {
+                data.used = serial;
+                continue;
+            }
+            if (liveTextures_->load(std::memory_order_relaxed) <= low) {
+                break;
+            }
+            data.imageViews.clear();
+            data.targetViews.clear();
+            data.texture = nil;
+            data.textureBytes.reset();
+            data.droppedLevels = 0;
+            data.probe = {};
+        }
+    }
+    void keepToBudget(uint64_t frame, uint64_t serial) {
+        if (!textureLimit_ || liveTextures_->load(std::memory_order_relaxed) <= textureLimit_) {
+            return;
+        }
+        std::unique_lock lock(lock_, std::try_to_lock);
+        if (!lock ||
+            (nextBudgetCheck_ && (frame ? frame == lastBudgetFrame_ : serial < nextBudgetCheck_))) {
+            return;
+        }
+        auto candidates = textureCandidates(serial);
+        if (!candidates.empty()) {
+            evictTextures(candidates, serial);
+        }
+        lastBudgetFrame_ = frame;
+        nextBudgetCheck_ = serial + 64;
     }
     DescriptorViews views_;
     std::mutex samplerLock_;
@@ -2775,6 +2944,19 @@ class GraphicsDevice {
         }
         return nil;
     }
+    // native/host.rs::null_view: a real page in Metal, with a zero-length
+    // guest range. Reads return zero and stores cannot hit a previous binding.
+    id<MTLBuffer> nullPage_ = nil;
+    id<MTLBuffer> nullPage() {
+        std::scoped_lock lock(bufferLock_);
+        if (!nullPage_) {
+            nullPage_ = allocateBuffer(metal_, events_, Owner::descriptor, vm_page_size);
+            if (!nullPage_) {
+                throw shader::Error("null descriptor page allocation");
+            }
+        }
+        return nullPage_;
+    }
     struct BufferSlice {
         id<MTLBuffer> buffer = nil;
         size_t offset = 0;
@@ -2801,14 +2983,48 @@ class GraphicsDevice {
         }
         return {data.buffer, data.bufferOffset + offset};
     }
-    id<MTLTexture> texture(Payload& data, uint32_t format) {
+    // textures/shown.rs: retain guest offsets for deswizzling, but leave
+    // unshown fine levels out of the host allocation. Never shrink a live
+    // allocation. A finer request replaces it and invalidates derived views.
+    static unsigned droppedMips(const Payload& data, unsigned requested) {
+        if (!requested || !data.sampledPlacement || data.gpuOwned || data.resource.dimension != 3 ||
+            data.resource.depth != 1 || data.resource.samples > 1) {
+            return 0;
+        }
+        TextureLayout layout{};
+        if (!textureLayout(data.resource, layout) || layout.count != 1) {
+            return 0;
+        }
+        return layout.residentMips(requested).first;
+    }
+    void allocateTexture(Payload& data, uint32_t format, unsigned first) {
+        auto desc = data.resource;
+        if (first) {
+            desc.mips = mipCount(desc) - first;
+            desc.width = std::max<uint64_t>(1, desc.width >> first);
+            desc.height = std::max(1u, desc.height >> first);
+        }
+        auto texture = newTexture(metal_, desc, format);
+        if (!texture) {
+            throw shader::Error("Metal texture allocation");
+        }
+        data.imageViews.clear();
+        data.targetViews.clear();
+        data.probe = {};
+        data.droppedLevels = first;
+        data.texture = texture;
+        if (data.textureBytes) {
+            data.textureBytes->defer();
+        }
+        if (textureLimit_ || (events_ && events_->enabled())) {
+            data.textureBytes =
+                std::make_shared<TextureCharge>(liveTextures_, texture.allocatedSize, events_);
+        }
+    }
+    id<MTLTexture> texture(Payload& data, uint32_t format, unsigned firstShown = 0) {
         std::scoped_lock lock(data.lock);
-        if (!data.texture) {
-            data.texture = newTexture(metal_, data.resource, format);
-            if (data.texture && events_) {
-                data.textureBytes = std::make_unique<Allocation>(*events_, Owner::target,
-                                                                 data.texture.allocatedSize);
-            }
+        if (!data.texture || firstShown < data.droppedLevels) {
+            allocateTexture(data, format, droppedMips(data, firstShown));
         }
         if (data.texture.pixelFormat != pixelFormat(format)) {
             return [data.texture newTextureViewWithPixelFormat:pixelFormat(format)];
@@ -3301,13 +3517,18 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return inlineBuffer(at, binding.offset);
             }
             if (v->kind == DescriptorViews::constant) {
-                return {v->words[0] | (uint64_t(v->words[1]) << 32), v->words[2], 0, 0x2403c};
+                auto address = v->words[0] | (uint64_t(v->words[1]) << 32);
+                return {address, address ? v->words[2] : 0u, 0, 0x2403c};
             }
             return shaderBuffer(*v);
         }
         ResolvedBuffer shaderBuffer(const DescriptorViews::View& v) {
             uint64_t address = 0, size = 0;
             bool unordered = v.isUav();
+            if (!v.resource && v.described && v.words[1] == 1 &&
+                (v.kind == DescriptorViews::shader || v.kind == DescriptorViews::unordered)) {
+                return {0, 0, 0};
+            }
             if (v.placed() && v.words[0] == 1) {
                 size = v.words[4] | (uint64_t(v.words[5]) << 32);
                 address = v.placementAddress();
@@ -3356,6 +3577,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return resolveBuffer(b, false, program, binding);
         }
         std::map<std::pair<uint64_t, size_t>, id<MTLBuffer>> aliases{};
+        BufferSlice shaderSlice(const ResolvedBuffer& view) {
+            if (!view.address || !view.size) {
+                return {device.nullPage(), 0};
+            }
+            return mapped(view);
+        }
         BufferSlice mapped(BufferView view) {
             uint64_t address = view.address, length = view.size;
             if (!address || !length || address > UINT64_MAX - length) {
@@ -3439,6 +3666,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         static std::array<uint32_t, 8> bufferRange(const ResolvedBuffer& view,
                                                    const BufferSlice& src) {
+            if (!view.address || !view.size) {
+                return {};
+            }
             constexpr unsigned channels = 4 | (5 << 3) | (6 << 6) | (7 << 9);
             auto type = view.type
                             ? view.type
@@ -3472,10 +3702,24 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return layout[row];
         }
+        std::array<uint32_t, 8> shaderRange(const shader::MetalProgram& program, unsigned i,
+                                            const ResolvedBuffer& view, const BufferSlice& slice) {
+            auto range = bufferRange(view, slice);
+            if ((program.formatted >> i) & 1u) {
+                range[3] = fetchFormat(view);
+            }
+            if ((program.writableBuffers >> i) & 1u) {
+                bufferWrites.push_back(view);
+            }
+            return range;
+        }
         void buffers(id<MTLRenderCommandEncoder> enc, const ShaderWork& work,
                      const shader::MetalProgram& program, StageSlot slot) {
             const auto& b = work.bindings;
             rasterConstants(enc, b, program, slot);
+            if (program.heapSamplers) {
+                stageBuffer(enc, slot, indexedSamplers(b), 25);
+            }
             std::array<std::array<uint32_t, 8>, 29> ranges{};
             unsigned i = 0;
             for (auto& ref : program.buffers) {
@@ -3484,11 +3728,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
                 auto view = ref.attribute ? attributeBuffer(b, attribute(work, ref.slot))
                                           : resolve(b, program, ref);
-                auto src = mapped(view);
-                ranges[i] = bufferRange(view, src);
-                if ((program.formatted >> i) & 1u) {
-                    ranges[i][3] = fetchFormat(view);
-                }
+                auto src = shaderSlice(view);
+                ranges[i] = shaderRange(program, i, view, src);
                 if (ref.attribute) {
                     auto& a = attribute(work, ref.slot);
                     ranges[i][4] = a.instance;
@@ -3664,14 +3905,18 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!v) {
                 throw shader::Error("unresolved sampler heap entry");
             }
-            bool console = v->kind == DescriptorViews::consoleSampler;
-            if (!console && v->kind != DescriptorViews::sampler) {
+            return samplerState(*v, comparison, argumentBuffer);
+        }
+        id<MTLSamplerState> samplerState(const DescriptorViews::View& v, bool comparison,
+                                         bool argumentBuffer) {
+            bool console = v.kind == DescriptorViews::consoleSampler;
+            if (!console && v.kind != DescriptorViews::sampler) {
                 throw shader::Error("not a sampler descriptor");
             }
             std::scoped_lock lock(device.samplerLock_);
-            auto& state = device.samplers_[{*v, comparison, argumentBuffer}];
+            auto& state = device.samplers_[{v, comparison, argumentBuffer}];
             if (!state) {
-                state = heapSampler(device.metal_, v->words, console, comparison, argumentBuffer);
+                state = heapSampler(device.metal_, v.words, console, comparison, argumentBuffer);
             }
             return state;
         }
@@ -3702,17 +3947,24 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // Each command owns a small arena. No CPU reuse or wait on in-flight tables.
         BufferSlice tablePage{};
         NSMutableSet* indirectResources = nil;
-        BufferSlice tableSpace(uint32_t count) {
+        void retainIndirect() {
+            if (!indirectResources) {
+                indirectResources = [NSMutableSet new];
+                auto retained = indirectResources;
+                [command addCompletedHandler:^(id<MTLCommandBuffer>) { (void)retained; }];
+            }
+        }
+        BufferSlice tableSpace(uint32_t count, size_t stride = sizeof(MTLResourceID)) {
             static_assert(sizeof(MTLResourceID) == 8);
-            auto size = (size_t(std::max(count, 1u)) * sizeof(MTLResourceID) + 15) & ~size_t(15);
+            auto size = (size_t(std::max(count, 1u)) * stride + 15) & ~size_t(15);
             if (size > device.metal_.maxBufferLength) {
-                throw shader::Error("fragment loop table too large");
+                throw shader::Error("argument table too large");
             }
             if (size > tablePage.buffer.length - tablePage.offset) {
                 auto buffer = [device.metal_ newBufferWithLength:std::max<size_t>(size, 16384)
                                                          options:MTLResourceStorageModeShared];
                 if (!buffer) {
-                    throw shader::Error("fragment loop table allocation");
+                    throw shader::Error("argument table allocation");
                 }
                 countScratch(buffer);
                 tablePage = {buffer, 0};
@@ -3736,6 +3988,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return sampler.gpuResourceID;
             }
             auto texture = imageTexture(address, loop.image);
+            if (!texture) {
+                return {};
+            }
             [indirectResources addObject:texture];
             table.textures.push_back(texture);
             return texture.gpuResourceID;
@@ -3745,11 +4000,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (program.loopBindings.empty()) {
                 return {};
             }
-            if (!indirectResources) {
-                indirectResources = [NSMutableSet new];
-                auto retained = indirectResources;
-                [command addCompletedHandler:^(id<MTLCommandBuffer>) { (void)retained; }];
-            }
+            retainIndirect();
             std::vector<FragmentTable> tables;
             tables.reserve(program.loopBindings.size());
             for (auto& loop : program.loopBindings) {
@@ -3825,6 +4076,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto state = render.variant(device.metal_, settings, p.key, events, frame);
             auto textures = sampledImages(b, false, render.stage(true));
             auto geometry = sampledImages(b, false, render.stage(false));
+            auto heap = prepareHeap(b, render.stage(false), false);
+            auto fragmentHeap = prepareHeap(b, render.stage(true), false, true);
             auto tables = fragmentTables(b, render.stage(true));
             auto batch = records(work);
             auto draw = [command renderCommandEncoderWithDescriptor:p.desc];
@@ -3847,6 +4100,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 [draw setFragmentTexture:textures[i] atIndex:i];
             }
             geometryTextures(draw, geometry, mesh);
+            bindRasterHeap(draw, heap, render.stage(false), StageSlot::mesh);
+            bindRasterHeap(draw, fragmentHeap, render.stage(true), StageSlot::fragment);
             buffers(draw, work, render.stage(false), mesh ? StageSlot::mesh : StageSlot::vertex);
             buffers(draw, work, render.stage(true), StageSlot::fragment);
             for (auto& table : tables) {
@@ -3880,13 +4135,34 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return *view;
         }
-        void uploadMip(const Payload& data, id<MTLTexture> tex, const TextureLayout& layout,
-                       const uint8_t* src, unsigned n) {
-            TextureAddress addr(data.resource, layout, 0, n);
-            if (!addr.width || !addr.depth || !addr.height || !addr.bytes ||
-                addr.bytes > layout.size) {
-                throw shader::Error("unknown compute texture swizzle");
+        // gfx.rs::upload_texture_raw. The first upload cannot race an old
+        // draw. One CPU scratch mip serves the entire submission instead of
+        // retaining an MTLBuffer for every level until the command completes.
+        std::vector<uint8_t> mipScratch{};
+        void replaceMip(id<MTLTexture> tex, const TextureAddress& addr, unsigned n,
+                        std::span<const uint8_t> src) {
+            size_t pitch = size_t(addr.width) * addr.bytes;
+            auto slice = pitch * addr.height;
+            mipScratch.resize(slice * addr.depth);
+            if (!detileTexture(addr, src.data(), src.size(), mipScratch.data(), pitch)) {
+                throw shader::Error("swizzle outside texture");
             }
+            auto depth = tex.textureType == MTLTextureType3D ? addr.depth : 1u;
+            auto region = MTLRegionMake3D(0, 0, 0, std::max(tex.width >> n, 1UL),
+                                          std::max(tex.height >> n, 1UL), depth);
+            bool line =
+                tex.textureType == MTLTextureType1D || tex.textureType == MTLTextureType1DArray;
+            for (unsigned k = 0; k < tex.arrayLength; k++) {
+                [tex replaceRegion:region
+                       mipmapLevel:n
+                             slice:k
+                         withBytes:mipScratch.data() + k * slice
+                       bytesPerRow:line ? 0 : pitch
+                     bytesPerImage:line ? 0 : slice];
+            }
+        }
+        void blitMip(id<MTLTexture> tex, const TextureAddress& addr, unsigned n,
+                     std::span<const uint8_t> src) {
             auto pitch = (size_t(addr.width) * addr.bytes + 255) & ~size_t(255);
             auto slice = pitch * addr.height;
             auto buf =
@@ -3894,7 +4170,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!buf) {
                 throw shader::Error("texture staging memory");
             }
-            if (!detileTexture(addr, src, layout.size, static_cast<uint8_t*>(buf.contents),
+            if (!detileTexture(addr, src.data(), src.size(), static_cast<uint8_t*>(buf.contents),
                                pitch)) {
                 throw shader::Error("swizzle outside texture");
             }
@@ -3918,21 +4194,60 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                        destinationLevel:n
                       destinationOrigin:MTLOriginMake(0, 0, 0)];
             }
+        }
+        void uploadMip(const Payload& data, id<MTLTexture> tex, const TextureLayout& layout,
+                       std::span<const uint8_t> src, unsigned n, bool direct) {
+            TextureAddress addr(data.resource, layout, 0, n);
+            if (!addr.width || !addr.depth || !addr.height || !addr.bytes ||
+                addr.bytes > layout.size || tex.arrayLength > addr.depth) {
+                throw shader::Error("unknown compute texture swizzle");
+            }
+            if (direct) {
+                replaceMip(tex, addr, n - data.droppedLevels, src);
+            } else {
+                blitMip(tex, addr, n - data.droppedLevels, src);
+            }
             if (device.events_) {
                 device.events_->upload(size_t(addr.width) * addr.bytes * addr.height * addr.depth);
             }
         }
+        // A finer placement can replace the parent while an earlier draw
+        // still reads a cached view. Account that allocation until retirement.
+        std::set<std::shared_ptr<TextureCharge>> usedTextures{};
+        void retainTextures() {
+            if (usedTextures.empty()) {
+                return;
+            }
+            auto retained = std::move(usedTextures);
+            [command addCompletedHandler:^(id<MTLCommandBuffer>) { (void)retained; }];
+        }
         std::set<const Payload*> checked{};
-        void initializeTexture(Payload& data, id<MTLTexture> tex, unsigned firstShown = 0) {
+        bool alreadyChecked(Payload& data, unsigned firstShown) {
+            return !checked.emplace(&data).second && data.probe.loaded &&
+                   firstShown >= data.probe.first;
+        }
+        uint64_t serial = ++device.syncSerial_;
+        void touchTexture(Payload& data, bool heapRead, bool unordered) {
+            data.used = std::max(data.used, serial);
+            if (heapRead) {
+                data.heapRead = std::max(data.heapRead, serial);
+            }
+            data.everUnordered |= unordered;
+            if (data.textureBytes) {
+                usedTextures.insert(data.textureBytes);
+            }
+        }
+        void initializeTexture(Payload& data, id<MTLTexture> tex, unsigned firstShown = 0,
+                               bool heapRead = false, bool unordered = false) {
             std::scoped_lock lock(data.lock);
+            touchTexture(data, heapRead, unordered);
             if (data.gpuOwned || data.texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
                 return;
             }
             auto& probe = data.probe;
             // A second view in this list can expose finer mips. Never let a
             // prior narrow check skip their upload, or a later view shrink it.
-            bool repeat =
-                !checked.emplace(&data).second && probe.loaded && firstShown >= probe.first;
+            bool repeat = alreadyChecked(data, firstShown);
             if (repeat && !textureWrittenSince(probe.cursor, data.address, probe.residentBytes)) {
                 return;
             }
@@ -3943,6 +4258,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             auto [first, bytes] = layout.residentMips(std::min(firstShown, probe.first));
             layout.size = bytes;
+            bool direct = probe.first == UINT32_MAX && tex.storageMode == MTLStorageModeShared;
             if (first < probe.first) {
                 probe.first = first;
                 probe.loaded = false;
@@ -3954,55 +4270,134 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             Interval timer(device.events_.get(), Stage::upload, device.frame_.load());
             probe.loaded = false;
             for (unsigned n = first; n < layout.levels; n++) {
-                uploadMip(data, tex, layout, snapshot.data(), n);
+                uploadMip(data, tex, layout, snapshot, n, direct);
             }
             probe.loaded = true;
         }
-        std::shared_ptr<Object> resolveImage(const DescriptorViews::View& v,
-                                             const shader::ImageBinding& ref) {
-            if (v.kind == DescriptorViews::constant || v.kind == DescriptorViews::sampler ||
-                v.kind == DescriptorViews::consoleSampler) {
-                throw shader::Error(std::format(
-                    "non-image descriptor kind={} slot={} offset={} heap={} write={} dim={}",
-                    unsigned(v.kind), ref.origin.slot, ref.origin.offset, ref.origin.heap,
-                    ref.writable, ref.dimension));
+        id<MTLTexture> imageTexture(uint64_t address, const shader::ImageBinding& ref) {
+            auto v = descriptor(address, ref.origin);
+            try {
+                return resolveImage(v, ref);
+            } catch (const shader::Error& e) {
+                auto d = v.descriptor();
+                throw shader::Error(std::format("{} (slot={} offset={} heap={} write={} dim={} "
+                                                "kind={} format={} view={} mip={} null={})",
+                                                e.what(), ref.origin.slot, ref.origin.offset,
+                                                ref.origin.heap, ref.writable, ref.dimension,
+                                                unsigned(v.kind), d[0], d[1], d[v.isUav() ? 2 : 4],
+                                                !v.placed() && !v.resource));
+            }
+        }
+        static unsigned firstShown(const Payload& data, const DescriptorViews::View& v,
+                                   const shader::ImageBinding& ref) {
+            if (!data.sampledPlacement || v.isUav() || ref.writable || ref.comparison ||
+                !v.described) {
+                return 0;
+            }
+            auto first = v.descriptor()[4];
+            if (first >= mipCount(data.resource)) {
+                throw shader::Error("placed view mip out of range");
+            }
+            return first;
+        }
+        // A late UINT alias of a packed UAV can follow GPU writes in this
+        // very command. Copy all subresources through the UINT view, in order,
+        // and keep both physical allocations alive through command completion.
+        id<MTLTexture> atomicTexture(Payload& data, uint32_t format) {
+            std::scoped_lock lock(data.lock);
+            auto old = data.texture;
+            if (!(data.resource.flags & 4)) {
+                throw shader::Error("missing atomic UAV texture usage");
+            }
+            if (!old) {
+                device.allocateTexture(data, format, 0);
+                return data.texture;
+            }
+            if (old.pixelFormat == pixelFormat(format) &&
+                (old.usage & MTLTextureUsageShaderAtomic)) {
+                return old;
+            }
+            auto source = [old newTextureViewWithPixelFormat:pixelFormat(format)];
+            if (!blit) {
+                blit = [command blitCommandEncoder];
+            }
+            if (!source || !blit || data.droppedLevels) {
+                throw shader::Error("incompatible atomic UAV backing");
+            }
+            if (data.textureBytes) {
+                usedTextures.insert(data.textureBytes);
+            }
+            auto probe = data.probe;
+            device.allocateTexture(data, format, 0);
+            data.probe = probe;
+            [blit copyFromTexture:source toTexture:data.texture];
+            return data.texture;
+        }
+        id<MTLTexture> shaderTexture(Payload& data, uint32_t format, unsigned first,
+                                     const shader::ImageBinding& ref) {
+            if (ref.atomic) {
+                auto required = ref.wideAtomic ? MTLPixelFormatRG32Uint : MTLPixelFormatR32Uint;
+                if (pixelFormat(format) != required) {
+                    throw shader::Error(
+                        std::format("invalid atomic UAV format={} resource={} flags={:#x}", format,
+                                    data.resource.format, data.resource.flags));
+                }
+                return atomicTexture(data, format);
+            }
+            auto storage = ref.comparison ? format : targetStorageFormat(data.resource);
+            return device.texture(data, storage, first);
+        }
+        static void checkTextureUsage(id<MTLTexture> tex, MTLPixelFormat format,
+                                      const shader::ImageBinding& ref) {
+            if (ref.writable && !(tex.usage & MTLTextureUsageShaderWrite)) {
+                throw shader::Error("missing UAV texture usage");
+            }
+            auto required = ref.wideAtomic ? MTLPixelFormatRG32Uint : MTLPixelFormatR32Uint;
+            if (ref.atomic && (format != required || !(tex.usage & MTLTextureUsageShaderAtomic))) {
+                throw shader::Error(ref.wideAtomic
+                                        ? "image atomic requires an RG32_UINT atomic UAV"
+                                        : "image atomic requires an R32_UINT atomic UAV");
+            }
+        }
+        // native/host.rs::Decoded::Image: clear the entry for a D3D12
+        // null texture. A one-texel substitute would report a nonzero size.
+        static bool nullImage(const DescriptorViews::View& v) {
+            return !v.resource && v.described &&
+                   (v.kind == DescriptorViews::shader || v.kind == DescriptorViews::unordered) &&
+                   v.descriptor()[1] >= 2 && v.descriptor()[1] <= 10;
+        }
+        id<MTLTexture> resolveImage(const DescriptorViews::View& v, const shader::ImageBinding& ref,
+                                    bool heapRead = false) {
+            if (nullImage(v)) {
+                return nil;
             }
             auto obj = device.imageObject(v, ref.writable);
             if (!obj || obj->methods != device.resources_.data()) {
-                throw shader::Error("missing compute image");
+                throw shader::Error("missing image resource");
             }
-            return obj;
-        }
-        id<MTLTexture> imageTexture(uint64_t address, const shader::ImageBinding& ref) {
-            auto v = descriptor(address, ref.origin);
-            auto obj = resolveImage(v, ref);
             auto& data = obj->data();
             auto requested = v.described ? v.descriptor()[0] : 0;
             if (!requested && v.placed()) {
                 requested = v.words[8];
             }
-            uint32_t format = imageViewFormat(data.resource, requested, ref.comparison);
+            uint32_t format = imageViewFormat(data.resource, requested, ref.comparison, heapRead);
             if (!format) {
                 throw shader::Error(
                     std::format("incompatible shader view resource={} requested={} comparison={}",
                                 data.resource.format, requested, ref.comparison));
             }
-            auto storage = targetStorageFormat(data.resource);
-            auto tex = device.texture(data, ref.comparison ? format : storage);
+            auto first = firstShown(data, v, ref);
+            auto tex = shaderTexture(data, format, first, ref);
             if (!tex || !compatibleImage(tex.textureType, ref.dimension)) {
                 throw shader::Error(
                     std::format("incompatible shader texture format={} type={} dimension={}",
                                 format, unsigned(tex.textureType), ref.dimension));
             }
-            if (ref.writable && !(tex.usage & MTLTextureUsageShaderWrite)) {
-                throw shader::Error("missing UAV texture usage");
-            }
+            checkTextureUsage(tex, pixelFormat(format), ref);
             auto view = imageLevels(data, tex, pixelFormat(format), v, ref);
             // A shader may read the previous value or update only a subset.
             // First materialize CPU content, then transfer ownership to the GPU.
-            bool streamed = data.sampledPlacement && !v.isUav() && ref.sampled && !ref.writable &&
-                            !ref.comparison;
-            initializeTexture(data, tex, streamed ? view.parentRelativeLevel : 0);
+            initializeTexture(data, tex, first, heapRead, v.isUav() || ref.writable);
             if (ref.writable) {
                 data.gpuOwned = true;
             }
@@ -4075,13 +4470,15 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto count = ref.dimension == 1 ? 1UL : std::min(len, tex.arrayLength - start);
             return NSMakeRange(start, count);
         }
-        static NSRange mipRange(id<MTLTexture> tex, const DescriptorViews::View& v) {
+        static NSRange mipRange(id<MTLTexture> tex, const DescriptorViews::View& v,
+                                unsigned dropped) {
             auto d = v.descriptor();
             NSUInteger first = v.described ? d[v.isUav() ? 2 : 4] : 0u;
             NSUInteger count = v.isUav() ? 1u : v.described ? d[5] : UINT32_MAX;
-            if (first >= tex.mipmapLevelCount) {
+            if (first < dropped || first - dropped >= tex.mipmapLevelCount) {
                 throw shader::Error("compute view mip");
             }
+            first -= dropped;
             auto available = tex.mipmapLevelCount - first;
             return NSMakeRange(first, count ? std::min(count, available) : available);
         }
@@ -4110,7 +4507,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         static id<MTLTexture> imageLevels(Payload& data, id<MTLTexture> tex, MTLPixelFormat format,
                                           const DescriptorViews::View& v,
                                           const shader::ImageBinding& ref) {
-            auto mips = mipRange(tex, v);
+            auto mips = mipRange(tex, v, data.droppedLevels);
             auto slices = sliceRange(tex, v, ref);
             auto type = viewType(tex, ref.dimension);
             auto mapping = componentMapping(format, v);
@@ -4133,7 +4530,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return view;
         }
-        static uint32_t fetchFormat(const ResolvedBuffer& view) {
+        static uint32_t fetchFormat(const ResolvedBuffer& view, bool required = true) {
+            if (!view.address || !view.size) {
+                return (1 << 8) | 4; // bounds check precedes channel conversion
+            }
             // DXGI formats with equal-width components, in DXGI numeric order.
             struct Group {
                 unsigned start, count, bytes;
@@ -4143,8 +4543,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 {2, 4, 4, "012"},     {6, 3, 4, "012"},    {10, 4, 2, "03142"}, {16, 2, 4, "012"},
                 {28, 4, 1, "3-142"},  {34, 2, 2, "03142"}, {41, 1, 4, "012"},   {49, 2, 1, "3142"},
                 {54, 1, 2, "0-3142"}, {61, 1, 1, "3142"}};
-            if (!view.format && view.layout == 4) {
-                return (1 << 8) | 4;
+            // descriptors.rs::typed_buffer_format treats structured V# entries
+            // as 1, 2 or 4 dwords for formatted loads and stores.
+            if (!view.format && (view.layout == 4 || view.layout == 8 || view.layout == 16)) {
+                return ((view.layout / 4) << 8) | 4;
             }
             for (auto& g : groups) {
                 auto delta = view.format - g.start;
@@ -4152,23 +4554,644 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     return g.bytes | (g.count << 8) | ((g.types[delta] - '0') << 16);
                 }
             }
+            if (!required) {
+                return 0;
+            }
             throw shader::Error(std::format("unsupported typed buffer format {}", view.format));
+        }
+        // A guest buffer can alias a placed texture. Publish the affected views
+        // only after Metal made them visible to the CPU, before fence completion.
+        std::vector<BufferView> bufferWrites{};
+        void publishBufferWrites() {
+            if (bufferWrites.empty()) {
+                return;
+            }
+            auto writes = std::move(bufferWrites);
+            [command addCompletedHandler:^(id<MTLCommandBuffer> work) {
+                if (work.status == MTLCommandBufferStatusCompleted) {
+                    for (auto& view : writes) {
+                        noteTextureWrite(view.address, view.size);
+                    }
+                }
+            }];
+        }
+        // A submission mirrors the guest heap once. Direct descriptor copies
+        // write the records themselves, so the snapshot belongs to the command,
+        // not to the CPU object that originally created the descriptor.
+        struct HeapTable {
+            id<MTLBuffer> data = nil;
+            // useResources takes a non-owning C array. Keep its unique objects
+            // alive in the command's completion block, not just this encoder.
+            std::vector<__unsafe_unretained id<MTLResource>> resources{};
+            NSMutableSet* retained = nil;
+            void add(id<MTLResource> resource) {
+                if (![retained containsObject:resource]) {
+                    [retained addObject:resource];
+                    resources.push_back(resource);
+                }
+            }
+        };
+        void retainTable(HeapTable& table) {
+            auto retained = table.retained = [NSMutableSet new];
+            [command addCompletedHandler:^(id<MTLCommandBuffer>) { (void)retained; }];
+        }
+        // native/addr.rs and host.rs::memory_args. The table belongs to this
+        // submission. The Metal buffers wrap retained physical allocations,
+        // never the guest VA that may already have been remapped on the CPU.
+        struct GuestSpan {
+            uint64_t start, end, gpu;
+        };
+        static_assert(sizeof(GuestSpan) == 24);
+        HeapTable globalTable{};
+        static constexpr uint64_t guestPage = 65536;
+        using PoolBuffers = std::map<uint64_t, id<MTLBuffer>>;
+        void wrapPool(PoolBuffers& buffers, std::shared_ptr<uint8_t> backing, uint64_t size) {
+            auto chunk =
+                std::min<uint64_t>(1ull << 31, device.metal_.maxBufferLength) & ~(guestPage - 1);
+            if (!chunk) {
+                throw shader::Error("Metal pool buffer limit");
+            }
+            for (uint64_t offset = 0; offset < size; offset += chunk) {
+                auto* ptr = backing.get() + offset;
+                auto length = std::min(chunk, size - offset);
+                auto buffer = [device.metal_
+                    newBufferWithBytesNoCopy:ptr
+                                      length:length
+                                     options:MTLResourceStorageModeShared
+                                 deallocator:^(void*, NSUInteger) { (void)backing; }];
+                if (!buffer) {
+                    throw shader::Error("Metal guest pool allocation");
+                }
+                buffers.emplace(reinterpret_cast<uint64_t>(ptr), buffer);
+                globalTable.add(buffer);
+            }
+        }
+        // Multiple guest aliases can show the same page. Union contiguous
+        // physical spans of one allocation to give the aliases one GPU identity.
+        PoolBuffers poolBuffers(std::span<const Host::GpuMapping> mappings) {
+            std::vector<const Host::GpuMapping*> sorted;
+            for (auto& range : mappings) {
+                sorted.push_back(&range);
+            }
+            std::ranges::sort(sorted, {}, [](auto* range) {
+                return reinterpret_cast<uint64_t>(range->backing.get());
+            });
+            PoolBuffers buffers;
+            for (size_t i = 0; i < sorted.size();) {
+                auto& first = *sorted[i++];
+                auto start = reinterpret_cast<uint64_t>(first.backing.get());
+                auto end = start + first.size;
+                while (i < sorted.size()) {
+                    auto& next = *sorted[i];
+                    auto at = reinterpret_cast<uint64_t>(next.backing.get());
+                    if (at > end || next.backing.owner_before(first.backing) ||
+                        first.backing.owner_before(next.backing)) {
+                        break;
+                    }
+                    end = std::max(end, at + next.size);
+                    ++i;
+                }
+                wrapPool(buffers, first.backing, end - start);
+            }
+            return buffers;
+        }
+        static void mapRange(const PoolBuffers& buffers, const Host::GpuMapping& range,
+                             std::vector<GuestSpan>& spans) {
+            auto address = range.address;
+            if (address < spans.back().end || range.size > UINT64_MAX - address ||
+                ((address | range.size) & (guestPage - 1))) {
+                throw shader::Error("invalid guest VA range");
+            }
+            auto ptr = reinterpret_cast<uint64_t>(range.backing.get());
+            auto stop = address + range.size;
+            while (address < stop) {
+                auto it = buffers.upper_bound(ptr);
+                if (it == buffers.begin()) {
+                    throw shader::Error("unmapped guest pool");
+                }
+                --it;
+                auto offset = ptr - it->first;
+                auto buffer = it->second;
+                if (offset >= buffer.length) {
+                    throw shader::Error("invalid guest pool offset");
+                }
+                auto size = std::min<uint64_t>(buffer.length - offset, stop - address);
+                spans.push_back({address, address + size, buffer.gpuAddress + offset});
+                address += size;
+                ptr += size;
+            }
+        }
+        void buildGlobalTable() {
+            auto mappings = device.host_.gpuMappings();
+            retainTable(globalTable);
+            auto buffers = poolBuffers(mappings);
+            std::vector<GuestSpan> spans(1);
+            spans.reserve(mappings.size() + 1);
+            for (auto& range : mappings) {
+                mapRange(buffers, range, spans);
+            }
+            spans[0] = {spans.size() - 1, 0, 0};
+            globalTable.data = [device.metal_ newBufferWithBytes:spans.data()
+                                                          length:spans.size() * sizeof(GuestSpan)
+                                                         options:MTLResourceStorageModeShared];
+            if (!globalTable.data) {
+                throw shader::Error("Metal guest VA table allocation");
+            }
+            countScratch(globalTable.data);
+        }
+        void bindGlobalMemory(id<MTLComputeCommandEncoder> enc,
+                              const shader::MetalProgram& program) {
+            if (!program.globalMemory) {
+                return;
+            }
+            if (!globalTable.data) {
+                buildGlobalTable();
+            }
+            [enc setBuffer:globalTable.data offset:0 atIndex:26];
+            auto usage = program.globalWrites ? MTLResourceUsageRead | MTLResourceUsageWrite
+                                              : MTLResourceUsageRead;
+            if (!globalTable.resources.empty()) {
+                [enc useResources:globalTable.resources.data()
+                            count:globalTable.resources.size()
+                            usage:usage];
+            }
+        }
+        std::map<const Object*, HeapTable> samplerTables{};
+        id<MTLBuffer> indexedSamplers(const Bindings& bindings) {
+            auto* heap = bindings.heaps[1].get();
+            if (!heap) {
+                throw shader::Error("missing indexed sampler heap");
+            }
+            auto& table = samplerTables[heap];
+            if (!table.data) {
+                auto& data = heap->data();
+                auto entries = makeTable<MTLResourceID>(table, data.descriptors.count);
+                for (auto& [slot, v] : device.snapshotHeap(data)) {
+                    if (v.kind == DescriptorViews::sampler ||
+                        v.kind == DescriptorViews::consoleSampler) {
+                        auto sampler = samplerState(v, false, true);
+                        entries[slot] = sampler.gpuResourceID;
+                        // Samplers need a strong reference, not useResources.
+                        [table.retained addObject:sampler];
+                    }
+                }
+            }
+            return table.data;
+        }
+        struct HeapMirror {
+            DescriptorViews::Snapshot slots;
+            HeapTable buffers, textures;
+            std::set<uint32_t> visited;
+            std::vector<BufferView> writes;
+            bool published = false, allBuffers = false;
+        };
+        std::map<const Object*, HeapMirror> mirrors{};
+        struct alignas(16) BufferEntry {
+            uint64_t address, padding;
+            std::array<uint32_t, 8> words;
+        };
+        static_assert(sizeof(BufferEntry) == 48);
+        template <class Entry> Entry* makeTable(HeapTable& table, uint32_t count) {
+            auto size = 16 + (size_t(count) + 1) * sizeof(Entry);
+            if (size > device.metal_.maxBufferLength) {
+                throw shader::Error("resource heap table too large");
+            }
+            table.data = [device.metal_ newBufferWithLength:size
+                                                    options:MTLResourceStorageModeShared];
+            if (!table.data) {
+                throw shader::Error("resource heap table allocation");
+            }
+            countScratch(table.data);
+            retainTable(table);
+            // New Metal buffers are zeroed, including holes and the final
+            // null slot selected by min(heapOffset >> 5, header.x).
+            auto header = static_cast<uint32_t*>(table.data.contents);
+            header[0] = count;
+            return reinterpret_cast<Entry*>(header + 4);
+        }
+        ResolvedBuffer heapBuffer(const DescriptorViews::View& v) {
+            if (v.kind == DescriptorViews::constant) {
+                auto address = v.words[0] | (uint64_t(v.words[1]) << 32);
+                return {address, address ? v.words[2] : 0u, 0, 0x2403c};
+            }
+            if (v.described && v.descriptor()[1] != 1) {
+                return {0, 0, 0};
+            }
+            return shaderBuffer(v);
+        }
+        void mapEntry(HeapMirror& mirror, BufferEntry& entry, const DescriptorViews::View& v) {
+            if (entry.address) {
+                return;
+            }
+            try {
+                auto view = heapBuffer(v);
+                if (!view.address || !view.size) {
+                    return;
+                }
+                auto slice = mapped(view);
+                auto words = bufferRange(view, slice);
+                words[3] = fetchFormat(view, false);
+                entry = {slice.buffer.gpuAddress, 0, words};
+                mirror.buffers.add(slice.buffer);
+                if (v.isUav()) {
+                    mirror.writes.push_back(view);
+                }
+            } catch (const shader::Error&) {
+                // Unmapped descriptors in unrelated heap regions stay null.
+                return;
+            }
+        }
+        static auto slotAt(const HeapMirror& mirror, uint32_t slot) {
+            return std::ranges::lower_bound(mirror.slots, slot, {},
+                                            &DescriptorViews::Snapshot::value_type::first);
+        }
+        void bufferTable(HeapMirror& mirror, uint32_t count, const std::set<uint32_t>* selected) {
+            if (mirror.allBuffers) {
+                return;
+            }
+            auto& table = mirror.buffers;
+            if (!table.data) {
+                makeTable<BufferEntry>(table, count);
+            }
+            auto entries =
+                reinterpret_cast<BufferEntry*>(static_cast<uint32_t*>(table.data.contents) + 4);
+            if (selected) {
+                for (auto slot : *selected) {
+                    auto it = slotAt(mirror, slot);
+                    if (it != mirror.slots.end() && it->first == slot) {
+                        mapEntry(mirror, entries[slot], it->second);
+                    }
+                }
+                return;
+            }
+            for (auto& [slot, v] : mirror.slots) {
+                mapEntry(mirror, entries[slot], v);
+            }
+            mirror.allBuffers = true;
+        }
+        // native/textures/bake.rs::HeapDrawScan. Heap access does not imply
+        // that all resident slots can be reached by this shader. Only look at
+        // the words in its root constants, CBVs and small parameter buffers.
+        struct TextureSlots {
+            uint32_t count;
+            unsigned groups = UINT32_MAX;
+            std::set<uint32_t> indices{}, buffers{};
+            void add(uint32_t slot) {
+                if (slot < count) {
+                    indices.insert(slot);
+                }
+            }
+            void scan(BufferView view) {
+                if (!view.address || view.size < 4) {
+                    return;
+                }
+                std::array<uint32_t, 1024> words;
+                auto size = std::min<size_t>(view.size, sizeof(words));
+                auto buf = std::span(reinterpret_cast<uint8_t*>(words.data()), size);
+                if (!TextureProbe::tryRead(view.address, buf)) {
+                    size = std::min<size_t>(size, 256);
+                    if (!TextureProbe::tryRead(view.address, buf.first(size))) {
+                        return;
+                    }
+                }
+                for (auto v : std::span(words).first(size / 4)) {
+                    if (v) {
+                        add(v);
+                    }
+                }
+            }
+        };
+        static unsigned parameterEntries(const shader::MetalProgram& program, unsigned slot) {
+            unsigned count = 16;
+            for (auto& b : program.buffers) {
+                if (!b.heap && !b.direct && b.slot == slot) {
+                    count = std::max(count, b.offset / 32 + 1);
+                }
+            }
+            return count;
+        }
+        void scanPixelParameters(TextureSlots& slots, const Bindings& bindings,
+                                 const shader::MetalProgram& program) {
+            for (unsigned i = 0; i < program.buffers.size(); ++i) {
+                auto& b = program.buffers[i];
+                if (b.direct || b.heap || b.vertex || b.attribute ||
+                    ((program.writableBuffers >> i) & 1u)) {
+                    continue;
+                }
+                auto at = bindingAddress(bindings, false, program, b);
+                auto v = device.views_.lookup(at);
+                if (v && !v->isUav() && v->described && v->descriptor()[1] == 1) {
+                    auto view = heapBuffer(*v);
+                    if (view.size <= 512) {
+                        slots.scan(view);
+                    }
+                }
+            }
+        }
+        void scanTable(TextureSlots& slots, const HeapMirror& mirror, const Payload& heap,
+                       uint64_t address, unsigned entries) {
+            auto delta = address - heap.address;
+            if (delta % 32 || delta / 32 >= slots.count) {
+                return;
+            }
+            auto start = uint32_t(delta / 32);
+            auto it = std::ranges::lower_bound(mirror.slots, start, {},
+                                               &DescriptorViews::Snapshot::value_type::first);
+            for (; it != mirror.slots.end() && it->first - start < entries; ++it) {
+                if (it->second.kind == DescriptorViews::constant) {
+                    slots.scan(heapBuffer(it->second));
+                }
+            }
+        }
+        void heapDrawScan(TextureSlots& slots, const HeapMirror& mirror, const Bindings& bindings,
+                          const shader::MetalProgram& program, bool compute) {
+            auto& args = bindings.stages[compute].args;
+            auto& heap = bindings.heaps[0]->data();
+            for (unsigned slot = 0; slot < args.size(); ++slot) {
+                auto& arg = args[slot];
+                for (auto word : arg.values) {
+                    slots.add(word);
+                }
+                if (arg.table) {
+                    scanTable(slots, mirror, heap, arg.address, parameterEntries(program, slot));
+                } else if (arg.constantBuffer) {
+                    slots.scan({arg.address, 4096, 0});
+                }
+            }
+        }
+        static bool reachEnabled(const StageArguments& root, const shader::TextureReach& reach) {
+            if (!reach.mask) {
+                return true;
+            }
+            if (reach.slot >= root.args.size()) {
+                return false;
+            }
+            auto& args = root.args[reach.slot].values;
+            return reach.word < args.size() && (args[reach.word] & reach.mask);
+        }
+        static uint32_t readIndex(BufferView view, uint64_t at) {
+            uint32_t value = 0;
+            if (view.address && at + 4 <= view.size && readGuest(view.address + at, value)) {
+                return value;
+            }
+            return 0;
+        }
+        void countedTextures(TextureSlots& slots, const Bindings& bindings,
+                             const shader::MetalProgram& program, bool compute) {
+            auto& reach = *program.textureReach;
+            if (!reachEnabled(bindings.stages[compute], reach)) {
+                return;
+            }
+            auto count = resolveBuffer(bindings, compute, program, reach.count);
+            auto n = readIndex(count, 0);
+            if (!n) {
+                return;
+            }
+            auto records = resolveBuffer(bindings, compute, program, reach.records);
+            for (uint64_t i = 0; i < n; ++i) {
+                uint64_t at = i * reach.stride + reach.offset;
+                if (at + 4 > records.size) {
+                    slots.add(0);
+                    break;
+                }
+                slots.add(readIndex(records, at) & 0x07ffffff);
+            }
+        }
+        // A lane-selected list record has two byte pointers into a second
+        // buffer. Take the union of reachable entries, keeping GPU slot numbers.
+        void listTextures(TextureSlots& slots, const Bindings& bindings,
+                          const shader::MetalProgram& program, bool compute) {
+            auto& list = *program.textureList;
+            auto indices = resolveBuffer(bindings, compute, program, list.indices);
+            auto records = resolveBuffer(bindings, compute, program, list.records);
+            if (!list.stride) {
+                throw shader::Error("zero texture list stride");
+            }
+            std::set<uint32_t> seen{};
+            auto extent = uint64_t(list.offset) + uint64_t(slots.groups) * list.stride;
+            for (uint64_t at = list.offset; at < extent && at + 4 <= indices.size;
+                 at += list.stride) {
+                auto record = readIndex(indices, at);
+                if (!seen.insert(record).second) {
+                    continue;
+                }
+                auto a = readIndex(records, record);
+                auto c = readIndex(records, uint64_t(record) + 4);
+                auto raw = readIndex(records, uint64_t(record) + 40);
+                if (raw) {
+                    slots.buffers.insert(raw & 0x07ffffff);
+                }
+                auto preferred = readIndex(records, uint64_t(a) + list.secondField);
+                if (!preferred) {
+                    preferred = readIndex(records, uint64_t(a) + list.firstField);
+                }
+                slots.add(preferred & 0x07ffffff);
+                slots.add(readIndex(records, uint64_t(c) + list.firstField) & 0x07ffffff);
+                slots.add(readIndex(records, uint64_t(c) + list.secondField) & 0x07ffffff);
+            }
+        }
+        void referencedTextures(TextureSlots& slots, const HeapMirror& mirror,
+                                const Bindings& bindings, const shader::MetalProgram& program,
+                                bool compute, bool fragment) {
+            if (program.textureReach) {
+                countedTextures(slots, bindings, program, compute);
+            } else if (program.textureList) {
+                listTextures(slots, bindings, program, compute);
+            } else {
+                heapDrawScan(slots, mirror, bindings, program, compute);
+                if (fragment) {
+                    scanPixelParameters(slots, bindings, program);
+                }
+            }
+        }
+        // native/descriptors.rs::texture_view: placed and ordinary views use
+        // the same dimension word. A single heap can contain several shapes;
+        // never decide a slot's shape from the first instruction in a shader.
+        static unsigned heapViewDimension(const DescriptorViews::View& v) {
+            switch (v.descriptor()[1]) {
+            case 2:
+                return 0;
+            case 4:
+                return 1;
+            case 5:
+                return 5;
+            case 8:
+                return 2;
+            case 9:
+                return shader::ImageBinding::cube;
+            case 10:
+                return shader::ImageBinding::cubeArray;
+            default:
+                return UINT32_MAX;
+            }
+        }
+        id<MTLTexture> indexedTexture(const DescriptorViews::View& v,
+                                      std::span<const shader::ImageBinding> refs) {
+            if (v.kind == DescriptorViews::constant || nullImage(v)) {
+                return nil;
+            }
+            for (auto& ref : refs) {
+                if (v.described && heapViewDimension(v) != ref.dimension) {
+                    continue;
+                }
+                if (ref.writable && !v.isUav()) {
+                    continue;
+                }
+                try {
+                    return resolveImage(v, ref, true);
+                } catch (const shader::Error&) {
+                    // Scanned parameter words may name a non-image or an
+                    // unrelated view. Leave that slot null until a match.
+                }
+            }
+            return nil;
+        }
+        void textureTable(HeapMirror& mirror, const TextureSlots& slots,
+                          std::span<const shader::ImageBinding> refs) {
+            auto& table = mirror.textures;
+            if (!table.data) {
+                makeTable<MTLResourceID>(table, slots.count);
+            }
+            auto entries =
+                reinterpret_cast<MTLResourceID*>(static_cast<uint32_t*>(table.data.contents) + 4);
+            for (auto slot : slots.indices) {
+                if (mirror.visited.contains(slot)) {
+                    continue;
+                }
+                auto it = slotAt(mirror, slot);
+                if (it == mirror.slots.end() || it->first != slot) {
+                    continue;
+                }
+                if (auto tex = indexedTexture(it->second, refs)) {
+                    entries[slot] = tex.gpuResourceID;
+                    table.add(tex);
+                    mirror.visited.insert(slot);
+                }
+            }
+        }
+        HeapMirror* prepareHeap(const Bindings& bindings, const shader::MetalProgram& program,
+                                bool compute, bool fragment = false, unsigned groups = UINT32_MAX) {
+            if (!program.heapBuffers && program.heapTextures.empty()) {
+                return nullptr;
+            }
+            auto* heap = bindings.heaps[0].get();
+            if (!heap) {
+                throw shader::Error("missing indexed resource heap");
+            }
+            auto [it, first] = mirrors.try_emplace(heap);
+            auto& mirror = it->second;
+            auto count = heap->data().descriptors.count;
+            if (first) {
+                mirror.slots = device.snapshotHeap(heap->data());
+            }
+            TextureSlots slots{count, groups};
+            if (!program.heapTextures.empty()) {
+                referencedTextures(slots, mirror, bindings, program, compute, fragment);
+                textureTable(mirror, slots, program.heapTextures);
+                end();
+            }
+            if (program.heapBuffers) {
+                bufferTable(mirror, count,
+                            program.textureList && !program.heapBufferWrites ? &slots.buffers
+                                                                             : nullptr);
+            }
+            if (program.heapBufferWrites && !mirror.published) {
+                bufferWrites.insert(bufferWrites.end(), mirror.writes.begin(), mirror.writes.end());
+                mirror.published = true;
+            }
+            return &mirror;
+        }
+        static void bindHeap(HeapMirror* mirror, const shader::MetalProgram& program,
+                             const auto& bind) {
+            if (!mirror) {
+                return;
+            }
+            if (program.heapBuffers) {
+                auto usage = program.heapBufferWrites ? MTLResourceUsageRead | MTLResourceUsageWrite
+                                                      : MTLResourceUsageRead;
+                bind(mirror->buffers, 29, usage);
+            }
+            if (!program.heapTextures.empty()) {
+                bind(mirror->textures, 27, MTLResourceUsageRead);
+            }
+        }
+        static void bindComputeHeap(id<MTLComputeCommandEncoder> enc, HeapMirror* mirror,
+                                    const shader::MetalProgram& program) {
+            bindHeap(mirror, program,
+                     [&](const HeapTable& table, unsigned slot, MTLResourceUsage usage) {
+                         [enc setBuffer:table.data offset:0 atIndex:slot];
+                         if (!table.resources.empty()) {
+                             [enc useResources:table.resources.data()
+                                         count:table.resources.size()
+                                         usage:usage];
+                         }
+                     });
+        }
+        static void bindRasterHeap(id<MTLRenderCommandEncoder> enc, HeapMirror* mirror,
+                                   const shader::MetalProgram& program, StageSlot stage) {
+            bindHeap(mirror, program,
+                     [&](const HeapTable& table, unsigned slot, MTLResourceUsage usage) {
+                         stageBuffer(enc, stage, table.data, slot);
+                         auto stages =
+                             stage == StageSlot::mesh ? MTLRenderStageMesh : MTLRenderStageFragment;
+                         if (!table.resources.empty()) {
+                             [enc useResources:table.resources.data()
+                                         count:table.resources.size()
+                                         usage:usage
+                                        stages:stages];
+                         }
+                     });
+        }
+        // A compute program can name more views than Metal has buffer slots.
+        // Unlike the heap table at 29, these records have no count prefix and
+        // are in program order. The slice offset is already in range.x.
+        void computeBufferTable(id<MTLComputeCommandEncoder> enc, const Bindings& bindings,
+                                const shader::MetalProgram& program) {
+            if (program.buffers.size() > 64) {
+                throw shader::Error("compute view table limit");
+            }
+            auto storage = tableSpace(program.buffers.size(), sizeof(BufferEntry));
+            auto* entries = reinterpret_cast<BufferEntry*>(
+                static_cast<uint8_t*>(storage.buffer.contents) + storage.offset);
+            retainIndirect();
+            std::array<std::vector<__unsafe_unretained id<MTLResource>>, 2> resources;
+            unsigned i = 0;
+            for (auto& binding : program.buffers) {
+                auto view = resolveBuffer(bindings, true, program, binding);
+                auto src = shaderSlice(view);
+                entries[i] = {src.buffer.gpuAddress, 0, shaderRange(program, i, view, src)};
+                [indirectResources addObject:src.buffer];
+                resources[(program.writableBuffers >> i) & 1u].push_back(src.buffer);
+                ++i;
+            }
+            [enc setBuffer:storage.buffer offset:storage.offset atIndex:24];
+            for (unsigned write = 0; write < resources.size(); ++write) {
+                auto& group = resources[write];
+                if (!group.empty()) {
+                    auto usage =
+                        write ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead;
+                    [enc useResources:group.data() count:group.size() usage:usage];
+                }
+            }
         }
         void computeResources(id<MTLComputeCommandEncoder> enc, const Bindings& bindings,
                               const shader::MetalProgram& program) {
+            if (program.heapSamplers) {
+                [enc setBuffer:indexedSamplers(bindings) offset:0 atIndex:25];
+            }
             if (!program.constants.empty()) {
                 auto values = inlineValues(bindings.stages[1], program);
                 [enc setBytes:values.data() length:sizeof(values) atIndex:28];
+            }
+            if (program.bufferTable) {
+                return computeBufferTable(enc, bindings, program);
             }
             std::array<std::array<uint32_t, 8>, 29> ranges{};
             unsigned i = 0;
             for (auto& binding : program.buffers) {
                 auto view = resolveBuffer(bindings, true, program, binding);
-                auto src = mapped(view);
-                ranges.at(i) = bufferRange(view, src);
-                if ((program.formatted >> i) & 1u) {
-                    ranges[i][3] = fetchFormat(view);
-                }
+                auto src = shaderSlice(view);
+                ranges.at(i) = shaderRange(program, i, view, src);
                 [enc setBuffer:src.buffer offset:0 atIndex:i];
                 ++i;
             }
@@ -4178,11 +5201,17 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         std::vector<id<MTLTexture>> sampledImages(const Bindings& b, bool compute,
                                                   const shader::MetalProgram& program) {
-            std::vector<id<MTLTexture>> images;
-            images.reserve(program.images.size());
-            for (auto& image : program.images) {
-                images.push_back(
-                    imageTexture(bindingAddress(b, compute, program, image.origin), image));
+            std::vector<id<MTLTexture>> images(program.images.size());
+            // A load/store and an atomic can have separate shader arguments
+            // for the same UAV. Establish its backing before taking any views.
+            for (bool atomic : {true, false}) {
+                for (size_t i = 0; i < program.images.size(); ++i) {
+                    auto& image = program.images[i];
+                    if (image.atomic == atomic) {
+                        auto at = bindingAddress(b, compute, program, image.origin);
+                        images[i] = imageTexture(at, image);
+                    }
+                }
             }
             // Resolving a placed texture can begin a blit, including on the first draw.
             end();
@@ -4197,6 +5226,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             auto& pipeline = *data.compute;
             auto images = sampledImages(work.bindings, true, pipeline.translated);
+            auto groups = work.records.args ? UINT32_MAX : work.args[0];
+            if (!work.records.args && (work.args[3] & 0x20)) {
+                groups = (uint64_t(groups) + pipeline.group.width - 1) / pipeline.group.width;
+            }
+            auto heap = prepareHeap(work.bindings, pipeline.translated, true, false, groups);
             auto batch = records(work, pipeline.translated.groupsPerDispatch);
             auto enc = [command computeCommandEncoder];
             if (!enc) {
@@ -4217,6 +5251,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                             [enc setSamplerState:state atIndex:i];
                         });
             computeResources(enc, work.bindings, pipeline.translated);
+            bindComputeHeap(enc, heap, pipeline.translated);
+            bindGlobalMemory(enc, pipeline.translated);
             for (size_t i = 0; i < images.size(); ++i) {
                 [enc setTexture:images[i] atIndex:i];
             }
@@ -4511,23 +5547,52 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             end();
             return device.dependencies_.encode(command, point);
         }
-        bool list(ListRecord& list) {
-            std::scoped_lock lock(list.lock);
-            if (!list.closed || list.invalidCommands) {
-                return false;
+    };
+    void submitSegment(Encoder& encoder, uint64_t frame, const MemoryPoint* waitAfter = nullptr) {
+        auto command = encoder.command;
+        Interval submit(events_.get(), Stage::submission, frame);
+        if (encoder.drawCount) {
+            draws_.fetch_add(encoder.drawCount, std::memory_order_relaxed);
+        }
+        encoder.retainTextures();
+        encoder.publishBufferWrites();
+        track(command, frame);
+        auto group = callbacks_;
+        dispatch_group_enter(group);
+        [command addCompletedHandler:^(id<MTLCommandBuffer> work) {
+            if (work.status != MTLCommandBufferStatusCompleted || dependencies_.failed()) {
+                commandFailed(work);
             }
-            for (auto& op : list.operations) {
-                if (!std::visit([&](auto& item) { return encode(item); }, op)) {
-                    if (device.host_.diagnostic()) {
-                        saveBatch(list);
-                    }
+            dispatch_group_leave(group);
+        }];
+        dependencies_.submit(command, waitAfter);
+        keepToBudget(frame, encoder.serial);
+    }
+    bool encodeList(ListRecord& list, std::optional<Encoder>& encoder, uint64_t frame) {
+        std::scoped_lock lock(list.lock);
+        if (!list.closed || list.invalidCommands) {
+            return false;
+        }
+        for (auto& op : list.operations) {
+            auto point = std::get_if<MemoryPoint>(&op);
+            if (point && point->op == MemoryPoint::compare) {
+                encoder->end();
+                auto queue = encoder->command.commandQueue;
+                submitSegment(*encoder, frame, point);
+                encoder.emplace(Encoder{*this, [queue commandBuffer]});
+                if (!encoder->command) {
                     return false;
                 }
+            } else if (!std::visit([&](auto& item) { return encoder->encode(item); }, op)) {
+                if (host_.diagnostic()) {
+                    encoder->saveBatch(list);
+                }
+                return false;
             }
-            end();
-            return true;
         }
-    };
+        encoder->end();
+        return true;
+    }
     void runLists(Object* queue, std::span<Object* const> lists, uint64_t token) {
         std::scoped_lock lock(queue->data().lock);
         auto frame = token ? token : frame_.load();
@@ -4537,12 +5602,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             removed_ = true;
             return;
         }
-        Encoder encoder{*this, command};
+        std::optional<Encoder> encoder(Encoder{*this, command});
         for (auto* obj : lists) {
             auto list = keep(obj);
             if (!list || (obj->methods != lists_.data() && obj->methods != newLists_.data()) ||
-                !encoder.list(recording(obj))) {
-                encoder.end();
+                !encodeList(recording(obj), encoder, frame)) {
+                encoder->end();
                 removed_ = true;
                 if (host_.diagnostic()) {
                     std::fprintf(stderr, "Metal guest list encoding failed\n");
@@ -4552,20 +5617,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
         }
         encode.end();
-        Interval submit(events_.get(), Stage::submission, frame);
-        if (encoder.drawCount) {
-            draws_.fetch_add(encoder.drawCount, std::memory_order_relaxed);
-        }
-        track(command, frame);
-        auto group = callbacks_;
-        dispatch_group_enter(group);
-        [command addCompletedHandler:^(id<MTLCommandBuffer> work) {
-            if (work.status != MTLCommandBufferStatusCompleted || dependencies_.failed()) {
-                removed_ = true;
-            }
-            dispatch_group_leave(group);
-        }];
-        [command commit];
+        submitSegment(*encoder, frame);
     }
     static void executeX(Object* queue, uint32_t count, Object* const* lists, uint64_t token,
                          uint32_t) {
@@ -4733,14 +5785,14 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
 
         [command addCompletedHandler:^(id<MTLCommandBuffer> work) {
             if (work.status != MTLCommandBufferStatusCompleted) {
-                removed_ = true;
+                commandFailed(work);
             }
             if (first) {
                 first->end();
             }
             dispatch_group_leave(group);
         }];
-        [command commit];
+        dependencies_.submit(command);
         return 0;
     }
     static uint32_t present(Object* queue, uint32_t count, const Plane* plane, uint64_t) {

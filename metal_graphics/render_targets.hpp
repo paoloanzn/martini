@@ -48,7 +48,8 @@ static_assert(sizeof(TargetRecord) == 40);
 bool extendedTargetViews();
 uint32_t targetStorageFormat(const ResourceDesc& desc);
 bool sharesPlacedTexture(const ResourceDesc& owner, const ResourceDesc& placed, bool written);
-uint32_t imageViewFormat(const ResourceDesc& desc, uint32_t requested, bool comparison);
+uint32_t imageViewFormat(const ResourceDesc& desc, uint32_t requested, bool comparison,
+                         bool indexed = false);
 struct Attachment {
     std::shared_ptr<GraphicsObject> resource;
     uint32_t format = 0, level = 0, first = 0, count = 1;

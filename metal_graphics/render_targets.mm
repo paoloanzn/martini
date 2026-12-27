@@ -180,9 +180,28 @@ MTLTextureType textureType(const ResourceDesc& desc) {
     }
     return array ? MTLTextureType2DArray : MTLTextureType2D;
 }
+bool depthFormat(MTLPixelFormat f) {
+    return f == MTLPixelFormatDepth32Float || f == MTLPixelFormatDepth32Float_Stencil8 ||
+           f == MTLPixelFormatDepth16Unorm;
+}
+// A float or signed UAV can acquire a UINT alias after a clear or copy.
+// Metal fixes atomic support on the parent. Keep the guest format on views.
+MTLPixelFormat allocationFormat(const ResourceDesc& desc, uint32_t format) {
+    auto kind = pixelFormat(format);
+    if ((desc.flags & 6) != 4) {
+        return kind;
+    }
+    if (kind == MTLPixelFormatR32Float || kind == MTLPixelFormatR32Sint) {
+        return MTLPixelFormatR32Uint;
+    }
+    if (kind == MTLPixelFormatRG32Float || kind == MTLPixelFormatRG32Sint) {
+        return MTLPixelFormatRG32Uint;
+    }
+    return kind;
+}
 } // namespace
 id<MTLTexture> newTexture(id<MTLDevice> device, const ResourceDesc& desc, uint32_t format) {
-    auto kind = pixelFormat(format);
+    auto kind = allocationFormat(desc, format);
     if (!kind || desc.dimension < 2 || desc.dimension > 4) {
         return nil;
     }
@@ -195,13 +214,21 @@ id<MTLTexture> newTexture(id<MTLDevice> device, const ResourceDesc& desc, uint32
     texture.arrayLength = desc.dimension == 4 ? 1 : desc.depth;
     texture.mipmapLevelCount = mipCount(desc);
     texture.sampleCount = std::max(desc.samples, 1u);
-    texture.storageMode = MTLStorageModePrivate;
+    // gfx.rs::new_texture uses CPU-visible storage for direct mip uploads.
+    // Keep renderable, depth and unordered resources on the ordered GPU path.
+    bool upload = !(desc.flags & 7) && texture.sampleCount == 1 && !depthFormat(kind);
+    texture.storageMode = upload ? MTLStorageModeShared : MTLStorageModePrivate;
     texture.usage = MTLTextureUsagePixelFormatView | MTLTextureUsageShaderRead;
     if (desc.flags & 3) {
         texture.usage |= MTLTextureUsageRenderTarget;
     }
     if (desc.flags & 4) {
         texture.usage |= MTLTextureUsageShaderWrite;
+        // gfx.rs: the device must know about image atomics at allocation
+        // time, including when a later UAV selects only one depth slice.
+        if (kind == MTLPixelFormatR32Uint || kind == MTLPixelFormatRG32Uint) {
+            texture.usage |= MTLTextureUsageShaderAtomic;
+        }
     }
     return [device newTextureWithDescriptor:texture];
 }
@@ -224,10 +251,6 @@ unsigned family(unsigned format) {
     }
     return format;
 }
-bool depthFormat(MTLPixelFormat f) {
-    return f == MTLPixelFormatDepth32Float || f == MTLPixelFormatDepth32Float_Stencil8 ||
-           f == MTLPixelFormatDepth16Unorm;
-}
 bool colorView(unsigned own, unsigned requested) {
     auto f = pixelFormat(own), to = pixelFormat(requested);
     if (!to || depthFormat(f) || depthFormat(to) || to == MTLPixelFormatX32_Stencil8) {
@@ -249,6 +272,11 @@ bool extendedTargetViews() {
     return !flag || std::string_view(flag) != "0";
 }
 uint32_t targetStorageFormat(const ResourceDesc& desc) {
+    // Typeless R32 and RG32 UAVs can acquire UINT atomic views after the
+    // texture is allocated. Float SRVs still reinterpret the same storage.
+    if ((desc.flags & 6) == 4 && (desc.format == 39 || desc.format == 15)) {
+        return desc.format == 39 ? 42 : 17;
+    }
     if (desc.flags & 2) {
         if (pixelFormat(desc.format) == MTLPixelFormatR32Float) {
             return 40;
@@ -310,24 +338,32 @@ static bool castable(uint32_t source, uint32_t view) {
     return family(source) == family(view) &&
            (family(source) < 79 || family(source) >= 94 || f == to);
 }
-uint32_t imageViewFormat(const ResourceDesc& desc, uint32_t requested, bool comparison) {
-    auto own = targetStorageFormat(desc);
-    auto view = requested ? requested : own;
+// gfx.rs::create_texture_view: an indexed SRV keeps the backing depth
+// format, except for an explicit view of the stencil plane. The heap
+// can contain both depth and color reads of the same dimension.
+static uint32_t depthViewFormat(uint32_t own, uint32_t view, bool comparison, bool indexed) {
     auto storage = pixelFormat(own);
     auto format = pixelFormat(view);
-    // Depth-plane SRVs must retain the actual depth texture. Metal cannot
-    // reinterpret D32/D16 as ordinary R32/R16 color-format views.
-    if (depthFormat(storage)) {
-        if (format == MTLPixelFormatX32_Stencil8 &&
-            storage == MTLPixelFormatDepth32Float_Stencil8 && !comparison) {
-            return view;
-        }
-        auto plane =
-            storage == MTLPixelFormatDepth16Unorm ? MTLPixelFormatR16Unorm : MTLPixelFormatR32Float;
-        return (format == plane || format == storage) ? own : 0;
+    if (format == MTLPixelFormatX32_Stencil8) {
+        return storage == MTLPixelFormatDepth32Float_Stencil8 && !comparison ? view : 0;
     }
+    auto plane =
+        storage == MTLPixelFormatDepth16Unorm ? MTLPixelFormatR16Unorm : MTLPixelFormatR32Float;
+    return (indexed || format == plane || format == storage) ? own : 0;
+}
+uint32_t imageViewFormat(const ResourceDesc& desc, uint32_t requested, bool comparison,
+                         bool indexed) {
+    auto own = targetStorageFormat(desc);
+    auto view = requested ? requested : own;
+    if (depthFormat(pixelFormat(own))) {
+        return depthViewFormat(own, view, comparison, indexed);
+    }
+    auto format = pixelFormat(view);
     if (!comparison) {
         return castable(own, view) ? view : 0;
+    }
+    if (indexed) {
+        return 0;
     }
     if (format == MTLPixelFormatR32Float) {
         return 40;

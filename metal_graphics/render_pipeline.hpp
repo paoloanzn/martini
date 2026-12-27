@@ -24,20 +24,12 @@ struct ComputePipeline {
 };
 class RenderPipeline {
     std::map<RenderVariant, id<MTLRenderPipelineState>> states_;
-    std::array<id<MTLLibrary>, 2> libraries_{};
-    std::array<shader::MetalProgram, 2> translated_;
-    std::vector<id<MTLSamplerState>> samplers_, geometrySamplers_;
+    std::array<std::shared_ptr<const RasterStage>, 2> stages_;
     id<MTLDepthStencilState> depth_ = nil;
-    unsigned meshThreads_ = 0;
-    void compile(id<MTLDevice> device, const shader::Program& stage);
 
   public:
-    unsigned meshThreads() const {
-        return meshThreads_;
-    }
-    const shader::MetalProgram& stage(bool fragment) const {
-        return translated_[fragment];
-    }
+    unsigned meshThreads() const;
+    const shader::MetalProgram& stage(bool fragment) const;
     RenderPipeline(id<MTLDevice> device, const Pipeline& pipeline, Events* events, uint64_t frame);
     id<MTLRenderPipelineState> variant(id<MTLDevice> device, const GraphicsSettings& settings,
                                        const RenderVariant& variant, Events* events,
