@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstring>
+#include <format>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <stdexcept>
@@ -652,12 +653,67 @@ struct ImportHistory {
             std::ranges::find_if(names, [index](auto& pair) { return pair.second == index; });
         return entry != names.end() ? entry->first : std::to_string(index);
     }
+    using Clock = std::chrono::steady_clock;
+    struct ImportTime {
+        Clock::duration total{}, longest{};
+        size_t count = 0;
+    };
+    std::vector<ImportTime> timing;
+    Clock::time_point since{};
+    bool nested = false;
+    // A guest callback can reenter dispatch. Only charge the outer call so
+    // the per-thread wall time is not counted twice.
+    void measure(Binding& binding, GuestCpu& cpu, size_t index, size_t count) {
+        static const bool timed =
+            std::getenv("MARTINI_TRACE_PROGRESS") && std::getenv("MARTINI_IMPORT_TIMES");
+        if (!timed || nested) {
+            binding.invoke(cpu);
+            return;
+        }
+        if (timing.size() < count) {
+            timing.resize(count);
+        }
+        auto start = Clock::now();
+        if (since == Clock::time_point{}) {
+            since = start;
+        }
+        nested = true;
+        binding.invoke(cpu);
+        nested = false;
+        auto duration = Clock::now() - start;
+        auto& sample = timing[index];
+        sample.longest = std::max(sample.longest, duration);
+        sample.total += duration;
+        ++sample.count;
+    }
+    void durations(Clock::time_point now, uint32_t tid, const auto& names, const auto& methods) {
+        if (timing.empty() || nested || now - since < std::chrono::seconds(1)) {
+            return;
+        }
+        auto millis = [](Clock::duration value) {
+            return std::chrono::duration<double, std::milli>(value).count();
+        };
+        Clock::duration total{};
+        std::string details;
+        for (size_t i = 0; i < timing.size(); ++i) {
+            const auto& sample = timing[i];
+            total += sample.total;
+            if (sample.total >= std::chrono::milliseconds(15)) {
+                details += std::format(" {}={:.2f}ms/{}/max{:.2f}", label(i, names, methods),
+                                       millis(sample.total), sample.count, millis(sample.longest));
+            }
+        }
+        std::fprintf(
+            stderr, "guest wall tid=%u window_ms=%.2f in_host_ms=%.2f outside_ms=%.2f:%s\n", tid,
+            millis(now - since), millis(total), millis(now - since - total), details.c_str());
+        std::ranges::fill(timing, ImportTime{});
+        since = now;
+    }
     void progress(const GuestCpu& cpu, const auto& names, const auto& methods) {
         static const bool enabled = std::getenv("MARTINI_TRACE_PROGRESS") != nullptr;
         if (!enabled || cursor % 128 != 1) {
             return;
         }
-        using Clock = std::chrono::steady_clock;
         static const auto start = Clock::now();
         thread_local Clock::time_point next{};
         auto now = Clock::now();
@@ -665,6 +721,7 @@ struct ImportHistory {
             return;
         }
         next = now + std::chrono::seconds(4);
+        durations(now, uint32_t(guest_load(cpu.gs + 0x48, 32)), names, methods);
         std::string recent;
         size_t previous = SIZE_MAX;
         for (size_t i = cursor > calls.size() ? cursor - calls.size() : 0; i < cursor; ++i) {
@@ -756,8 +813,11 @@ int Host::dispatchMissing(GuestCpu& cpu, uint64_t target) {
 }
 int Host::dispatchOther(GuestCpu& cpu, uint64_t target) {
     if (target - thunkBase < bindings_.size()) {
-        bindings_[target - thunkBase].invoke(cpu);
-        if (diagnose_) {
+        auto& binding = bindings_[target - thunkBase];
+        if (!diagnose_) {
+            binding.invoke(cpu);
+        } else {
+            history.measure(binding, cpu, target - thunkBase, bindings_.size());
             history.record(target - thunkBase, cpu.r[0], methodNames_);
             history.progress(cpu, names_, methodNames_);
         }
