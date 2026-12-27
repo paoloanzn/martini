@@ -5,6 +5,7 @@
 #include <cstring>
 #include <deque>
 #include <opus/opus.h>
+#include <shared_mutex>
 
 namespace martini::xbox {
 namespace {
@@ -67,6 +68,7 @@ struct Stream {
 class OpusStreams {
     Host& host_;
     struct Connection {
+        std::mutex lock;
         std::unique_ptr<void, decltype(&std::free)> memory{nullptr, std::free};
         uint64_t event = 0;
         uint32_t options = 0, depth = 0, submitted = 0, consumed = 0;
@@ -126,9 +128,12 @@ class OpusStreams {
             case 2:
                 stream.decoder.reset();
                 break;
-            case 3:
-                result.error = process(stream, *reinterpret_cast<const Packet*>(id), result);
+            case 3: {
+                Packet packet;
+                std::memcpy(&packet, id, sizeof packet);
+                result.error = process(stream, packet, result);
                 break;
+            }
             case 4:
                 break;
             case 5:
@@ -148,7 +153,9 @@ class OpusStreams {
             return 0;
         }
     };
-    std::mutex lock_;
+    // Keep a connection and its event alive through publication, without
+    // serializing independent connections behind a packet decode.
+    std::shared_mutex lock_;
     std::map<Connection*, std::unique_ptr<Connection>> connections_;
     static OpusStreams& current() {
         return *ThreadEnvironment::currentHost().opus_;
@@ -158,12 +165,14 @@ class OpusStreams {
             return invalid;
         }
         auto c = *config;
-        if (c.streams < 1 || c.streams > 500 || c.depth < 1 || c.depth > 16 || !c.bytes ||
-            c.frames) {
+        if (c.streams < 1 || c.streams > 500 || c.depth < 1 || c.depth > 16 || !c.bytes) {
             return invalid;
         }
         if (c.process != 1) {
             return 0x80004001;
+        }
+        if (c.frames) {
+            return invalid;
         }
         auto& self = current();
         auto value = std::make_unique<Connection>();
@@ -200,22 +209,26 @@ class OpusStreams {
     }
     static uint32_t enqueue(Connection* c, const Command* id, uint32_t* total) {
         auto& self = current();
-        std::scoped_lock lock(self.lock_);
+        std::shared_lock guard(self.lock_);
         if (!self.connections_.contains(c) || !id) {
             return invalid;
         }
+        bool signal = (id->options & 1) && c->event;
+        std::unique_lock lock(c->lock);
         auto code = c->command(id, total);
-        if (!code && (id->options & 1) && c->event) {
+        lock.unlock();
+        if (!code && signal) {
             self.host_.signalFileEvent(c->event);
         }
         return code;
     }
     static uint32_t dequeue(Connection* c, Result* result) {
         auto& self = current();
-        std::scoped_lock lock(self.lock_);
+        std::shared_lock guard(self.lock_);
         if (!self.connections_.contains(c) || !result) {
             return invalid;
         }
+        std::scoped_lock lock(c->lock);
         if (c->ready.empty()) {
             return empty;
         }
@@ -227,10 +240,11 @@ class OpusStreams {
     }
     static uint32_t count(Connection* c, uint32_t* total) {
         auto& self = current();
-        std::scoped_lock lock(self.lock_);
+        std::shared_lock guard(self.lock_);
         if (!self.connections_.contains(c)) {
             return 0;
         }
+        std::scoped_lock lock(c->lock);
         if (total) {
             *total = c->consumed;
         }
