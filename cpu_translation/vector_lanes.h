@@ -75,30 +75,25 @@ static inline Pair256 vector_broadcast(Pair256 first, unsigned size) {
     return result;
 }
 enum VecLogic { VEC_AND, VEC_ANDN, VEC_OR, VEC_XOR };
-static inline Pair256 vector_logic(Pair256 first, Pair256 second, enum VecLogic op) {
-    Pair256 result;
-    for (unsigned i = 0; i < 16; ++i) {
-        const uint8_t a = first.low.bytes[i], b = second.low.bytes[i], c = first.high.bytes[i],
-                      d = second.high.bytes[i];
-        switch (op) {
-        case VEC_AND:
-            result.low.bytes[i] = a & b;
-            result.high.bytes[i] = c & d;
-            break;
-        case VEC_ANDN:
-            result.low.bytes[i] = ~a & b;
-            result.high.bytes[i] = ~c & d;
-            break;
-        case VEC_OR:
-            result.low.bytes[i] = a | b;
-            result.high.bytes[i] = c | d;
-            break;
-        case VEC_XOR:
-            result.low.bytes[i] = a ^ b;
-            result.high.bytes[i] = c ^ d;
-            break;
-        }
+// Do each AVX half independently. The emitter supplies constant operation and width
+// arguments, so even -O1 can discard the upper half for XMM destinations.
+static inline Lane128 vector_logic_lane(Lane128 a, Lane128 b, enum VecLogic op) {
+    uint8x16_t x = vld1q_u8(a.bytes), y = vld1q_u8(b.bytes);
+    switch (op) {
+    case VEC_AND:
+        return __builtin_bit_cast(Lane128, x & y);
+    case VEC_ANDN:
+        return __builtin_bit_cast(Lane128, ~x & y);
+    case VEC_OR:
+        return __builtin_bit_cast(Lane128, x | y);
+    case VEC_XOR:
+        return __builtin_bit_cast(Lane128, x ^ y);
     }
+    __builtin_unreachable();
+}
+static inline Pair256 vector_logic(Pair256 first, Pair256 second, enum VecLogic op) {
+    Pair256 result = {vector_logic_lane(first.low, second.low, op),
+                      vector_logic_lane(first.high, second.high, op)};
     return result;
 }
 enum VecMath { VEC_ADD, VEC_SUB, VEC_MUL, VEC_DIV, VEC_MIN, VEC_MAX, VEC_SQRT };
@@ -264,12 +259,15 @@ static inline void vector_mask_store(uint64_t pointer, Pair256 mask, Pair256 val
         }
     }
 }
+static inline Lane128 vector_shuffle_bytes_lane(Lane128 input, Lane128 control) {
+    // PSHUFB ignores bits 4..6. Preserve bit 7 so TBL zeroes those entries.
+    uint8x16_t indices = vld1q_u8(control.bytes) & vdupq_n_u8(0x8f);
+    return __builtin_bit_cast(Lane128, vqtbl1q_u8(vld1q_u8(input.bytes), indices));
+}
 static inline Pair256 vector_shuffle_bytes(Pair256 input, Pair256 control) {
-    for (unsigned i = 0; i < 32; ++i) {
-        uint8_t from = ((uint8_t*)&control)[i];
-        ((uint8_t*)&control)[i] = from & 128 ? 0 : ((uint8_t*)&input)[(i & 16) + (from & 15)];
-    }
-    return control;
+    Pair256 result = {vector_shuffle_bytes_lane(input.low, control.low),
+                      vector_shuffle_bytes_lane(input.high, control.high)};
+    return result;
 }
 static inline Pair256 vector_shuffle_words(Pair256 input, unsigned selector, unsigned start) {
     Pair256 result = input;
@@ -358,8 +356,17 @@ static inline Pair256 vector_multiply_low(Pair256 a, Pair256 b, unsigned width) 
     }
     return a;
 }
+static inline Lane128 vector_extreme_words(Lane128 a, Lane128 b, int maximum) {
+    int16x8_t x = __builtin_bit_cast(int16x8_t, a), y = __builtin_bit_cast(int16x8_t, b);
+    return __builtin_bit_cast(Lane128, maximum ? vmaxq_s16(x, y) : vminq_s16(x, y));
+}
 static inline Pair256 vector_extreme(Pair256 first, Pair256 second, unsigned width, int maximum,
                                      int unsign) {
+    if (width == 2 && !unsign) {
+        Pair256 result = {vector_extreme_words(first.low, second.low, maximum),
+                          vector_extreme_words(first.high, second.high, maximum)};
+        return result;
+    }
     for (unsigned i = 0; i < 32; i += width) {
         uint64_t a = 0, b = 0;
         memcpy(&a, (uint8_t*)&first + i, width);
@@ -394,15 +401,38 @@ static inline Pair256 vector_shift_each(Pair256 src, Pair256 counts, unsigned wi
     }
     return src;
 }
+static inline Lane128 vector_shift_lane(Lane128 a, int shift, unsigned width, int arithmetic) {
+    if (width == 2) {
+        int16x8_t n = vdupq_n_s16((int16_t)shift);
+        if (arithmetic) {
+            return __builtin_bit_cast(Lane128, vshlq_s16(__builtin_bit_cast(int16x8_t, a), n));
+        }
+        return __builtin_bit_cast(Lane128, vshlq_u16(__builtin_bit_cast(uint16x8_t, a), n));
+    }
+    if (width == 4) {
+        int32x4_t n = vdupq_n_s32(shift);
+        if (arithmetic) {
+            return __builtin_bit_cast(Lane128, vshlq_s32(__builtin_bit_cast(int32x4_t, a), n));
+        }
+        return __builtin_bit_cast(Lane128, vshlq_u32(__builtin_bit_cast(uint32x4_t, a), n));
+    }
+    int64x2_t n = vdupq_n_s64(shift);
+    if (arithmetic) {
+        return __builtin_bit_cast(Lane128, vshlq_s64(__builtin_bit_cast(int64x2_t, a), n));
+    }
+    return __builtin_bit_cast(Lane128, vshlq_u64(vld1q_u64(a.q), n));
+}
 static inline Pair256 vector_shift(Pair256 src, uint64_t count, unsigned width, int left,
                                    int arithmetic) {
-    for (unsigned i = 0; i < 32; i += width) {
-        uint64_t value = 0;
-        memcpy(&value, (uint8_t*)&src + i, width);
-        value = vector_shift_element(value, count, width * 8, left, arithmetic);
-        memcpy((uint8_t*)&src + i, &value, width);
+    // NEON uses the low signed byte of the count. Saturate the full x86 count first
+    // so an oversized right shift produces zero or the sign bit, never a left shift.
+    int shift = (int)(count > width * 8 ? width * 8 : count);
+    if (!left) {
+        shift = -shift;
     }
-    return src;
+    Pair256 result = {vector_shift_lane(src.low, shift, width, arithmetic),
+                      vector_shift_lane(src.high, shift, width, arithmetic)};
+    return result;
 }
 // Intel reciprocal estimates sample the midpoint of a mantissa bin. Using
 // full precision here changes later Newton steps and can alter control flow.
@@ -527,29 +557,49 @@ static inline Pair256 vector_halves(Pair256 input, unsigned count, unsigned mode
     }
     return result;
 }
-static inline Pair256 vector_pack(Pair256 a, Pair256 b, unsigned width, int unsign) {
-    Pair256 result;
-    const int64_t minimum = unsign ? 0 : -(INT64_C(1) << (width * 8 - 1));
-    const int64_t maximum = (INT64_C(1) << (width * 8 - !unsign)) - 1;
-    for (unsigned i = 0; i < 32; i += width) {
-        const uint8_t* src = (const uint8_t*)((i & 8) ? &b : &a);
-        uint64_t value = 0;
-        memcpy(&value, src + (i & 16) + 2 * (i & 7), 2 * width);
-        int64_t x = (int64_t)guest_extend(value, width * 16);
-        x = x < minimum ? minimum : x > maximum ? maximum : x;
-        memcpy((uint8_t*)&result + i, &x, width);
+static inline Lane128 vector_pack_lane(Lane128 a, Lane128 b, unsigned width, int unsign) {
+    if (width == 1) {
+        int16x8_t x = __builtin_bit_cast(int16x8_t, a), y = __builtin_bit_cast(int16x8_t, b);
+        if (unsign) {
+            return __builtin_bit_cast(Lane128, vqmovun_high_s16(vqmovun_s16(x), y));
+        }
+        return __builtin_bit_cast(Lane128, vqmovn_high_s16(vqmovn_s16(x), y));
     }
+    int32x4_t x = __builtin_bit_cast(int32x4_t, a), y = __builtin_bit_cast(int32x4_t, b);
+    if (unsign) {
+        return __builtin_bit_cast(Lane128, vqmovun_high_s32(vqmovun_s32(x), y));
+    }
+    return __builtin_bit_cast(Lane128, vqmovn_high_s32(vqmovn_s32(x), y));
+}
+static inline Pair256 vector_pack(Pair256 a, Pair256 b, unsigned width, int unsign) {
+    Pair256 result = {vector_pack_lane(a.low, b.low, width, unsign),
+                      vector_pack_lane(a.high, b.high, width, unsign)};
     return result;
 }
-static inline Pair256 vector_modular(Pair256 a, Pair256 b, unsigned width, int subtract) {
-    for (unsigned i = 0; i < 32; i += width) {
-        uint64_t first = 0, second = 0;
-        memcpy(&first, (uint8_t*)&a + i, width);
-        memcpy(&second, (const uint8_t*)&b + i, width);
-        uint64_t result = subtract ? first - second : first + second;
-        memcpy((uint8_t*)&a + i, &result, width);
+static inline Lane128 vector_modular_lane(Lane128 a, Lane128 b, unsigned width, int subtract) {
+    switch (width) {
+    case 1: {
+        uint8x16_t x = vld1q_u8(a.bytes), y = vld1q_u8(b.bytes);
+        return __builtin_bit_cast(Lane128, subtract ? x - y : x + y);
     }
-    return a;
+    case 2: {
+        uint16x8_t x = __builtin_bit_cast(uint16x8_t, a), y = __builtin_bit_cast(uint16x8_t, b);
+        return __builtin_bit_cast(Lane128, subtract ? x - y : x + y);
+    }
+    case 4: {
+        uint32x4_t x = __builtin_bit_cast(uint32x4_t, a), y = __builtin_bit_cast(uint32x4_t, b);
+        return __builtin_bit_cast(Lane128, subtract ? x - y : x + y);
+    }
+    default: {
+        uint64x2_t x = vld1q_u64(a.q), y = vld1q_u64(b.q);
+        return __builtin_bit_cast(Lane128, subtract ? x - y : x + y);
+    }
+    }
+}
+static inline Pair256 vector_modular(Pair256 a, Pair256 b, unsigned width, int subtract) {
+    Pair256 result = {vector_modular_lane(a.low, b.low, width, subtract),
+                      vector_modular_lane(a.high, b.high, width, subtract)};
+    return result;
 }
 static inline Pair256 vector_put(Pair256 a, uint64_t value, unsigned width, unsigned index) {
     memcpy(a.low.bytes + width * (index & (16 / width - 1)), &value, width);
@@ -660,36 +710,49 @@ static inline Pair256 vector_rounded_product(Pair256 a, Pair256 b) {
     }
     return a;
 }
-static inline Pair256 vector_multiply_high(Pair256 first, Pair256 second, int sign) {
-    for (unsigned i = 0; i < 32; i += 2) {
-        uint16_t a, b;
-        memcpy(&a, (uint8_t*)&first + i, 2);
-        memcpy(&b, (uint8_t*)&second + i, 2);
-        uint32_t product = sign ? (uint32_t)((int16_t)a * (int16_t)b) : (uint32_t)a * b;
-        uint16_t top = (uint16_t)(product >> 16);
-        memcpy((uint8_t*)&first + i, &top, 2);
+static inline Lane128 vector_multiply_high_lane(Lane128 a, Lane128 b, int sign) {
+    if (sign) {
+        int16x8_t x = __builtin_bit_cast(int16x8_t, a), y = __builtin_bit_cast(int16x8_t, b);
+        int32x4_t lo = vmull_s16(vget_low_s16(x), vget_low_s16(y));
+        int32x4_t hi = vmull_high_s16(x, y);
+        return __builtin_bit_cast(Lane128, vshrn_high_n_s32(vshrn_n_s32(lo, 16), hi, 16));
     }
-    return first;
+    uint16x8_t x = __builtin_bit_cast(uint16x8_t, a), y = __builtin_bit_cast(uint16x8_t, b);
+    uint32x4_t lo = vmull_u16(vget_low_u16(x), vget_low_u16(y));
+    uint32x4_t hi = vmull_high_u16(x, y);
+    return __builtin_bit_cast(Lane128, vshrn_high_n_u32(vshrn_n_u32(lo, 16), hi, 16));
+}
+static inline Pair256 vector_multiply_high(Pair256 first, Pair256 second, int sign) {
+    Pair256 result = {vector_multiply_high_lane(first.low, second.low, sign),
+                      vector_multiply_high_lane(first.high, second.high, sign)};
+    return result;
+}
+static inline Lane128 vector_average_lane(Lane128 a, Lane128 b, unsigned width) {
+    if (width == 1) {
+        return __builtin_bit_cast(Lane128, vrhaddq_u8(vld1q_u8(a.bytes), vld1q_u8(b.bytes)));
+    }
+    uint16x8_t x = __builtin_bit_cast(uint16x8_t, a), y = __builtin_bit_cast(uint16x8_t, b);
+    return __builtin_bit_cast(Lane128, vrhaddq_u16(x, y));
 }
 static inline Pair256 vector_average(Pair256 first, Pair256 second, unsigned width) {
-    for (unsigned i = 0; i < 32; i += width) {
-        uint32_t a = 0, b = 0;
-        memcpy(&a, (uint8_t*)&first + i, width);
-        memcpy(&b, (uint8_t*)&second + i, width);
-        uint32_t avg = (a + b + 1) >> 1;
-        memcpy((uint8_t*)&first + i, &avg, width);
-    }
-    return first;
+    Pair256 result = {vector_average_lane(first.low, second.low, width),
+                      vector_average_lane(first.high, second.high, width)};
+    return result;
+}
+static inline Lane128 vector_madd_bytes_lane(Lane128 a, Lane128 b) {
+    // Each unsigned-byte by signed-byte product fits in a word. Saturate only
+    // the adjacent sum, after widening each operand with its own signedness.
+    uint8x16_t x = vld1q_u8(a.bytes);
+    int8x16_t y = __builtin_bit_cast(int8x16_t, b);
+    int16x8_t lo =
+        vmulq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(x))), vmovl_s8(vget_low_s8(y)));
+    int16x8_t hi = vmulq_s16(vreinterpretq_s16_u16(vmovl_high_u8(x)), vmovl_high_s8(y));
+    return __builtin_bit_cast(Lane128, vqaddq_s16(vuzp1q_s16(lo, hi), vuzp2q_s16(lo, hi)));
 }
 static inline Pair256 vector_madd_bytes(Pair256 first, Pair256 second) {
-    const uint8_t* a = (const uint8_t*)&first;
-    const int8_t* b = (const int8_t*)&second;
-    for (unsigned i = 0; i < 32; i += 2) {
-        int result = a[i] * b[i] + a[i + 1] * b[i + 1];
-        int16_t sum = vector_clamp16(result);
-        memcpy((uint8_t*)&first + i, &sum, 2);
-    }
-    return first;
+    Pair256 result = {vector_madd_bytes_lane(first.low, second.low),
+                      vector_madd_bytes_lane(first.high, second.high)};
+    return result;
 }
 static inline Pair256 vector_saturate(Pair256 first, Pair256 second, unsigned width, int subtract,
                                       int unsign) {
@@ -795,15 +858,29 @@ static inline Pair256 vector_insert(Pair256 a, Pair256 b, unsigned mask) {
     }
     return a;
 }
-static inline Pair256 vector_unpack(Pair256 a, Pair256 b, unsigned width, int high) {
-    Pair256 result;
-    for (unsigned block = 0; block < 32; block += 16) {
-        for (unsigned j = 0; j < 8; j += width) {
-            unsigned src = block + 8 * high + j, dst = block + 2 * j;
-            memcpy((uint8_t*)&result + dst, (uint8_t*)&a + src, width);
-            memcpy((uint8_t*)&result + dst + width, (uint8_t*)&b + src, width);
-        }
+static inline Lane128 vector_unpack_lane(Lane128 a, Lane128 b, unsigned width, int high) {
+    switch (width) {
+    case 1: {
+        uint8x16_t x = vld1q_u8(a.bytes), y = vld1q_u8(b.bytes);
+        return __builtin_bit_cast(Lane128, high ? vzip2q_u8(x, y) : vzip1q_u8(x, y));
     }
+    case 2: {
+        uint16x8_t x = __builtin_bit_cast(uint16x8_t, a), y = __builtin_bit_cast(uint16x8_t, b);
+        return __builtin_bit_cast(Lane128, high ? vzip2q_u16(x, y) : vzip1q_u16(x, y));
+    }
+    case 4: {
+        uint32x4_t x = __builtin_bit_cast(uint32x4_t, a), y = __builtin_bit_cast(uint32x4_t, b);
+        return __builtin_bit_cast(Lane128, high ? vzip2q_u32(x, y) : vzip1q_u32(x, y));
+    }
+    default: {
+        uint64x2_t x = vld1q_u64(a.q), y = vld1q_u64(b.q);
+        return __builtin_bit_cast(Lane128, high ? vzip2q_u64(x, y) : vzip1q_u64(x, y));
+    }
+    }
+}
+static inline Pair256 vector_unpack(Pair256 a, Pair256 b, unsigned width, int high) {
+    Pair256 result = {vector_unpack_lane(a.low, b.low, width, high),
+                      vector_unpack_lane(a.high, b.high, width, high)};
     return result;
 }
 static inline int vector_predicate(double a, double b, unsigned predicate) {
