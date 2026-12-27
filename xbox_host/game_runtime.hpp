@@ -19,6 +19,17 @@ class GameRuntime {
     void textPrompt(TextPrompt prompt) {
         prompt_ = prompt;
     }
+    enum class Console : uint32_t { seriesS = 0x60, seriesX = 0x64 };
+    void console(Console value) {
+        console_ = value;
+    }
+    Console console() const {
+        return console_;
+    }
+    static std::vector<std::string> relaunch(std::vector<std::string> options,
+                                             const std::filesystem::path& current,
+                                             std::string_view executable,
+                                             std::string_view arguments);
     void storeId(std::string value) {
         storeId_ = std::move(value);
     }
@@ -176,6 +187,7 @@ class GameRuntime {
     Area networkArea_{networkMethods_.data(), this};
     using Guid = std::array<uint8_t, 16>;
     std::map<std::pair<Guid, Guid>, Area*> interfaces_;
+    Console console_ = Console::seriesS;
     uint32_t titleId_ = 0;
     std::array<uint64_t, 6> systemMethods_{};
     std::array<uint64_t, 5> titleMethods_{};

@@ -4,6 +4,7 @@
 #include "xbox_host/thread_environment.hpp"
 
 #include <algorithm>
+#include <crt_externs.h>
 #include <cstdlib>
 #include <cstring>
 #include <format>
@@ -78,6 +79,65 @@ uint32_t GameRuntime::query(const void* provider, const void* iid, uint64_t* out
     }
     return unsupported;
 }
+namespace {
+void appendTitleArguments(std::vector<std::string>& options, std::string_view arguments) {
+    bool quoted = false, started = false;
+    std::string part;
+    for (char ch : arguments) {
+        if (ch == '"') {
+            quoted = !quoted;
+            started = true;
+        } else if (!quoted && std::isspace(static_cast<unsigned char>(ch))) {
+            if (started) {
+                options.push_back(std::move(part));
+                part.clear();
+                started = false;
+            }
+        } else {
+            part.push_back(ch);
+            started = true;
+        }
+    }
+    if (started) {
+        options.push_back(std::move(part));
+    }
+}
+void requestRelaunch(Host& host, const char* exe, const char* args) {
+    auto argv = *_NSGetArgv();
+    std::vector<std::string> ours(argv + 1, argv + *_NSGetArgc());
+    auto current = host.modulePath(0);
+    if (ours.size() > 1 && std::filesystem::path(ours[1]).filename() ==
+                               current.substr(current.find_last_of("\\/") + 1)) {
+        current = std::filesystem::absolute(ours[1]).string();
+    }
+    // The pinned implementation constructs the proposed command but never executes it.
+    auto command =
+        GameRuntime::relaunch(std::move(ours), current, exe ? exe : "", args ? args : "");
+    if (host.diagnostic()) {
+        std::fprintf(stderr, "XLaunchNewGame requested (%zu arguments)\n", command.size());
+    }
+}
+} // namespace
+std::vector<std::string> GameRuntime::relaunch(std::vector<std::string> options,
+                                               const std::filesystem::path& current,
+                                               std::string_view executable,
+                                               std::string_view arguments) {
+    options.erase(std::ranges::find(options, "--"), options.end());
+    if (!executable.empty()) {
+        for (auto& option : options) {
+            std::error_code error;
+            if (option == current || std::filesystem::absolute(option, error) == current) {
+                option = executable;
+                break;
+            }
+        }
+    }
+    if (arguments.find_first_not_of(" \t\n\v\f\r") != std::string_view::npos) {
+        options.emplace_back("--");
+        appendTitleArguments(options, arguments);
+    }
+    return options;
+}
 void GameRuntime::bindSystem() {
     constexpr Guid system = {0x1a, 0xbd, 0x49, 0xe3, 0x20, 0xfc, 0x40, 0x4e,
                              0xb9, 0x9c, 0x41, 0x78, 0xcc, 0x6b, 0x40, 0x9f};
@@ -110,13 +170,9 @@ void GameRuntime::bindSystem() {
             *id = area->owner->titleId_;
             return 0u;
         });
-    // Like BareMetalVI's native launcher, report the request but do not spawn
-    // a second guest or pass a guest-provided executable to the host shell.
     titleMethods_[4] = host_.method(
-        "iiii>v", +[](Area* area, const char*, const char*, uint64_t) {
-            if (area->owner->host_.diagnostic()) {
-                std::fprintf(stderr, "XLaunchNewGame requested\n");
-            }
+        "iiii>v", +[](Area* area, const char* exe, const char* args, uint64_t) {
+            requestRelaunch(area->owner->host_, exe, args);
         });
     systemMethods_[3] = host_.method(
         "iiii>w", +[](Area*, size_t n, char* out, size_t* used) {
@@ -134,10 +190,14 @@ void GameRuntime::bindSystem() {
         uint16_t os[4], hosting[4];
         char family[64], form[64];
     };
+    static_assert(sizeof(Info) == 0x90);
     infoMethods_[3] = host_.method(
-        "ii>i", +[](Area*, Info* out) {
+        "ii>i", +[](Area* area, Info* out) {
             if (out) {
                 *out = {{10, 0, 22000, 0}, {10, 0, 22000, 0}, "Xbox", "Xbox Series S"};
+                if (area->owner->console() == Console::seriesX) {
+                    out->form[12] = 'X';
+                }
             }
             return out;
         });

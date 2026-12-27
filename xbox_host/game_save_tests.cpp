@@ -555,6 +555,63 @@ void testIdentity() {
               std::string_view(info + 80) == "Xbox Series S",
           "console family");
 }
+void testConsoleIdentity() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    constexpr uint64_t system[] = {0x4e40fc20e349bd1a, 0x9f406bcc78419cb9},
+                       legacy[] = {0x49f075136fd71f09, 0x52f8f65dafbfbc89},
+                       analytics[] = {0x4a9cb738b884675d, 0x9b6c0c1e9a9a5d81};
+    check(
+        !api.host.invoke(0x2500, std::array{ptr(system), ptr(legacy), ptr(&api.area)}).value().r[0],
+        "legacy identity");
+    uint64_t used = 0;
+    char text[64]{};
+    check(!api.method(3, {39, ptr(text), ptr(&used)}) && used == 39 &&
+              std::string_view(text) == "00000000000000000000000000000000000001",
+          "console id");
+    check(!api.method(5, {45, ptr(text), ptr(&used)}) && used == 45 &&
+              std::string_view(text) == "VkljdG9yeSBvZmZsaW5lIGRldmljZSBpZGVudGl0eSE=",
+          "device id");
+    api.host.runtime().console(GameRuntime::Console::seriesX);
+    check(!api.host.invoke(0x2500, std::array{ptr(analytics), ptr(analytics), ptr(&api.area)})
+               .value()
+               .r[0],
+          "analytics lookup");
+    alignas(8) char info[144]{};
+    constexpr uint16_t os[] = {10, 0, 22000, 0, 10, 0, 22000, 0};
+    check(api.method(3, {ptr(info)}) == uint32_t(ptr(info)) && !std::memcmp(info, os, sizeof os) &&
+              std::string_view(info + 16) == "Xbox" &&
+              std::string_view(info + 80) == "Xbox Series X",
+          "console analytics");
+}
+void testLaunchRequest() {
+    std::vector<std::string> opts{"run",      "game.exe", "--execute", "--console",
+                                  "series-s", "--",       "-old"};
+    auto current = fs::absolute("game.exe");
+    auto next = GameRuntime::relaunch(opts, current, "other.exe",
+                                      R"(--config="C:\Program Files\game" "" -name=O'Brien -y)");
+    check(next == std::vector<std::string>{"run", "other.exe", "--execute", "--console", "series-s",
+                                           "--", R"(--config=C:\Program Files\game)", "",
+                                           "-name=O'Brien", "-y"},
+          "relative relaunch and quoted arguments");
+    check(GameRuntime::relaunch(opts, "game.exe", "other.exe", " ").size() == 5,
+          "discard prior title options");
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    constexpr uint64_t invites[] = {0x407740120651aae2, 0x2c0e0997908b84bf},
+                       events[] = {0x409bbfe7bbfbdcc7, 0x4d0b9654f0edcaa5};
+    check(!api.host.invoke(0x2500, std::array{ptr(invites), ptr(invites), ptr(&api.area)})
+               .value()
+               .r[0],
+          "invite area");
+    uint64_t token = 0;
+    check(!api.method(3, {0, 0, 0, ptr(&token)}) && token && api.method(4, {token, 1}),
+          "offline invite registration");
+    check(
+        !api.host.invoke(0x2500, std::array{ptr(events), ptr(events), ptr(&api.area)}).value().r[0],
+        "event area");
+    check(!api.method(3, {0, 0, 0, ptr("test"), 0, 0}), "offline event");
+}
 void testStorageMount() {
     Workspace tmp;
     SaveInterface api(tmp.dir, "");
@@ -679,6 +736,8 @@ int main(int argc, char** argv) {
         if (argc == 1) {
             testSynthetic();
             testIdentity();
+            testConsoleIdentity();
+            testLaunchRequest();
             testOfflineCatalog();
             testInstalledPackage();
             testDisplay();

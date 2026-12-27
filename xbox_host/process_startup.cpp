@@ -1,3 +1,4 @@
+#include "xbox_host/game_runtime.hpp"
 #include "xbox_host/import_dispatch.hpp"
 #include "xbox_host/thread_environment.hpp"
 
@@ -312,8 +313,8 @@ int queryValue(uint64_t key, const char16_t* name, uint64_t, uint32_t* type, voi
     if (capacity < 4) {
         return 234;
     }
-    constexpr uint32_t seriesS = 0x60;
-    std::memcpy(value, &seriesS, 4);
+    auto console = ThreadEnvironment::currentHost().runtime().console();
+    std::memcpy(value, &console, sizeof console);
     return 0;
 }
 void bindRegistry(Host& host) {
