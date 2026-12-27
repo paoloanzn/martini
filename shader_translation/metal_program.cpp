@@ -1196,87 +1196,6 @@ struct SampleAddress {
         return format(",gradient2d({},{})", xy(0), xy(2));
     }
 };
-// resource.rs::infer_roots_placed: compact packets may omit SM 6.6 heap
-// records. Identify loads by their users; require a zero upper address and
-// leave every declared root in place, including the rest of a constant span.
-struct HeapRoles {
-    std::unordered_map<Value, Value> aliases;
-    std::unordered_set<Value> zero;
-    std::unordered_map<Value, unsigned> roles;
-    std::unordered_map<Value, Value> base;
-    Value source(Value v) const {
-        return aliases.contains(v) ? aliases.at(v) : v;
-    }
-    void note(const Operation& op, Operand a, unsigned type) {
-        if (!a || a.kind != Operand::scalar) {
-            return;
-        }
-        auto value = source(lookup(op.reads, reg(a)));
-        if (base.contains(value)) {
-            roles[base.at(value)] |= type;
-        }
-    }
-    void descriptor(const Operation& op, const ScalarLoad& f) {
-        if (op.machine.name().starts_with("s_buffer_")) {
-            return note(op, f.base, 1);
-        }
-        if (!op.machine.name().starts_with("s_load_dword")) {
-            return;
-        }
-        if (!zero.contains(source(lookup(op.reads, reg(f.base) + 1)))) {
-            return;
-        }
-        auto v = source(lookup(op.reads, reg(f.base)));
-        for (auto w : op.writes) {
-            base[w.value] = v;
-        }
-    }
-    void inspect(const Operation& op) {
-        if (auto* f = std::get_if<ScalarLoad>(&op.fields)) {
-            return descriptor(op, *f);
-        }
-        if (auto* f = std::get_if<BufferAccess>(&op.fields)) {
-            return note(op, f->resource, 1);
-        }
-        if (auto* f = std::get_if<ImageAccess>(&op.fields)) {
-            note(op, f->resource, 1);
-            note(op, f->sampler, 2);
-            return;
-        }
-        if (op.machine.name() != "s_mov_b32" || op.writes.empty()) {
-            return;
-        }
-        auto a = std::get<ScalarAlu>(op.fields).src[0];
-        auto dst = op.writes.front().value;
-        if (a.kind == Operand::scalar && a.value != 125) {
-            aliases[dst] = source(lookup(op.reads, reg(a)));
-        }
-        if ((a.kind == Operand::constant && a.value == 128) ||
-            (a.kind == Operand::literal && !a.value)) {
-            zero.insert(dst);
-        }
-    }
-    void infer(const RegisterValues& values, std::span<const RootParameter> roots,
-               const auto& bind) {
-        for (auto b : values.flow.order) {
-            for (auto& op : values.bodies[b].operations) {
-                inspect(op);
-            }
-        }
-        for (auto input : values.inputs) {
-            if (input.reg >= 106 || !roles.contains(input.value)) {
-                continue;
-            }
-            auto role = roles.at(input.value);
-            if (role == 3 || std::ranges::any_of(roots, [&](auto& r) {
-                    return input.reg >= r.user && unsigned(input.reg - r.user) < r.words;
-                })) {
-                continue;
-            }
-            bind(input, role == 2);
-        }
-    }
-};
 struct DescriptorIndices {
     // BMVI valu16_op and packed16 widen operands exactly, then round each result once.
     static inline const std::unordered_map<Name, Name> halfOperations = {
@@ -1887,6 +1806,176 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
         bindings.insert_or_assign(lookup(op.reads, reg(f.base)), bindings.at(*sum.base));
         return f;
     }
+    // resource.rs::infer_roots_placed. Trace consumers back to their loads;
+    // guessing from a load width would confuse samplers and four-word buffers.
+    struct HeapInputs {
+        std::unordered_set<Value> undeclared, declared;
+        std::unordered_map<Value, unsigned> roles;
+        std::unordered_map<const Operation*, unsigned> loads;
+        std::unordered_set<Value> vertex;
+        std::unordered_map<Value, Register> inputs;
+        HeapInputs(const RegisterValues& graph, std::span<const RootParameter> roots) {
+            for (auto b : graph.inputs) {
+                if (b.reg >= 106) {
+                    continue;
+                }
+                inputs[b.value] = b.reg;
+                auto r = std::ranges::find_if(roots, [&](auto& root) {
+                    return b.reg >= root.user && unsigned(b.reg - root.user) < root.words;
+                });
+                if (r == roots.end()) {
+                    undeclared.insert(b.value);
+                } else if (r->type && r->user == b.reg) {
+                    declared.insert(b.value);
+                }
+            }
+        }
+    };
+    void appendSources(const Operation& op, std::vector<Term>& pending) const {
+        auto n = op.machine.name();
+        if (n.starts_with("s_cselect_") || n.starts_with("s_cmov_")) {
+            auto& f = std::get<ScalarAlu>(op.fields);
+            pending.push_back(scalarWordOf(op, f.src[0], 0));
+            pending.push_back(scalarWordOf(op, n.starts_with("s_cmov_") ? f.dst : f.src[1], 0));
+            return;
+        }
+        if (n != "v_readfirstlane_b32" && n != "v_mov_b32" && n != "v_cndmask_b32") {
+            return;
+        }
+        auto& v = std::get<VectorAlu>(op.fields);
+        for (unsigned i = 0; i < (n == "v_cndmask_b32" ? 2u : 1u); ++i) {
+            auto a = v.src[i];
+            if (a.kind == Operand::vector || a.kind == Operand::scalar) {
+                pending.push_back(termOf(lookup(op.reads, reg(a))));
+            }
+        }
+    }
+    void visitLoad(HeapInputs& h, const Operation& op, unsigned role,
+                   std::vector<Term>& pending) const {
+        auto n = op.machine.name();
+        if (n.starts_with("s_load_dword") || n.starts_with("global_load_dword")) {
+            h.loads[&op] |= role;
+        } else {
+            appendSources(op, pending);
+        }
+    }
+    void collectLoads(HeapInputs& roles, Term source, unsigned role) const {
+        std::vector<Term> pending{source};
+        std::unordered_set<Value> seen;
+        while (!pending.empty() && seen.size() < 256) {
+            auto term = pending.back();
+            pending.pop_back();
+            if (!term.source || !seen.insert(*term.source).second) {
+                continue;
+            }
+            auto id = *term.source;
+            if (joins.contains(id)) {
+                for (auto v : joins.at(id)->arguments) {
+                    pending.push_back(termOf(v));
+                }
+            } else if (definitions.contains(id)) {
+                visitLoad(roles, *definitions.at(id), role, pending);
+            }
+        }
+    }
+    void resourceUses(HeapInputs& h, const Operation& op) const {
+        if (auto f = std::get_if<ImageAccess>(&op.fields)) {
+            if (op.machine.name().starts_with("image_bvh")) {
+                return;
+            }
+            collectLoads(h, scalarWordOf(op, f->resource, 0), 1);
+            if (f->sampler) {
+                collectLoads(h, scalarWordOf(op, f->sampler, 0), 2);
+            }
+        } else if (auto buf = std::get_if<BufferAccess>(&op.fields)) {
+            collectLoads(h, scalarWordOf(op, buf->resource, 0), buf->idxen ? 4 : 1);
+        } else if (auto load = std::get_if<ScalarLoad>(&op.fields);
+                   load && op.machine.name().starts_with("s_buffer_")) {
+            collectLoads(h, scalarWordOf(op, load->base, 0), 1);
+        }
+    }
+    void additiveInputs(Term term, std::vector<Term>& pending) const {
+        auto pair = binary(term, "s_add_u32");
+        if (!pair) {
+            pair = binary(term, "s_add_i32");
+        }
+        if (pair) {
+            pending.push_back(pair->x);
+            pending.push_back(pair->y);
+        }
+    }
+    std::optional<Value> unknownInput(const HeapInputs& h, Term low) const {
+        std::optional<Value> candidate;
+        std::vector<Term> pending{low};
+        std::unordered_set<Value> seen;
+        while (!pending.empty() && seen.size() < 64) {
+            auto term = pending.back();
+            pending.pop_back();
+            if (!term.source || !seen.insert(*term.source).second) {
+                continue;
+            }
+            auto id = *term.source;
+            if (h.declared.contains(id) || codeOffsets.contains(id)) {
+                return {};
+            }
+            if (h.undeclared.contains(id)) {
+                if (candidate) {
+                    return {};
+                }
+                candidate = id;
+            } else {
+                additiveInputs(term, pending);
+            }
+        }
+        return candidate;
+    }
+    void inferLoad(HeapInputs& h, Program::Stage kind, const Operation& op, unsigned role) const {
+        auto f = std::get_if<ScalarLoad>(&op.fields);
+        if (!f) {
+            return;
+        }
+        auto lo = scalarWordOf(op, f->base, 0), hi = scalarWordOf(op, f->base, 1);
+        auto input = unknownInput(h, lo);
+        if (!input) {
+            return;
+        }
+        if (tableHigh(lo, hi) && (kind == Program::cs || !binary(hi, "s_add_u32"))) {
+            if (role & 4) {
+                role |= 1;
+            }
+            h.roles[*input] |= role & 3;
+            return;
+        }
+        if (kind == Program::vs && role == 4 && f->data.words == 4 && f->offset >= 0 &&
+            !(f->offset & 15) && scalarWordOf(op, f->soffset, 0).bits == 0 && hi.source &&
+            h.undeclared.contains(*hi.source)) {
+            auto r = h.inputs.at(*input);
+            if (!(r & 1) && h.inputs.at(*hi.source) == r + 1) {
+                h.vertex.insert(*input);
+            }
+        }
+    }
+    void inferHeaps(const RegisterValues& graph, std::span<const RootParameter> roots,
+                    Program::Stage kind, const auto& bind) {
+        HeapInputs h(graph, roots);
+        for (auto& body : graph.bodies) {
+            for (auto& op : body.operations) {
+                resourceUses(h, op);
+            }
+        }
+        for (auto& [op, role] : h.loads) {
+            inferLoad(h, kind, *op, role);
+        }
+        for (auto [id, role] : h.roles) {
+            if (role == 1 || role == 2) {
+                bind(Binding{h.inputs.at(id), id}, role == 2);
+            }
+        }
+        if (h.vertex.size() == 1 && !h.roles.contains(*h.vertex.begin())) {
+            vertexRoot = *h.vertex.begin();
+        }
+    }
+    std::optional<Value> vertexRoot;
     // resource.rs::picked: the condition belongs to the defining instruction,
     // not to the subsequent use. CMOV retains the old destination when clear.
     struct Pick {
@@ -2347,9 +2436,7 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
             for (auto& op : body.operations) {
                 for (auto out : op.writes) {
                     include(out);
-                    if (out.reg < 128) {
-                        definitions[out.value] = &op;
-                    }
+                    definitions[out.value] = &op;
                 }
                 if (op.machine.name() == "v_writelane_b32") {
                     saveLane(op, std::get<VectorAlu>(op.fields));
@@ -4916,33 +5003,39 @@ struct Emitter : DescriptorIndices {
         }
     }
     void initialAddresses() {
-        HeapRoles{}.infer(values, roots, [&](Binding b, bool sampler) {
+        inferHeaps(values, roots, stage, [&](Binding b, bool sampler) {
             tableRoots.insert(b.value);
             pointers[b.value] = {sampler ? Descriptor::samplerHeap : Descriptor::resourceHeap, 0};
         });
-        for (auto& param : roots) {
-            for (auto& b : values.inputs) {
-                rootAddress(param, b);
-                if (b.reg != param.user) {
-                    continue;
-                }
-                if (param.type == 3 || param.type == 5 || param.type == 6) {
-                    tableRoots.insert(b.value);
-                }
-                switch (param.type) {
-                case 1:
-                    pointers[b.value] = {Descriptor::buffer, 0, param.slot, true};
-                    break;
-                case 3:
-                    pointers[b.value] = {Descriptor::table, 0, param.slot, false};
-                    break;
-                case 5:
-                    pointers[b.value] = {Descriptor::resourceHeap, 0, param.slot};
-                    break;
-                case 6:
-                    pointers[b.value] = {Descriptor::samplerHeap, 0, param.slot, false};
-                    break;
-                }
+        if (vertexRoot) {
+            pointers[*vertexRoot] = {Descriptor::vertices, 0};
+        }
+        for (const auto& param : roots) {
+            bindRasterRoot(param);
+        }
+    }
+    void bindRasterRoot(const RootParameter& param) {
+        for (auto& b : values.inputs) {
+            rootAddress(param, b);
+            if (b.reg != param.user) {
+                continue;
+            }
+            if (param.type == 3 || param.type == 5 || param.type == 6) {
+                tableRoots.insert(b.value);
+            }
+            switch (param.type) {
+            case 1:
+                pointers[b.value] = {Descriptor::buffer, 0, param.slot, true};
+                break;
+            case 3:
+                pointers[b.value] = {Descriptor::table, 0, param.slot, false};
+                break;
+            case 5:
+                pointers[b.value] = {Descriptor::resourceHeap, 0, param.slot};
+                break;
+            case 6:
+                pointers[b.value] = {Descriptor::samplerHeap, 0, param.slot, false};
+                break;
             }
         }
     }
@@ -7845,7 +7938,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         }
     }
     void prepareRoots() {
-        HeapRoles{}.infer(values, stage.roots, [&](Binding b, bool sampler) {
+        inferHeaps(values, stage.roots, stage.stage, [&](Binding b, bool sampler) {
             tableRoots.insert(b.value);
             pointers[b.value] = {false, 0, 0, false, false, true};
             pointers[b.value].samplerHeap = sampler;

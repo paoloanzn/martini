@@ -180,6 +180,16 @@ void testRawDescriptor() {
         },
         "a descriptor changed after loading: dword 2 is a constant");
 }
+void testInferredHeaps() {
+    // s9 is a declared constant, s10 the single undeclared address base.
+    // Its high word consumes SCC from the same ADD. s11 supplies a sampler.
+    auto sample =
+        translated({0x800c090a, 0x800dfd80, 0xf40c0406, 0xfa000000, 0xbe8e030b, 0xbe8f0380,
+                    0xf4080607, 0xfa000010, 0xf09c0f08, 0x00c40400, 0xbf810000},
+                   {{0, 0, 1, 0, 9, 0}});
+    check(!sample.globalMemory && sample.heapTextures.size() == 1 &&
+          sample.samplerIndices.size() == 1);
+}
 void testDescriptorCarry() {
     // Table base + 32, high dword from a carry, masked to the 40-bit address.
     auto withHigh = [](uint32_t high, uint32_t mask) {
@@ -531,6 +541,7 @@ int main() {
         testDescriptorData();
         testDescriptorSelection();
         testDescriptorCarry();
+        testInferredHeaps();
         testRawDescriptor();
         testLoopBindings();
         testNextRecordBindings();
