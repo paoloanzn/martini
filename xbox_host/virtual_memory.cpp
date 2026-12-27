@@ -1,3 +1,4 @@
+#include "metal_graphics/texture_computer.hpp"
 #include "xbox_host/game_runtime.hpp"
 #include "xbox_host/import_dispatch.hpp"
 #include "xbox_host/thread_environment.hpp"
@@ -129,6 +130,7 @@ class VirtualMemory {
                             VM_INHERIT_NONE) != KERN_SUCCESS) {
                 return report ? fail(8) : 0;
             }
+            forgetViews(start, size);
         } else if (mach_vm_protect(task, start, size, false, protection(access)) != KERN_SUCCESS) {
             return report ? fail(487) : 0;
         }
@@ -196,6 +198,7 @@ class VirtualMemory {
         if (mach_vm_deallocate(mach_task_self(), at, it->second.end - at) != KERN_SUCCESS) {
             return fail(487);
         }
+        self.forgetViews(at, it->second.end - at);
         self.regions_.erase(it);
         return 1;
     }
@@ -271,6 +274,68 @@ class VirtualMemory {
     // while the mapping lock is released, even if the guest returns its IDs.
     using Page = std::shared_ptr<uint8_t>;
     std::unordered_map<uint64_t, Page> pages_;
+    // A guest may return a number while the same backing is still visible
+    // through CPU or GPU aliases. Reuse it only after the final unmap.
+    std::map<uint64_t, uint64_t> views_;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> shown_;
+    void forgetViews(uint64_t at, uint64_t length) {
+        auto first = views_.lower_bound(at & ~(granule - 1));
+        while (first != views_.end() && first->first < at + length) {
+            auto id = first->second;
+            auto count = shown_.find(id);
+            std::erase(count->second, first->first);
+            if (count->second.empty()) {
+                shown_.erase(count);
+                if (!pages_.contains(id)) {
+                    recycled_.insert(id);
+                }
+            }
+            first = views_.erase(first);
+        }
+    }
+    void show(uint64_t at, std::span<const uint64_t> numbers) {
+        forgetViews(at, numbers.size() * granule);
+        noteTextureWrite(at, numbers.size() * granule);
+        auto hint = views_.lower_bound(at);
+        for (auto id : numbers) {
+            if (id) {
+                // An overlapping alias can replace the last view of a returned
+                // number. No allocator can observe the intermediate state.
+                if (!pages_.contains(id)) {
+                    recycled_.erase(id);
+                }
+                shown_[id].push_back(at);
+                views_.emplace_hint(hint, at, id);
+            }
+            at += granule;
+        }
+    }
+    // As in xmem_physical::shown_at, use the aliases at completion, not the
+    // ones in place before asynchronous decompression started.
+    void written(std::span<const uint64_t> ids) {
+        std::vector<uint64_t> addresses;
+        {
+            std::scoped_lock lock(lock_);
+            for (auto id : ids) {
+                if (auto it = shown_.find(id); it != shown_.end()) {
+                    addresses.insert(addresses.end(), it->second.begin(), it->second.end());
+                }
+            }
+        }
+        std::ranges::sort(addresses);
+        for (size_t i = 0; i < addresses.size();) {
+            auto start = addresses[i++];
+            auto end = start + granule;
+            while (i < addresses.size() && addresses[i] <= end) {
+                end = addresses[i++] + granule;
+            }
+            noteTextureWrite(start, end - start);
+        }
+    }
+    uint64_t viewAt(uint64_t at) const {
+        auto it = views_.find(at);
+        return it == views_.end() ? 0 : it->second;
+    }
     static bool adjacent(const Page& first, const Page& page, size_t distance) {
         return !first.owner_before(page) && !page.owner_before(first) &&
                reinterpret_cast<uint64_t>(first.get()) + distance ==
@@ -769,9 +834,11 @@ class VirtualMemory {
         for (uint64_t i = 0; i < n; ++i) {
             auto pos = self.pages_.find(ids[i]);
             if (pos == self.pages_.end()) {
-                return fail(87);
+                continue;
             }
-            self.recycled_.insert(pos->first);
+            if (!self.shown_.contains(pos->first)) {
+                self.recycled_.insert(pos->first);
+            }
             self.pages_.erase(pos);
         }
         return 1;
@@ -794,51 +861,99 @@ class VirtualMemory {
         region(run.at, run.at + run.length)->second.update(run.at, run.at + run.length, 4);
         return true;
     }
-    bool append(std::vector<Mapping>& plan, uint64_t at, const uint64_t* id) {
-        if (at % granule || at >= 1ULL << 47) {
+    bool alias(const Host::PageRun& run) {
+        std::vector<uint64_t> ids;
+        if (run.source) {
+            for (size_t i = 0; i < run.size; i += granule) {
+                ids.push_back(viewAt(run.source + i));
+            }
+        }
+        if (!replace({run.destination, run.source, run.size})) {
             return false;
         }
+        if (run.source) {
+            show(run.destination, ids);
+        }
+        return true;
+    }
+    struct PageList {
+        uint64_t base;
+        const uint64_t* addresses;
+        const uint64_t* ids;
+        uint64_t at(size_t i) const {
+            return addresses ? addresses[i] : base + granule * i;
+        }
+        bool clears(size_t i) const {
+            return !ids || (addresses && !ids[i]);
+        }
+    };
+    size_t mapRun(const PageList& list, size_t i, size_t n) {
+        auto at = list.at(i);
         auto pos = region(at, at + granule);
-        if (pos == regions_.end()) {
-            return false;
+        if (at % granule || at >= (1ULL << 47) || pos == regions_.end()) {
+            return 0;
         }
-        uint64_t src = 0;
-        if (id) {
-            auto it = pages_.find(*id);
-            if (it == pages_.end()) {
+        bool clear = list.clears(i);
+        auto first = clear ? pages_.end() : pages_.find(list.ids[i]);
+        if (!clear && first == pages_.end()) {
+            change(at, list.addresses ? granule : (n - i) * granule, 0, false);
+            return 0;
+        }
+        auto count = consecutive(list, i, std::min(n - i, size_t((pos->second.end - at) / granule)),
+                                 clear ? nullptr : &first->second);
+        if (clear) {
+            return change(at, count * granule, 0, false) ? count : 0;
+        }
+        std::span ids(list.ids + i, count);
+        if (sameViews(at, ids)) {
+            return count;
+        }
+        if (!replace({at, reinterpret_cast<uint64_t>(first->second.get()), count * granule})) {
+            return 0;
+        }
+        show(at, ids);
+        return count;
+    }
+    size_t consecutive(const PageList& list, size_t start, size_t limit, const Page* first) const {
+        for (size_t count = 1; count < limit; ++count) {
+            auto i = start + count;
+            if (list.at(i) != list.at(start) + count * granule || list.clears(i) != !first) {
+                return count;
+            }
+            if (first) {
+                auto entry = pages_.find(list.ids[i]);
+                if (entry == pages_.end() || !adjacent(*first, entry->second, count * granule)) {
+                    return count;
+                }
+            }
+        }
+        return limit;
+    }
+    bool sameViews(uint64_t at, std::span<const uint64_t> ids) const {
+        auto it = views_.lower_bound(at);
+        for (auto number : ids) {
+            if (it == views_.end() || it->first != at || it->second != number) {
                 return false;
             }
-            src = reinterpret_cast<uint64_t>(it->second.get());
+            ++it;
+            at += granule;
         }
-        if (!plan.empty()) {
-            auto& prev = plan.back();
-            if (prev.at + prev.length == at && prev.at >= pos->first &&
-                (src ? (prev.src && src == prev.src + prev.length) : !prev.src)) {
-                prev.length += granule;
-                return true;
-            }
-        }
-        plan.push_back({at, src, granule});
         return true;
     }
     static bool mapPages(uint64_t base, const uint64_t* addresses, uint64_t n,
                          const uint64_t* ids) {
-        if (!n || n > titleBudget().total() / granule || base >= 1ULL << 47) {
+        if (base % granule || n > titleBudget().total() / granule || base >= 1ULL << 47) {
             return false;
         }
         auto& self = current();
         std::scoped_lock guard(self.lock_);
-        std::vector<Mapping> plan;
-        for (uint64_t i = 0; i < n; ++i) {
-            if (!self.append(plan, addresses ? addresses[i] : base + granule * i,
-                             ids && (!addresses || ids[i]) ? ids + i : nullptr)) {
+        PageList list{base, addresses, ids};
+        for (size_t i = 0; i < n;) {
+            auto mapped = self.mapRun(list, i, n);
+            if (!mapped) {
                 return false;
             }
-        }
-        for (auto& run : plan) {
-            if (!self.replace(run)) {
-                return false;
-            }
+            i += mapped;
         }
         return true;
     }
@@ -932,7 +1047,7 @@ bool Host::mapPool(std::span<const PageRun> plan) {
         }
     }
     for (auto& run : plan) {
-        if (!memory.replace({run.destination, run.source, run.size})) {
+        if (!memory.alias(run)) {
             return false;
         }
     }
@@ -943,7 +1058,7 @@ std::shared_ptr<uint8_t> Host::pageWindow(const uint64_t* ids, size_t offset, si
         return {};
     }
     auto& memory = *memoryManager_;
-    std::scoped_lock guard(memory.lock_);
+    std::unique_lock guard(memory.lock_);
     auto first = memory.pages_.find(ids[0]);
     if (first == memory.pages_.end()) {
         return {};
@@ -955,7 +1070,12 @@ std::shared_ptr<uint8_t> Host::pageWindow(const uint64_t* ids, size_t offset, si
             return {};
         }
     }
-    return {first->second, first->second.get() + offset};
+    auto retained = first->second;
+    auto* data = retained.get() + offset;
+    std::vector<uint64_t> numbers(ids, ids + (offset + length - 1) / granule + 1);
+    guard.unlock();
+    return {data, [owner = memoryManager_, retained = std::move(retained),
+                   numbers = std::move(numbers)](uint8_t*) { owner->written(numbers); }};
 }
 bool Host::writePhysical(const uint64_t* ids, size_t offset, Bytes data) {
     auto& memory = *memoryManager_;
@@ -971,6 +1091,7 @@ bool Host::writePhysical(const uint64_t* ids, size_t offset, Bytes data) {
         }
         targets.push_back(it->second);
     }
+    std::vector<uint64_t> numbers(ids, ids + targets.size());
     guard.unlock();
     for (const auto& target : targets) {
         auto size = std::min<size_t>(data.size(), granule - offset);
@@ -978,6 +1099,7 @@ bool Host::writePhysical(const uint64_t* ids, size_t offset, Bytes data) {
         data = data.subspan(size);
         offset = 0;
     }
+    memory.written(numbers);
     return true;
 }
 } // namespace martini::xbox

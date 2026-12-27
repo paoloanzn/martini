@@ -3,6 +3,7 @@
 #include "metal_graphics/render_targets.hpp"
 #include "metal_graphics/resource_footprints.hpp"
 #include "metal_graphics/root_signature.hpp"
+#include "metal_graphics/texture_computer.hpp"
 #include "xbox_host/game_runtime.hpp"
 #include "xbox_host/import_dispatch.hpp"
 
@@ -2567,6 +2568,40 @@ void testReservations() {
     check(!call(1, second, 0, 0x8000) && call(1, base, 0, 0x8000),
           "release requires allocation base");
 }
+void testPageRelease(xbox::Host& host, const auto& call, const auto& ptr, uint64_t base,
+                     uint64_t* ids, uint64_t* dest, uint64_t* info, const auto& window) {
+    constexpr uint64_t page = 65536;
+    uint64_t forward[]{dest[1], dest[0]};
+    check(call(2, base, 0, ptr(ids)) == base && call(2, base, 2, ptr(ids)) == base &&
+              guest_load(base, 64) == 123,
+          "empty and repeated mappings retain their views");
+    const xbox::Host::PageRun alias{dest[0], base, page};
+    check(host.mapPool({&alias, 1}) && guest_load(dest[0], 64) == 123, "physical page GPU alias");
+    uint64_t cursor = 0;
+    xbox::textureWrittenSince(cursor, base, page);
+    auto second = host.pageWindow(ids, 128, 1);
+    check(second != nullptr, "second storage window");
+    second.get()[0] = 3;
+    second.reset();
+    check(xbox::textureWrittenSince(cursor, dest[0], page), "decompression updates GPU alias");
+    check(call(1, 2, ptr(ids)) && call(1, 2, ptr(ids)) && guest_load(base, 64) == 123,
+          "returned pages remain mapped");
+    check(window.get()[0] == 4 && !host.pageWindow(ids, 0, 1), "live storage window outlasts IDs");
+    uint64_t extra = 0;
+    uint64_t count = 1;
+    check(call(0, 0, ptr(&count), ptr(&extra)) && extra != ids[0] && extra != ids[1],
+          "no number reuse while mapped");
+    uint64_t partial[]{extra, ids[0]};
+    check(!call(2, base, 2, ptr(partial)) && call(8, 0, base, ptr(info)) && info[3] == page,
+          "unknown contiguous ID clears the invalid suffix");
+    check(!call(3, ptr(forward), 2, ptr(ids)) && guest_load(dest[0], 64) == 123,
+          "failed scatter clears only the failing address");
+    uint64_t recycled = 0;
+    check(call(0, 0, ptr(&count), ptr(&recycled)) && recycled == ids[1],
+          "GPU alias retains first number");
+    check(call(7, base, 0, 0x8000), "free aliased memory");
+    check(call(0, 0, ptr(&count), ptr(&extra)) && extra == ids[0], "release recycles last alias");
+}
 void testPhysicalPages() {
     xbox::Image main;
     main.size = 0x3000;
@@ -2621,13 +2656,7 @@ void testPhysicalPages() {
           "unmap and restore");
     check(call(4, 0, 1) && call(5, 0, ptr(stats)) && stats[0] == (7774ULL << 20) && stats[1],
           "title working set");
-    check(call(1, 2, ptr(ids)) && !call(2, base, 2, ptr(ids)), "stale page IDs");
-    check(window.get()[0] == 4 && !host.pageWindow(ids, 0, 1), "live storage window outlasts IDs");
-    auto reused = ids[0];
-    count = 1;
-    check(call(0, 0, ptr(&count), ptr(ids)) && ids[0] == reused && call(1, 1, ptr(ids)),
-          "reuse lowest returned page number");
-    check(call(7, base, 0, 0x8000), "free aliased memory");
+    testPageRelease(host, call, ptr, base, ids, dest, info, window);
 }
 void testDates() {
     xbox::Image main;
