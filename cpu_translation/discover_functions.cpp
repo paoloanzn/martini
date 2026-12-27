@@ -19,12 +19,55 @@ const ZydisDecoder& decoder() {
 }
 uint32_t sectionEnd(const Image& image, uint32_t start) {
     auto* s = image.section(start);
-    if (!s || !s->executable()) {
+    if (!s) {
         return start;
     }
-    return s->rva + std::min(s->virtualSize, s->fileSize);
+    return s->rva + std::min(s->virtualSize, std::max(s->fileSize, 1u));
 }
-bool plausible(const Image& image, uint32_t target) {
+// Walking, unlike reading a table field, may consume a truncated final range.
+xbox::Bytes codeBytes(const Image& image, uint32_t begin, uint32_t end) {
+    auto* section = image.section(begin);
+    if (!section || begin >= end || begin - section->rva >= section->backed()) {
+        return {};
+    }
+    return image.bytes(begin, std::min(end, section->rva + section->backed()) - begin);
+}
+// A 67h address-size prefix makes an IP-relative LEA wrap in the low 4 GiB
+// *before* converting the VA back to an RVA. A high image cannot reach itself
+// that way. Keep absence separate from a real direct branch to RVA zero.
+std::optional<uint32_t> instructionTarget(const Instruction& ins, uint32_t pc, uint64_t imageBase) {
+    const auto& op = ins.op;
+    const uint64_t next = uint64_t(pc) + op.length;
+    if (op.mnemonic == ZYDIS_MNEMONIC_LEA) {
+        const auto& mem = ins.args[1].mem;
+        if (mem.base != ZYDIS_REGISTER_RIP && mem.base != ZYDIS_REGISTER_EIP) {
+            return {};
+        }
+        uint64_t rva = next + mem.disp.value;
+        if (mem.base == ZYDIS_REGISTER_EIP) {
+            rva = uint32_t(imageBase + rva) - imageBase;
+        }
+        if (rva < UINT32_MAX) {
+            return uint32_t(rva);
+        }
+        return {};
+    }
+    const bool direct = op.meta.category == ZYDIS_CATEGORY_CALL ||
+                        op.meta.category == ZYDIS_CATEGORY_COND_BR ||
+                        op.meta.category == ZYDIS_CATEGORY_UNCOND_BR;
+    const auto& arg = ins.args[0];
+    if (direct && op.operand_count_visible && arg.type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+        arg.imm.is_relative) {
+        return uint32_t(next + arg.imm.value.s);
+    }
+    return {};
+}
+bool covering(std::span<const Function> sorted, uint32_t target) {
+    auto next = std::ranges::upper_bound(sorted, target, {}, &Function::begin);
+    return next != sorted.begin() && target < std::prev(next)->end;
+}
+} // namespace
+bool plausibleStart(const Image& image, uint32_t target) {
     const auto end = sectionEnd(image, target);
     if (target >= end) {
         return false;
@@ -36,6 +79,7 @@ bool plausible(const Image& image, uint32_t target) {
     Instruction op;
     return op.decode(bytes);
 }
+namespace {
 // x64 switch lowering: LEA of the table base, indexed MOV[SXD], ADD, JMP register.
 // A jump ends a linear walk, but not a function containing cases after that jump.
 struct JumpTable {
@@ -298,7 +342,7 @@ struct Search {
         }
     }
     void add(uint32_t target) {
-        if (plausible(image, target)) {
+        if (image.executable(target) && plausibleStart(image, target)) {
             pending.push_back(target);
         }
     }
@@ -332,12 +376,12 @@ struct Search {
         }
     }
     Extent walk(uint32_t start, uint32_t limit, bool collect, uint32_t minimum = 0) {
-        auto bytes = image.bytes(start, limit - start);
+        auto bytes = codeBytes(image, start, limit);
         Instruction ins;
         uint32_t end = start, reach = std::max(start, minimum);
-        bool clean = true;
+        bool clean = true, endsInTransfer = false;
         while (!bytes.empty() && ins.decode(bytes)) {
-            auto target = ins.target(end);
+            auto target = instructionTarget(ins, end, image.base).value_or(0);
             end += ins.op.length;
             bytes = bytes.subspan(ins.op.length);
             const bool local =
@@ -349,18 +393,20 @@ struct Search {
                 add(target);
             }
             clean &= ins.op.mnemonic != ZYDIS_MNEMONIC_INT3;
+            endsInTransfer = ins.op.meta.category == ZYDIS_CATEGORY_RET ||
+                             ins.op.meta.category == ZYDIS_CATEGORY_UNCOND_BR;
             if (ins.terminal() && end > reach) {
-                return {end, clean && ins.op.mnemonic != ZYDIS_MNEMONIC_UD2};
+                break;
             }
         }
-        return {end, false};
+        return {end, clean && endsInTransfer};
     }
     uint32_t extended(uint32_t start, uint32_t limit) {
         auto end = walk(start, limit, false).end;
         if (end >= limit) {
             return end;
         }
-        auto bytes = image.bytes(start, limit - start);
+        auto bytes = codeBytes(image, start, limit);
         Switches switches;
         Instruction ins;
         auto pc = start, reach = start;
@@ -383,22 +429,18 @@ struct Search {
         auto next = starts.upper_bound(start);
         return std::min(sectionEnd(image, start), next == starts.end() ? UINT32_MAX : *next);
     }
-    bool known(uint32_t target) const {
-        auto next = std::ranges::upper_bound(image.functions, target, {}, &Function::begin);
-        return next != image.functions.begin() && target < std::prev(next)->end;
-    }
     void follow() {
         while (!pending.empty()) {
             const auto t = pending.back();
             pending.pop_back();
-            if (known(t) || !starts.insert(t).second) {
+            if (covering(image.functions, t) || !starts.insert(t).second) {
                 continue;
             }
             walk(t, limit(t), true);
         }
         found = image.functions;
         for (auto t : starts) {
-            if (known(t)) {
+            if (covering(image.functions, t)) {
                 continue;
             }
             auto end = extended(t, limit(t));
@@ -409,10 +451,6 @@ struct Search {
         std::ranges::stable_sort(found, {}, &Function::begin);
         auto duplicate = std::ranges::unique(found, {}, &Function::begin);
         found.erase(duplicate.begin(), duplicate.end());
-    }
-    bool covered(uint32_t target) const {
-        auto next = std::ranges::upper_bound(found, target, {}, &Function::begin);
-        return next != found.begin() && target < std::prev(next)->end;
     }
     // A return or tailcall ends the initial walk. Follow control flow inside the
     // final extent to recover targets in blocks reached through switch tables.
@@ -459,8 +497,8 @@ struct Search {
             if (kind != ZYDIS_MNEMONIC_LEA) {
                 blocks.push_back(target);
             }
-        } else if (image.executable(target) && !covered(target) && !starts.contains(target) &&
-                   boundary(f, pc)) {
+        } else if (image.executable(target) && !covering(found, target) &&
+                   !starts.contains(target) && boundary(f, pc)) {
             // A reachable direct call or jump proves a start, even at 00 00.
             // An address taken as data is still only a potential callback.
             if (kind == ZYDIS_MNEMONIC_LEA) {
@@ -477,8 +515,8 @@ struct Search {
             follow();
             for (const auto& function : found) {
                 collectBlocks(function, seen, blocks, [&](uint32_t pc, const Instruction& ins) {
-                    if (auto t = ins.target(pc)) {
-                        edge(function, pc, t, ins.op.mnemonic, blocks);
+                    if (auto t = instructionTarget(ins, pc, image.base)) {
+                        edge(function, pc, *t, ins.op.mnemonic, blocks);
                     }
                 });
             }
@@ -495,7 +533,7 @@ struct Search {
                 p += ins.op.length;
                 continue;
             }
-            if (p % 16 || !plausible(image, p)) {
+            if (p % 16 || !plausibleStart(image, p)) {
                 return;
             }
             auto [end, clean] = walk(p, stop, false);
@@ -504,13 +542,6 @@ struct Search {
             }
             pending.push_back(p);
             p = end;
-        }
-    }
-    void padding() {
-        for (size_t i = 0; i < found.size(); ++i) {
-            const auto p = found[i].end;
-            const auto next = i + 1 < found.size() ? found[i + 1].begin : UINT32_MAX;
-            pad(p, std::min(next, sectionEnd(image, p)));
         }
     }
 };
@@ -585,7 +616,7 @@ struct ExceptionTargets {
         Instruction ins;
         while (!code.empty() && ins.decode(code) && ins.op.mnemonic != ZYDIS_MNEMONIC_INT3) {
             if (ins.op.mnemonic == ZYDIS_MNEMONIC_LEA) {
-                recordPad(ins.target(pc));
+                recordPad(instructionTarget(ins, pc, image.base).value_or(0));
             }
             pc += ins.op.length;
             code = code.subspan(ins.op.length);
@@ -810,7 +841,7 @@ struct InteriorSearch {
         sw.targets(search.image, ins, f.begin, f.end,
                    [&](uint32_t label) { cases.emplace_back(pc, label); });
     }
-    void decode(const Function& f) {
+    void decode(const Function& f, const Function& bounds) {
         blocks.push_back(f.begin);
         auto data = search.image.bytes(f.begin, f.end - f.begin);
         Instruction ins;
@@ -821,9 +852,9 @@ struct InteriorSearch {
             auto next = pc + ins.op.length;
             auto dest =
                 ins.op.mnemonic == ZYDIS_MNEMONIC_LEA ? ins.args[0].reg.value : ZYDIS_REGISTER_NONE;
-            code.push_back(
-                {pc, ins.target(pc), ins.op.mnemonic, ins.terminal() || next == f.end, dest});
-            recordSwitches(f, ins, sw, pc);
+            code.push_back({pc, instructionTarget(ins, pc, search.image.base).value_or(0),
+                            ins.op.mnemonic, ins.terminal() || next == f.end, dest});
+            recordSwitches(bounds, ins, sw, pc);
             if (ins.op.meta.category == ZYDIS_CATEGORY_RET ||
                 ins.op.meta.category == ZYDIS_CATEGORY_UNCOND_BR) {
                 if (next < f.end) {
@@ -832,6 +863,29 @@ struct InteriorSearch {
             }
             data = data.subspan(ins.op.length);
             pc = next;
+        }
+    }
+    // A table belongs to the whole function. The dispatch may be in the hot
+    // range while some or all of its cases live in chained unwind ranges.
+    void decodeGroup(const Function& owner, std::span<const Function> parts) {
+        Function bounds = owner;
+        for (const auto& part : parts) {
+            bounds.begin = std::min(bounds.begin, part.begin);
+            bounds.end = std::max(bounds.end, part.end);
+        }
+        decode(owner, bounds);
+        for (const auto& part : parts) {
+            decode(part, bounds);
+        }
+        if (!parts.empty()) {
+            std::erase_if(cases, [&](auto item) {
+                auto contains = [pc = item.second](const Function& f) {
+                    return pc >= f.begin && pc < f.end;
+                };
+                return !contains(owner) && !std::ranges::any_of(parts, contains);
+            });
+            std::ranges::sort(code, {}, &Step::pc);
+            std::ranges::sort(cases);
         }
     }
     void visit(const Function& source, const Step& ins) {
@@ -870,14 +924,7 @@ struct InteriorSearch {
         cases.clear();
         blocks.clear();
         after.clear();
-        decode(f);
-        if (!parts.empty()) {
-            for (auto& part : parts) {
-                decode(part);
-            }
-            std::ranges::sort(code, {}, &Step::pc);
-            std::ranges::sort(cases);
-        }
+        decodeGroup(f, parts);
         while (!blocks.empty()) {
             auto pc = blocks.back();
             blocks.pop_back();
@@ -920,18 +967,21 @@ struct InteriorSearch {
     }
 };
 } // namespace
-RecoveryTargets recoveryTargets(const Image& image, const Function& owner,
-                                std::span<const Function> parts) {
-    RecoveryTargets result;
+std::vector<uint32_t> landingPads(const Image& image, const Function& owner) {
     ExceptionTargets handlers{image, owner};
     handlers.checkPads = true;
     handlers.parse();
-    result.continuations = std::move(handlers.pads);
+    auto& pads = handlers.pads;
+    std::ranges::sort(pads);
+    pads.erase(std::ranges::unique(pads).begin(), pads.end());
+    return std::move(pads);
+}
+RecoveryTargets recoveryTargets(const Image& image, const Function& owner,
+                                std::span<const Function> parts) {
+    RecoveryTargets result;
+    result.continuations = landingPads(image, owner);
     InteriorSearch scan{{image, {}, {}, {}}, {}, {}, {}, {}, {}, {}, {}};
-    scan.decode(owner);
-    for (const auto& part : parts) {
-        scan.decode(part);
-    }
+    scan.decodeGroup(owner, parts);
     for (auto [pc, target] : scan.cases) {
         result.cases[pc].push_back(target);
     }
@@ -969,15 +1019,7 @@ bool Instruction::decode(xbox::Bytes data) {
     return ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder(), data.data(), data.size(), &op, args));
 }
 uint32_t Instruction::target(uint32_t pc) const {
-    const auto next = pc + op.length;
-    if (op.mnemonic == ZYDIS_MNEMONIC_LEA && args[1].mem.base == ZYDIS_REGISTER_RIP) {
-        return next + args[1].mem.disp.value;
-    }
-    if (op.operand_count_visible && args[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
-        args[0].imm.is_relative) {
-        return next + args[0].imm.value.s;
-    }
-    return 0;
+    return instructionTarget(*this, pc, 0).value_or(0);
 }
 bool Instruction::terminal() const {
     return op.meta.category == ZYDIS_CATEGORY_RET || op.meta.category == ZYDIS_CATEGORY_UNCOND_BR ||
@@ -985,36 +1027,50 @@ bool Instruction::terminal() const {
 }
 // Include even cases after an indirect jump. This audit is intentionally linear:
 // a bad byte in an extent must not hide a later call to an unregistered leaf.
-static void sweep(const Image& image, const Function& f, auto&& report) {
-    auto bytes = image.bytes(f.begin, f.end - f.begin);
+std::vector<uint32_t> sweep(const Image& image, uint32_t begin, uint32_t end) {
+    auto bytes = codeBytes(image, begin, end);
+    std::vector<uint32_t> result;
     Instruction ins;
     while (!bytes.empty()) {
         if (!ins.decode(bytes)) {
             bytes = bytes.subspan(1);
+            ++begin;
             continue;
         }
-        auto target = ins.target(f.end - bytes.size());
-        if (target && (target < f.begin || target >= f.end) && image.executable(target)) {
-            report(target);
+        auto target = instructionTarget(ins, begin, image.base);
+        if (target && (ins.op.mnemonic != ZYDIS_MNEMONIC_LEA || image.executable(*target))) {
+            result.push_back(*target);
         }
         bytes = bytes.subspan(ins.op.length);
+        begin += ins.op.length;
     }
+    return result;
 }
 EscapingTargets escapingTargets(const Image& image, std::span<const Function> functions) {
     std::vector<Function> sorted(functions.begin(), functions.end());
-    std::ranges::sort(sorted, {}, &Function::begin);
+    std::ranges::stable_sort(sorted, {}, &Function::begin);
     EscapingTargets result;
     for (const auto& f : sorted) {
-        sweep(image, f, [&](uint32_t target) {
-            auto it = std::ranges::lower_bound(sorted, target, {}, &Function::begin);
-            if (it != sorted.end() && it->begin == target) {
-                return;
+        for (auto target : sweep(image, f.begin, f.end)) {
+            if (!image.executable(target) || (target >= f.begin && target < f.end) ||
+                std::ranges::binary_search(sorted, target, {}, &Function::begin)) {
+                continue;
             }
-            auto within = it != sorted.begin() && target < std::prev(it)->end;
-            (within ? result.interior : result.uncovered).insert(target);
-        });
+            (covering(sorted, target) ? result.interior : result.uncovered).insert(target);
+        }
     }
     return result;
+}
+std::vector<uint32_t> paddingStarts(const Image& image, std::span<const Function> extents) {
+    Search search{image, {}, {}, {}};
+    for (size_t i = 0; i < extents.size(); ++i) {
+        const auto p = extents[i].end;
+        if (image.executable(p)) {
+            const auto next = i + 1 < extents.size() ? extents[i + 1].begin : UINT32_MAX;
+            search.pad(p, std::min(next, sectionEnd(image, p)));
+        }
+    }
+    return std::move(search.pending);
 }
 std::vector<Function> discoverSeeds(const Image& image, std::span<const uint32_t> extra) {
     Search search{image, {}, {}, {}};
@@ -1026,7 +1082,7 @@ std::vector<Function> discover(const Image& image, std::span<const uint32_t> ext
     Search search{image, {}, {}, {}};
     search.seeds(extra);
     search.close();
-    search.padding();
+    search.pending = paddingStarts(image, search.found);
     if (!search.pending.empty()) {
         search.close();
     }
