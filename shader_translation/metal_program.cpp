@@ -36,6 +36,71 @@ namespace {
 using std::format;
 using std::string;
 using Name = std::string_view;
+Name option(const char* key, Name fallback = {}) {
+    auto p = std::getenv(key);
+    return p ? Name(p) : fallback;
+}
+Name trimmed(Name input) {
+    constexpr Name space = " \t\n\v\r\f";
+    auto first = input.find_first_not_of(space);
+    if (first == input.npos) {
+        return {};
+    }
+    return input.substr(first, input.find_last_not_of(space) - first + 1);
+}
+bool numericSwitch(Name input) {
+    auto text = trimmed(input);
+    if (text.empty()) {
+        return false;
+    }
+    if (text.front() == '+') {
+        text.remove_prefix(1);
+    }
+    unsigned n = 0;
+    auto end = text.data() + text.size();
+    auto [rest, ec] = std::from_chars(text.data(), end, n);
+    return ec == std::errc{} && rest == end && n != 0;
+}
+// native/shaders.rs: use the same normalized switch values for compilation
+// and retention. In particular, "true" is not a request to build a BVH.
+struct NativeOptions {
+    enum Fence : uint8_t { automatic, combined, split, lds };
+    static Fence barrierFence(Name value) {
+        value = trimmed(value);
+        if (value == "combined") {
+            return combined;
+        }
+        if (value == "split") {
+            return split;
+        }
+        if (value == "lds") {
+            return lds;
+        }
+        return automatic;
+    }
+    bool builder = numericSwitch(option("BAREMETAL_BVH_BUILDER"));
+    bool paired = trimmed(option("BAREMETAL_PAIRED_WAVES")) != "0";
+    bool graphicsMemory = option("BAREMETAL_GFX_PAGE_TABLE") != "0";
+    bool half = numericSwitch(option("BAREMETAL_NATIVE_F16"));
+    bool volume = numericSwitch(option("BAREMETAL_VOLUME_UAV_RANGE", "1"));
+    bool init = numericSwitch(option("BAREMETAL_LDS_FIRST_INIT"));
+    bool bounds = numericSwitch(option("BAREMETAL_LDS_BOUNDS"));
+    Fence fence = barrierFence(option("BAREMETAL_BARRIER_FENCE"));
+    unsigned branch() const {
+        auto mode = trimmed(option("BAREMETAL_BVH_BRANCH"));
+        return !builder ? 0u : unsigned(mode == "1") + 2u * unsigned(mode == "2");
+    }
+    unsigned bvhBranch = branch();
+    uint64_t key() const {
+        return uint64_t(builder) | (uint64_t(paired) << 1) | (uint64_t(graphicsMemory) << 2) |
+               (uint64_t(half) << 3) | (uint64_t(volume) << 4) | (uint64_t(init) << 5) |
+               (uint64_t(bounds) << 6) | (uint64_t(fence) << 7) | (uint64_t(bvhBranch) << 9);
+    }
+};
+const NativeOptions& nativeOptions() {
+    static const NativeOptions options;
+    return options;
+}
 uint32_t literal(unsigned n) {
     if (n >= 128 && n <= 192) {
         return n - 128;
@@ -5775,6 +5840,7 @@ ulong attributeOffset(uint vid,uint iid,uint4 r,uint4 layout){
 // A conditional GFX branch tests the mask for the whole wave. In particular a
 // wave64 program must not take two different edges on the two Apple SIMD groups.
 struct Compute : DescriptorIndices {
+    ComputeOptions options{};
     const Program& stage;
     const RegisterValues& values;
     MetalProgram result{};
@@ -9211,6 +9277,9 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         }
     }
     unsigned directBufferLimit() const {
+        if (options.rayCounters) {
+            return 22;
+        }
         if (result.imageWords) {
             return 23;
         }
@@ -9277,11 +9346,11 @@ using namespace metal;
     }
 };
 } // namespace
+uint64_t nativeOptionKey() {
+    return nativeOptions().key();
+}
 bool quadMaskEnabled() {
-    static const bool enabled = [] {
-        auto flag = std::getenv("BAREMETAL_SAMPLE_MASK");
-        return flag && Name(flag) == "1";
-    }();
+    static const bool enabled = numericSwitch(option("BAREMETAL_SAMPLE_MASK"));
     return enabled;
 }
 bool earlyDepthEnabled() {
@@ -9308,7 +9377,12 @@ bool earlyDepthEnabled() {
 }
 MetalProgram computeProgram(const Program& stage, const RegisterValues& values,
                             const RasterWidths* link) {
+    return computeProgram(stage, values, link, {});
+}
+MetalProgram computeProgram(const Program& stage, const RegisterValues& values,
+                            const RasterWidths* link, ComputeOptions options) {
     Compute emit(stage, values);
+    emit.options = options;
     emit.link = link;
     return emit.run();
 }

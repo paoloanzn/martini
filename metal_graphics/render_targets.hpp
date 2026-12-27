@@ -23,6 +23,29 @@ struct SamplerDesc {
     std::optional<uint32_t> compare;
     float lodMin = 0, lodMax = std::numeric_limits<float>::max();
 };
+// gfx.rs::transfer_need. A partial final block counts as a full storage
+// element, but the last row and the final slice need no trailing padding.
+constexpr std::optional<size_t> transferNeed(Element format, std::array<size_t, 3> dims,
+                                             size_t rowPitch, size_t slicePitch, size_t length) {
+    auto [width, height, depth] = dims;
+    if (!format.bytes || !format.block || !width || !height || !depth) {
+        return {};
+    }
+    auto blocks = 1 + (width - 1) / format.block;
+    if (blocks > rowPitch / format.bytes) {
+        return {};
+    }
+    auto row = blocks * format.bytes;
+    auto image = __uint128_t((height - 1) / format.block) * rowPitch + row;
+    if (image > length || (depth > 1 && image > slicePitch)) {
+        return {};
+    }
+    auto total = __uint128_t(depth - 1) * slicePitch + image;
+    if (total > length) {
+        return {};
+    }
+    return size_t(total);
+}
 struct PackedTexture {
     std::vector<std::vector<uint8_t>> pieces;
     size_t bytes = 0;
@@ -52,6 +75,9 @@ struct CopyEndpoint {
     bool describe(const CopyLocation& location, const ResourceDesc& desc);
     bool contains(const std::array<uint32_t, 3>& area) const;
     Element element() const;
+#ifdef __OBJC__
+    bool fits(id<MTLTexture> tex, MTLSize size) const;
+#endif
     uint64_t imagePitch() const;
     uint64_t offset() const;
 };

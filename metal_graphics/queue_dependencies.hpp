@@ -10,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -161,7 +162,12 @@ class MetalBackend {
     Buffer stitch(size_t bytes, std::span<const Piece> pieces) const;
     Buffer host(size_t bytes) const;
     bool makeResident(id<MTLCommandQueue> queue, std::span<const Buffer> buffers);
-    bool useHeap(id<MTLCommandBuffer> command, std::span<const __unsafe_unretained id<MTLResource>> resources);
+    struct Heap {
+        id<MTLResidencySet> set = nil;
+        size_t reads = 0, writes = 0;
+    };
+    using Resources = std::span<const __unsafe_unretained id<MTLResource>>;
+    bool useHeap(id<MTLCommandBuffer> command, Heap& heap, id<MTLBuffer> data, Resources reads, Resources writes);
     Counts counts() const;
     void noteFill(uint64_t address, std::string name);
     bool tracesFills() const { return bool(gateStats_); }

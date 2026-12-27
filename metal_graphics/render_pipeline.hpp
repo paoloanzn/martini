@@ -44,8 +44,14 @@ struct ComputePipeline {
     id<MTLComputePipelineState> state;
     std::vector<id<MTLSamplerState>> samplers;
     MTLSize group{};
+    std::shared_ptr<ComputePipeline> second;
     ComputePipeline(id<MTLDevice> device, const Pipeline& pipeline, Events* events, uint64_t frame,
                     const PipelineArchive* archive = nullptr, bool threadCounts = false);
+
+  private:
+    ComputePipeline() = default;
+    void compile(id<MTLDevice> device, const Pipeline& pipeline, Events* events, uint64_t frame,
+                 const PipelineArchive* archive, const MetalShader& program);
 };
 class RenderPipeline {
     using Passes = std::vector<id<MTLRenderPipelineState>>;
@@ -60,6 +66,7 @@ class RenderPipeline {
                                                 const RenderVariant& variant) const;
     id<MTLDepthStencilState> depth_ = nil;
     std::string stageKey_;
+    bool guessed_ = false;
 
   public:
     unsigned meshThreads() const;

@@ -819,6 +819,32 @@ struct TextureCharge {
         live->fetch_sub(bytes, std::memory_order_relaxed);
     }
 };
+// Two generations per backing. Fit ranges before looking up the view;
+// draw tables retain evicted child views until the command completes.
+struct ImageViews {
+    using Key = std::array<NSUInteger, 8>;
+    std::map<Key, id<MTLTexture>> hot, cold;
+    void clear() {
+        hot.clear();
+        cold.clear();
+    }
+    id<MTLTexture> get(const Key& key, const auto& make) {
+        if (auto hit = hot.find(key); hit != hot.end()) {
+            return hit->second;
+        }
+        auto previous = cold.extract(key);
+        id<MTLTexture> view = previous.empty() ? make() : previous.mapped();
+        if (!view) {
+            throw shader::Error("compute image view");
+        }
+        if (hot.size() >= 128) {
+            hot.swap(cold);
+            hot.clear();
+        }
+        hot.emplace(key, view);
+        return view;
+    }
+};
 struct Payload {
     uint32_t stride = 0;
     std::vector<IndirectArgument> arguments;
@@ -836,7 +862,7 @@ struct Payload {
     HeapDesc heap{};
     id<MTLTexture> texture = nil;
     std::map<std::array<unsigned, 4>, id<MTLTexture>> targetViews;
-    std::map<std::array<NSUInteger, 7>, id<MTLTexture>> imageViews;
+    ImageViews imageViews;
     std::shared_ptr<TextureCharge> textureBytes, twinBytes;
     std::shared_ptr<DepthTwin> twin;
     void forgetTwin() {
@@ -1070,6 +1096,22 @@ class GraphicsDevice {
     std::array<uint64_t, 24> allocators_{};
     std::array<uint64_t, 160> lists_{}, newLists_{};
     id<MTLDevice> metal_ = nil;
+    id<MTLBuffer> rayCounters_ = nil;
+    std::mutex rayLock_;
+    id<MTLBuffer> rayCounters() {
+        std::scoped_lock guard(rayLock_);
+        if (!rayCounters_) {
+            constexpr uint64_t bytes = 65536 * sizeof(uint32_t);
+            rayCounters_ = allocateBuffer(metal_, events_, Owner::descriptor, bytes);
+            if (!rayCounters_) {
+                throw shader::Error("ray counter buffer");
+            }
+            std::memset(rayCounters_.contents, 0, bytes);
+            rayCounters_.label = @"Martini query counters";
+        }
+        return rayCounters_;
+    }
+    MetalBackend backend_;
     std::atomic_bool newer_ = false, removed_ = false;
     std::shared_ptr<Events> events_;
     std::shared_ptr<UploadBlocks> uploadBlocks_ = std::make_shared<UploadBlocks>();
@@ -1242,6 +1284,9 @@ class GraphicsDevice {
         std::scoped_lock guard(self.lock_);
         if (!self.metal_) {
             self.metal_ = MTLCreateSystemDefaultDevice();
+            if (self.metal_ && !self.backend_.open(self.metal_)) {
+                self.metal_ = nil;
+            }
             if (self.metal_) {
                 self.compiler_.open(self.metal_, self.events_, self.host_.diagnostic());
                 self.shaders_.files = self.compiler_.files();
@@ -1342,7 +1387,7 @@ class GraphicsDevice {
         auto queue = std::make_shared<Record>();
         queue->value = desc->kind;
         queue->data().desc = *desc;
-        queue->data().queue = [self.metal_ newCommandQueue];
+        queue->data().queue = self.backend_.makeQueue();
         if (!queue->data().queue) {
             return fail;
         }
@@ -1415,7 +1460,7 @@ class GraphicsDevice {
         }
     }
     id<MTLCommandBuffer> guestCommand(id<MTLCommandQueue> queue) const {
-        if (!inspectWork_ || !host_.diagnostic()) {
+        if ((!inspectWork_ || !host_.diagnostic()) && !backend_.traceFails(frame_.load(), true)) {
             return [queue commandBuffer];
         }
         auto desc = [MTLCommandBufferDescriptor new];
@@ -1423,7 +1468,7 @@ class GraphicsDevice {
         return [queue commandBufferWithDescriptor:desc];
     }
     void labelWork(id<MTLCommandEncoder> encoder, const Pipeline& pipeline) const {
-        if (!inspectWork_ || !host_.diagnostic()) {
+        if ((!inspectWork_ || !host_.diagnostic()) && !backend_.traceFails(frame_.load(), false)) {
             return;
         }
         auto label = [NSMutableString stringWithString:pipeline.compute ? @"compute" : @"render"];
@@ -1955,7 +2000,8 @@ class GraphicsDevice {
         auto& p = recording(list);
         std::scoped_lock lock(p.lock);
         p.bindings.colors = std::move(colors);
-        p.bindings.depth = std::move(dsv);
+        static const bool noDepth = std::getenv("BAREMETAL_DEBUG_NO_DEPTH_ATTACH") != nullptr;
+        p.bindings.depth = noDepth ? decltype(dsv){} : std::move(dsv);
     }
     static void clear(Object* list, ClearTarget action, uint32_t count, const TargetRect* rects) {
         if (!action.view.resource || count > 65536 || (count && !rects)) {
@@ -2178,6 +2224,56 @@ class GraphicsDevice {
         slots[47] = host_.method("ii>v", indexBuffer);
         slots[48] = host_.method("iwwi>v", vertexBuffers);
     }
+    bool skippedDraw(const Pipeline& pipeline, ShaderWork::Kind kind) const {
+        static const bool indexed = std::getenv("BAREMETAL_DEBUG_ONLY_INDEXED") != nullptr;
+        static const bool alternate = std::getenv("BAREMETAL_SKIP_DRAWS_ALTERNATE") != nullptr;
+        static const auto hashes = [] {
+            auto input = std::getenv("BAREMETAL_SKIP_DRAWS");
+            return parseSkipHashes(input ? input : "");
+        }();
+        if (kind == ShaderWork::draw && indexed) {
+            return true;
+        }
+        if (hashes.empty() || (alternate && presents_.load(std::memory_order_relaxed) % 2)) {
+            return false;
+        }
+        return pipeline.hasShader(hashes);
+    }
+    static auto depthSuffixes() {
+        std::vector<std::pair<std::string, bool>> suffixes;
+        auto input = std::getenv("BAREMETAL_DEBUG_DEPTH_ALWAYS");
+        std::string_view text = input ? input : "";
+        while (!text.empty()) {
+            auto split = text.find(',');
+            auto h = text.substr(0, split);
+            text.remove_prefix(split == text.npos ? text.size() : split + 1);
+            bool write = h.ends_with("+w");
+            if (write) {
+                h.remove_suffix(2);
+            }
+            if (!h.empty()) {
+                suffixes.emplace_back(h, write);
+            }
+        }
+        return suffixes;
+    }
+    static void depthOverride(Pipeline& program) {
+        static const auto list = depthSuffixes();
+        if (list.empty() || program.compute) {
+            return;
+        }
+        for (auto& stage : program.shaders) {
+            auto it = std::ranges::find_if(
+                list, [&](auto& entry) { return stage->hash.ends_with(entry.first); });
+            if (it != list.end()) {
+                auto& depth = program.settings.depth;
+                depth[0] = 1;
+                depth[1] = it->second;
+                depth[2] = 8;
+                return;
+            }
+        }
+    }
     static void issue(Object* list, ShaderWork::Kind kind, std::array<uint32_t, 5> args,
                       IndirectRecords records = {}) {
         auto& p = recording(list);
@@ -2187,7 +2283,7 @@ class GraphicsDevice {
             return;
         }
         auto& program = *p.pipeline->data().program;
-        if (program.skipped()) {
+        if (program.skipped() || (!program.compute && p.device->skippedDraw(program, kind))) {
             return;
         }
         if (program.compute != (kind == ShaderWork::dispatch)) {
@@ -2702,6 +2798,110 @@ class GraphicsDevice {
         resources_[11] = host_.method("i>i", +[](Object* obj) { return obj->data().address; });
         resources_[14] = host_.method("iii>w", properties);
         host_.requireMethods(resources_, "D3D12Resource");
+    }
+    // gfx.rs::encode_color_clear_rects. Queues execute independently; share
+    // scratch across ordered commands only, retaining it through completion.
+    struct ClearScratch {
+        id<MTLTexture> tex = nil;
+        std::unique_ptr<Allocation> charge;
+    };
+    std::mutex clearCacheLock_;
+    using ClearKey = std::array<NSUInteger, 4>;
+    std::map<ClearKey, std::shared_ptr<ClearScratch>> clearCache_;
+    void trimClearCache() {
+        if (clearCache_.size() < 64) {
+            return;
+        }
+        for (auto& [_, old] : clearCache_) {
+            if (old->charge) {
+                old->charge->defer();
+            }
+        }
+        clearCache_.clear();
+    }
+    id<MTLTexture> clearScratch(id<MTLCommandBuffer> command, MTLPixelFormat format, size_t w,
+                                size_t h) {
+        auto width = std::bit_ceil(w), height = std::bit_ceil(h);
+        ClearKey key{reinterpret_cast<NSUInteger>((__bridge void*)command.commandQueue), format,
+                     width, height};
+        std::scoped_lock lock(clearCacheLock_);
+        auto it = clearCache_.find(key);
+        if (it == clearCache_.end()) {
+            auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                        width:width
+                                                                       height:height
+                                                                    mipmapped:NO];
+            d.storageMode = MTLStorageModePrivate;
+            d.usage = MTLTextureUsageRenderTarget;
+            auto entry = std::make_shared<ClearScratch>();
+            entry->tex = [metal_ newTextureWithDescriptor:d];
+            if (!entry->tex) {
+                return nil;
+            }
+            if (events_ && events_->enabled()) {
+                entry->charge =
+                    std::make_unique<Allocation>(*events_, Owner::target, entry->tex.allocatedSize);
+            }
+            trimClearCache();
+            it = clearCache_.emplace(key, entry).first;
+        }
+        auto held = it->second;
+        auto events = events_;
+        [command addCompletedHandler:^(id<MTLCommandBuffer>) {
+            (void)events;
+            (void)held;
+        }];
+        return held->tex;
+    }
+    // gfx.rs::detile_from_pool / detile_batch. Each grid point is one
+    // format element (a 4x4 block for BC). The same XG bit equations drive
+    // DetilePlan::offset and this kernel, including the packed tail.
+    std::once_flag detileOnce_;
+    id<MTLComputePipelineState> detileState_ = nil;
+    id<MTLComputePipelineState> detileState() {
+        std::call_once(detileOnce_, [this] {
+            static constexpr auto source = R"msl(
+#include <metal_stdlib>
+using namespace metal;
+struct Mip {
+    ulong start, limit, destination;
+    uint row, bytes, blockW, blockH, shift, blocks, tailX, tailY, baseXor, rotateNibbles;
+    uint xBits[12], yBits[12];
+};
+kernel void untile(device const uchar* src [[buffer(0)]], device uchar* dst [[buffer(1)]],
+                   constant Mip& m [[buffer(2)]], uint2 id [[thread_position_in_grid]]) {
+    uint x = id.x + m.tailX, y = id.y + m.tailY, bits = m.baseXor;
+    for (uint i = 0; i < 12; ++i) {
+        if ((x >> i) & 1u) bits ^= m.xBits[i];
+        if ((y >> i) & 1u) bits ^= m.yBits[i];
+    }
+    ulong tile = ulong(y / m.blockH) * m.blocks + x / m.blockW;
+    ulong offset = m.start + (tile << m.shift) + bits;
+    ulong outAt = m.destination + ulong(id.y) * m.row + ulong(id.x) * m.bytes;
+    if (offset > m.limit || m.limit - offset < m.bytes) return;
+    if (m.rotateNibbles) {
+        uint v = src[offset] | (uint(src[offset + 1]) << 8);
+        dst[outAt] = uchar((v << 4) | (v >> 12));
+        dst[outAt + 1] = uchar(v >> 4);
+        return;
+    }
+    for (uint i = 0; i < m.bytes; ++i) dst[outAt + i] = src[offset + i];
+}
+)msl";
+            NSError* failure = nil;
+            auto library = [metal_ newLibraryWithSource:[NSString stringWithUTF8String:source]
+                                                options:nil
+                                                  error:&failure];
+            auto fn = [library newFunctionWithName:@"untile"];
+            if (fn) {
+                detileState_ = [metal_ newComputePipelineStateWithFunction:fn error:&failure];
+            }
+            if (!detileState_) {
+                std::fprintf(stderr, "Metal texture detile unavailable: %s\n",
+                             failure.localizedDescription.UTF8String ?: "missing kernel");
+            }
+        });
+        return detileState_;
     }
     struct TexturePlacement {
         uint64_t address;
@@ -3804,6 +4004,7 @@ class GraphicsDevice {
             }
         }
         if (!program.shaders.empty()) {
+            depthOverride(program);
             startKnownPipeline(obj);
         }
         return expose(std::move(obj), pipelines_.data(), out);
@@ -3884,6 +4085,7 @@ class GraphicsDevice {
                 std::fprintf(stderr, "unknown graphics variant tag=%u\n", tag);
             }
         }
+        depthOverride(*obj->program);
         return self.expose(std::move(obj), self.pipelines_.data(), out);
     }
     static void setPipeline(Object* list, Object* pipeline) {
@@ -4127,10 +4329,7 @@ class GraphicsDevice {
             }
             auto size =
                 (data.resource.width + extra + vm_page_size - 1) & ~size_t(vm_page_size - 1);
-            data.buffer = [metal_ newBufferWithBytesNoCopy:reinterpret_cast<void*>(address - extra)
-                                                    length:size
-                                                   options:MTLResourceStorageModeShared
-                                               deallocator:nil];
+            data.buffer = backend_.alias(reinterpret_cast<void*>(address - extra), size);
             trackBuffer(data.buffer);
             data.bufferOffset = extra;
         }
@@ -4607,17 +4806,43 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         static MTLOrigin origin(const CopyEndpoint& point) {
             return MTLOriginMake(point.origin[0], point.origin[1], point.origin[2]);
         }
-        BufferSlice transfer(const CopyEndpoint& p, MTLSize size) {
-            auto f = p.element();
-            auto block = f.block;
-            auto rows = (size.height + block - 1) / block;
-            auto length = (size.depth - 1) * p.imagePitch() + (rows - 1) * p.footprint.rowPitch +
-                          ((size.width + block - 1) / block) * f.bytes;
+        struct TransferRows : BufferSlice {
+            size_t row = 0, image = 0;
+        };
+        // gfx.rs::fits_buffer_transfer. Validate the guest footprint before
+        // converting it to the physical texture's dimensions and pitches.
+        TransferRows transfer(const CopyEndpoint& p, MTLSize size, id<MTLTexture> tex,
+                              MTLSize region) {
+            auto footprint = p.footprint;
+            if (pixelFormat(footprint.format) == MTLPixelFormatDepth32Float_Stencil8) {
+                footprint.format = 39;
+            }
+            auto span = footprint.span(
+                p.origin, {uint32_t(size.width), uint32_t(size.height), uint32_t(size.depth)});
             auto& data = p.resource->data();
-            if (!validRange(data, p.offset(), length)) {
+            if (!span || !validRange(data, footprint.offset, span->end)) {
                 return {};
             }
-            return device.slice(data, p.offset(), length);
+            auto length = span->end - span->begin;
+            auto bytes = device.slice(data, footprint.offset + span->begin, length);
+            if (!bytes.buffer || bytes.offset > bytes.buffer.length ||
+                length > bytes.buffer.length - bytes.offset) {
+                return {};
+            }
+            auto format = tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8
+                              ? Element{4}
+                              : textureBlock(tex.pixelFormat);
+            size_t row = footprint.rowPitch, image = p.imagePitch();
+            if (!transferNeed(format, {region.width, region.height, region.depth}, row, image,
+                              length) ||
+                bytes.offset % format.bytes || row % format.bytes) {
+                return {};
+            }
+            if (tex.textureType == MTLTextureType1D || tex.textureType == MTLTextureType1DArray) {
+                return {bytes, 0, 0};
+            }
+            return {bytes, row,
+                    region.depth > 1 || tex.textureType == MTLTextureType3D ? image : 0};
         }
         id<MTLTexture> select(const CopyEndpoint& point, bool preserve, bool writes = false) {
             auto& data = point.resource->data();
@@ -4634,15 +4859,18 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                    size.depth != desc.depth || mipCount(desc) != 1;
         }
         bool upload(const CopyEndpoint& s, const CopyEndpoint& d, MTLSize from, MTLSize size) {
-            auto src = transfer(s, from);
             auto dst = select(d, partialWrite(d, size), true);
-            if (!src.buffer || !dst) {
+            if (!d.fits(dst, size)) {
+                return false;
+            }
+            auto src = transfer(s, from, dst, size);
+            if (!src.buffer) {
                 return false;
             }
             [blit copyFromBuffer:src.buffer
                        sourceOffset:src.offset
-                  sourceBytesPerRow:s.footprint.rowPitch
-                sourceBytesPerImage:size.depth > 1 ? s.imagePitch() : 0
+                  sourceBytesPerRow:src.row
+                sourceBytesPerImage:src.image
                          sourceSize:size
                           toTexture:dst
                    destinationSlice:d.slice
@@ -4654,8 +4882,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         bool readback(const CopyEndpoint& s, const CopyEndpoint& d, MTLSize size, MTLSize to) {
             auto src = select(s, true);
-            auto dst = transfer(d, to);
-            if (!src || !dst.buffer) {
+            if (!s.fits(src, size)) {
+                return false;
+            }
+            auto dst = transfer(d, to, src, size);
+            if (!dst.buffer) {
                 return false;
             }
             [blit copyFromTexture:src
@@ -4665,8 +4896,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                               sourceSize:size
                                 toBuffer:dst.buffer
                        destinationOffset:dst.offset
-                  destinationBytesPerRow:d.footprint.rowPitch
-                destinationBytesPerImage:size.depth > 1 ? d.imagePitch() : 0
+                  destinationBytesPerRow:dst.row
+                destinationBytesPerImage:dst.image
                                  options:depthPlane(src)];
             return true;
         }
@@ -5053,11 +5284,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 if (!readGuest(address, sample) || !readGuest(address + length - 1, sample)) {
                     throw shader::Error("unmapped buffer view");
                 }
-                alias =
-                    [device.metal_ newBufferWithBytesNoCopy:reinterpret_cast<void*>(address - extra)
-                                                     length:bytes
-                                                    options:MTLResourceStorageModeShared
-                                                deallocator:nil];
+                alias = device.backend_.alias(reinterpret_cast<void*>(address - extra), bytes);
                 if (!alias) {
                     throw shader::Error("Metal buffer alias");
                 }
@@ -5740,8 +5967,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto pitch = job.pitch;
             auto slice = pitch * addr.height;
             auto depth = tex.textureType == MTLTextureType3D ? addr.depth : 1u;
-            auto region = MTLRegionMake3D(0, 0, 0, std::max(tex.width >> n, 1UL),
-                                          std::max(tex.height >> n, 1UL), depth);
+            auto width = std::max(tex.width >> n, 1UL), height = std::max(tex.height >> n, 1UL);
+            if (!transferNeed(textureBlock(tex.pixelFormat), {width, height, depth}, pitch, slice,
+                              job.bytes / tex.arrayLength)) {
+                throw shader::Error("undersized texture upload");
+            }
+            auto region = MTLRegionMake3D(0, 0, 0, width, height, depth);
             bool line =
                 tex.textureType == MTLTextureType1D || tex.textureType == MTLTextureType1DArray;
             for (unsigned k = 0; k < tex.arrayLength; k++) {
@@ -5768,7 +5999,14 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto start = rows.first * block;
             auto height =
                 std::min<NSUInteger>(std::max(tex.height >> n, 1UL) - start, rows.count * block);
-            auto size = MTLSizeMake(std::max(tex.width >> n, 1UL), height, depth);
+            auto width = std::max(tex.width >> n, 1UL);
+            auto span = job.bytes / tex.arrayLength;
+            if (rows.first >= addr.height || rows.first * pitch >= span ||
+                !transferNeed(textureBlock(tex.pixelFormat), {width, height, depth}, pitch, slice,
+                              span - rows.first * pitch)) {
+                throw shader::Error("undersized texture blit");
+            }
+            auto size = MTLSizeMake(width, height, depth);
             for (unsigned k = 0; k < tex.arrayLength; k++) {
                 [blit copyFromBuffer:buf
                            sourceOffset:job.start + k * slice + rows.first * pitch
@@ -5846,9 +6084,25 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         // A pool-backed source is one continuous allocation. The retained
         // pointer is an alias of host-owned memory, never a guest address.
-        using PoolSource = std::shared_ptr<uint8_t>;
-        using Detiler = PoolDetiler<PoolSource, id<MTLTexture>>;
-        Detiler detiler{};
+        struct PoolSource {
+            std::shared_ptr<uint8_t> bytes;
+            size_t length, offset;
+        };
+        using PoolEntry = PoolUpload<PoolSource, id<MTLTexture>>;
+        struct DetileArgs {
+            uint64_t start, limit, destination;
+            uint32_t row, bytes, blockW, blockH, shift, blocks, tailX, tailY, baseXor,
+                rotateNibbles;
+            std::array<uint32_t, 12> xBits, yBits;
+        };
+        static_assert(sizeof(DetileArgs) == 160);
+        struct DetileRegion {
+            id<MTLBuffer> source;
+            id<MTLTexture> dest;
+            DetileMip mip;
+            DetileArgs params;
+        };
+        id<MTLBuffer> detileScratch = nil;
         PoolSource detileSource(uint64_t at, size_t size) {
             auto& pool = poolSnapshot();
             auto it = std::ranges::upper_bound(pool, at, {}, &Host::GpuMapping::address);
@@ -5860,18 +6114,133 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (offset >= range.size || size > range.size - offset) {
                 return {};
             }
-            return PoolSource(range.backing, range.backing.get() + offset);
+            return {range.backing, range.size, offset};
+        }
+        id<MTLBuffer> detileBuffer(const PoolEntry& entry, size_t& offset) {
+            auto storage = entry.buffer.bytes;
+            auto base = reinterpret_cast<uintptr_t>(storage.get());
+            auto ptr = reinterpret_cast<uintptr_t>(entry.title);
+            auto page = vm_page_size;
+            if (!base || ptr < base || ptr - base >= entry.buffer.length || (base % page)) {
+                return nil;
+            }
+            offset = (ptr - base) % page;
+            auto start = ptr - base - offset;
+            auto available = (entry.buffer.length - start) / page * page;
+            if (offset > available || entry.plan.tiledSize > available - offset) {
+                return nil;
+            }
+            auto length = (offset + entry.plan.tiledSize + page - 1) / page * page;
+            if (length > device.metal_.maxBufferLength) {
+                return nil;
+            }
+            return [device.metal_ newBufferWithBytesNoCopy:storage.get() + start
+                                                    length:length
+                                                   options:MTLResourceStorageModeShared
+                                               deallocator:^(void*, NSUInteger) { (void)storage; }];
+        }
+        bool detileRegions(const PoolEntry& entry, std::vector<DetileRegion>& regions,
+                           size_t& size) {
+            size_t offset = 0;
+            auto src = detileBuffer(entry, offset);
+            auto tex = entry.texture;
+            const auto& p = entry.plan;
+            auto format = textureBlock(tex.pixelFormat);
+            if (!src || p.elementBytes != format.bytes || !p.blockW || !p.blockH) {
+                return false;
+            }
+            for (const auto& mip : p.mips) {
+                auto row = (size_t(mip.elemW) * p.elementBytes + 255) & ~size_t(255);
+                auto bytes = row * mip.elemH;
+                if (mip.hostMip >= tex.mipmapLevelCount || mip.hostSlice >= tex.arrayLength ||
+                    row > UINT32_MAX || bytes > device.metal_.maxBufferLength - size ||
+                    !transferNeed(format, {mip.texW, mip.texH, 1}, row, 0, bytes)) {
+                    return false;
+                }
+                DetileArgs args{offset + mip.srcOffset,
+                                offset + p.tiledSize,
+                                size,
+                                uint32_t(row),
+                                p.elementBytes,
+                                p.blockW,
+                                p.blockH,
+                                p.blockLog2,
+                                mip.pitchBlocks,
+                                mip.tailX,
+                                mip.tailY,
+                                mip.baseXor,
+                                p.rotateB4G4R4A4,
+                                p.xBits,
+                                p.yBits};
+                regions.push_back({src, tex, mip, args});
+                size += bytes;
+            }
+            return true;
+        }
+        bool detileBatch(std::span<const PoolEntry> uploads) {
+            std::vector<DetileRegion> regions;
+            size_t size = 0;
+            for (const auto& entry : uploads) {
+                if (!detileRegions(entry, regions, size)) {
+                    return false;
+                }
+            }
+            if (!size) {
+                return true;
+            }
+            auto state = device.detileState();
+            if (!state) {
+                return false;
+            }
+            if (detileScratch.length < size) {
+                detileScratch = allocateBuffer(device.metal_, device.events_, Owner::upload, size);
+            }
+            if (!detileScratch) {
+                return false;
+            }
+            end();
+            auto enc = [command computeCommandEncoder];
+            if (!enc) {
+                return false;
+            }
+            enc.label = @"Texture detile";
+            [enc setComputePipelineState:state];
+            [enc setBuffer:detileScratch offset:0 atIndex:1];
+            for (const auto& region : regions) {
+                [enc setBuffer:region.source offset:0 atIndex:0];
+                [enc setBytes:&region.params length:sizeof(DetileArgs) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(region.mip.elemW, region.mip.elemH, 1)
+                    threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            }
+            [enc endEncoding];
+            blit = [command blitCommandEncoder];
+            if (!blit) {
+                return false;
+            }
+            for (const auto& region : regions) {
+                const auto& mip = region.mip;
+                [blit copyFromBuffer:detileScratch
+                           sourceOffset:region.params.destination
+                      sourceBytesPerRow:region.params.row
+                    sourceBytesPerImage:0
+                             sourceSize:MTLSizeMake(mip.texW, mip.texH, 1)
+                              toTexture:region.dest
+                       destinationSlice:mip.hostSlice
+                       destinationLevel:mip.hostMip
+                      destinationOrigin:MTLOriginMake(0, 0, 0)];
+            }
+            return true;
         }
         bool tryPoolDetile(Payload& data, id<MTLTexture> tex, const TextureLayout& layout,
                            std::span<const uint8_t> snapshot) {
             const auto& desc = data.resource;
-            if ((!detiler.batch && !detiler.single) || data.probe.sparse ||
+            if (data.probe.sparse || data.probe.first > data.droppedLevels ||
                 layout.size < (16u << 10) || desc.dimension != 3 || desc.samples != 1 ||
                 desc.layout == 1 || depthFormat(tex.pixelFormat)) {
                 return false;
             }
             auto source = detileSource(data.address, layout.size);
-            if (!source) {
+            if (!source.bytes) {
                 return false;
             }
             auto plan = DetilePlan::build(desc, layout, snapshot, data.droppedLevels,
@@ -5883,8 +6252,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 data.probe.forceWhole = true;
                 return false;
             }
-            Detiler::Upload entry{source, source.get(), tex, std::move(*plan)};
-            if (!detiler.detileBatch({&entry, 1}) && !detiler.detileFromPool(entry)) {
+            PoolEntry entry{source, source.bytes.get() + source.offset, tex, std::move(*plan)};
+            if (!detileBatch({&entry, 1})) {
                 return false;
             }
             data.probe.rows.last.clear();
@@ -6686,8 +7055,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return type == MTLTextureType1DArray;
             }
             if (dimension == 6 || dimension == 7) {
-                return type == (dimension == 6 ? MTLTextureType2DMultisample
-                                               : MTLTextureType2DMultisampleArray);
+                return type == MTLTextureType2DMultisample ||
+                       type == MTLTextureType2DMultisampleArray;
             }
             if (dimension == shader::ImageBinding::cube ||
                 dimension == shader::ImageBinding::cubeArray) {
@@ -6708,7 +7077,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 throw shader::Error("invalid cube face range");
             }
             auto available = tex.arrayLength - range.slice;
-            auto faces = std::min<size_t>(array ? range.count : 6u, available);
+            auto faces =
+                std::min<size_t>(range.count, array ? available : std::min<size_t>(6, available));
             faces -= faces % 6;
             if (!faces) {
                 throw shader::Error("invalid cube array size");
@@ -6721,6 +7091,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return MTLTextureTypeCube;
             case shader::ImageBinding::cubeArray:
                 return MTLTextureTypeCubeArray;
+            case 6:
+                return MTLTextureType2DMultisample;
+            case 7:
+                return MTLTextureType2DMultisampleArray;
             case 5:
                 return MTLTextureType2DArray;
             case 1:
@@ -6735,17 +7109,22 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 ref.dimension == shader::ImageBinding::cubeArray) {
                 return cubeSlices(tex, range, ref.dimension == shader::ImageBinding::cubeArray);
             }
+            if (tex.textureType == MTLTextureType3D) {
+                // The shader applies FirstWSlice/WSize within the volume.
+                return NSMakeRange(0, 1);
+            }
             if (range.slice >= tex.arrayLength) {
                 throw shader::Error("array slice offset");
             }
             auto available = tex.arrayLength - range.slice;
-            auto count =
-                hostDimension(ref.dimension) == 1 ? 1UL : std::min<size_t>(range.count, available);
+            auto count = hostDimension(ref.dimension) == 1 || ref.dimension == 6
+                             ? 1UL
+                             : std::min<size_t>(range.count, available);
             return NSMakeRange(range.slice, count);
         }
         static NSRange mipRange(id<MTLTexture> tex, ImageRange range, unsigned dropped) {
             size_t levels = tex.mipmapLevelCount;
-            if (!levels || (!dropped && range.first >= levels)) {
+            if (!levels || size_t(range.first) >= levels + dropped) {
                 throw shader::Error("compute view mip");
             }
             auto end = size_t(range.first) + (range.mips ? range.mips : UINT32_MAX);
@@ -6794,19 +7173,21 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return tex;
             }
             std::scoped_lock lock(data.lock);
-            auto& view = data.imageViews[{format, type, mips.location, mips.length, slices.location,
-                                          slices.length, mapping}];
-            if (!view) {
-                view = [tex newTextureViewWithPixelFormat:format
+            ImageViews::Key key{reinterpret_cast<NSUInteger>((__bridge void*)tex),
+                                format,
+                                type,
+                                mips.location,
+                                mips.length,
+                                slices.location,
+                                slices.length,
+                                mapping};
+            return data.imageViews.get(key, [&] {
+                return [tex newTextureViewWithPixelFormat:format
                                               textureType:type
                                                    levels:mips
                                                    slices:slices
                                                   swizzle:channels(mapping)];
-            }
-            if (!view) {
-                throw shader::Error("compute image view");
-            }
-            return view;
+            });
         }
         static uint32_t typedBufferFormat(const ResolvedBuffer& view) {
             // A 32-bit signed channel transfers its bits unchanged as UINT.
@@ -6936,14 +7317,20 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 auto width = std::max(1UL, tex.width >> level);
                 auto height = std::max(1UL, tex.height >> level);
                 auto depth = std::max(1UL, tex.depth >> level);
+                if (!transferNeed(textureBlock(tex.pixelFormat), {width, height, depth}, row,
+                                  slicePitch, linear.size())) {
+                    return false;
+                }
+                bool line =
+                    tex.textureType == MTLTextureType1D || tex.textureType == MTLTextureType1DArray;
                 auto region = MTLRegionMake3D(0, 0, 0, width, height, depth);
                 // A failed getBytes can leave the destination untouched. Try
                 // both sentinels, so solid 0xa5 is a valid result too.
                 for (uint8_t pattern : {0xa5, 0x5a}) {
                     std::ranges::fill(linear, pattern);
                     [tex getBytes:linear.data()
-                          bytesPerRow:row
-                        bytesPerImage:slicePitch
+                          bytesPerRow:line ? 0 : row
+                        bytesPerImage:line ? 0 : slicePitch
                            fromRegion:region
                           mipmapLevel:level
                                 slice:slice];
@@ -7070,11 +7457,33 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             // alive in the command's completion block, not just this encoder.
             using Resources = std::vector<__unsafe_unretained id<MTLResource>>;
             Resources resources{}, writable{};
+            mutable MetalBackend::Heap residency{};
             NSMutableSet* retained = nil;
+            void addTexture(id<MTLTexture> view) {
+                id<MTLTexture> root = view;
+                while (auto parent = root.parentTexture) {
+                    root = parent;
+                }
+                id<MTLResource> allocation = root.buffer;
+                if (!allocation) {
+                    allocation = root;
+                }
+                add(allocation, (view.usage & MTLTextureUsageShaderWrite) != 0);
+                if (allocation != view) {
+                    [retained addObject:view];
+                }
+            }
             void add(id<MTLResource> resource, bool canWrite = false) {
                 if (![retained containsObject:resource]) {
                     [retained addObject:resource];
                     (canWrite ? writable : resources).push_back(resource);
+                } else if (canWrite) {
+                    auto found = std::find(resources.begin(), resources.end(), resource);
+                    if (found != resources.end()) {
+                        *found = resources.back();
+                        resources.pop_back();
+                        writable.push_back(resource);
+                    }
                 }
             }
         };
@@ -7091,7 +7500,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         static_assert(sizeof(GuestSpan) == 24);
         HeapTable globalTable{};
         static constexpr uint64_t guestPage = 65536;
-        using PoolBuffers = std::map<uint64_t, id<MTLBuffer>>;
+        using PoolBuffers = std::map<uint64_t, MetalBackend::Buffer>;
         void wrapPool(PoolBuffers& buffers, std::shared_ptr<uint8_t> backing, uint64_t size) {
             auto chunk =
                 std::min<uint64_t>(1ull << 31, device.metal_.maxBufferLength) & ~(guestPage - 1);
@@ -7101,16 +7510,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             for (uint64_t offset = 0; offset < size; offset += chunk) {
                 auto* ptr = backing.get() + offset;
                 auto length = std::min(chunk, size - offset);
-                auto buffer = [device.metal_
-                    newBufferWithBytesNoCopy:ptr
-                                      length:length
-                                     options:MTLResourceStorageModeShared
-                                 deallocator:^(void*, NSUInteger) { (void)backing; }];
+                auto buffer = device.backend_.wrap(ptr, length, backing);
                 if (!buffer) {
                     throw shader::Error("Metal guest pool allocation");
                 }
                 buffers.emplace(reinterpret_cast<uint64_t>(ptr), buffer);
-                globalTable.add(buffer);
+                globalTable.add(buffer->buffer);
             }
         }
         // Multiple guest aliases can show the same page. Union contiguous
@@ -7158,12 +7563,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
                 --it;
                 auto offset = ptr - it->first;
-                auto buffer = it->second;
+                auto& buffer = *it->second;
                 if (offset >= buffer.length) {
                     throw shader::Error("invalid guest pool offset");
                 }
                 auto size = std::min<uint64_t>(buffer.length - offset, stop - address);
-                spans.push_back({address, address + size, buffer.gpuAddress + offset});
+                spans.push_back({address, address + size, buffer.address(ptr)});
                 address += size;
                 ptr += size;
             }
@@ -7172,6 +7577,15 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto mappings = device.host_.gpuMappings();
             retainTable(globalTable);
             auto buffers = poolBuffers(mappings);
+            std::vector<MetalBackend::Buffer> allocations;
+            allocations.reserve(buffers.size());
+            for (auto& [base, memory] : buffers) {
+                allocations.push_back(memory);
+            }
+            if (!device.backend_.makeResident(command.commandQueue, allocations)) {
+                throw shader::Error("Metal pool residency");
+            }
+            [command addCompletedHandler:^(id<MTLCommandBuffer>) { (void)allocations; }];
             std::vector<GuestSpan> spans(1);
             spans.reserve(mappings.size() + 1);
             for (auto& range : mappings) {
@@ -7843,7 +8257,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
                 if (auto tex = indexedTexture(it->second, refs)) {
                     entries[slot] = tex.gpuResourceID;
-                    table.add(tex, (tex.usage & MTLTextureUsageShaderWrite) != 0);
+                    table.addTexture(tex);
                     // A UAV or depth slot may transition between consecutive
                     // uses. Do not treat publication as a permanent read.
                     if (!it->second.isUav() && !depthFormat(tex.pixelFormat)) {
@@ -7919,8 +8333,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 bind(mirror->textures, 27, usage);
             }
         }
-        static void declareHeap(const HeapTable& table, unsigned slot, MTLResourceUsage usage,
-                                const auto& declare) {
+        void declareHeap(const HeapTable& table, unsigned slot, MTLResourceUsage usage,
+                         const auto& declare) {
+            if (device.backend_.useHeap(command, table.residency, table.data, table.resources,
+                                        table.writable)) {
+                return;
+            }
             // gfx.rs::use_heaps_encoder splits texture residency by the
             // physical view's writability. Never request write access for a
             // depth SRV or a read-only compressed texture in the same heap.
@@ -7931,7 +8349,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 declare(table.writable, usage);
             }
         }
-        static void bindComputeHeap(id<MTLComputeCommandEncoder> enc, HeapMirror* mirror,
+        void bindComputeHeap(id<MTLComputeCommandEncoder> enc, HeapMirror* mirror,
                                     const shader::MetalProgram& program) {
             bindHeap(mirror, program,
                      [&](const HeapTable& table, unsigned slot, MTLResourceUsage usage) {
@@ -7942,7 +8360,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                              });
                      });
         }
-        static void bindRasterHeap(id<MTLRenderCommandEncoder> enc, HeapMirror* mirror,
+        void bindRasterHeap(id<MTLRenderCommandEncoder> enc, HeapMirror* mirror,
                                    const shader::MetalProgram& program, StageSlot stage) {
             constexpr MTLRenderStages stages[] = {MTLRenderStageVertex, MTLRenderStageFragment,
                                                   MTLRenderStageMesh};
@@ -8066,6 +8484,21 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             end();
             return images;
         }
+        static const ComputePipeline& selectCompute(const ComputePipeline& primary,
+                                                    const ShaderRef& stage) {
+            if (primary.second && stage && secondFormSelected(stage->hash, true)) {
+                return *primary.second;
+            }
+            return primary;
+        }
+        void bindCounts(id<MTLComputeCommandEncoder> enc, const ShaderRef& stage) {
+            if (!stage || !stage->rayCounterBase()) {
+                return;
+            }
+            auto counters = device.rayCounters();
+            [enc setBuffer:counters offset:0 atIndex:22];
+            noteRayCounts({static_cast<const uint32_t*>(counters.contents), 65536});
+        }
         void dispatchWork(const ShaderWork& work) {
             auto& data = work.pipeline->data();
             RenderVariant key;
@@ -8074,7 +8507,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!prepared) {
                 return;
             }
-            auto& pipeline = *prepared.compute;
+            auto stage = data.program->computeShader();
+            auto& pipeline = selectCompute(*prepared.compute, stage);
             twinTables(work.bindings, pipeline.translated, nullptr);
             auto images = sampledImages(work.bindings, true, pipeline.translated);
             auto groups = work.records.args ? UINT32_MAX : work.args[0];
@@ -8103,6 +8537,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                             [enc setSamplerState:state atIndex:i];
                         });
             computeResources(enc, work, pipeline.translated);
+            bindCounts(enc, stage);
             bindComputeHeap(enc, heap, pipeline.translated);
             bindGlobalMemory(enc, pipeline.translated);
             for (size_t i = 0; i < images.size(); ++i) {
@@ -8337,9 +8772,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // uav_clear_regions.rs: the write-only destination need not be renderable.
         void clearRegion(id<MTLTexture> scratch, id<MTLTexture> dest, uint32_t slice,
                          TargetRect rect) {
-            int x = std::max(rect.left, 0), y = std::max(rect.top, 0);
-            int w = std::min(rect.right, int(dest.width)) - x,
-                h = std::min(rect.bottom, int(dest.height)) - y;
+            int x = std::clamp(rect.left, 0, int(dest.width)),
+                y = std::clamp(rect.top, 0, int(dest.height));
+            int w = std::clamp(rect.right, 0, int(dest.width)) - x,
+                h = std::clamp(rect.bottom, 0, int(dest.height)) - y;
             if (w <= 0 || h <= 0) {
                 return;
             }
@@ -8353,22 +8789,37 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                  destinationLevel:0
                 destinationOrigin:MTLOriginMake(x, y, 0)];
         }
+        static std::array<size_t, 2> clearExtent(std::span<const TargetRect> rects,
+                                                 id<MTLTexture> dest) {
+            if (rects.empty()) {
+                return {dest.width, dest.height};
+            }
+            size_t w = 0, h = 0;
+            for (const auto& rect : rects) {
+                auto width = std::clamp(rect.right, 0, int(dest.width)) -
+                             std::clamp(rect.left, 0, int(dest.width));
+                auto height = std::clamp(rect.bottom, 0, int(dest.height)) -
+                              std::clamp(rect.top, 0, int(dest.height));
+                if (width > 0 && height > 0) {
+                    w = std::max(w, size_t(width));
+                    h = std::max(h, size_t(height));
+                }
+            }
+            return {w, h};
+        }
         bool stagedClear(const ClearTarget& action, id<MTLTexture> dest) {
             if ((!(dest.usage & MTLTextureUsageRenderTarget) && !scratchFormat(dest.pixelFormat)) ||
                 action.flags || dest.sampleCount != 1 || dest.textureType == MTLTextureType3D) {
                 return false;
             }
-            auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:dest.pixelFormat
-                                                                        width:dest.width
-                                                                       height:dest.height
-                                                                    mipmapped:NO];
-            d.storageMode = MTLStorageModePrivate;
-            d.usage = MTLTextureUsageRenderTarget;
-            auto scratch = [device.metal_ newTextureWithDescriptor:d];
+            auto [w, h] = clearExtent(action.rects, dest);
+            if (!w || !h) {
+                return true;
+            }
+            auto scratch = device.clearScratch(command, dest.pixelFormat, w, h);
             if (!scratch) {
                 return false;
             }
-            countScratch(scratch, Owner::target);
             ClearTarget clear;
             clear.color = action.color;
             if (!clear.encode(command, scratch)) {

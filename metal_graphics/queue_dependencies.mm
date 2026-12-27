@@ -200,6 +200,117 @@ uint64_t MetalBuffer::address(uint64_t location) const {
     }
     return start + offset;
 }
+namespace {
+struct ResidencyTimer {
+    static bool enabled() {
+        static const bool trace = metalOption("BAREMETAL_TRACE_RESIDENCY");
+        return trace;
+    }
+    struct Measurement {
+        size_t count = 0;
+        double total = 0, longest = 0;
+    };
+    std::mutex lock;
+    uint64_t previous = now();
+    std::map<std::string_view, Measurement> calls;
+    void record(std::string_view name, id<MTLResidencySet> set, uint64_t start) {
+        auto stamp = now();
+        auto ms = double(stamp - start) / 1e6;
+        std::scoped_lock guard(lock);
+        auto& m = calls[name];
+        ++m.count;
+        m.total += ms;
+        m.longest = std::max(m.longest, ms);
+        if (ms > 50) {
+            std::fprintf(stderr, "Metal residency: slow %s %.1f ms\n", name.data(), ms);
+        }
+        if (stamp - previous >= 1'000'000'000) {
+            std::fprintf(stderr, "Metal residency: %zu MiB %zu allocations", size_t(set.allocatedSize >> 20), size_t(set.allocationCount));
+            for (auto& [kind, entry] : calls) {
+                std::fprintf(stderr, " %s %zux %.0f/%.0fms", kind.data(), entry.count, entry.total, entry.longest);
+            }
+            std::fputc('\n', stderr);
+            calls.clear();
+            previous = stamp;
+        }
+    }
+};
+void residencyTimed(const char* name, id<MTLResidencySet> set, auto operation) {
+    if (!ResidencyTimer::enabled()) {
+        return operation();
+    }
+    static ResidencyTimer timer;
+    auto start = now();
+    operation();
+    timer.record(name, set, start);
+}
+void noteAddress(id<MTLBuffer> buffer, const char* name) {
+    if (buffer.length >= (16u << 20) && std::getenv("BAREMETAL_TRACE_GPU_FAILS")) {
+        std::fprintf(stderr, "Metal GPU watch: %s %llx %zu MiB\n", name, buffer.gpuAddress, size_t(buffer.length >> 20));
+    }
+}
+} // namespace
+MetalBuffer::~MetalBuffer() {
+    if (alive->exchange(false, std::memory_order_release)) {
+        ++evictions;
+    }
+    if (resident) {
+        std::scoped_lock guard(resident->lock);
+        auto set = resident->pool;
+        [set removeAllocation:buffer];
+        residencyTimed("pool_commit", set, [&] { [set commit]; });
+    }
+}
+MetalBackend::Buffer MetalBackend::wrap(void* base, size_t bytes, std::shared_ptr<uint8_t> owner) const {
+    if (!base) {
+        return {};
+    }
+    auto memory = [device_ newBufferWithBytesNoCopy:base length:bytes options:MTLResourceStorageModeShared deallocator:^(void*, NSUInteger){ (void)owner; }];
+    noteAddress(memory, "title memory");
+    return memory ? std::make_shared<MetalBuffer>(memory, true) : nullptr;
+}
+id<MTLBuffer> MetalBackend::alias(void* base, size_t bytes, std::shared_ptr<std::atomic_bool> released) const {
+    if (!base) {
+        return nil;
+    }
+    void (^done)(void*, NSUInteger) = nil;
+    if (released) {
+        done = ^(void*, NSUInteger) { released->store(true, std::memory_order_release); };
+    }
+    auto memory = [device_ newBufferWithBytesNoCopy:base length:bytes options:MTLResourceStorageModeShared deallocator:done];
+    noteAddress(memory, "alias");
+    return memory;
+}
+MetalBackend::Buffer MetalBackend::stitch(size_t bytes, std::span<const Piece> pieces) const {
+    auto task = mach_task_self();
+    mach_vm_address_t base = 0;
+    if (!bytes || mach_vm_allocate(task, &base, bytes, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+        return {};
+    }
+    // The final Metal reference owns the remaps. A refused piece or buffer also unmaps them.
+    std::shared_ptr<void> range(reinterpret_cast<void*>(base), [bytes](void* ptr) {
+        mach_vm_deallocate(mach_task_self(), reinterpret_cast<uint64_t>(ptr), bytes);
+    });
+    for (auto [offset, source, length] : pieces) {
+        if (offset > bytes || length > bytes - offset || ((offset | length | uintptr_t(source)) % vm_page_size)) {
+            return {};
+        }
+        auto dest = base + offset;
+        vm_prot_t current = 0, maximum = 0;
+        auto result = mach_vm_remap(task, &dest, length, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                                    task, reinterpret_cast<uint64_t>(source), false, &current, &maximum, VM_INHERIT_SHARE);
+        if (result != KERN_SUCCESS || dest != base + offset) {
+            return {};
+        }
+    }
+    auto memory = [device_ newBufferWithBytesNoCopy:range.get() length:bytes options:MTLResourceStorageModeShared deallocator:^(void*, NSUInteger){ (void)range; }];
+    return memory ? std::make_shared<MetalBuffer>(memory) : nullptr;
+}
+MetalBackend::Buffer MetalBackend::host(size_t bytes) const {
+    auto memory = [device_ newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    noteAddress(memory, "host buffer");
+    return memory ? std::make_shared<MetalBuffer>(memory) : nullptr;
+}
 MetalBackend::Mode MetalBackend::residencyMode(const char* setting, bool supported, uint64_t bytes) {
     if (!supported) {
         return {};
@@ -304,6 +415,83 @@ bool MetalBackend::open(id<MTLDevice> device) {
 }
 id<MTLCommandQueue> MetalBackend::makeQueue() const {
     return MetalQueue::make(device_, mode_.heaps && !mode_.pool);
+}
+bool MetalBackend::makeResident(id<MTLCommandQueue> queue, std::span<const Buffer> buffers) {
+    if (!mode_.pool) {
+        return true;
+    }
+    std::scoped_lock guard(sets_->lock);
+    if (!sets_->pool) {
+        sets_->pool = [device_ newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+    }
+    auto set = sets_->pool;
+    auto owner = serialFor(queue);
+    if (!set || !owner) {
+        return false;
+    }
+    std::vector<__unsafe_unretained id<MTLAllocation>> additions;
+    for (auto& item : buffers) {
+        if (item->pool && !item->isResident.exchange(true)) {
+            additions.push_back(item->buffer);
+            item->resident = sets_;
+        }
+    }
+    if (!additions.empty()) {
+        [set addAllocations:additions.data() count:additions.size()];
+        sets_->counts.added += additions.size();
+        residencyTimed("pool_commit", set, [&] { [set commit]; });
+    }
+    if (!owner->ordered.exchange(true)) {
+        [queue addResidencySet:set];
+        ++sets_->counts.queues;
+    }
+    return true;
+}
+bool MetalBackend::useHeap(id<MTLCommandBuffer> command, Heap& heap, id<MTLBuffer> data,
+                           Resources reads, Resources writes) {
+    if (!mode_.heaps || !data) {
+        return false;
+    }
+    bool first = !heap.set;
+    if (!first && reads.size() == heap.reads && writes.size() == heap.writes) {
+        return true;
+    }
+    if (first) {
+        heap.set = [device_ newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+        if (!heap.set) {
+            return false;
+        }
+        [heap.set addAllocation:data];
+    }
+    auto set = heap.set;
+    for (auto resource : reads.subspan(heap.reads)) {
+        [set addAllocation:resource];
+    }
+    for (auto resource : writes.subspan(heap.writes)) {
+        [set addAllocation:resource];
+    }
+    residencyTimed("heap_commit", set, [&] { [set commit]; });
+    if (sets_->request) {
+        residencyTimed("request", set, [&] { [set requestResidency]; });
+    }
+    if (first) {
+        [command useResidencySet:set];
+        if (sets_->request) {
+            [command addCompletedHandler:^(id<MTLCommandBuffer>) { [set endResidency]; }];
+        }
+    }
+    std::scoped_lock guard(sets_->lock);
+    auto& c = sets_->counts;
+    auto added = reads.size() + writes.size() - heap.reads - heap.writes;
+    c.setAdds += first + added;
+    c.entryWrites += added;
+    c.heapEntries = std::max<uint64_t>(c.heapEntries, reads.size() + writes.size());
+    c.heapAllocations = std::max<uint64_t>(c.heapAllocations, set.allocationCount);
+    c.heapSetBytes = std::max<uint64_t>(c.heapSetBytes, set.allocatedSize);
+    c.requests += sets_->request;
+    heap.reads = reads.size();
+    heap.writes = writes.size();
+    return true;
 }
 MetalBackend::Counts MetalBackend::counts() const {
     std::scoped_lock guard(sets_->lock);

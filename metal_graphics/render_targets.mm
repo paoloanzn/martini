@@ -752,9 +752,7 @@ bool CopyEndpoint::describe(const CopyLocation& location, const ResourceDesc& de
     if (buffer) {
         footprint = location.footprint;
         auto f = element();
-        return desc.dimension == 1 && f.bytes &&
-               footprint.rowPitch >=
-                   uint64_t(f.bytes) * ((footprint.width + f.block - 1) / f.block);
+        return desc.dimension == 1 && f.bytes && footprint.rowPitch >= f.rowBytes(footprint.width);
     }
     if (location.kind || desc.dimension < 2 || desc.dimension > 4) {
         return false;
@@ -784,12 +782,25 @@ Element CopyEndpoint::element() const {
 }
 uint64_t CopyEndpoint::imagePitch() const {
     auto block = element().block;
-    return uint64_t(footprint.rowPitch) * ((footprint.height + block - 1) / block);
+    return uint64_t(footprint.rowPitch) * ((uint64_t(footprint.height) + block - 1) / block);
 }
 uint64_t CopyEndpoint::offset() const {
     auto f = element();
     return footprint.offset + uint64_t(origin[0] / f.block) * f.bytes +
            uint64_t(origin[1] / f.block) * footprint.rowPitch + origin[2] * imagePitch();
+}
+// gfx.rs::fits_region validates the actual host allocation. A placement may
+// outlive the dimensions of the resource through which it was recorded.
+bool CopyEndpoint::fits(id<MTLTexture> tex, MTLSize size) const {
+    if (!tex || level >= tex.mipmapLevelCount || slice >= tex.arrayLength) {
+        return false;
+    }
+    auto axis = [&](size_t dimension, size_t start, size_t count) {
+        auto available = std::max(1UL, dimension >> level);
+        return count && start < available && count <= available - start;
+    };
+    return axis(tex.width, origin[0], size.width) && axis(tex.height, origin[1], size.height) &&
+           axis(tex.depth, origin[2], size.depth);
 }
 bool CopyEndpoint::contains(const std::array<uint32_t, 3>& area) const {
     const uint32_t extent[]{footprint.width, footprint.height, footprint.depth};
@@ -980,6 +991,19 @@ bool TextureCopy::encode(id<MTLBlitCommandEncoder> blit, id<MTLTexture> src, id<
     auto from = MTLOriginMake(source.origin[0], source.origin[1], source.origin[2]);
     auto to = MTLOriginMake(dest.origin[0], dest.origin[1], dest.origin[2]);
     auto size = MTLSizeMake(area[0], area[1], area[2]);
+    auto converted = MTLSizeMake(destinationArea[0], destinationArea[1], destinationArea[2]);
+    if (!source.fits(src, size) || !dest.fits(dst, converted)) {
+        return false;
+    }
+    if (src.pixelFormat != dst.pixelFormat && colorCastable(src.pixelFormat, dst.pixelFormat)) {
+        if (src.textureType != dst.textureType) {
+            return false;
+        }
+        src = [src newTextureViewWithPixelFormat:dst.pixelFormat];
+        if (!src) {
+            return false;
+        }
+    }
     if (src.pixelFormat == dst.pixelFormat) {
         [blit copyFromTexture:src
                   sourceSlice:source.slice
@@ -998,6 +1022,9 @@ bool TextureCopy::encode(id<MTLBlitCommandEncoder> blit, id<MTLTexture> src, id<
     auto element = source.element();
     auto row = element.rowBytes(size.width);
     auto image = row * ((size.height + element.block - 1) / element.block);
+    if (image > src.device.maxBufferLength / size.depth) {
+        return false;
+    }
     scratch = [src.device newBufferWithLength:std::max<NSUInteger>(16, image * size.depth)
                                       options:MTLResourceStorageModePrivate];
     if (!scratch) {
@@ -1014,7 +1041,6 @@ bool TextureCopy::encode(id<MTLBlitCommandEncoder> blit, id<MTLTexture> src, id<
           destinationBytesPerRow:row
         destinationBytesPerImage:pitch
                          options:depthPlane(src)];
-    auto converted = MTLSizeMake(destinationArea[0], destinationArea[1], destinationArea[2]);
     [blit copyFromBuffer:scratch
                sourceOffset:0
           sourceBytesPerRow:row

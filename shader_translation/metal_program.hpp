@@ -157,6 +157,8 @@ constexpr uint32_t quadMask(uint64_t samples) {
     }
     return bits;
 }
+// Include the effective native translation options in persistent MSL cache keys.
+uint64_t nativeOptionKey();
 bool quadMaskEnabled();
 bool earlyDepthEnabled();
 // Shared by the two stages of an oversized mesh pipeline. Each entry is
@@ -164,6 +166,13 @@ bool earlyDepthEnabled();
 using RasterWidths = std::array<unsigned, 32>;
 MetalProgram computeProgram(const Program& stage, const RegisterValues& values,
                             const RasterWidths* link = nullptr);
+// Shader options are per translation: compiling B must not change A or other workers.
+struct ComputeOptions {
+    uint32_t additional = 0;
+    std::optional<unsigned> rayCounters;
+};
+MetalProgram computeProgram(const Program& stage, const RegisterValues& values,
+                            const RasterWidths* link, ComputeOptions options);
 MetalProgram metalProgram(Program::Stage stage, const RegisterValues& values,
                           std::span<const RootParameter> roots = {}, uint32_t pixelAddress = 0,
                           std::span<const VertexAttribute> attributes = {},
