@@ -2071,7 +2071,8 @@ void testClear(GuestObject root, GuestObject queue, GuestObject fence, unsigned 
 }
 GuestObject testComputePipeline(GuestObject device) {
     constexpr GuestIid pipelineId{0x4c6ff624765a30f3, 0x45246248e9ac28a8};
-    uint32_t registers[] = {0, 0, 0, 8 | (8 << 16), 1 | (16 << 16), 3, 6 | (1 << 11)};
+    // Bit 20 of word 4 would ask for 32 lanes. The code below needs 64.
+    uint32_t registers[] = {0, 0, 0, 8 | (8 << 16), 1, 3, 6 | (1 << 11)};
     // Copy RGB from the tiled image. Source alpha from s2, a root constant,
     // so descriptor reads alone cannot produce a passing readback. Before it,
     // three rounds count to max(1, y) in a loop that each half of the wave
