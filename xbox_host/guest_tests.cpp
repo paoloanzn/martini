@@ -1546,7 +1546,29 @@ void meshRectangle(GuestObject root, GuestObject l, GuestObject args, unsigned o
     check(!GuestObject{root.host, pipeline}(2), "release recorded mesh pipeline");
 }
 struct LoopSamples {
-    std::array<std::vector<uint8_t>, 2> pixels;
+    std::vector<uint8_t> pixels;
+    void bindMips(GuestObject root, uint64_t at) {
+        // Both views name one backing. The coarse binding must not prevent
+        // the finer binding later in the same list from faulting in mip zero.
+        xbox::ResourceDesc image{3, 0, 256, 256, 1, 9, 28, 1, 0, 261, 0};
+        xbox::TextureLayout layout{};
+        check(xbox::textureLayout(image, layout) && layout.residentMips(2).bytes < layout.size,
+              "separate coarse mip prefix");
+        pixels.resize(layout.size, 0xff);
+        xbox::TextureAddress addr(image, layout, 0, 0);
+        uint32_t tint[] = {0xff0000fe, 0xfffe0000};
+        for (unsigned y = 0; y < addr.height; ++y) {
+            for (unsigned x = 0; x < addr.width; ++x) {
+                std::memcpy(pixels.data() + addr.offset(x, y, 0), &tint[x / 128], 4);
+            }
+        }
+        uint32_t srv[16] = {28, 4, 5768, 0, 2, 1};
+        auto base = pointer(pixels.data());
+        std::memcpy(srv + 10, &base, 8);
+        root(70, {pointer(&image), pointer(srv), at});
+        srv[4] = 0;
+        root(70, {pointer(&image), pointer(srv), at + 32});
+    }
     std::array<std::array<uint64_t, 4>, 2> table{};
     // Pair zero is intentionally invalid. Both arrays must start at one.
     std::array<uint32_t, 8> indices{1, 3, 99, 99, 0, 0, 1, 1};
@@ -1557,11 +1579,7 @@ struct LoopSamples {
         uint64_t heaps[] = {0, sampler.object}, desc[] = {2ull << 32, 1, 0, 0};
         check(!root(14, {pointer(desc), pointer(&iid), pointer(heaps)}), "loop resource heap");
         GuestObject views{root.host, heaps[0]};
-        auto at = views(9);
-        for (size_t i = 0; i < pixels.size(); ++i) {
-            bindTiledSample(root, l, reinterpret_cast<uint64_t*>(at + 32 * i), pixels[i]);
-        }
-        std::ranges::fill(pixels[0], 0xff);
+        bindMips(root, views(9));
         l(32, {2, pointer(heaps)});
         l(25, {pipeline.object});
         // Force a visible distinction between an empty draw and an empty loop.
@@ -1938,7 +1956,11 @@ void testDispatch(GuestObject root, GuestObject queue, GuestObject fence, unsign
     auto address = pointer(in.data());
     std::memcpy(srv + 10, &address, 8);
     uint64_t table[8]{};
-    root(70, {pointer(&desc), pointer(srv), pointer(table)});
+    // The same image_load may target an SRV or a read-only use of a UAV.
+    if (n) {
+        srv[2] = 0;
+    }
+    root(n ? 71 : 70, {pointer(&desc), pointer(srv), pointer(table)});
     root(19, {texture, 0, pointer(uav), pointer(table + 4)});
     l(25, {pipeline.object});
     l(35, {0, pointer(table)});
