@@ -1989,6 +1989,12 @@ void testClear(GuestObject root, GuestObject queue, GuestObject fence, unsigned 
         xbox::PlacedFootprint footprint;
     };
     Location source{texture, 0, {3}}, dest{dst.object, 1, {0, 28, 10, 3, 1, 256}};
+    // Refused or empty texture copies cannot discard the valid clear and readback.
+    uint32_t empty[] = {4, 0, 0, 4, 3, 1}, reversed[] = {7, 0, 0, 6, 3, 1};
+    l(16, {pointer(&dest), 0, 0, 0, pointer(&source), pointer(empty)});
+    l(16, {pointer(&dest), 0, 0, 0, pointer(&source), pointer(reversed)});
+    l(16, {pointer(&dest), 3, 0, 0, pointer(&source), 0});
+    l(19, {texture, 1, texture, 4, 28});
     l(16, {pointer(&dest), 0, 0, 0, pointer(&source), 0});
     uint32_t uav[10] = {28, 5, 1, 1, 1};
     root(19, {texture, 0, pointer(uav), pointer(view)});

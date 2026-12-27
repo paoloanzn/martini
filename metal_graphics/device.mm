@@ -1945,13 +1945,26 @@ class GraphicsDevice {
         return point.resource && point.resource->methods == device.resources_.data() &&
                point.describe(*location, point.resource->data().resource);
     }
+    // CopyTextureRegion and ResolveSubresource refuse only the current operation.
+    // The guest must still be able to close and submit subsequent commands.
+    static void droppedCopy(const char* operation) {
+        static const bool trace = std::getenv("BAREMETAL_TRACE_TARGETS") != nullptr;
+        static std::atomic_uint64_t rejected = 0;
+        auto n = ++rejected;
+        if (trace && (n <= 16 || std::has_single_bit(n))) {
+            std::fprintf(stderr, "native texture copy dropped: %s total=%llu\n", operation, n);
+        }
+    }
     static void copyTexture(Object* list, const CopyLocation* d, uint32_t x, uint32_t y, uint32_t z,
                             const CopyLocation* s, const uint32_t* box) {
         auto& self = *list->data().device;
         TextureCopy copy;
         copy.dest.origin = {x, y, z};
+        if (box && (box[0] == box[3] || box[1] == box[4] || box[2] == box[5])) {
+            return;
+        }
         if (!endpoint(copy.source, self, s) || !endpoint(copy.dest, self, d) || !copy.region(box)) {
-            return invalidate(list);
+            return droppedCopy("CopyTextureRegion");
         }
         append(list, std::move(copy));
     }
@@ -1962,7 +1975,7 @@ class GraphicsDevice {
         CopyLocation d{dst, 0, {dsub}}, s{src, 0, {ssub}};
         TextureCopy copy;
         if (!endpoint(copy.source, self, &s) || !endpoint(copy.dest, self, &d)) {
-            return invalidate(list);
+            return droppedCopy("ResolveSubresource");
         }
         auto& a = copy.source.footprint;
         auto& b = copy.dest.footprint;
@@ -1973,7 +1986,7 @@ class GraphicsDevice {
                           std::min(a.height, b.height),
                           std::min(a.depth, b.depth)};
         if (!copy.region(box)) {
-            return invalidate(list);
+            return droppedCopy("ResolveSubresource");
         }
         append(list, std::move(copy));
     }
@@ -1993,7 +2006,7 @@ class GraphicsDevice {
         }
         auto dst = list->data().device->keep(dest);
         if (!dst || dst->data().resource.dimension == 1) {
-            return invalidate(list);
+            return droppedCopy("CopyResource");
         }
         auto& from = src->data().resource;
         auto& to = dst->data().resource;
