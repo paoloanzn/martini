@@ -2056,9 +2056,15 @@ void testHostStartup() {
     auto h = ptr(header), first = ptr(nodes), second = ptr(nodes + 2);
     check(!call(3, h, first) && call(3, h, second) == first && call(5, h) == 2, "list append");
     check(call(2, h) == second && call(4, h) == first && !call(5, h), "list pop and drain");
-    uint64_t buffer = 0, id = 0;
-    check(!call(6, 3) && !call(7, call(6, 2), ptr(&buffer)) && buffer && !guest_load(buffer, 64),
+    auto input = call(6, 0), output = call(6, 1), errors = call(6, 2);
+    check(input && output && errors && input != output && input != errors && output != errors &&
+              call(6, 2) == errors && !call(6, 3),
           "stream identity");
+    uint64_t buffer = UINT64_MAX, cursor = UINT64_MAX, id = 0;
+    int count[2]{-1, -1};
+    check(!call(7, errors, ptr(&buffer), ptr(&cursor), ptr(count)) && !buffer && !cursor &&
+              !count[0] && count[1] == -1,
+          "opaque streams expose no CRT buffer internals");
     check(!call(8, h, 0, 0, ptr(&id)) && id && !call(9, id) && call(9, id) == 6,
           "event registration lifetime");
     check(guest_load(call(10) + 2 * 'A', 16) == 0x181, "guest character class bits");
