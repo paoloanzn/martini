@@ -189,8 +189,9 @@ struct VectorEmitter {
             return dest(
                 format("vector_merge(vector_word(0),{},{})", source(1), op == "movq" ? 8 : 4));
         }
-        static const std::set<string_view> full = {"movaps", "movups", "movapd",  "movupd",
-                                                   "movdqa", "movdqu", "movntps", "movntdq"};
+        static const std::set<string_view> full = {"movaps",  "movups",  "movapd",  "movupd",
+                                                   "movdqa",  "movdqu",  "movntps", "movntdq",
+                                                   "movntpd", "movntdqa"};
         require(full.contains(op));
         return dest(source(1));
     }
@@ -231,10 +232,12 @@ struct VectorEmitter {
     }
     string scalarCast() const {
 
-        if (op == "cvttss2si" || op == "cvttsd2si") {
-            return write(args[0], next,
-                         format("vector_truncate({}.low.{}[0],{})", source(1),
-                                op == "cvttss2si" ? "f" : "d", args[0].size));
+        if (op == "cvttss2si" || op == "cvttsd2si" || op == "cvtss2si" || op == "cvtsd2si") {
+            auto input = source(1) + (op.ends_with("ss2si") ? ".low.f[0]" : ".low.d[0]");
+            if (!op.starts_with("cvtt")) {
+                input = "__builtin_roundeven(" + input + ")";
+            }
+            return write(args[0], next, format("vector_truncate({},{})", input, args[0].size));
         }
         const bool single = op.ends_with("ss");
         string number;
@@ -300,6 +303,10 @@ struct VectorEmitter {
         return math();
     }
     string blendAndRound() const {
+        if (op == "dpps" || op == "dppd") {
+            return dest(format("vector_dot({},{},{},{})", source(n - 3), source(n - 2),
+                               args[n - 1].imm.value.u, op == "dppd" ? 8 : 4));
+        }
         if (op == "shufpd") {
             return dest(format("vector_shuffle_double({},{},{})", source(n - 3), source(n - 2),
                                args[n - 1].imm.value.u));
@@ -316,15 +323,19 @@ struct VectorEmitter {
         }
         return compute();
     }
+    string floatingComparison() const {
+        const auto size = op.back() == 's' ? 4 : 8;
+        // Legacy SSE only decodes the first eight comparison predicates.
+        const auto predicate = args[n - 1].imm.value.u & (vex ? 31 : 7);
+        return dest(format("vector_test({},{},{},{},{})", source(n - 3), source(n - 2), predicate,
+                           size, op[3] == 's' ? size : args[0].size / 8));
+    }
     string compute() const {
         if (op.starts_with("fm") || op.starts_with("fnm")) {
             return fused();
         }
         if (op == "cmpps" || op == "cmppd" || op == "cmpss" || op == "cmpsd") {
-            auto size = op.back() == 's' ? 4 : 8;
-            return dest(format("vector_test({},{},{},{},{})", source(n - 3), source(n - 2),
-                               args[n - 1].imm.value.u, size,
-                               op[3] == 's' ? size : args[0].size / 8));
+            return floatingComparison();
         }
         if (op == "haddps" || op == "haddpd" || op == "hsubps" || op == "hsubpd") {
             return dest(format("vector_horizontal({},{},{},{})", source(n - 2), source(n - 1),
@@ -513,9 +524,11 @@ struct VectorEmitter {
             return dest(format("vector_multiply_low({},{},{})", source(n - 2), source(n - 1),
                                op.back() == 'd' ? 4 : 2));
         }
-        if (op == "phaddd" || op == "phaddw" || op == "phsubd" || op == "phsubw") {
-            return dest(format("vector_horizontal_int({},{},{},{})", source(n - 2), source(n - 1),
-                               op.back() == 'd' ? 4 : 2, op[2] == 's' ? 1 : 0));
+        if (op == "phaddd" || op == "phaddw" || op == "phsubd" || op == "phsubw" ||
+            op == "phaddsw" || op == "phsubsw") {
+            return dest(format("vector_horizontal_int({},{},{},{},{})", source(n - 2),
+                               source(n - 1), op.back() == 'd' ? 4 : 2, op[2] == 's' ? 1 : 0,
+                               op.ends_with("sw") ? 1 : 0));
         }
         return wideProduct();
     }
@@ -550,6 +563,11 @@ struct VectorEmitter {
             return dest(
                 format("vector_insertq({},{},{},{})", source(0), source(1), length, offset));
         }
+        if (op == "extrq") {
+            auto length = n == 3 ? format("{}", args[1].imm.value.u) : source(1) + ".low.bytes[0]";
+            auto offset = n == 3 ? format("{}", args[2].imm.value.u) : source(1) + ".low.bytes[1]";
+            return dest(format("vector_extractq({},{},{})", source(0), length, offset));
+        }
         return roundOperations();
     }
     string roundOperations() const {
@@ -568,6 +586,9 @@ struct VectorEmitter {
         return saturation();
     }
     string saturation() const {
+        if (op == "pmulhrsw") {
+            return dest(format("vector_rounded_product({},{})", source(n - 2), source(n - 1)));
+        }
         if (op == "phminposuw") {
             return dest(format("vector_min_index({})", source(1)));
         }
@@ -598,6 +619,12 @@ struct VectorEmitter {
         return blendAndRound();
     }
     string emit() const {
+        if (op == "zeroall") {
+            return "memset(c->x,0,sizeof(c->x));memset(c->high,0,sizeof(c->high));";
+        }
+        if (op == "lddqu") {
+            return dest(source(1));
+        }
         if (op == "pcmpistri" || op == "pcmpestri" || op == "pcmpistrm" || op == "pcmpestrm") {
             return format("flags=guest_compare_strings(c,{}.low,{}.low,{},{},{},{});", source(0),
                           source(1), args[2].imm.value.u, op[4] == 'e' ? 1 : 0, wideLength ? 1 : 0,
@@ -648,6 +675,7 @@ struct Emitter {
     string move() const {
         switch (ins.op.mnemonic) {
         case ZYDIS_MNEMONIC_MOV:
+        case ZYDIS_MNEMONIC_MOVNTI:
         case ZYDIS_MNEMONIC_MOVZX:
             return store(value(1));
         case ZYDIS_MNEMONIC_MOVSX:
@@ -934,7 +962,7 @@ struct Emitter {
         if (mnemonic == "xgetbv") {
             return "c->r[0]=(uint32_t)c->r[1]?0:7;c->r[2]=0;";
         }
-        if (mnemonic == "int") {
+        if (mnemonic == "int" || mnemonic == "int1") {
             return "return -2;";
         }
         return legacySystem();
@@ -1114,12 +1142,15 @@ struct Emitter {
         return ordinary();
     }
     string ordinary() {
+        if (mnemonic == "crc32") {
+            return store(format("guest_crc32c({},{},{})", value(0), value(1), args[1].size / 8));
+        }
         if (mnemonic == "fnstcw") {
             return store("0x37f");
         }
         // CPUID exposes no shadow stack: RDSSP leaves its destination intact.
         if (mnemonic == "rdsspq" || mnemonic == "rdsspd" || mnemonic == "fwait" ||
-            mnemonic == "fnclex") {
+            mnemonic == "fnclex" || mnemonic == "fninit" || mnemonic == "fldcw") {
             return ";";
         }
         if (ins.op.meta.category == ZYDIS_CATEGORY_STRINGOP) {
@@ -1155,6 +1186,7 @@ struct Emitter {
         case ZYDIS_MNEMONIC_MOVSXD:
         case ZYDIS_MNEMONIC_LEA:
         case ZYDIS_MNEMONIC_XCHG:
+        case ZYDIS_MNEMONIC_MOVNTI:
             return move();
         case ZYDIS_MNEMONIC_PAUSE:
             return "__asm__ volatile(\"yield\" ::: \"memory\");";

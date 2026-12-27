@@ -4,6 +4,34 @@
 #include "cpu_translation/packed_strings.h"
 
 #include <math.h>
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
+
+// SSE4.2 updates a running Castagnoli CRC, without an initial or final complement.
+static inline uint32_t guest_crc32c(uint32_t crc, uint64_t value, unsigned bytes) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+    switch (bytes) {
+    case 1:
+        return __crc32cb(crc, (uint8_t)value);
+    case 2:
+        return __crc32ch(crc, (uint16_t)value);
+    case 4:
+        return __crc32cw(crc, (uint32_t)value);
+    default:
+        return __crc32cd(crc, value);
+    }
+#else
+    for (unsigned i = 0; i < bytes; ++i) {
+        crc ^= (uint8_t)value;
+        value >>= 8;
+        for (unsigned bit = 0; bit < 8; ++bit) {
+            crc = (crc >> 1) ^ ((0u - (crc & 1)) & 0x82f63b78u);
+        }
+    }
+    return crc;
+#endif
+}
 
 // A YMM value is split across two independent 128-bit register banks on Arm.
 typedef struct {
@@ -116,6 +144,40 @@ static inline Pair256 vector_math(Pair256 first, Pair256 second, enum VecMath op
         vector_lane_math(&first.high, &second.high, op, element, 16);
     }
     return first;
+}
+// Newly invalid operations use the x86 indefinite NaN; retain propagated payloads.
+static inline float vector_nan32(float result, float a, float b) {
+    return __builtin_isnan(result) && !__builtin_isnan(a) && !__builtin_isnan(b)
+               ? -__builtin_nanf("")
+               : result;
+}
+static inline Lane128 vector_dot_lane(Lane128 a, Lane128 b, unsigned mask, unsigned width) {
+    Lane128 result = {0};
+    if (width == 8) {
+        double p = (mask & 16) ? a.d[0] * b.d[0] : 0.0;
+        double q = (mask & 32) ? a.d[1] * b.d[1] : 0.0;
+        result.d[0] = (mask & 1) ? p + q : 0.0;
+        result.d[1] = (mask & 2) ? p + q : 0.0;
+        return result;
+    }
+    float p[4] = {0};
+    for (unsigned i = 0; i < 4; ++i) {
+        if (mask & (16u << i)) {
+            p[i] = vector_nan32(a.f[i] * b.f[i], a.f[i], b.f[i]);
+        }
+    }
+    float left = vector_nan32(p[0] + p[1], p[0], p[1]);
+    float right = vector_nan32(p[2] + p[3], p[2], p[3]);
+    float dot = vector_nan32(left + right, left, right);
+    for (unsigned i = 0; i < 4; ++i) {
+        result.f[i] = (mask & (1u << i)) ? dot : 0.0f;
+    }
+    return result;
+}
+static inline Pair256 vector_dot(Pair256 a, Pair256 b, unsigned mask, unsigned width) {
+    a.low = vector_dot_lane(a.low, b.low, mask, width);
+    a.high = vector_dot_lane(a.high, b.high, mask, width);
+    return a;
 }
 static inline unsigned vector_compare(double first, double second) {
     if (isnan(first) || isnan(second)) {
@@ -265,7 +327,11 @@ static inline Pair256 vector_sad(Pair256 a, Pair256 b) {
     }
     return result;
 }
-static inline Pair256 vector_horizontal_int(Pair256 a, Pair256 b, unsigned width, int sub) {
+static inline int16_t vector_clamp16(int value) {
+    return value < INT16_MIN ? INT16_MIN : value > INT16_MAX ? INT16_MAX : (int16_t)value;
+}
+static inline Pair256 vector_horizontal_int(Pair256 a, Pair256 b, unsigned width, int sub,
+                                            int saturate) {
     Pair256 result;
     for (unsigned i = 0; i < 32; i += width) {
         const uint8_t* src = (i & 8) ? (uint8_t*)&b : (uint8_t*)&a;
@@ -274,6 +340,10 @@ static inline Pair256 vector_horizontal_int(Pair256 a, Pair256 b, unsigned width
         memcpy(&first, src, width);
         memcpy(&second, src + width, width);
         uint32_t output = sub ? first - second : first + second;
+        if (saturate) {
+            int x = (int16_t)first, y = (int16_t)second;
+            output = (uint16_t)vector_clamp16(sub ? x - y : x + y);
+        }
         memcpy((uint8_t*)&result + i, &output, width);
     }
     return result;
@@ -548,6 +618,11 @@ static inline Pair256 vector_addsub(Pair256 a, Pair256 b, unsigned width) {
     }
     return vector_math(a, b, VEC_ADD, width, 32);
 }
+static inline Pair256 vector_extractq(Pair256 a, unsigned length, unsigned offset) {
+    length &= 63;
+    a.low.q[0] = (a.low.q[0] >> (offset & 63)) & guest_mask(length ? length : 64);
+    return a;
+}
 static inline Pair256 vector_insertq(Pair256 a, Pair256 b, unsigned length, unsigned offset) {
     length &= 63;
     offset &= 63;
@@ -573,6 +648,17 @@ static inline Pair256 vector_min_index(Pair256 input) {
     }
     result.low.q[0] = smallest | ((uint32_t)index << 16);
     return result;
+}
+static inline Pair256 vector_rounded_product(Pair256 a, Pair256 b) {
+    for (unsigned i = 0; i < 32; i += 2) {
+        int16_t x, y;
+        memcpy(&x, (uint8_t*)&a + i, 2);
+        memcpy(&y, (uint8_t*)&b + i, 2);
+        // Unlike saturating multiply, -32768 * -32768 wraps to -32768.
+        uint16_t rounded = (uint16_t)((x * y + 0x4000) >> 15);
+        memcpy((uint8_t*)&a + i, &rounded, 2);
+    }
+    return a;
 }
 static inline Pair256 vector_multiply_high(Pair256 first, Pair256 second, int sign) {
     for (unsigned i = 0; i < 32; i += 2) {
@@ -600,9 +686,7 @@ static inline Pair256 vector_madd_bytes(Pair256 first, Pair256 second) {
     const int8_t* b = (const int8_t*)&second;
     for (unsigned i = 0; i < 32; i += 2) {
         int result = a[i] * b[i] + a[i + 1] * b[i + 1];
-        int16_t sum = result < INT16_MIN   ? INT16_MIN
-                      : result > INT16_MAX ? INT16_MAX
-                                           : (int16_t)result;
+        int16_t sum = vector_clamp16(result);
         memcpy((uint8_t*)&first + i, &sum, 2);
     }
     return first;
