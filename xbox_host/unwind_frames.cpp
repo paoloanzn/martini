@@ -10,6 +10,15 @@
 namespace martini::xbox {
 namespace {
 struct alignas(16) Context {
+    enum Register : unsigned { rax, rcx, rdx, rbx, rsp, rbp };
+    enum Flag : uint32_t {
+        control = 0x100001,
+        integer = 0x100002,
+        segmentsPresent = 0x100004,
+        floatingPoint = 0x100008,
+        full = control | integer | segmentsPresent | floatingPoint,
+        unwoundToCall = 0x20000000,
+    };
     uint64_t home[6];
     uint32_t flags, mxcsr;
     uint16_t segments[6];
@@ -30,6 +39,13 @@ struct Entry {
     uint32_t begin, end, unwind;
 };
 struct ExceptionRecord {
+    enum Flag : uint32_t {
+        noncontinuable = 1,
+        unwinding = 2,
+        exitUnwind = 4,
+        targetUnwind = 0x20,
+        collidedUnwind = 0x40,
+    };
     uint32_t code, flags;
     uint64_t parent, address;
     uint32_t count, padding;
@@ -76,7 +92,7 @@ template <typename T> T stack(uint64_t at) {
 void capture(void* out) {
     auto& cpu = Binding::caller();
     Context c{};
-    c.flags = 0x10000f;
+    c.flags = Context::full;
     c.mxcsr = 0x1f80;
     std::memcpy(c.floating + 24, &c.mxcsr, sizeof c.mxcsr);
     c.eflags = 0x246;
@@ -84,8 +100,8 @@ void capture(void* out) {
     std::memcpy(c.segments, segments, sizeof segments);
     std::memcpy(c.gpr, cpu.r, sizeof cpu.r);
     std::memcpy(c.xmm, cpu.x, sizeof cpu.x);
-    c.ip = guest_load(cpu.r[4], 64);
-    c.gpr[4] += 8;
+    c.ip = guest_load(cpu.r[Context::rsp], 64);
+    c.gpr[Context::rsp] += 8;
     std::memcpy(out, &c, sizeof c);
 }
 uint64_t imageBase(uint64_t pc, uint64_t* out) {
@@ -275,7 +291,7 @@ struct Unwind {
         return stack<Entry>(at);
     }
     uint64_t& rsp() {
-        return c.gpr[4];
+        return c.gpr[Context::rsp];
     }
     void restore(unsigned reg, uint64_t address) {
         c.gpr[reg] = bounds.load<uint64_t>(address);
@@ -287,10 +303,12 @@ struct Unwind {
     }
     void execute(unsigned op, unsigned reg, uint8_t fp, uint32_t extra) {
         switch (op) {
-        case 0:
-            restore(reg, rsp());
-            rsp() += 8;
+        case 0: {
+            auto saved = rsp();
+            restore(reg, saved);
+            rsp() = saved + 8;
             break;
+        }
         case 1:
             rsp() += reg ? extra : extra * 8;
             break;
@@ -404,17 +422,17 @@ struct Unwind {
             }
             steps[count++] = *next;
         }
-        if (pc >= end || !tail(pc, count != 0)) {
+        if (count == std::size(steps) || pc >= end || !tail(pc, count != 0)) {
             return false;
         }
         for (unsigned i = 0; i < count; ++i) {
             auto [reg, size] = steps[i];
             if (reg >= 16) {
-                rsp() = (reg == 16 ? rsp() : c.gpr[5]) + size;
+                rsp() = (reg == 16 ? rsp() : c.gpr[Context::rbp]) + size;
                 continue;
             }
             restore(reg, rsp());
-            if (reg != 4) {
+            if (reg != Context::rsp) {
                 rsp() += 8;
             }
         }
@@ -463,7 +481,7 @@ uint64_t unwind(uint32_t kind, uint64_t base, uint64_t pc, uint64_t entry, void*
     }
     Context copy;
     std::memcpy(&copy, context, sizeof copy);
-    Unwind state{current().moduleBytes(base), base, copy, copy.gpr[4]};
+    Unwind state{current().moduleBytes(base), base, copy, copy.gpr[Context::rsp]};
     try {
         state.walk(state.function(entry, pc), pc, kind);
     } catch (const InvalidFrame&) {
@@ -493,11 +511,11 @@ bool visitFrame(Context& cursor, ExceptionPointers& info, bool first, StackBound
         if (!imageBase(pc, nullptr)) {
             throw InvalidFrame{};
         }
-        cursor.ip = bounds.load<uint64_t>(cursor.gpr[4]);
-        cursor.gpr[4] += 8;
+        cursor.ip = bounds.load<uint64_t>(cursor.gpr[Context::rsp]);
+        cursor.gpr[Context::rsp] += 8;
         return false;
     }
-    Unwind state{current().moduleBytes(base), base, cursor, cursor.gpr[4], bounds};
+    Unwind state{current().moduleBytes(base), base, cursor, cursor.gpr[Context::rsp], bounds};
     state.walk(state.function(entry, pc), pc, 1);
     if (!state.handler) {
         return false;
@@ -516,14 +534,14 @@ bool searchFrames(ExceptionPointers& info) {
     auto cursor = *info.context;
     try {
         for (size_t depth = 0; cursor.ip && depth < 4096; ++depth) {
-            auto rsp = cursor.gpr[4];
+            auto rsp = cursor.gpr[Context::rsp];
             if (rsp < bounds.low || rsp > bounds.high || bounds.high - rsp < 8) {
                 return false;
             }
             if (visitFrame(cursor, info, depth == 0, bounds)) {
                 return true;
             }
-            cursor.flags |= 0x20000000; // CONTEXT_UNWOUND_TO_CALL
+            cursor.flags |= Context::unwoundToCall;
         }
     } catch (const InvalidFrame&) {
         return false;
@@ -545,17 +563,17 @@ void raiseException(uint32_t code, uint32_t flags, uint32_t count, const uint64_
         current().requestExit(code);
         return;
     }
-    if (record.flags & 1) {
+    if (record.flags & ExceptionRecord::noncontinuable) {
         current().requestExit(0xc0000025);
         return;
     }
     auto& cpu = Binding::caller();
-    if (context.ip != returnAddress || context.gpr[4] != cpu.r[4] + 8) {
+    if (context.ip != returnAddress || context.gpr[Context::rsp] != cpu.r[Context::rsp] + 8) {
         current().requestExit(0xc0000028);
         return;
     }
     std::memcpy(cpu.r, context.gpr, sizeof cpu.r);
-    cpu.r[4] -= 8; // The binding pops its own return address.
+    cpu.r[Context::rsp] -= 8; // The binding pops its own return address.
     std::memcpy(cpu.x, context.xmm, sizeof cpu.x);
 }
 } // namespace
