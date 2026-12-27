@@ -3,6 +3,7 @@
 #include "xbox_host/import_dispatch.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <future>
@@ -352,10 +353,37 @@ void testDisplay() {
     }
     check(!api.host.invoke(0x2500, std::array{ptr(hdr), ptr(iid), ptr(&api.area)}).value().r[0],
           "hdr provider");
+    setenv("BAREMETAL_REPORT_HDR", "true", 1);
     std::array<uint32_t, 4> untouched = {1, 2, 3, 4};
     check(api.method(4, {1, ptr(&untouched) + 1}) == 2 &&
               untouched == std::array<uint32_t, 4>{1, 2, 3, 4},
           "SDR mode calibration");
+    check(api.method(4, {1, 0}) == 2, "SDR without calibration");
+    setenv("BAREMETAL_REPORT_HDR", "1", 1);
+    std::array<uint8_t, 14> data{};
+    check(api.method(4, {1, ptr(&data) + 1}) == 1 && api.method(4, {0, 0}) == 1, "HDR mode");
+    constexpr float expected[] = {0.f, 1600.f, 1000.f};
+    check(!data.front() && !data.back() && !std::memcmp(data.data() + 1, expected, 12),
+          "unaligned HDR calibration");
+    unsetenv("BAREMETAL_REPORT_HDR");
+}
+void testShell() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    constexpr uint64_t shell[] = {0x4283328d1b339674, 0x39368df1713100a2},
+                       capture[] = {0x44854bf1a4f1aee2, 0x27ac526dc2a708b0},
+                       iid[] = {0x406cb4e322e672d7, 0x9e6f23250d8f50bd};
+    check(!api.host.invoke(0x2500, std::array{ptr(shell), ptr(shell), ptr(&api.area)}).value().r[0],
+          "shell lookup");
+    check(api.method(3, {0, ptr("https://example.invalid/")}) == 0x80070032, "offline shell");
+    uint64_t handle = 42;
+    check(api.method(4, {0}) == 0x80070057 && api.method(4, {ptr(&handle)}) == 0x80070032 &&
+              !handle,
+          "display deferral");
+    api.method(5, {handle});
+    check(!api.host.invoke(0x2500, std::array{ptr(capture), ptr(iid), ptr(&api.area)}).value().r[0],
+          "capture lookup");
+    check(api.method(5, {0, ptr(&handle)}) == 0x80070032 && !handle, "no screenshots");
 }
 void testSpeech() {
     Workspace tmp;
@@ -379,6 +407,25 @@ void testSpeech() {
               data[6] == 16000 && data[10] == 0 && data[11] == 99,
           "silent WAVE");
     check(!api.method(14, {stream}) && !api.method(10, {synth}), "speech close");
+}
+void testSpeechHandles() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    constexpr uint64_t provider[] = {0x41e962373e241977, 0xf183992d2c105985},
+                       iid[] = {0x46928c4dd722b373, 0x7daa379badd6519e};
+    check(
+        !api.host.invoke(0x2500, std::array{ptr(provider), ptr(iid), ptr(&api.area)}).value().r[0],
+        "accessibility lookup");
+    uint64_t voice = 0, stream = 0, alias = 0;
+    check(!api.method(8, {0, 1}) && !api.method(9, {ptr(&voice)}) && voice != api.area,
+          "no installed voices");
+    check(!api.method(11, {voice}) && !api.method(12, {voice, ptr("voice")}), "voice selection");
+    check(!api.method(21, {voice, ptr("<speak/>"), ptr(&stream)}) &&
+              !api.method(13, {voice, 0, ptr(&alias)}) && stream == alias && stream != voice,
+          "fixed SSML handle");
+    check(api.method(9, {0}) == 0x80070057 && api.method(15, {stream, 0}) == 0x80070057 &&
+              api.method(16, {stream, 44, 0, 0}) == 0x8007007a,
+          "missing speech outputs");
 }
 void testNetwork() {
     Workspace tmp;
@@ -532,7 +579,9 @@ int main(int argc, char** argv) {
             testOfflineCatalog();
             testInstalledPackage();
             testDisplay();
+            testShell();
             testSpeech();
+            testSpeechHandles();
             testNetwork();
             testUser();
             testTaskQueues();

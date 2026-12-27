@@ -4,6 +4,7 @@
 #include "xbox_host/thread_environment.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 
@@ -151,8 +152,18 @@ void GameRuntime::bindDisplay() {
     interfaces_[{hdr, iid}] = &displayArea_;
     interfaces_[{features, features}] = &featureArea_;
     displayMethods_[1] = displayMethods_[2] = featureMethods_[1] = featureMethods_[2] = methods_[1];
-    // The SDR presenter must leave the caller's HDR calibration untouched.
-    displayMethods_[4] = host_.method("iwi>w", +[](Area*, uint32_t, void*) { return 2u; });
+    displayMethods_[4] = host_.method(
+        "iwi>w", +[](Area*, uint32_t, void* info) {
+            const char* hdr = std::getenv("BAREMETAL_REPORT_HDR");
+            if (!hdr || std::string_view(hdr) != "1") {
+                return 2u;
+            }
+            if (info) {
+                constexpr float calibration[] = {0.0f, 1600.0f, 1000.0f};
+                std::memcpy(info, calibration, sizeof(calibration));
+            }
+            return 1u;
+        });
     featureMethods_[3] = host_.method(
         "iw>b", +[](Area*, uint32_t feature) { return uint8_t(feature <= 20 && feature != 17); });
     host_.requireMethods(displayMethods_, "XDisplay");
@@ -258,15 +269,16 @@ void GameRuntime::bindSpeech() {
                                             'E', 'f', 'm', 't', ' ', 16,  0,   0,   0,   1,   0,
                                             1,   0,   128, 62,  0,   0,   0,   125, 0,   0,   2,
                                             0,   16,  0,   'd', 'a', 't', 'a', 0,   0,   0,   0};
+    static uint8_t synthesizer{}, stream{};
     auto& m = speechMethods_;
     m[1] = m[2] = methods_[1];
     m[8] = host_.method("iii>w", +[](Area*, uint64_t, uint64_t) { return 0u; });
     m[9] = host_.method(
-        "ii>w", +[](Area* area, Area** out) {
+        "ii>w", +[](Area*, const uint8_t** out) {
             if (!out) {
                 return invalid;
             }
-            *out = area;
+            *out = &synthesizer;
             return 0u;
         });
     m[10] = m[11] = m[14] = host_.method("ii>w", +[](Area*, uint64_t) { return 0u; });
@@ -276,7 +288,7 @@ void GameRuntime::bindSpeech() {
             if (!out) {
                 return invalid;
             }
-            *out = silence;
+            *out = &stream;
             return 0u;
         });
     m[15] = host_.method(
