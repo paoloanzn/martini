@@ -12,6 +12,7 @@
 
 namespace martini::xbox {
 int crtFileError(int code);
+int invalidProcessParameter(int error);
 int openTitleDescriptor(std::string path, int mode);
 int statTitleDescriptor(int fd, uint8_t* result, bool large);
 extern thread_local int guestErrno;
@@ -144,22 +145,23 @@ class StandardStreams {
         std::string spelling;
     };
     static std::optional<Mode> parse(std::string_view mode) {
-        if (mode.empty() || std::string_view("rwa").find(mode[0]) == std::string_view::npos) {
+        auto first = mode.find_first_not_of(' ');
+        if (first == mode.npos || !std::string_view("rwa").contains(mode[first])) {
             return {};
         }
+        mode.remove_prefix(first);
+        mode = mode.substr(0, mode.find(','));
         bool update = mode.contains('+');
         Mode result;
-        result.binary = mode.contains('b');
+        auto form = mode.find_last_of("bt");
+        result.binary = form != mode.npos && mode[form] == 'b';
         result.spelling = mode[0];
         result.flags = update ? O_RDWR : (mode[0] == 'r' ? O_RDONLY : O_WRONLY);
-        if (mode[0] == 'w') {
-            result.flags |= O_CREAT | O_TRUNC;
-        }
-        if (mode[0] == 'a') {
-            result.flags |= O_CREAT | O_APPEND;
-        }
-        if (mode.contains('x')) {
-            result.flags |= O_EXCL;
+        if (mode[0] != 'r') {
+            result.flags |= O_CREAT | (mode[0] == 'a' ? O_APPEND : O_TRUNC);
+            if (mode.contains('x')) {
+                result.flags |= O_EXCL;
+            }
         }
         if (update) {
             result.spelling += '+';
@@ -223,19 +225,38 @@ class StandardStreams {
         }
     }
     template <class C> static Handle* openStream(const C* path, const C* mode) {
+        if (!path || !mode) {
+            invalidProcessParameter(EINVAL);
+            return nullptr;
+        }
         auto parsed = parse(text(mode));
-        if (!path || !parsed) {
+        if (!parsed) {
             guestErrno = EINVAL;
             return nullptr;
         }
         return registerFile(openFile(text(path), *parsed));
+    }
+    template <class C> static int secureFile(Handle** out, const C* path, const C* mode) {
+        if (!out) {
+            return invalidProcessParameter(EINVAL);
+        }
+        *out = openStream(path, mode);
+        return *out ? 0 : guestErrno;
+    }
+    static Handle* temporary() {
+        auto* f = std::tmpfile();
+        if (!f) {
+            guestErrno = crtFileError(errno);
+            return nullptr;
+        }
+        return registerFile(std::make_shared<Stream>(f, O_RDWR, true));
     }
     template <class C> static Handle* share(const C* path, const C* mode, int) {
         return openStream(path, mode);
     }
     static Handle* fromNumber(int id, const char* mode) {
         if (!mode || !parse(mode)) {
-            guestErrno = EINVAL;
+            invalidProcessParameter(EINVAL);
             return nullptr;
         }
         auto data = byNumber(id);
@@ -313,36 +334,65 @@ class StandardStreams {
         self.descriptors_[target].swap(data);
         return 0;
     }
+    static int narrowPosition(int64_t value) {
+        return value > INT32_MAX ? -1 : int(value);
+    }
+    static int64_t reposition(const Shared& data, int64_t offset, int origin) {
+        if (!data || data->console) {
+            return -1;
+        }
+        std::scoped_lock guard(data->lock);
+        if (origin < 0 || origin > SEEK_END || (origin == SEEK_SET && offset < 0)) {
+            return fail(EINVAL);
+        }
+        if (fseeko(data->file, offset, origin)) {
+            return fail(crtFileError(errno));
+        }
+        return ftello(data->file);
+    }
     static int seek(Handle* p, int64_t n, int origin) {
-        return withFile(p, EOF, [&](FILE* f) { return fseeko(f, n, origin); });
+        return reposition(byFile(p), n, origin) < 0 ? -1 : 0;
+    }
+    static int64_t position(const Shared& data) {
+        if (!data || data->console) {
+            return -1;
+        }
+        std::scoped_lock guard(data->lock);
+        return ftello(data->file);
     }
     static int64_t tell(Handle* p) {
-        return withFile(p, int64_t(-1), ::ftello);
+        return position(byFile(p));
     }
     static int seek32(Handle* p, int32_t offset, int origin) {
         return seek(p, offset, origin);
     }
     static int getPosition(Handle* p, int64_t* out) {
         if (!out) {
+            invalidProcessParameter(EINVAL);
             return -1;
         }
-        *out = tell(p);
-        return *out < 0 ? -1 : 0;
-    }
-    static int setPosition(Handle* p, const int64_t* position) {
-        return position ? seek(p, *position, SEEK_SET) : -1;
-    }
-    static int setBuffer(Handle* p, char* buffer, int mode, size_t size) {
-        if (mode != 0 && mode != 4 && mode != 0x40) {
+        auto value = tell(p);
+        if (value < 0) {
             return -1;
         }
-        return withFile(p, EOF, [&](FILE* f) {
-            return std::setvbuf(f, buffer, mode == 4 ? _IONBF : _IOFBF, size);
-        });
+        std::memcpy(out, &value, sizeof(value));
+        return 0;
+    }
+    static int setPosition(Handle* p, const int64_t* value) {
+        if (!value) {
+            invalidProcessParameter(EINVAL);
+            return -1;
+        }
+        int64_t offset;
+        std::memcpy(&offset, value, sizeof(offset));
+        return seek(p, offset, SEEK_SET);
     }
     static void bindFiles(Host& host) {
         host.bind("fopen", "ii>i", openStream<char>);
         host.bind("_wfopen", "ii>i", openStream<char16_t>);
+        host.bind("fopen_s", "iii>w", secureFile<char>);
+        host.bind("_wfopen_s", "iii>w", secureFile<char16_t>);
+        host.bind("tmpfile", ">i", temporary);
         host.bind("_fsopen", "iiw>i", share<char>);
         host.bind("_wfsopen", "iiw>i", share<char16_t>);
         host.bind("fclose", "i>w", finish);
@@ -358,19 +408,30 @@ class StandardStreams {
             });
         host.bind("fgetpos", "ii>w", getPosition);
         host.bind("fsetpos", "ii>w", setPosition);
-        host.bind("_fseeki64", "iiw>w", seek);
-        host.bind("fseek", "iww>w", seek32);
-        host.bind("_ftelli64", "i>i", tell);
+        for (auto name : {"_fseeki64", "_fseeki64_nolock"}) {
+            host.bind(name, "iiw>w", seek);
+        }
+        for (auto name : {"fseek", "_fseek_nolock"}) {
+            host.bind(name, "iww>w", seek32);
+        }
+        for (auto name : {"_ftelli64", "_ftelli64_nolock"}) {
+            host.bind(name, "i>i", tell);
+        }
+        for (auto name : {"ftell", "_ftell_nolock"}) {
+            host.bind(name, "i>w", +[](Handle* p) { return narrowPosition(tell(p)); });
+        }
+        // The guest must not install a potentially short-lived buffer into Darwin libc.
         host.bind(
-            "ftell", "i>w", +[](Handle* p) {
-                auto n = tell(p);
-                return n > INT32_MAX ? -1 : int32_t(n);
-            });
-        host.bind("setvbuf", "iiwi>w", setBuffer);
+            "setvbuf", "iiwi>w", +[](Handle* p, char*, int, size_t) { return byFile(p) ? 0 : -1; });
+        host.bind("setbuf", "ii>v", +[](Handle*, char*) {});
     }
     template <class C> static int openNumber(const C* path, uint32_t flags, uint32_t) {
         uint32_t access = flags & 3;
-        if (!path || access == 3) {
+        if (!path) {
+            invalidProcessParameter(EINVAL);
+            return -1;
+        }
+        if (access == 3 || (!access && (flags & 0x300))) {
             guestErrno = EINVAL;
             return -1;
         }
@@ -385,7 +446,7 @@ class StandardStreams {
         if (flags & 0x200) {
             mode.flags |= O_TRUNC;
         }
-        if (flags & 0x400) {
+        if ((flags & 0x500) == 0x500) {
             mode.flags |= O_EXCL;
         }
         auto data = openFile(text(path), mode);
@@ -397,16 +458,74 @@ class StandardStreams {
         std::scoped_lock guard(self.handles_);
         return self.allocate(data);
     }
+    template <class C>
+    static int secureNumber(int* out, const C* path, uint32_t flags, uint32_t,
+                            uint32_t permissions) {
+        if (!out) {
+            return invalidProcessParameter(EINVAL);
+        }
+        *out = openNumber(path, flags, permissions);
+        return *out < 0 ? guestErrno : 0;
+    }
     static int64_t seekNumber(int id, int64_t n, int origin) {
+        return reposition(byNumber(id), n, origin);
+    }
+    static int64_t length(const Shared& data) {
+        if (!data || data->console) {
+            return -1;
+        }
+        std::scoped_lock guard(data->lock);
+        struct stat st{};
+        if (data->writable && std::fflush(data->file)) {
+            return fail(crtFileError(errno));
+        }
+        return fstat(fileno(data->file), &st) ? fail(crtFileError(errno)) : st.st_size;
+    }
+    static int atEnd(int id) {
         auto data = byNumber(id);
         if (!data) {
             return -1;
         }
         std::scoped_lock guard(data->lock);
-        if (origin < 0 || origin > SEEK_END || fseeko(data->file, n, origin)) {
-            return fail(EINVAL);
+        auto bytes = length(data);
+        auto offset = position(data);
+        return bytes < 0 || offset < 0 ? -1 : int(offset >= bytes);
+    }
+    static int resize(int id, int64_t size) {
+        auto data = byNumber(id);
+        if (!data) {
+            return EBADF;
         }
-        return ftello(data->file);
+        if (size < 0) {
+            return invalidProcessParameter(EINVAL);
+        }
+        if (!data->writable || data->console) {
+            return guestErrno = data->writable ? EBADF : EACCES;
+        }
+        std::scoped_lock guard(data->lock);
+        if (std::fflush(data->file) || ftruncate(fileno(data->file), size)) {
+            return guestErrno = crtFileError(errno);
+        }
+        return 0;
+    }
+    static int setMode(int id, int mode) {
+        auto data = byNumber(id);
+        if (!data) {
+            return -1;
+        }
+        std::scoped_lock guard(data->lock);
+        return std::exchange(data->binary, bool(mode & 0x8000)) ? 0x8000 : 0x4000;
+    }
+    static int commit(int id) {
+        auto data = byNumber(id);
+        if (!data) {
+            return -1;
+        }
+        std::scoped_lock guard(data->lock);
+        if (!data->console && (std::fflush(data->file) || fsync(fileno(data->file)))) {
+            return fail(crtFileError(errno));
+        }
+        return 0;
     }
     static int transfer(int id, void* data, unsigned n, bool writing) {
         auto p = byNumber(id);
@@ -448,6 +567,15 @@ class StandardStreams {
         host.bind("_fstat64i32", "wi>w", statNumber<false>);
         host.bind("_open", "iww>w", openNumber<char>);
         host.bind("_wopen", "iww>w", openNumber<char16_t>);
+        host.bind("_sopen_s", "iiwww>w", secureNumber<char>);
+        host.bind("_wsopen_s", "iiwww>w", secureNumber<char16_t>);
+        host.bind(
+            "_sopen", "iwww>w", +[](const char* path, uint32_t flags, uint32_t, uint32_t mode) {
+                return openNumber(path, flags, mode);
+            });
+        host.bind(
+            "_creat", "iw>w",
+            +[](const char* path, uint32_t mode) { return openNumber(path, 0x302, mode); });
         host.bind("_close", "w>w", closeNumber);
         host.bind("_dup", "w>w", duplicate);
         host.bind("_dup2", "ww>w", duplicateTo);
@@ -458,6 +586,23 @@ class StandardStreams {
             "_write", "wiw>w",
             +[](int fd, void* data, unsigned n) { return transfer(fd, data, n, true); });
         host.bind("_lseeki64", "wiw>i", seekNumber);
+        host.bind(
+            "_lseek", "www>w",
+            +[](int id, int n, int origin) { return narrowPosition(seekNumber(id, n, origin)); });
+        host.bind("_telli64", "w>i", +[](int id) { return position(byNumber(id)); });
+        host.bind("_tell", "w>w", +[](int id) { return narrowPosition(position(byNumber(id))); });
+        host.bind("_filelengthi64", "w>i", +[](int id) { return length(byNumber(id)); });
+        host.bind(
+            "_filelength", "w>w", +[](int id) { return narrowPosition(length(byNumber(id))); });
+        host.bind("_eof", "w>w", atEnd);
+        host.bind("_chsize_s", "wi>w", resize);
+        host.bind("_setmode", "ww>w", setMode);
+        host.bind(
+            "_isatty", "w>w", +[](int id) {
+                auto f = byNumber(id);
+                return int(f && f->console);
+            });
+        host.bind("_commit", "w>w", commit);
     }
 
   public:
