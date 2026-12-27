@@ -1,3 +1,4 @@
+#import "metal_graphics/queue_dependencies.hpp"
 #import "presentation/present_planes.hpp"
 #include "shader_translation/metal_program.hpp"
 #import "telemetry/frame_events.hpp"
@@ -10,6 +11,7 @@
 #include <fstream>
 #include <set>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 using namespace martini;
@@ -69,6 +71,34 @@ id<MTLTexture> solid(id<MTLDevice> device, uint32_t color) {
     uint32_t pair[]{color, color};
     [texture replaceRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0 withBytes:pair bytesPerRow:8];
     return texture;
+}
+void testOrderedPacing() {
+    auto device = MTLCreateSystemDefaultDevice();
+    auto queue = [device newCommandQueueWithMaxCommandBufferCount:96];
+    auto gate = [device newSharedEvent];
+    std::atomic_uint seen = 0;
+    xbox::QueueDependencies dependencies([] { return martini::now(); });
+    auto present = [&] {
+        ++seen;
+        return true;
+    };
+    for (unsigned i = 0; i < 64; i++) {
+        auto cb = [queue commandBuffer];
+        [cb encodeWaitForEvent:gate value:1];
+        dependencies.submit(cb);
+        if (i == 62) {
+            dependencies.ordered(queue, present);
+        }
+    }
+    dependencies.ordered(queue, present);
+    auto before = seen.load();
+    gate.signaledValue = 1;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (seen < 2 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    expect(before == 1 && seen == 2,
+           "ordered presents must run at 63, hold at 64 and resume on completion");
 }
 void testHiddenWindow(id<MTLDevice> device, id<MTLTexture> source) {
     PresentPlanes display;
@@ -948,7 +978,11 @@ int main(int argc, char** argv) {
                 testPresentPair();
                 return 0;
             }
+            testOrderedPacing();
             testComposite();
+            if (argc == 2 && std::string_view(argv[1]) == "--presentation") {
+                return 0;
+            }
             testPixelProgram(false);
             testPixelProgram(true);
             testPixelProgram(false, true);
