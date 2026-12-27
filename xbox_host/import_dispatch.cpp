@@ -654,6 +654,78 @@ struct ImportHistory {
         return entry != names.end() ? entry->first : std::to_string(index);
     }
     using Clock = std::chrono::steady_clock;
+    // Progress from a single thread cannot show a call that never returned.
+    // Let other diagnostic threads report the last transition at the guest ABI.
+    struct Transition {
+        std::mutex lock;
+        Clock::time_point changed{};
+        size_t index = 0;
+        uint64_t image = 0;
+        uint32_t tid = 0, caller = 0;
+        bool inHost = false, reported = false;
+        void enter(const GuestCpu& cpu, uint64_t base, size_t method, Clock::time_point now) {
+            auto sp = cpu.r[4];
+            uint64_t address = sp ? guest_load(sp, 64) : 0;
+            std::scoped_lock guard(lock);
+            changed = now;
+            index = method;
+            tid = uint32_t(guest_load(cpu.gs + 0x48, 32));
+            image = base;
+            caller = address - base <= UINT32_MAX ? uint32_t(address - base) : 0;
+            inHost = true;
+            reported = false;
+        }
+        void leave(Clock::time_point now) {
+            std::scoped_lock guard(lock);
+            changed = now;
+            inHost = false;
+            reported = false;
+        }
+    };
+    struct Observers {
+        std::mutex lock;
+        std::vector<std::weak_ptr<Transition>> threads;
+        Clock::time_point next{};
+        std::shared_ptr<Transition> attach() {
+            std::scoped_lock guard(lock);
+            auto entry = std::make_shared<Transition>();
+            threads.emplace_back(entry);
+            return entry;
+        }
+        void inspect(Clock::time_point now, uint64_t base, const auto& names, const auto& methods) {
+            std::unique_lock guard(lock, std::try_to_lock);
+            if (!guard || now < next) {
+                return;
+            }
+            next = now + std::chrono::seconds(1);
+            std::erase_if(threads, [](const auto& entry) { return entry.expired(); });
+            for (const auto& weak : threads) {
+                if (auto thread = weak.lock()) {
+                    report(*thread, now, base, names, methods);
+                }
+            }
+        }
+        static void report(Transition& thread, Clock::time_point now, uint64_t base,
+                           const auto& names, const auto& methods) {
+            std::unique_lock guard(thread.lock, std::try_to_lock);
+            if (!guard || thread.image != base || thread.reported ||
+                now - thread.changed < std::chrono::seconds(3)) {
+                return;
+            }
+            thread.reported = true;
+            auto tid = thread.tid, caller = thread.caller;
+            auto index = thread.index;
+            bool inside = thread.inHost;
+            guard.unlock();
+            std::fprintf(stderr, "guest quiet tid=%u %s=%s return_rva=%#x\n", tid,
+                         inside ? "in" : "after", label(index, names, methods).c_str(), caller);
+        }
+    };
+    static Observers& observers() {
+        static Observers registry;
+        return registry;
+    }
+    std::shared_ptr<Transition> transition;
     struct ImportTime {
         Clock::duration total{}, longest{};
         size_t count = 0;
@@ -663,7 +735,7 @@ struct ImportHistory {
     bool nested = false;
     // A guest callback can reenter dispatch. Only charge the outer call so
     // the per-thread wall time is not counted twice.
-    void measure(Binding& binding, GuestCpu& cpu, size_t index, size_t count) {
+    void measure(Binding& binding, GuestCpu& cpu, size_t index, size_t count, uint64_t base) {
         static const bool timed =
             std::getenv("MARTINI_TRACE_PROGRESS") && std::getenv("MARTINI_IMPORT_TIMES");
         if (!timed || nested) {
@@ -677,10 +749,21 @@ struct ImportHistory {
         if (since == Clock::time_point{}) {
             since = start;
         }
+        static const bool watch = std::getenv("MARTINI_TRACE_WAITS");
+        if (watch && !transition) {
+            transition = observers().attach();
+        }
+        if (transition) {
+            transition->enter(cpu, base, index, start);
+        }
         nested = true;
         binding.invoke(cpu);
         nested = false;
-        auto duration = Clock::now() - start;
+        auto now = Clock::now();
+        if (transition) {
+            transition->leave(now);
+        }
+        auto duration = now - start;
         auto& sample = timing[index];
         sample.longest = std::max(sample.longest, duration);
         sample.total += duration;
@@ -721,6 +804,9 @@ struct ImportHistory {
             return;
         }
         next = now + std::chrono::seconds(4);
+        if (transition) {
+            observers().inspect(now, transition->image, names, methods);
+        }
         durations(now, uint32_t(guest_load(cpu.gs + 0x48, 32)), names, methods);
         std::string recent;
         size_t previous = SIZE_MAX;
@@ -817,7 +903,8 @@ int Host::dispatchOther(GuestCpu& cpu, uint64_t target) {
         if (!diagnose_) {
             binding.invoke(cpu);
         } else {
-            history.measure(binding, cpu, target - thunkBase, bindings_.size());
+            history.measure(binding, cpu, target - thunkBase, bindings_.size(),
+                            reinterpret_cast<uint64_t>(interface_.image));
             history.record(target - thunkBase, cpu.r[0], methodNames_);
             history.progress(cpu, names_, methodNames_);
         }
