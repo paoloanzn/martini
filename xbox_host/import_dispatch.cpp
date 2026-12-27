@@ -134,7 +134,7 @@ Host::Host(const Image& image, const std::filesystem::path& title, const std::st
     bindText(*this);
     bindCRuntime(*this);
     startup = bindStartup(*this);
-    arguments_ = bindArguments(*this, program);
+    arguments_ = bindArguments(*this, title.empty() ? program : modulePath(0));
     waits = bindWaits(*this);
     environment_ = std::make_unique<ThreadEnvironment>(*this, image);
     runtime_ = std::make_unique<GameRuntime>(*this, title);
@@ -379,23 +379,10 @@ bool Host::threadLibraries(bool start) {
     }
     return true;
 }
-bool Host::retainModule(uint64_t module, bool retain) {
-    if (!module || modulePath(module).empty()) {
-        return false;
-    }
-    // Static dependencies stay mapped until process detach. Additional
-    // LoadLibrary references can be balanced but cannot unload those images.
-    std::scoped_lock guard(loader_);
-    auto& refs = references_[module];
-    if (retain) {
-        ++refs;
-        return true;
-    }
-    if (!refs) {
-        return false;
-    }
-    --refs;
-    return true;
+bool Host::retainModule(uint64_t module, bool) {
+    // Both title images and host modules stay mapped until process detach.
+    // There is no host load count for FreeLibrary to decrement.
+    return module && !modulePath(module).empty();
 }
 void Host::start(Loaded& lib) {
     if (lib.visited) {

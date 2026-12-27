@@ -202,7 +202,6 @@ class Host {
     std::map<std::string, std::vector<uint8_t>, std::less<>> systemModules_;
     std::string program_;
     std::recursive_mutex loader_;
-    std::map<uint64_t, size_t> references_;
     void start(Loaded& lib);
     bool notify(const Loaded& lib, uint32_t reason);
     void registerModules(std::span<const Import> imports);

@@ -167,8 +167,8 @@ void testNotifications() {
         return host.invoke(imports[i].rva, std::array{base}).value().r[0];
     };
     check(call(0, reinterpret_cast<uint64_t>(u"ORIGIN.DLL")) == origin && call(1, origin) &&
-              !call(1, origin),
-          "module references");
+              call(1, origin) && !call(1, 0) && !call(1, origin + 1),
+          "mapped modules stay loaded");
     check(call(2, origin) && !call(2, other), "thread notification opt-out");
     notifications = 0;
     check(host.threadLibraries(true) && host.threadLibraries(false) && notifications == 11,
