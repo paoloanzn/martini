@@ -24,7 +24,13 @@ def identity():
     return '{%d,%d,%dULL}'%(stamp,size,h)
 
 def compile_c(code,path,opt):
-    result=subprocess.run([*cc,opt,'-x','c','-c','-','-o',path],input=code,stderr=subprocess.PIPE)
+    # Match the pinned launcher: schedule normal translation units, but
+    # bound the scheduler's working set on batches larger than 4 MiB.
+    flags=[opt]
+    if opt=='-O2':
+        schedule='false' if len(code)>4*1024**2 else 'true'
+        flags+=['-mllvm','-disable-machine-sink','-mllvm','-enable-misched='+schedule]
+    result=subprocess.run([*cc,*flags,'-x','c','-c','-','-o',path],input=code,stderr=subprocess.PIPE)
     if result.returncode:
         issues=re.findall(rb'(?:error|fatal error): ([^\n]+)',result.stderr)
         raise RuntimeError(f'{path.name}: {issues[:2]}')
@@ -61,7 +67,7 @@ with tempfile.TemporaryDirectory(dir=out.parent) as folder, jobs.ThreadPoolExecu
     with subprocess.Popen([build/'translate-image',mode,image],stdin=open(roots,'rb') if roots else subprocess.DEVNULL,stdout=subprocess.PIPE) as tr:
         for code in batches(tr.stdout,ids):
             obj=scratch/f'{len(objects)}.o';objects.append(obj)
-            queue.add(pool.submit(compile_c,code,obj,'-O0' if diagnostic else '-O1'))
+            queue.add(pool.submit(compile_c,code,obj,'-O0' if diagnostic else '-O2'))
             if len(queue)>=workers*2:
                 done,queue=jobs.wait(queue,return_when=jobs.FIRST_COMPLETED)
                 for task in done: task.result()
