@@ -77,7 +77,10 @@ struct CompiledWork {
 // is compiling must not dangle a descriptor or retain the guest's address space.
 class PipelineCompiler {
     struct Pool;
+    std::mutex access_;
     std::shared_ptr<Pool> pool_;
+    bool interrupted_ = false;
+    std::shared_ptr<Pool> current();
 
   public:
     void open(id<MTLDevice> device, const std::shared_ptr<Events>& events, bool diagnostic);

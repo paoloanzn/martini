@@ -3,6 +3,7 @@
 
 #include <array>
 #include <chrono>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -49,6 +50,18 @@ class FirstBinds {
     size_t size() const {
         return known_.size();
     }
+};
+struct RetainedShaders {
+    using Path = std::filesystem::path;
+    using Pair = std::pair<std::string, std::optional<std::string>>;
+    static std::string hash(shader::Bytes bytes);
+    static bool valid(std::string_view name);
+    static std::vector<uint8_t> read(const Path& file);
+    void keep(shader::Bytes bytes) const;
+    std::vector<Path> kept() const;
+    void link(const Pair& pair) const;
+    std::vector<Pair> pairs() const;
+    Path directory;
 };
 struct RasterStage;
 struct PipelineShader {

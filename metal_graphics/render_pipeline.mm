@@ -34,7 +34,7 @@ std::string programKey(shader::Bytes bytes) {
     return std::format("{:016x}", std::byteswap(prefix));
 }
 std::string stageHash(const PipelineShader& stage) {
-    return programKey(stage.container);
+    return RetainedShaders::hash(stage.container);
 }
 bool archiveFlag(const char* name) {
     const char* text = std::getenv(name);
@@ -239,6 +239,16 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
     std::mutex lock;
     NSArray<id<MTLBinaryArchive>>* settled = @[];
     FirstBinds history;
+    bool binary = !archiveFlag("BAREMETAL_NO_PIPELINE_ARCHIVE");
+    RetainedShaders shaders;
+    std::unordered_set<std::string> used;
+    void keep(std::shared_ptr<const PipelineShader> source, const std::string& hash) {
+        if (!used.emplace(hash).second) {
+            return;
+        }
+        auto files = shaders;
+        dispatch_async(writer, ^{ files.keep(source->container); });
+    }
     dispatch_queue_t writer = dispatch_queue_create(
         "martini.metal.archive",
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
@@ -252,11 +262,21 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
     Storage(id<MTLDevice> dev, fs::path path) : device(dev), directory(std::move(path)) {
         prefix = std::format("martini-{:016x}-", uint64_t(device.registryID));
         run = std::format("{}{}-{}-", prefix, now(), getpid());
-        std::ifstream input(directory / "martini-first-binds");
+        auto disabled = std::getenv("BAREMETAL_NO_SHADER_CACHE");
+        if (!disabled || !*disabled || std::string_view(disabled) == "0") {
+            shaders.directory = directory;
+        }
+        std::ifstream input;
+        if (!shaders.directory.empty()) {
+            input.open(directory / "first-binds.txt");
+        }
         if (input) {
             std::string text(16384 * 18, '\0');
             input.read(text.data(), text.size());
             history.parse(std::string_view(text.data(), input.gcount()));
+        }
+        if (!binary) {
+            return;
         }
         ArchiveScratch sweep(true);
         load();
@@ -306,7 +326,7 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
         if (!due) {
             return;
         }
-        auto file = archiveUrl(directory / "martini-first-binds");
+        auto file = archiveUrl(directory / "first-binds.txt");
         auto bytes = [NSData dataWithBytes:due->data() length:due->size()];
         dispatch_async(writer, ^{ [bytes writeToURL:file atomically:YES]; });
     }
@@ -441,9 +461,6 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
     }
 };
 void PipelineArchive::open(id<MTLDevice> device) {
-    if (archiveFlag("BAREMETAL_NO_PIPELINE_ARCHIVE")) {
-        return;
-    }
     const char* configured = std::getenv("MARTINI_CACHE");
     if (!configured) {
         configured = std::getenv("BAREMETAL_CACHE_DIR");
@@ -482,7 +499,7 @@ void PipelineArchive::finish() {
     dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 8LL * NSEC_PER_SEC));
 }
 PipelineArchive::Search PipelineArchive::archives() const {
-    if (!storage_) {
+    if (!storage_ || !storage_->binary) {
         return {};
     }
     std::shared_lock reading(storage_->changing, std::try_to_lock);
@@ -501,7 +518,7 @@ void PipelineArchive::looked(bool found) const {
 }
 void PipelineArchive::add(id descriptor) const {
     auto store = storage_;
-    if (!store) {
+    if (!store || !store->binary) {
         return;
     }
     id copy = [descriptor copy];
@@ -512,14 +529,30 @@ void PipelineArchive::add(id descriptor) const {
     });
 }
 void PipelineArchive::bound(const Pipeline& pipeline) {
-    if (!storage_) {
+    if (!storage_ || storage_->shaders.directory.empty()) {
         return;
     }
     std::scoped_lock guard(storage_->lock);
+    RetainedShaders::Pair pair;
     for (auto& part : pipeline.shaders) {
-        if (part) {
-            storage_->history.add(stageHash(*part));
+        if (!part) {
+            continue;
         }
+        auto hash = stageHash(*part);
+        storage_->history.add(hash);
+        storage_->keep(part, hash);
+        for (auto& stage : part->stages) {
+            if (stage.stage == shader::Program::ms) {
+                pair.first = hash;
+            }
+            if (stage.stage == shader::Program::ps) {
+                pair.second = hash;
+            }
+        }
+    }
+    if (!pair.first.empty()) {
+        auto files = storage_->shaders;
+        dispatch_async(storage_->writer, ^{ files.link(pair); });
     }
     storage_->saveHistory(false);
 }
@@ -953,10 +986,10 @@ struct RasterStage {
             meshThreads = stage.mesh.threads;
         }
         program = mesh ? shader::computeProgram(stage, values, link)
-                       : shader::metalProgram(stage.stage, values, stage.roots, stage.pixelAddress,
-                                              stage.attributes, stage.pixelInputs,
-                                              stage.depthControl, shader::earlyDepthEnabled(),
-                                              shader::quadMaskEnabled(), stage.outputs, link, stage.code);
+                       : shader::metalProgram(
+                             stage.stage, values, stage.roots, stage.pixelAddress, stage.attributes,
+                             stage.pixelInputs, stage.depthControl, shader::earlyDepthEnabled(),
+                             shader::quadMaskEnabled(), stage.outputs, link, stage.code);
         if (dualSource && stage.stage == shader::Program::ps) {
             dualSourceOutputs(program.source);
         }
@@ -1213,7 +1246,6 @@ struct PipelineJob {
         std::string error;
     };
     std::map<RenderVariant, Variant> variants;
-    std::condition_variable changed;
     bool scheduled = false, bound = false;
     uint64_t serial = 0;
     bool ready(const RenderVariant& key) const {
@@ -1248,6 +1280,7 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
     bool diagnostic;
     PipelineArchive archive;
     std::mutex lock;
+    std::condition_variable changed;
     FrameBudget budget, graphics;
     std::optional<unsigned> cap = positiveNumber("BAREMETAL_GRAPHICS_BUDGET_MS");
     unsigned workers = poolSize(), active = 0;
@@ -1394,7 +1427,7 @@ void PipelineCompiler::Pool::compile(const Request& request) {
         job.variants.emplace(*request.variant, std::move(variant));
     }
     job.scheduled = false;
-    job.changed.notify_all();
+    changed.notify_all();
 }
 CompiledWork PipelineCompiler::Pool::acquire(const std::shared_ptr<PipelineJob>& job,
                                              uint64_t frame, const RenderVariant& key) {
@@ -1410,7 +1443,9 @@ CompiledWork PipelineCompiler::Pool::acquire(const std::shared_ptr<PipelineJob>&
     auto end = std::chrono::steady_clock::now() + wait;
     while (!stopped && !job->ready(key)) {
         submitRequest(job, key, frame, wait.count() != 0);
-        if (wait.count() == 0 || job->changed.wait_until(guard, end) == std::cv_status::timeout) {
+        if (wait.count() == 0 || !changed.wait_until(guard, end, [&] {
+                return stopped || !job->scheduled || job->ready(key);
+            })) {
             if (pastFrame == frame && budget.left(frame, now()).count() == 0) {
                 past = true;
             }
@@ -1419,9 +1454,16 @@ CompiledWork PipelineCompiler::Pool::acquire(const std::shared_ptr<PipelineJob>&
     }
     return job->result(key);
 }
+std::shared_ptr<PipelineCompiler::Pool> PipelineCompiler::current() {
+    std::scoped_lock guard(access_);
+    return pool_;
+}
 void PipelineCompiler::open(id<MTLDevice> device, const std::shared_ptr<Events>& events,
                             bool diagnostic) {
-    pool_ = std::make_shared<Pool>(device, events, diagnostic);
+    auto pool = std::make_shared<Pool>(device, events, diagnostic);
+    std::scoped_lock guard(access_);
+    pool->stopped = interrupted_;
+    pool_ = std::move(pool);
 }
 void PipelineCompiler::prewarm(std::shared_ptr<PipelineJob>& job,
                                const std::shared_ptr<const Pipeline>& pipeline, uint64_t frame,
@@ -1430,7 +1472,11 @@ void PipelineCompiler::prewarm(std::shared_ptr<PipelineJob>& job,
     if (disabled && *disabled && std::string_view(disabled) != "0") {
         return;
     }
-    auto& pool = *pool_;
+    auto handle = current();
+    if (!handle) {
+        return;
+    }
+    auto& pool = *handle;
     if (!priority) {
         priority = std::ranges::any_of(
             pipeline->shaders, [&](const auto& part) { return part && pool.archive.known(*part); });
@@ -1450,25 +1496,30 @@ CompiledWork PipelineCompiler::acquire(std::shared_ptr<PipelineJob>& job,
     if (!job) {
         job = std::make_shared<PipelineJob>(pipeline);
     }
-    return pool_->acquire(job, frame, variant);
+    auto handle = current();
+    return handle ? handle->acquire(job, frame, variant) : CompiledWork{};
 }
 void PipelineCompiler::interrupt() {
-    if (!pool_) {
+    std::shared_ptr<Pool> pool;
+    {
+        std::scoped_lock guard(access_);
+        interrupted_ = true;
+        pool = pool_;
+    }
+    if (!pool) {
         return;
     }
-    std::scoped_lock guard(pool_->lock);
-    pool_->stopped = true;
-    for (auto* q : {&pool_->demanded, &pool_->deferred, &pool_->registered, &pool_->previous}) {
-        for (auto& request : *q) {
-            request.job->changed.notify_all();
-        }
+    std::scoped_lock guard(pool->lock);
+    pool->stopped = true;
+    pool->changed.notify_all();
+    for (auto* q : {&pool->demanded, &pool->deferred, &pool->registered, &pool->previous}) {
         q->clear();
     }
 }
 void PipelineCompiler::finish() {
     interrupt();
-    if (pool_) {
-        pool_->archive.finish();
+    if (auto pool = current()) {
+        pool->archive.finish();
     }
 }
 } // namespace martini::xbox

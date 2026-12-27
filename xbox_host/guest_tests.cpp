@@ -2049,11 +2049,33 @@ void testDispatch(GuestObject root, GuestObject queue, GuestObject fence, unsign
           "updated CPU texture and component mapping through aliased UAV");
     check(!arguments(2) && !l(2) && !a(2) && !t(2) && !dst(2) && !pipeline(2), "compute lifetime");
 }
+void testRetainedShaders() {
+    DriveRoot scratch;
+    xbox::RetainedShaders saved{scratch.dir};
+    std::vector<uint8_t> abc{'a', 'b', 'c'};
+    const std::string mesh = "6437b3ac38465133", pixel = "0123456789abcdef";
+    check(saved.hash(abc) == mesh, "prewarm BLAKE3 name");
+    saved.keep(abc);
+    saved.keep(abc);
+    saved.keep({});
+    auto paths = saved.kept();
+    check(paths.size() == 1 && saved.read(paths.front()) == abc,
+          "retained shader read and deduplication");
+    std::ofstream(paths.front(), std::ios::binary) << "ab";
+    check(saved.read(paths.front()).empty(), "reject a damaged shader container");
+    saved.link({mesh, pixel});
+    saved.link({mesh, pixel});
+    saved.link({mesh, std::nullopt});
+    saved.link({mesh, "broken"});
+    using Pair = xbox::RetainedShaders::Pair;
+    check(saved.pairs() == std::vector<Pair>{{mesh, std::nullopt}, {mesh, pixel}},
+          "linked mesh variants");
+}
 void testFirstBindBudget() {
+    testRetainedShaders();
     using namespace std::chrono_literals;
     xbox::FrameBudget budget;
-    check(budget.left(5, 0) == 10s && budget.left(5, 8'000'000'000) == 2s,
-          "time since first bind");
+    check(budget.left(5, 0) == 10s && budget.left(5, 8'000'000'000) == 2s, "time since first bind");
     check(budget.left(5, 11'000'000'000) == 0s && !budget.crashed(), "spent frame");
     check(budget.left(6, 12'000'000'000) == 10s, "next frame budget");
     budget.spend(6, 12'100'000'000);

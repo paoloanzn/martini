@@ -3,8 +3,13 @@
 #include "resource_footprints.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cstring>
+#include <format>
+#include <fstream>
+#include <llvm-c/blake3.h>
+#include <unistd.h>
 namespace martini::xbox {
 FrameBudget::Duration FrameBudget::left(uint64_t frame, uint64_t now, Duration limit) {
     if (!started_ || frame_ != frame) {
@@ -23,8 +28,7 @@ void FrameBudget::spend(uint64_t frame, uint64_t now) {
     crashed_ = true;
 }
 bool FirstBinds::add(std::string_view hash) {
-    if (known_.size() == 16384 || hash.size() != 16 ||
-        !std::ranges::all_of(hash, [](unsigned char ch) { return std::isxdigit(ch); })) {
+    if (known_.size() == 16384 || !RetainedShaders::valid(hash)) {
         return false;
     }
     if (!known_.emplace(hash).second) {
@@ -52,6 +56,108 @@ std::optional<std::string> FirstBinds::due(bool flush) {
     }
     written_ = size();
     return order_;
+}
+namespace fs = std::filesystem;
+std::string RetainedShaders::hash(shader::Bytes bytes) {
+    llvm_blake3_hasher state;
+    llvm_blake3_hasher_init(&state);
+    llvm_blake3_hasher_update(&state, bytes.data(), bytes.size());
+    uint64_t key = 0;
+    llvm_blake3_hasher_finalize(&state, reinterpret_cast<uint8_t*>(&key), sizeof(key));
+    return std::format("{:016x}", std::byteswap(key));
+}
+bool RetainedShaders::valid(std::string_view name) {
+    return name.size() == 16 &&
+           std::ranges::all_of(name, [](unsigned char ch) { return std::isxdigit(ch); });
+}
+std::vector<uint8_t> RetainedShaders::read(const Path& file) {
+    std::error_code ec;
+    auto size = fs::file_size(file, ec);
+    if (ec || !size || size > 64ull * 1024 * 1024 || !valid(file.filename().string())) {
+        return {};
+    }
+    std::ifstream input(file, std::ios::binary);
+    std::vector<uint8_t> bytes(size);
+    if (!input.read(reinterpret_cast<char*>(bytes.data()), size) || input.peek() != EOF ||
+        hash(bytes) != file.filename().string()) {
+        return {};
+    }
+    return bytes;
+}
+void RetainedShaders::keep(shader::Bytes bytes) const {
+    if (directory.empty() || bytes.empty()) {
+        return;
+    }
+    auto location = directory / "containers";
+    auto file = location / hash(bytes);
+    std::error_code ec;
+    fs::last_write_time(file, fs::file_time_type::clock::now(), ec);
+    if (!ec) {
+        return;
+    }
+    fs::create_directories(location, ec);
+    if (ec) {
+        return;
+    }
+    auto temporary = file;
+    temporary += std::format(".{}.tmp", getpid());
+    std::ofstream out(temporary, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    out.close();
+    if (out) {
+        fs::rename(temporary, file, ec);
+    }
+    if (!out || ec) {
+        fs::remove(temporary, ec);
+    }
+}
+std::vector<RetainedShaders::Path> RetainedShaders::kept() const {
+    std::vector<Path> paths;
+    if (!directory.empty()) {
+        std::error_code ec;
+        for (fs::directory_iterator it(directory / "containers", ec);
+             !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            auto& path = it->path();
+            if (valid(path.filename().string())) {
+                paths.push_back(path);
+            }
+        }
+        std::ranges::sort(paths);
+    }
+    return paths;
+}
+void RetainedShaders::link(const Pair& pair) const {
+    auto& [mesh, pixel] = pair;
+    if (directory.empty() || !valid(mesh) || (pixel && !valid(*pixel))) {
+        return;
+    }
+    auto folder = directory / "linked-pairs";
+    auto file = folder / (mesh + "-" + pixel.value_or("none"));
+    std::error_code ec;
+    fs::create_directories(folder, ec);
+    if (!ec && std::ofstream(file, std::ios::app)) {
+        fs::last_write_time(file, fs::file_time_type::clock::now(), ec);
+    }
+}
+std::vector<RetainedShaders::Pair> RetainedShaders::pairs() const {
+    std::vector<Pair> links;
+    if (directory.empty()) {
+        return links;
+    }
+    std::error_code ec;
+    for (fs::directory_iterator it(directory / "linked-pairs", ec);
+         !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        auto name = it->path().filename().string();
+        if (name.find('-') != 16) {
+            continue;
+        }
+        auto mesh = name.substr(0, 16), pixel = name.substr(17);
+        if (valid(mesh) && (pixel == "none" || valid(pixel))) {
+            links.emplace_back(mesh, pixel == "none" ? std::nullopt : std::optional(pixel));
+        }
+    }
+    std::ranges::sort(links);
+    return links;
 }
 std::vector<uint8_t> computeContainer(std::span<const Bytecode, 4> codes, shader::Bytes root) {
     constexpr uint32_t kinds[] = {0, 1, 6, 7, 0x30535452}; // RTS0
