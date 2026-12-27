@@ -96,6 +96,15 @@ void testLoopBindings() {
     check(tex.first.evaluate(0, data) == 5 && tex.end.evaluate(0, data) == 6);
     check(tex.image.origin.index.evaluate(5, data) == 17 * 32);
     check(sampler.image.origin.index.evaluate(5, data) == 18 * 16);
+    // Introduce a raw load using s[2:3] ahead of the same loop. Slot 26
+    // is now the page map and the second loop argument must move to 25.
+    std::vector<uint32_t> withMemory{0xf4000b81, 0xfa000000};
+    withMemory.append_range(words);
+    auto withRaw = buildValues(
+        {reinterpret_cast<const uint8_t*>(withMemory.data()), withMemory.size() * 4}, true, 48);
+    auto mixed = metalProgram(Program::ps, withRaw, roots);
+    check(mixed.globalMemory && mixed.loopBindings[1].buffer == 25 &&
+          mixed.source.contains("items26 [[buffer(25)]]"));
 }
 void testNextRecordBindings() {
     // s22 = i + 1. Only a taken s22 < end path can read either descriptor.
@@ -155,6 +164,50 @@ MetalProgram translated(std::initializer_list<uint32_t> words,
     p.code.resize(words.size() * 4);
     std::memcpy(p.code.data(), words.begin(), p.code.size());
     return computeProgram(p, buildValues(p.code, false, 8));
+}
+void testMemoryInputs() {
+    // s[10:11] are root constants containing a guest pointer; the first load
+    // returns the pointer used by the second. Neither address is a heap index.
+    auto compute = translated({0xf4040105, 0xfa000000, 0xf4000182, 0xfa000008, 0xbf810000},
+                              {{0, 0, 2, 0, 10, 0}});
+    check(compute.globalMemory && compute.memoryInputs.empty() && compute.needsRoots());
+    check(compute.source.contains("memoryMap [[buffer(26)]]") &&
+          compute.source.contains("s[10]=roots[10]"));
+    // No declared root supplies s[2:3]. Capture its two inline words even
+    // when the unused descriptor table is the only declared root.
+    const uint32_t code[] = {0xf4080001, 0xfa000000, 0xbf810000};
+    auto values = buildValues({reinterpret_cast<const uint8_t*>(code), sizeof(code)}, false, 256);
+    RootParameter table{3, 0, 1, 0, 9, 0};
+    auto ps = metalProgram(Program::ps, values, {&table, 1});
+    check(ps.globalMemory && ps.constants.empty() && ps.memoryInputs == std::vector<uint8_t>{2});
+    check(ps.source.contains("memoryMap [[buffer(26)]]") &&
+          ps.source.contains("roots [[buffer(28)]]") &&
+          ps.source.contains("guestRead(memoryMap,") && ps.source.contains("roots[2]") &&
+          ps.source.contains("roots[3]"));
+}
+void testBuiltMemory() {
+    // Descriptor over root constants s10:s11, high address tag cleared,
+    // 16-byte stride. A scalar load may overwrite the descriptor itself.
+    std::vector<RootParameter> roots{{0, 0, 2, 0, 10, 0}};
+    auto result = translated({0x8701ff0b, 0x0000ffff, 0x8801ff01, 0x00100000, 0xbe80030a,
+                              0xbe8203c1, 0xbe8303ff, 0x11014fac, 0xe0302000, 0x80000000,
+                              0xe0702000, 0x80000000, 0xf4300000, 0xfa000000, 0xbf810000},
+                             roots);
+    check(result.globalMemory && result.globalWrites && result.buffers.empty());
+    check(result.source.contains("guestWrite(memoryMap,viewAddress(") &&
+          result.source.contains("guestRead(memoryMap,viewAddress(") &&
+          result.source.contains("uint raw15=") && result.source.contains(",v[0],false)"));
+    auto invalidated = translated({0xe1c40000, 0x80000000, 0xe1c80000, 0x80000000, 0xbf810000}, {});
+    check(invalidated.buffers.empty() && !invalidated.globalMemory && !invalidated.needsRoots());
+}
+void testImplicitTable() {
+    // Programs without a root signature use the implicit pixel descriptor
+    // table at s8, not a guest-memory address supplied through s[8:9].
+    const uint32_t shader[] = {0xf40c0604, 0xfa000000, 0x7e040281, 0x7e060281, 0xf0000708,
+                               0x80060402, 0xf8000c0f, 0x00000504, 0xbf810000};
+    auto ssa = buildValues({reinterpret_cast<const uint8_t*>(shader), sizeof(shader)}, true, 8);
+    auto ps = metalProgram(Program::ps, ssa);
+    check(!ps.globalMemory && !ps.needsRoots() && ps.images.size() == 1);
 }
 void testRawDescriptor() {
     // Convert a structured SRD to raw. Only the complete conversion and a
@@ -307,6 +360,13 @@ void testDescriptorSelection() {
           selected.buffers[1].offset == 16);
     check(selected.source.contains("=scc?0u:1u;") && selected.source.contains("read32(b0,") &&
           selected.source.contains("read32(b1,"));
+    auto nested =
+        translated({0xbe8c0309, 0xbe8d0380, 0xf4080006, 0xfa000000, 0xf4080106, 0xfa000010,
+                    0xbf06800e, 0x85880400, 0x858a0602, 0xf4080106, 0xfa000020, 0xbf06800d,
+                    0x85880408, 0x858a060a, 0xf4200404, 0xfa000000, 0xbf810000},
+                   roots);
+    check(nested.buffers.size() == 3 && nested.source.contains("=scc?(choice") &&
+          nested.source.contains("+0u):2u;") && nested.source.contains("read32(b2,"));
     auto joined =
         translated({0xbe820309, 0xbe830380, 0xbf06800e, 0xbf850003, 0xf4080001, 0xfa000000,
                     0xbf820002, 0xf4080001, 0xfa000010, 0xf4200100, 0xfa000000, 0xbf810000},
@@ -917,6 +977,9 @@ int main() {
         testInferredHeaps();
         testLaneLoads();
         testLaneExchange();
+        testBuiltMemory();
+        testImplicitTable();
+        testMemoryInputs();
         testRawDescriptor();
         testLoopBindings();
         testNextRecordBindings();

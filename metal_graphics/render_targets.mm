@@ -327,6 +327,25 @@ uint32_t targetStorageFormat(const ResourceDesc& desc) {
     }
     return desc.format;
 }
+// native/textures.rs::copies_into_placed. A compressor writes one ordinary
+// texel per BC block; both layouts must address the same block grid.
+bool compressedPlacement(const ResourceDesc& owner, const ResourceDesc& placed) {
+    auto src = copyElement(owner.format), dst = copyElement(placed.format);
+    if (!src.bytes || src.block != 1 || dst.block <= 1 || src.bytes != dst.bytes ||
+        (owner.flags & 2) || depthFormat(pixelFormat(owner.format))) {
+        return false;
+    }
+    auto mode = [](const ResourceDesc& d) {
+        if (d.layout == 1) {
+            return 0u;
+        }
+        return d.layout ? d.layout & 255 : suggestSwizzle(d);
+    };
+    return owner.dimension == placed.dimension && owner.depth == placed.depth &&
+           owner.samples == placed.samples && mode(owner) == mode(placed) &&
+           owner.width == (placed.width + dst.block - 1) / dst.block &&
+           std::max(owner.height, 1u) == (std::max(placed.height, 1u) + dst.block - 1) / dst.block;
+}
 // native/textures.rs::shows_placed and shows_placed_wide. A placed
 // descriptor can follow the live object's GPU storage even if it was
 // created before that object, or uses its sRGB view or fewer mips.

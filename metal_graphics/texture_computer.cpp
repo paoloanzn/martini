@@ -180,9 +180,8 @@ bool textureWrittenSince(uint64_t& cursor, uint64_t address, uint64_t size) {
     }
     return false;
 }
-bool detileTexture(const TextureAddress& address, const uint8_t* src, size_t size, uint8_t* dst,
-                   size_t pitch) {
-    if (!src || !dst || !address.width || !address.height || !address.depth ||
+static bool validTransfer(const TextureAddress& address, size_t size, size_t pitch) {
+    if (!address.width || !address.height || !address.depth ||
         pitch < size_t(address.width) * address.bytes ||
         pitch > SIZE_MAX / address.height / address.depth) {
         return false;
@@ -193,8 +192,175 @@ bool detileTexture(const TextureAddress& address, const uint8_t* src, size_t siz
     if (size < unit || (last & ~(unit - 1)) > size - unit) {
         return false;
     }
+    return true;
+}
+bool detileTexture(const TextureAddress& address, const uint8_t* src, size_t size, uint8_t* dst,
+                   size_t pitch) {
+    if (!src || !dst || !validTransfer(address, size, pitch)) {
+        return false;
+    }
     Transfer<false>{address, src, dst, pitch, pitch * address.height, 0, address.depth}.run();
     return true;
+}
+// DXGI B4G4R4A4_UNORM and Metal ABGR4Unorm differ by one nibble.
+// Rotate only the texels. Metal's staging pitch may include padding.
+static void rotateNibbles(const TextureAddress& a, uint8_t* dst, size_t pitch, int shift) {
+    for (size_t y = 0; y < size_t(a.height) * a.depth; ++y) {
+        auto* row = dst + y * pitch;
+        for (size_t x = 0; x < a.width; ++x) {
+            uint16_t value;
+            std::memcpy(&value, row + x * 2, 2);
+            value = std::rotl(value, shift);
+            std::memcpy(row + x * 2, &value, 2);
+        }
+    }
+}
+bool detileHostTexture(const TextureAddress& a, uint32_t format, std::span<const uint8_t> src,
+                       std::span<uint8_t> dst, size_t pitch) {
+    if (!pitch || dst.size() / pitch < size_t(a.height) * a.depth ||
+        (format == 115 && a.bytes != 2) ||
+        !detileTexture(a, src.data(), src.size(), dst.data(), pitch)) {
+        return false;
+    }
+    if (format == 115) {
+        rotateNibbles(a, dst.data(), pitch, 4);
+    }
+    return true;
+}
+bool tileHostTexture(const TextureAddress& a, uint32_t format, std::span<uint8_t> linear,
+                     std::span<uint8_t> tiled, size_t pitch) {
+    if (!pitch || linear.size() / pitch < size_t(a.height) * a.depth ||
+        (format == 115 && a.bytes != 2) || !validTransfer(a, tiled.size(), pitch)) {
+        return false;
+    }
+    if (format == 115) {
+        rotateNibbles(a, linear.data(), pitch, -4);
+    }
+    Transfer<true>{a, linear.data(), tiled.data(), pitch, pitch * a.height, 0, a.depth}.run();
+    return true;
+}
+// Do not skip a packed tail or a zero overwrite of a previously uploaded mip.
+bool zeroTextureLevel(const TextureLayout& layout, unsigned level, std::span<const uint8_t> tiled) {
+    const auto& plane = layout.planes[0];
+    if (layout.count != 1 || level >= plane.standard || level >= layout.levels ||
+        !plane.sliceSize || plane.size % plane.sliceSize) {
+        return false;
+    }
+    auto begin = plane.levels[level].offset;
+    auto end = level ? plane.levels[level - 1].offset : plane.sliceSize;
+    if (end <= begin || end > plane.sliceSize) {
+        return false;
+    }
+    for (uint64_t at = 0; at < plane.size; at += plane.sliceSize) {
+        if (at + end > tiled.size() || std::ranges::any_of(tiled.subspan(at + begin, end - begin),
+                                                           [](uint8_t v) { return v != 0; })) {
+            return false;
+        }
+    }
+    return true;
+}
+// native/textures.rs::eval_detile_offset. Reuse the XG address tables so
+// the CPU and the upload shader see identical Series S/X equations.
+uint64_t DetilePlan::offset(const DetileMip& mip, uint32_t x, uint32_t y) const {
+    x += mip.tailX;
+    y += mip.tailY;
+    auto inBlock = mip.baseXor;
+    for (unsigned i = 0; i < xBits.size(); ++i) {
+        if (x & (1u << i)) {
+            inBlock ^= xBits[i];
+        }
+        if (y & (1u << i)) {
+            inBlock ^= yBits[i];
+        }
+    }
+    uint64_t tileIndex = uint64_t(y / blockH) * mip.pitchBlocks + x / blockW;
+    return mip.srcOffset + (tileIndex << blockLog2) + inBlock;
+}
+static bool validateMip(const DetilePlan& plan, const DetileMip& mip, const TextureAddress& addr) {
+    auto matches = [&](uint32_t x, uint32_t y) {
+        auto at = plan.offset(mip, x, y);
+        return at <= plan.tiledSize - addr.bytes && at == addr.offset(x, y, mip.hostSlice);
+    };
+    for (unsigned step = 1; step < 4096; step *= 2) {
+        if ((step < addr.width && !matches(step, 0)) || (step < addr.height && !matches(0, step))) {
+            return false;
+        }
+    }
+    auto x = addr.width - 1, y = addr.height - 1;
+    return matches(0, 0) && matches(x, 0) && matches(0, y) && matches(x, y) &&
+           matches(addr.width / 2, addr.height / 2);
+}
+static bool foldOrigin(const TextureAddress& addr) {
+    return !(addr.x0 & (std::bit_ceil(addr.width) - 1)) &&
+           !(addr.y0 & (std::bit_ceil(addr.height) - 1));
+}
+static bool eligiblePlan(const TextureAddress& a) {
+    return a.xs && a.width && a.height && a.depth && a.bz == 1 && std::has_single_bit(a.bw) &&
+           std::has_single_bit(a.bh) && std::has_single_bit(a.bytes) && a.bytes <= 16 &&
+           std::has_single_bit(a.alignment) && a.alignment >= 256 && a.alignment <= (1u << 20) &&
+           foldOrigin(a);
+}
+static bool addPlanMip(DetilePlan& plan, const TextureAddress& a, const ResourceDesc& desc,
+                       unsigned level, unsigned skip) {
+    if (!a.width || !a.height || !a.depth || a.bz != 1 || !a.xs) {
+        return false;
+    }
+    bool fold = foldOrigin(a);
+    uint32_t tx = fold ? 0 : a.x0, ty = fold ? 0 : a.y0;
+    for (unsigned slice = 0; slice < a.depth; ++slice) {
+        uint64_t base = a.base + a.slice * slice;
+        auto baseXor = fold ? uint32_t((a.offset(0, 0, slice) - base) & (a.alignment - 1))
+                            : uint32_t(a.zs[slice & 511]);
+        DetileMip mip{base,
+                      level - skip,
+                      slice,
+                      a.width,
+                      a.height,
+                      std::max(1u, uint32_t(desc.width >> level)),
+                      std::max(1u, desc.height >> level),
+                      (a.x0 || a.y0) ? 0u : (a.pitch / a.bw),
+                      tx,
+                      ty,
+                      baseXor};
+        if (!validateMip(plan, mip, a)) {
+            return false;
+        }
+        plan.mips.push_back(mip);
+    }
+    plan.uploaded |= 1u << level;
+    return true;
+}
+std::optional<DetilePlan> DetilePlan::build(const ResourceDesc& desc, const TextureLayout& layout,
+                                            std::span<const uint8_t> tiled, unsigned skip,
+                                            uint32_t previous, bool seriesX) {
+    if (desc.dimension != 3 || layout.count != 1 || skip >= layout.levels ||
+        tiled.size() < layout.size) {
+        return {};
+    }
+    auto top = textureAddressForConsole(desc, layout, 0, 0, seriesX);
+    if (!eligiblePlan(top) || tiled.size() < top.bytes || (desc.format == 115 && top.bytes != 2)) {
+        return {};
+    }
+    DetilePlan plan{
+        tiled.size(),       top.bytes, top.bw, top.bh, uint32_t(std::countr_zero(top.alignment)),
+        desc.format == 115, {},        {},     {}};
+    for (unsigned b = 0; b < 12; ++b) {
+        plan.xBits[b] = top.xs[1u << b];
+        plan.yBits[b] = top.ys[1u << b];
+    }
+    for (unsigned level = skip; level < layout.levels; ++level) {
+        if (!(previous & (1u << level)) && zeroTextureLevel(layout, level, tiled)) {
+            continue;
+        }
+        auto a = textureAddressForConsole(desc, layout, 0, level, seriesX);
+        if (!addPlanMip(plan, a, desc, level, skip)) {
+            return {};
+        }
+    }
+    if (plan.mips.empty()) {
+        return {};
+    }
+    return plan;
 }
 struct TextureComputers::Computer {
     uint64_t* slots;

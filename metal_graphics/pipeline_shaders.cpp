@@ -5,10 +5,15 @@
 #include <algorithm>
 #include <bit>
 #include <cctype>
+#include <charconv>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <fstream>
 #include <llvm-c/blake3.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <unistd.h>
 namespace martini::xbox {
 FrameBudget::Duration FrameBudget::left(uint64_t frame, uint64_t now, Duration limit) {
@@ -58,13 +63,23 @@ std::optional<std::string> FirstBinds::due(bool flush) {
     return order_;
 }
 namespace fs = std::filesystem;
-std::string RetainedShaders::hash(shader::Bytes bytes) {
+namespace {
+ShaderDigest shaderDigest(shader::Bytes bytes) {
     llvm_blake3_hasher state;
     llvm_blake3_hasher_init(&state);
     llvm_blake3_hasher_update(&state, bytes.data(), bytes.size());
-    uint64_t key = 0;
-    llvm_blake3_hasher_finalize(&state, reinterpret_cast<uint8_t*>(&key), sizeof(key));
+    ShaderDigest digest;
+    llvm_blake3_hasher_finalize(&state, digest.data(), digest.size());
+    return digest;
+}
+std::string shortHash(const ShaderDigest& digest) {
+    uint64_t key;
+    std::memcpy(&key, digest.data(), sizeof(key));
     return std::format("{:016x}", std::byteswap(key));
+}
+} // namespace
+std::string RetainedShaders::hash(shader::Bytes bytes) {
+    return shortHash(shaderDigest(bytes));
 }
 bool RetainedShaders::valid(std::string_view name) {
     return name.size() == 16 &&
@@ -84,23 +99,24 @@ std::vector<uint8_t> RetainedShaders::read(const Path& file) {
     }
     return bytes;
 }
-void RetainedShaders::keep(shader::Bytes bytes) const {
+bool RetainedShaders::keep(shader::Bytes bytes) const {
     if (directory.empty() || bytes.empty()) {
-        return;
+        return false;
     }
     auto location = directory / "containers";
     auto file = location / hash(bytes);
     std::error_code ec;
     fs::last_write_time(file, fs::file_time_type::clock::now(), ec);
-    if (!ec) {
-        return;
+    if (!ec && fs::file_size(file, ec) == bytes.size() && std::ranges::equal(read(file), bytes)) {
+        return true;
     }
     fs::create_directories(location, ec);
     if (ec) {
-        return;
+        return false;
     }
     auto temporary = file;
-    temporary += std::format(".{}.tmp", getpid());
+    static std::atomic_uint64_t serial;
+    temporary += std::format(".{}.{}.tmp", getpid(), serial.fetch_add(1, std::memory_order_relaxed));
     std::ofstream out(temporary, std::ios::binary);
     out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     out.close();
@@ -109,7 +125,9 @@ void RetainedShaders::keep(shader::Bytes bytes) const {
     }
     if (!out || ec) {
         fs::remove(temporary, ec);
+        return false;
     }
+    return true;
 }
 std::vector<RetainedShaders::Path> RetainedShaders::kept() const {
     std::vector<Path> paths;
@@ -177,8 +195,172 @@ std::vector<uint8_t> computeContainer(std::span<const Bytecode, 4> codes, shader
     std::memcpy(payload.data(), header, sizeof(header));
     return shader::build(std::array{shader::Part{"ACCC", payload}});
 }
-PipelineShader::PipelineShader(shader::Bytes bytes) : container(bytes.begin(), bytes.end()) {
+namespace {
+std::array<std::atomic_size_t, 4> held;
+std::array<std::atomic_size_t, 3> readBack;
+constexpr auto relaxed = std::memory_order_relaxed;
+bool readTitle(uintptr_t at, void* bytes, size_t count) {
+    mach_vm_size_t size = 0;
+    return at && mach_vm_read_overwrite(mach_task_self(), at, count,
+                                        reinterpret_cast<uintptr_t>(bytes), &size) == KERN_SUCCESS &&
+           size == count;
+}
+bool spilled(const shader::Program& program) {
+    auto users = (program.configuration >> 1) & 31;
+    if (program.stage != shader::Program::cs || users < 2) {
+        return false;
+    }
+    unsigned first = UINT32_MAX;
+    for (auto& param : program.roots) {
+        if (param.words && param.user >= users) {
+            first = std::min(first, unsigned(param.user));
+        }
+    }
+    return first == 16;
+}
+bool copyShape(const shader::Program& program) {
+    unsigned descriptors = 0;
+    for (auto& resource : program.resources) {
+        if (resource.type != 1) {
+            continue;
+        }
+        if (resource.slot > 1 || resource.kind != 3 * resource.slot ||
+            (descriptors & (1u << resource.slot))) {
+            return false;
+        }
+        descriptors |= 1u << resource.slot;
+    }
+    return descriptors == 3;
+}
+bool named(shader::Bytes data, size_t length, std::string_view hash) {
+    while (data.size() >= length) {
+        auto end = std::ranges::find(data, 0);
+        auto size = size_t(end - data.begin());
+        if (size >= length && shortHash(shaderDigest(data.first(length))) == hash) {
+            return true;
+        }
+        data = data.subspan(std::min(size + 1, data.size()));
+    }
+    return false;
+}
+std::string_view option(const char* key, std::string_view fallback = {}) {
+    auto value = std::getenv(key);
+    return value ? value : fallback;
+}
+float strength(const char* name, float fallback) {
+    auto text = option(name);
+    if (text.empty()) {
+        return fallback;
+    }
+    char* end;
+    auto value = std::strtof(text.data(), &end);
+    return end != text.data() && (!*end || *end == ',') && std::isfinite(value) && value >= 0
+               ? value : fallback;
+}
+std::optional<AmbientRole> ambientCompute(const std::string& hash, shader::Bytes bytes,
+                                          bool estimate, bool stream) {
+    auto matches = [&](const char* key, std::string_view fallback, size_t length,
+                       std::string_view entry) {
+        auto selected = option(key, fallback);
+        auto selector = selected.substr(0, selected.find(':'));
+        return RetainedShaders::valid(selector) ? selector == hash : named(bytes, length, entry);
+    };
+    if (matches("BAREMETAL_AMBIENT_PASS", stream ? "34fb51b8a0312e82" : "546300fd7f197dfe",
+                31, "cdab26f31ee31927")) {
+        return AmbientRole::resolve;
+    }
+    if (strength("BAREMETAL_AMBIENT_REFLECT", 0.5f) > 0 &&
+        matches("BAREMETAL_AMBIENT_REFLECT_PASS", stream ? "6fad2980c2774c90" : "2843d1ad7bad2a96",
+                16, "0aff3b1fdfc12fa4")) {
+        return AmbientRole::reflection;
+    }
+    if (estimate && matches("BAREMETAL_AMBIENT_RADIANCE_PASS", stream ? "" : "bbdaa9795ee289a6",
+                            27, "56194c45852a34cd")) {
+        return AmbientRole::radiance;
+    }
+    if (estimate && strength("BAREMETAL_AMBIENT_AIR", 1.5f) > 0 &&
+        matches("BAREMETAL_AMBIENT_AIR_PASS", stream ? "" : "7642806bb14db28e", 41,
+                "3b8812c437e20469")) {
+        return AmbientRole::air;
+    }
+    return {};
+}
+// A root appended to a guessed graphics record must not invalidate an older
+// configured sky selector. Test the full hash first, then the original FSPG.
+std::string withoutRoot(shader::Bytes bytes) {
+    try {
+        auto container = shader::Container::parse(bytes);
+        auto* record = container.part("ACCC");
+        if (!record || record->data.size() < 32) {
+            return {};
+        }
+        auto part = record->data;
+        auto word = [&](size_t at) {
+            uint32_t value;
+            std::memcpy(&value, part.data() + at, 4);
+            return value;
+        };
+        size_t end = 16ull + word(8) + word(12);
+        if (word(0) != 0x47505346 || word(part.size() - 4) != 0x30535452 ||
+            end + 16 + word(part.size() - 8) != part.size()) {
+            return {};
+        }
+        auto size = end + (word(end + 4) ? 8 : word(end) ? 4 : 0);
+        for (auto& piece : container.parts) {
+            if (piece.tag == "ACCC") {
+                piece.data = part.first(size);
+            }
+        }
+        return RetainedShaders::hash(shader::build(container.parts));
+    } catch (const shader::Error&) {
+        return {};
+    }
+}
+bool skyMatch(std::string_view selector, const std::string& hash, shader::Bytes bytes) {
+    if (!RetainedShaders::valid(selector)) {
+        return named(bytes, 28, "13f9a7a5e75bb862");
+    }
+    std::string lower(selector);
+    std::ranges::transform(lower, lower.begin(), [](unsigned char ch) { return std::tolower(ch); });
+    return lower == hash || lower == withoutRoot(bytes);
+}
+std::optional<AmbientRole> role(ShaderStage stage, const std::string& hash, shader::Bytes bytes) {
+    bool building = option("BAREMETAL_BVH_BUILDER", "0") != "0";
+    if (stage == ShaderStage::compute && !building && hash == "0b922bb75dab88ed" &&
+        strength("BAREMETAL_ALPHA_LIGHT", 1) != 1) {
+        return AmbientRole::alpha;
+    }
+    auto mode = option("BAREMETAL_AMBIENT", building ? "0" : "1");
+    if (mode != "1" && mode != "estimate") {
+        return {};
+    }
+    bool stream = option("BAREMETAL_CONSOLE_PIPELINES") == "0";
+    if (stage == ShaderStage::compute) {
+        return ambientCompute(hash, bytes, mode == "estimate", stream);
+    }
+    if (stage != ShaderStage::pixel || option("BAREMETAL_AMBIENT_SKY") == "off" ||
+        !strength("BAREMETAL_AMBIENT_SKY", 0.36f)) {
+        return {};
+    }
+    auto sky = option("BAREMETAL_AMBIENT_SKY_PASS", stream ? "a7cfe758751c20aa" : "816c71f1835ba589");
+    if (skyMatch(sky, hash, bytes)) {
+        return AmbientRole::sky;
+    }
+    return {};
+}
+bool selects(ShaderStage stage, const shader::Program& program) {
+    using enum ShaderStage;
+    using P = shader::Program;
+    constexpr P::Stage hardware[] = {P::vs, P::ps, P::es, P::hs, P::gs, P::ls, P::ms, P::cs};
+    return program.stage == hardware[unsigned(stage)];
+}
+void decodeStage(PipelineShader& result, shader::Bytes bytes) {
     auto parsed = shader::Container::parse(bytes);
+    result.dxbc = parsed.digest;
+    if (result.stage == ShaderStage::compute) {
+        auto* psv = parsed.part("PSV0");
+        result.hitShading = psv && named(psv->data, 20, "c0bdda9d3953ed26");
+    }
     auto* part = parsed.part("DXIL");
     if (!part) {
         part = parsed.part("ACCC");
@@ -186,48 +368,918 @@ PipelineShader::PipelineShader(shader::Bytes bytes) : container(bytes.begin(), b
     if (!part) {
         throw shader::Error("missing shader payload");
     }
-    // Validate the container now. The title creates tens of thousands of
-    // pipelines; only the stages bound for actual work need register analysis.
-    stages = shader::nativeStages(parsed, part->data);
-    if (stages.empty()) {
+    auto programs = shader::nativeStages(parsed, part->data);
+    if (result.stage == ShaderStage::compute) {
+        for (auto& program : programs) {
+            if (spilled(program)) {
+                result.builder = true;
+                result.builderCopy |= copyShape(program);
+            }
+        }
+    }
+    if (programs.size() > 1) {
+        std::erase_if(programs, [&](const auto& program) { return !selects(result.stage, program); });
+    }
+    if (programs.empty()) {
         throw shader::Error("missing native stages");
     }
+    result.stages = std::move(programs);
 }
-std::shared_ptr<const PipelineShader> ShaderCache::lookup(size_t hash, shader::Bytes bytes) {
-    auto [first, last] = cache_.equal_range(hash);
-    while (first != last) {
-        auto shader = first->second.lock();
-        if (!shader) {
-            first = cache_.erase(first);
+} // namespace
+std::array<size_t, 4> heldByKind() {
+    return {held[0].load(relaxed), held[1].load(relaxed), held[2].load(relaxed), held[3].load(relaxed)};
+}
+std::array<size_t, 3> readBacks() {
+    return {readBack[0].load(relaxed), readBack[1].load(relaxed), readBack[2].load(relaxed)};
+}
+std::string_view PipelineShader::name() const {
+    constexpr std::string_view names[] = {"vertex", "pixel", "domain", "hull", "geometry", "amplification", "mesh", "compute"};
+    return names[unsigned(stage)];
+}
+PipelineShader::PipelineShader(ShaderStage selected, shader::Bytes bytes, ShaderDigest key, RetainedShaders files)
+    : stage(selected), digest(key), hash(shortHash(key)), size(bytes.size()),
+      ambient(role(stage, hash, bytes)), files_(std::move(files)),
+      held_(std::make_shared<const std::vector<uint8_t>>(bytes.begin(), bytes.end())) {
+    // Registration succeeds even for unknown bytecode. Its first use reports
+    // the refusal, just like a translator error from the prewarm queue.
+    try {
+        decodeStage(*this, bytes);
+    } catch (const shader::Error& e) {
+        refusal = e.what();
+    }
+    unsigned i = stage == ShaderStage::compute ? 2 : 0;
+    held[i].fetch_add(1, relaxed);
+    held[i + 1].fetch_add(size, relaxed);
+}
+PipelineShader::~PipelineShader() {
+    release();
+}
+void PipelineShader::release() const {
+    if (held_) {
+        unsigned i = stage == ShaderStage::compute ? 2 : 0;
+        held[i].fetch_sub(1, relaxed);
+        held[i + 1].fetch_sub(size, relaxed);
+        held_.reset();
+    }
+}
+const shader::Program& PipelineShader::program() const {
+    if (!refusal.empty()) {
+        throw shader::Error(refusal);
+    }
+    return stages.front();
+}
+PipelineShader::Source PipelineShader::containerAgain() const {
+    fs::path file;
+    {
+        std::lock_guard lock(sourceLock_);
+        if (held_) {
+            return held_;
+        }
+        file = kept_;
+    }
+    if (!file.empty()) {
+        auto bytes = RetainedShaders::read(file);
+        if (!bytes.empty() && shaderDigest(bytes) == digest) {
+            readBack[0].fetch_add(1, relaxed);
+            return std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
+        }
+    }
+    auto bytes = std::make_shared<std::vector<uint8_t>>(size);
+    if (!readTitle(at.load(relaxed), bytes->data(), size)) {
+        readBack[2].fetch_add(1, relaxed);
+        throw shader::Error("its container is no longer in title memory");
+    }
+    if (shaderDigest(*bytes) != digest) {
+        readBack[2].fetch_add(1, relaxed);
+        throw shader::Error("its container changed since the pipeline was made");
+    }
+    readBack[1].fetch_add(1, relaxed);
+    return bytes;
+}
+PipelineShader::Source PipelineShader::forCapture() const {
+    try {
+        return containerAgain();
+    } catch (const shader::Error&) {
+        return {};
+    }
+}
+void PipelineShader::retain(const RetainedShaders& files) const {
+    if (files.directory.empty()) {
+        return;
+    }
+    Source source;
+    {
+        std::lock_guard lock(sourceLock_);
+        source = held_;
+    }
+    if (!source) {
+        return;
+    }
+    if (files.keep(*source)) {
+        std::lock_guard lock(sourceLock_);
+        kept_ = files.directory / "containers" / hash;
+        release();
+    }
+}
+void PipelineShader::translated(bool refused) const {
+    if (auto* dir = std::getenv("BAREMETAL_DUMP_REFUSED"); dir && (refused || std::getenv("BAREMETAL_DUMP_ALL_SHADERS"))) {
+        if (auto bytes = forCapture()) {
+            std::ofstream out(fs::path(dir) / std::format("{}_{}.bin", name(), hash), std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+        }
+    }
+    if (stage != ShaderStage::vertex && stage != ShaderStage::pixel && stage != ShaderStage::mesh) {
+        std::lock_guard lock(sourceLock_);
+        release();
+    }
+}
+namespace {
+// This backend emits MSL. Keep translations separate from the reference's
+// DXIL files. Persist fields, never C++ object layouts, pointers or padding.
+class ProgramRecord {
+    shader::Bytes input_;
+    std::vector<uint8_t>* output_ = nullptr;
+    void bytes(void* address, size_t count) {
+        if (!count) {
+            return;
+        }
+        if (output_) {
+            auto* start = static_cast<uint8_t*>(address);
+            output_->insert(output_->end(), start, start + count);
+            return;
+        }
+        if (input_.size() < count) {
+            throw shader::Error("truncated shader cache");
+        }
+        std::memcpy(address, input_.data(), count);
+        input_ = input_.subspan(count);
+    }
+    void fields(auto&... values) {
+        (field(values), ...);
+    }
+    template <std::unsigned_integral T> void field(T& value) {
+        bytes(&value, sizeof(value));
+    }
+    void field(bool& value) {
+        uint8_t flag = value;
+        field(flag);
+        value = flag != 0;
+    }
+    void field(std::string& value) {
+        uint32_t length = value.size();
+        field(length);
+        if (!output_ && length > input_.size()) {
+            throw shader::Error("truncated shader text");
+        }
+        value.resize(length);
+        bytes(value.data(), length);
+    }
+    template <typename T> void field(std::vector<T>& values) {
+        uint32_t count = values.size();
+        field(count);
+        if (count > 65536 || (!output_ && count > input_.size())) {
+            throw shader::Error("invalid shader cache length");
+        }
+        values.resize(count);
+        for (auto& value : values) {
+            field(value);
+        }
+    }
+    template <typename T> void field(std::optional<T>& value) {
+        bool present = value.has_value();
+        field(present);
+        if (present) {
+            if (!output_) {
+                value.emplace();
+            }
+            field(*value);
+        }
+    }
+    void field(std::array<uint32_t, 4>& sampler) {
+        bytes(sampler.data(), sizeof(sampler));
+    }
+    void field(shader::DescriptorStep& step) {
+        unsigned code = step.code;
+        fields(code, step.value, step.source);
+        if (code > shader::DescriptorStep::read) {
+            throw shader::Error("invalid cached descriptor");
+        }
+        step.code = shader::DescriptorStep::Code(code);
+    }
+    void field(shader::DescriptorPath& path) {
+        fields(path.user, path.steps);
+    }
+    void field(shader::BufferBinding& b) {
+        fields(b.vertex, b.offset, b.slot, b.direct, b.attribute, b.heap, b.index, b.samplerHeap);
+    }
+    void field(shader::ImageBinding& b) {
+        fields(b.origin, b.dimension, b.writable, b.sampled, b.comparison, b.atomic, b.wideAtomic);
+    }
+    void field(shader::SamplerIndex& s) {
+        fields(s.offset, s.index);
+    }
+    void field(shader::LoopBinding& loop) {
+        fields(loop.buffer, loop.first, loop.end, loop.sampler, loop.image, loop.nextLimit);
+    }
+    void field(shader::RootParameter& root) {
+        fields(root.type, root.offset, root.words, root.base, root.user, root.slot);
+    }
+    void field(shader::TextureReach& reach) {
+        fields(reach.slot, reach.word, reach.mask, reach.count, reach.records, reach.stride, reach.offset);
+    }
+    void field(shader::TextureList& list) {
+        fields(list.records, list.indices, list.stride, list.offset, list.firstField, list.secondField);
+    }
+    void field(MetalShader& result) {
+        auto p = result ? std::make_shared<shader::MetalProgram>(*result)
+                        : std::make_shared<shader::MetalProgram>();
+        fields(p->buffers, p->images, p->samplers, p->samplerIndices, p->loopBindings, p->constants,
+               p->source, p->groupsPerDispatch, p->comparisonSamplers, p->quadSampleMask,
+               p->attributes, p->parameters, p->targets, p->formatted, p->writableBuffers,
+               p->bufferTable, p->heapBuffers, p->heapBufferWrites, p->globalMemory, p->globalWrites,
+               p->heapSamplers, p->imageWords, p->samplerWords, p->heapTextures, p->textureReach,
+               p->textureList, p->memoryInputs);
+        if (!output_) {
+            result = std::move(p);
+        }
+    }
+  public:
+    explicit ProgramRecord(shader::Bytes input) : input_(input) {}
+    explicit ProgramRecord(std::vector<uint8_t>& output) : output_(&output) {}
+    void transfer(LinkedShaders& result, std::string& refusal) {
+        bool pixel = bool(result.pixel);
+        unsigned fit = result.fit;
+        fields(refusal, fit, result.passes, pixel);
+        if (pixel) {
+            field(result.pixel);
+        }
+        if (!input_.empty() || fit > LinkedShaders::tooLarge || (refusal.empty() && result.passes.empty())) {
+            throw shader::Error("invalid shader cache record");
+        }
+        result.fit = LinkedShaders::Fit(fit);
+    }
+};
+fs::path cacheFile(const RetainedShaders& files, const PipelineShader& stage,
+                   std::string_view form, const PipelineShader* pixel = nullptr) {
+    if (files.directory.empty()) {
+        return {};
+    }
+    auto settings = std::format("martini-msl-4:{}:{}:{}:{}:{}:{}", stage.name(), form,
+                                shader::earlyDepthEnabled(), shader::quadMaskEnabled(),
+                                shader::MetalProgram::packedBufferFormats,
+                                shader::MetalProgram::heightOneTextures);
+    settings.append(reinterpret_cast<const char*>(stage.digest.data()), stage.digest.size());
+    if (pixel) {
+        settings.append(reinterpret_cast<const char*>(pixel->digest.data()), pixel->digest.size());
+    }
+    auto key = shaderDigest({reinterpret_cast<const uint8_t*>(settings.data()), settings.size()});
+    std::string name = "martini-msl-";
+    for (auto byte : key) {
+        std::format_to(std::back_inserter(name), "{:02x}", byte);
+    }
+    return files.directory / name;
+}
+bool readRecord(const fs::path& file, TranslationSlot& slot) {
+    std::error_code ec;
+    auto size = fs::file_size(file, ec);
+    ShaderDigest expected;
+    if (ec || size <= expected.size() || size > (64u << 20)) {
+        return false;
+    }
+    std::ifstream input(file, std::ios::binary);
+    std::vector<uint8_t> data(size - expected.size());
+    if (!input.read(reinterpret_cast<char*>(expected.data()), expected.size()) ||
+        !input.read(reinterpret_cast<char*>(data.data()), data.size()) || shaderDigest(data) != expected) {
+        return false;
+    }
+    try {
+        ProgramRecord{shader::Bytes(data)}.transfer(slot.result, slot.refusal);
+        return true;
+    } catch (const shader::Error&) {
+        slot.result = {};
+        slot.refusal.clear();
+        return false;
+    }
+}
+bool writeRecord(const fs::path& file, TranslationSlot& slot) {
+    std::vector<uint8_t> data;
+    try {
+        ProgramRecord(data).transfer(slot.result, slot.refusal);
+    } catch (const shader::Error&) {
+        return false;
+    }
+    auto digest = shaderDigest(data);
+    static std::atomic_uint64_t serial;
+    auto pending = file;
+    pending += std::format(".{}.{}.tmp", getpid(), serial.fetch_add(1, relaxed));
+    std::ofstream output(pending, std::ios::binary);
+    output.write(reinterpret_cast<const char*>(digest.data()), digest.size());
+    output.write(reinterpret_cast<const char*>(data.data()), data.size());
+    output.close();
+    std::error_code ec;
+    if (output) {
+        fs::rename(pending, file, ec);
+        if (!ec) {
+            return true;
+        }
+    }
+    fs::remove(pending, ec);
+    return false;
+}
+bool loadTranslation(TranslationSlot& slot, const fs::path& file, auto make) {
+    if (!file.empty() && readRecord(file, slot)) {
+        return true;
+    }
+    try {
+        slot.result = make();
+    } catch (const shader::Error& e) {
+        slot.refusal = e.what();
+    }
+    return !file.empty() && writeRecord(file, slot);
+}
+} // namespace
+const LinkedShaders& TranslationSlot::get() const {
+    if (!refusal.empty()) {
+        throw shader::Error(refusal);
+    }
+    return result;
+}
+namespace {
+shader::MetalProgram emitStage(const shader::Program& stage, shader::RasterWidths* link = nullptr) {
+    auto values = shader::buildValues(stage.code, stage.waveSize == 64, stage.vectorRegisters);
+    if (stage.stage == shader::Program::cs || stage.stage == shader::Program::ms) {
+        return shader::computeProgram(stage, values, link);
+    }
+    if (stage.stage != shader::Program::vs && stage.stage != shader::Program::ps) {
+        throw shader::Error("unsupported raster stage");
+    }
+    return shader::metalProgram(stage.stage, values, stage.roots, stage.pixelAddress,
+                                stage.attributes, stage.pixelInputs, stage.depthControl,
+                                shader::earlyDepthEnabled(), shader::quadMaskEnabled(),
+                                stage.outputs, link, stage.code);
+}
+} // namespace
+bool PipelineShader::nativeReady() const {
+    return nativeInMemory() || ahead_.load(std::memory_order_acquire);
+}
+bool PipelineShader::nativeInMemory() const {
+    return native_.populated.load(std::memory_order_acquire);
+}
+bool PipelineShader::rectReady() const {
+    return rect_.populated.load(std::memory_order_acquire);
+}
+bool PipelineShader::threadsReady() const {
+    return threads_.populated.load(std::memory_order_acquire);
+}
+void PipelineShader::noteSoftware(const TranslationSlot& slot) const {
+    if (!slot.result.passes.empty() && slot.result.passes.front()->source.contains("bvhIntersect(memoryMap")) {
+        software_.store(true, relaxed);
+    }
+}
+MetalShader PipelineShader::standalone(bool warming) const {
+    if (nativeInMemory()) {
+        return native_.get().passes.front();
+    }
+    std::lock_guard lock(native_.lock);
+    if (nativeInMemory()) {
+        return native_.get().passes.front();
+    }
+    auto file = cacheFile(files_, *this, "native");
+    auto dump = option("BAREMETAL_DUMP_ALL_SHADERS");
+    auto keep = [&] { return !warming || keepsTranslation(wanted.load(relaxed), !file.empty(),
+                                                           !dump.empty() && dump != "0"); };
+    if (!keep() && ahead_.load(relaxed)) {
+        return {};
+    }
+    bool disk = false;
+    try {
+        // The archive writer can release the held copy concurrently. Pin an
+        // authenticated source until this translation finishes, even on a hit.
+        auto source = containerAgain();
+        retain(files_);
+        std::error_code ec;
+        if (!keep() && fs::is_regular_file(file, ec)) {
+            ahead_.store(true, std::memory_order_release);
+            return {};
+        }
+        disk = loadTranslation(native_, file, [&] {
+            LinkedShaders result;
+            result.passes.push_back(std::make_shared<shader::MetalProgram>(emitStage(program())));
+            return result;
+        });
+        noteSoftware(native_);
+    } catch (const shader::Error& e) {
+        native_.refusal = e.what();
+    }
+    if (disk && !keep()) {
+        native_.result = {};
+        native_.refusal.clear();
+        ahead_.store(true, std::memory_order_release);
+        return {};
+    }
+    if (!warming || wanted.load(relaxed) || !dump.empty()) {
+        translated(!native_.refusal.empty());
+    }
+    native_.populated.store(true, std::memory_order_release);
+    return native_.get().passes.front();
+}
+MetalShader PipelineShader::native() const {
+    return standalone(false);
+}
+void PipelineShader::warm() const {
+    try {
+        standalone(true);
+    } catch (const shader::Error&) {
+        // A refusal is a completed translation too. Deliver it at first use.
+    }
+}
+namespace {
+// Apply the form to the MSL emitted from the same immutable container. Only
+// the output declaration changes for integer RTVs: preserve exported bits.
+void integerTargets(shader::MetalProgram& result, uint8_t mask) {
+    auto& text = result.source;
+    for (unsigned i = 0; i < 8; ++i) {
+        if (!(result.targets & mask & (1u << i))) {
             continue;
         }
-        if (std::ranges::equal(shader->container, bytes)) {
-            return shader;
+        auto at = text.find(std::format("float4 c{} [[color(", i));
+        if (at == text.npos) {
+            throw shader::Error("missing integer target output");
         }
-        ++first;
+        text.replace(at, 6, "uint4");
+        auto prefix = std::format("out.c{}[", i);
+        while ((at = text.find(prefix, at)) != text.npos) {
+            auto begin = text.find('=', at);
+            auto end = text.find(';', begin);
+            if (end == text.npos) {
+                throw shader::Error("missing integer export");
+            }
+            text.insert(end, ")");
+            text.insert(begin + 1, "as_type<uint>(");
+            at = end + 1;
+        }
     }
-    return {};
 }
-std::shared_ptr<const PipelineShader> ShaderCache::load(Bytecode code) {
-    if (!code.data || !code.size || code.size > (256ULL << 20)) {
-        throw shader::Error("invalid shader size");
+std::string fourthCorner(std::string_view name) {
+    return std::format("r.{0}=u.{0}+v.{0}-r.{0};\n", name);
+}
+void replaceText(std::string& text, const std::string& old, const std::string& replacement) {
+    for (size_t pos = 0; (pos = text.find(old, pos)) != text.npos; pos += replacement.size()) {
+        text.replace(pos, old.size(), replacement);
+    }
+}
+struct VertexOutputs {
+    std::string fields, exports, fourth;
+    void halves(unsigned row, uint64_t mask, const std::string& source) {
+        for (unsigned side = 0; side < 2; ++side) {
+            auto index = row * 2 + side;
+            if (!(mask & (1ull << index))) {
+                continue;
+            }
+            auto name = std::format("halfParam{}", index);
+            fields += std::format("float4 {} [[user(half{})]];\n", name, index);
+            for (unsigned channel = 0; channel < 4; ++channel) {
+                exports += std::format("out.{0}[{1}]=float(as_type<half2>({2}[{1}])[{3}]);\n", name,
+                                       channel, source, side);
+            }
+            fourth += fourthCorner(name);
+        }
+    }
+    void select(shader::MetalProgram& result, const ShaderForm& form) {
+        auto [keep, half] = *form.reads;
+        auto& text = result.source;
+        for (unsigned i = 0; i < 32; ++i) {
+            if (!(result.parameters & (1u << i))) {
+                continue;
+            }
+            auto source = std::format("out.p{}", i);
+            if (!(keep & (1u << i)) && !std::ranges::contains(form.copy, i + 1)) {
+                // The raw export can be a local value when only an unpacked
+                // half is interpolated. It then occupies no varying slot.
+                auto local = std::format("rawParam{}", i);
+                replaceText(text, std::format("float4 p{0} [[user(locn{0})]];\n", i), "");
+                replaceText(text, fourthCorner(std::format("p{}", i)), "");
+                replaceText(text, source + "[", local + "[");
+                constexpr std::string_view start = "Raster out={};";
+                auto body = text.find(start);
+                if (body == text.npos) {
+                    throw shader::Error("missing vertex entry");
+                }
+                text.insert(body + start.size(), "float4 " + local + "={};\n");
+                source = local;
+                result.parameters &= ~(1u << i);
+            }
+            halves(i, half, source);
+        }
+    }
+};
+void vertexForm(shader::MetalProgram& result, const ShaderForm& form) {
+    auto& text = result.source;
+    VertexOutputs output;
+    if (form.reads) {
+        output.select(result, form);
+    }
+    if (form.step || form.first) {
+        if (text.contains("[[render_target_array_index]]")) {
+            throw shader::Error("vertex shader already writes a layer");
+        }
+        output.fields += "uint layer [[render_target_array_index]];\n";
+        output.exports += std::format("out.layer={}u+{}u*instanceId;\n", form.first, form.step);
+    }
+    for (unsigned i = 0; i < 32; ++i) {
+        if (!((form.extra & ~result.parameters) & (1u << i))) {
+            continue;
+        }
+        output.fields += std::format("float4 p{0} [[user(locn{0})]];\n", i);
+        if (auto copy = form.copy[i]; copy && copy <= 32 && (result.parameters & (1u << (copy - 1)))) {
+            output.exports += std::format("out.p{}=out.p{};\n", i, copy - 1);
+            output.fourth += fourthCorner(std::format("p{}", i));
+        }
+    }
+    auto begin = text.find("struct Raster{");
+    auto end = text.find("return out;", begin);
+    auto corner = text.find("return r;}", end);
+    if (end == text.npos || corner == text.npos) {
+        throw shader::Error("missing vertex outputs");
+    }
+    result.parameters |= form.extra;
+    text.insert(corner, output.fourth);
+    text.insert(end, output.exports);
+    text.insert(begin + std::string_view("struct Raster{").size(), output.fields);
+}
+void threadForm(shader::MetalProgram& result, const shader::Program& stage) {
+    // Dispatches of thread counts run the same full groups as ordinary
+    // dispatches, but start with the lanes outside the title's grid masked.
+    auto& text = result.source;
+    auto args = text.find("kernel void guest_compute(");
+    auto exec = text.find("const uint waveSize=", args);
+    if (exec == text.npos) {
+        throw shader::Error("missing dispatch thread layout");
+    }
+    auto& t = stage.threads;
+    auto mask = std::format(R"(
+    uint3 extent=uint3({}u,{}u,{}u);
+    uint firstLane=(tid&~{}u)+(local.x+extent.x*(local.y+extent.y*local.z)-tid);
+    active=all(group*extent+local<dispatchCount);
+    s[126]=s[127]=0u;
+    for(uint k=0;k<{}u;++k){{
+        uint vtx=firstLane+k;
+        uint3 pos=uint3(vtx%extent.x,(vtx/extent.x)%extent.y,vtx/(extent.x*extent.y));
+        if(pos.z<extent.z&&all(group*extent+pos<dispatchCount))s[126u+(k>>5u)]|=1u<<(k&31u);
+    }}
+    )", t[0], t[1], t[2], stage.waveSize - 1, stage.waveSize);
+    text.insert(exec, mask);
+    text.insert(args + std::string_view("kernel void guest_compute(").size(),
+                std::format("constant uint3& dispatchCount [[buffer({})]],", dispatchCountSlot(result)));
+}
+LinkedShaders makeForm(const PipelineShader& owner, const ShaderForm& form) {
+    auto& program = owner.program();
+    auto result = std::make_shared<shader::MetalProgram>(emitStage(program));
+    if (form.integer) {
+        integerTargets(*result, form.integer);
+    }
+    if (form.step || form.first || form.extra || form.reads) {
+        vertexForm(*result, form);
+    }
+    if (form.threadCounts) {
+        threadForm(*result, program);
+    }
+    if (form.rectangle && !result->source.contains("guest_rectangle(")) {
+        throw shader::Error("missing rectangle entry point");
+    }
+    LinkedShaders stages;
+    stages.passes.push_back(std::move(result));
+    return stages;
+}
+} // namespace
+MetalShader integerOutputs(const MetalShader& input, uint8_t mask) {
+    auto translated = std::make_shared<shader::MetalProgram>(*input);
+    integerTargets(*translated, mask);
+    return translated;
+}
+unsigned dispatchCountSlot(const shader::MetalProgram& program) {
+    if (program.bufferTable || program.buffers.empty()) {
+        return 30;
+    }
+    if (program.buffers.size() <= 24) {
+        return 24;
+    }
+    if (!program.heapBuffers) {
+        return 29;
+    }
+    if (!program.needsRoots() && program.buffers.size() <= 28) {
+        return 28;
+    }
+    throw shader::Error("no slot for dispatch thread counts");
+}
+std::string ShaderForm::settings() const {
+    return std::format("rect={};threads={};integer={};layers={},{};extra={};copy={};reads={},{},{}",
+                       rectangle, threadCounts, integer, step, first, extra, copy,
+                       bool(reads), reads ? reads->first : 0, reads ? reads->second : 0);
+}
+MetalShader PipelineShader::variant(TranslationSlot& slot, const ShaderForm& form) const {
+    if (!slot.populated.load(std::memory_order_acquire)) {
+        std::scoped_lock lock(slot.lock);
+        if (!slot.populated.load(relaxed)) {
+            try {
+                if (form.threadCounts) {
+                    native();
+                }
+                // A form requires the original bytes. Validate a title-memory
+                // fallback even if an earlier registration parsed the header.
+                auto source = containerAgain();
+                loadTranslation(slot, cacheFile(files_, *this, form.settings()),
+                                [&] { return makeForm(*this, form); });
+                noteSoftware(slot);
+            } catch (const shader::Error& e) {
+                slot.refusal = e.what();
+            }
+            slot.populated.store(true, std::memory_order_release);
+        }
+    }
+    return slot.get().passes.front();
+}
+MetalShader PipelineShader::nativeRect() const {
+    return variant(rect_, {.rectangle = true});
+}
+MetalShader PipelineShader::nativeThreads() const {
+    return variant(threads_, {.threadCounts = true});
+}
+MetalShader PipelineShader::translate(const ShaderForm& form) const {
+    TranslationSlot slot;
+    return variant(slot, form);
+}
+bool PipelineShader::cached(const ShaderForm& form) const {
+    std::error_code ec;
+    return fs::is_regular_file(cacheFile(files_, *this, form.settings()), ec) && bool(forCapture());
+}
+namespace {
+std::string linkSettings() {
+    return option("BAREMETAL_MESH_FIT") == "0" ? "linked" : "fitted";
+}
+std::optional<ShaderDigest> pixelKey(const PipelineShader* pixel) {
+    return pixel ? std::optional{pixel->digest} : std::nullopt;
+}
+struct MeshField {
+    unsigned bytes;
+    std::string declaration;
+};
+// Output rows are vectors (2..4 channels); Metal gives a three-component
+// vector the same alignment and storage as a four-component vector.
+struct MeshLayout {
+    size_t begin, end;
+    unsigned base;
+    std::vector<MeshField> fields;
+    MeshLayout(const shader::MetalProgram& stage, const shader::MeshLimits& mesh) {
+        auto& text = stage.source;
+        auto at = text.find("struct Raster{");
+        end = text.find("};using Geometry=", at);
+        if (end == text.npos) {
+            throw shader::Error("missing mesh signature");
+        }
+        auto clips = std::popcount(mesh.clip & 255u);
+        base = 16 + ((4 * clips + 15) & ~15u);
+        begin = text.find('\n', at) + 1;
+        if (clips) {
+            begin = text.find('\n', begin) + 1;
+        }
+        for (auto line = begin; line < end;) {
+            auto next = text.find('\n', line);
+            if (next == text.npos || next >= end) {
+                throw shader::Error("incomplete mesh output");
+            }
+            auto row = text.substr(line, next + 1 - line);
+            bool half = row.starts_with("half");
+            auto width = row.at(half ? 4 : 5) == '2' ? 2u : 4u;
+            fields.push_back({width * (half ? 2u : 4u), std::move(row)});
+            line = next + 1;
+        }
+    }
+    unsigned bytes(unsigned vertices) const {
+        auto stride = base;
+        for (auto& field : fields) {
+            stride = ((stride + field.bytes - 1) & ~(field.bytes - 1)) + field.bytes;
+        }
+        return ((stride + 15) & ~15u) * ((vertices + 3) & ~3u);
+    }
+    void reorder(std::string& text) {
+        std::ranges::stable_sort(fields, std::greater{}, &MeshField::bytes);
+        std::string sorted;
+        for (auto& field : fields) {
+            sorted += field.declaration;
+        }
+        text.replace(begin, end - begin, sorted);
+    }
+};
+// A triangle uses at most three of four disjoint blocks. Assign it to the
+// first pass whose block is untouched and compact the vertex indices there.
+MetalShader meshPass(const shader::MetalProgram& source, unsigned vertices, unsigned excluded,
+                     unsigned pass) {
+    auto result = std::make_shared<shader::MetalProgram>(source);
+    auto& text = result->source;
+    auto size = std::format("mesh<Raster,void,{},", vertices);
+    auto at = text.find(size);
+    if (at == text.npos) {
+        throw shader::Error("missing mesh vertex count");
+    }
+    text.replace(at, size.size(), std::format("mesh<Raster,void,{},", vertices - excluded));
+    auto code = std::format(R"(
+        if(emitVertex && tid<vertexLimit && (tid<{0}u || tid>={1}u))
+            geometry.set_vertex(tid-{2}u*uint(tid>={1}u),corner);
+        if(tid<triangleLimit){{
+            if(emitTriangle)atomic_fetch_max_explicit(&primitiveCount,tid+1u,memory_order_relaxed);
+            uint usedBlocks=0u;
+            for(uint k=0;k<3;++k){{
+                uint cornerIndex=(indices>>(10u*k))&1023u;
+                usedBlocks |= 1u << min(cornerIndex/{2}u,4u);
+            }}
+            bool keepTriangle=emitTriangle && !(indices&0x80000000u) && ctz(~usedBlocks)=={3}u;
+            for(uint k=0;k<3;++k){{
+                uint cornerIndex=(indices>>(10u*k))&1023u;
+                geometry.set_index(tid*3u+k,keepTriangle ? cornerIndex-{2}u*uint(cornerIndex>={1}u) : 0u);
+            }}
+        }}
+        )",
+                            pass * excluded, (pass + 1) * excluded, excluded, pass);
+    bool replaced = false;
+    while ((at = text.find("if(emitVertex&&tid<vertexLimit)", at)) != text.npos) {
+        auto end = text.find("threadgroup_barrier(", at);
+        if (end == text.npos) {
+            throw shader::Error("missing mesh output barrier");
+        }
+        text.replace(at, end - at, code);
+        at += code.size();
+        replaced = true;
+    }
+    if (!replaced) {
+        throw shader::Error("missing mesh outputs");
+    }
+    return result;
+}
+void fitMesh(LinkedShaders& linked, const shader::MeshLimits& mesh, shader::MetalProgram& stage) {
+    constexpr unsigned limit = 32768, passes = 4;
+    MeshLayout layout(stage, mesh);
+    if (layout.bytes(mesh.vertices) <= limit) {
+        return;
+    }
+    layout.reorder(stage.source);
+    if (layout.bytes(mesh.vertices) <= limit) {
+        linked.fit = LinkedShaders::reordered;
+        return;
+    }
+    for (unsigned excluded = 1; excluded <= mesh.vertices / passes; ++excluded) {
+        if (layout.bytes(mesh.vertices - excluded) <= limit) {
+            linked.fit = LinkedShaders::split;
+            for (unsigned pass = 0; pass < passes; ++pass) {
+                linked.passes.push_back(meshPass(stage, mesh.vertices, excluded, pass));
+            }
+            return;
+        }
+    }
+    linked.fit = LinkedShaders::tooLarge;
+}
+LinkedShaders linkFitted(const PipelineShader& owner, const PipelineShader* pixel) {
+    auto& mesh = owner.program();
+    if (mesh.stage != shader::Program::ms) {
+        throw shader::Error("missing mesh program");
+    }
+    shader::RasterWidths widths{};
+    LinkedShaders linked;
+    if (pixel) {
+        if (pixel->program().stage != shader::Program::ps) {
+            throw shader::Error("mesh consumer is not a pixel shader");
+        }
+        linked.pixel = std::make_shared<shader::MetalProgram>(emitStage(pixel->program(), &widths));
+    }
+    auto stage = std::make_shared<shader::MetalProgram>(emitStage(mesh, &widths));
+    if (linked.pixel && (linked.pixel->attributes & ~stage->parameters)) {
+        throw shader::Error("unmatched mesh parameters");
+    }
+    if (linkSettings() == "fitted") {
+        fitMesh(linked, mesh.mesh, *stage);
+    }
+    if (linked.passes.empty()) {
+        linked.passes.push_back(std::move(stage));
+    }
+    return linked;
+}
+} // namespace
+bool PipelineShader::linkedReady(const PipelineShader* pixel, bool memoryOnly) const {
+    {
+        std::scoped_lock guard(linksLock_);
+        auto it = links_.find(pixelKey(pixel));
+        if (it != links_.end() && it->second.populated.load(std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    std::error_code ec;
+    return !memoryOnly && fs::is_regular_file(cacheFile(files_, *this, linkSettings(), pixel), ec) &&
+           forCapture() && (!pixel || pixel->forCapture());
+}
+LinkedShaders PipelineShader::nativeLinked(const PipelineShader* pixel) const {
+    auto& slot = [&]() -> TranslationSlot& {
+        std::scoped_lock guard(linksLock_);
+        return links_[pixelKey(pixel)];
+    }();
+    if (!slot.populated.load(std::memory_order_acquire)) {
+        std::scoped_lock lock(slot.lock);
+        if (!slot.populated.load(relaxed)) {
+            try {
+                auto source = containerAgain();
+                auto fragment = pixel ? pixel->containerAgain() : nullptr;
+                retain(files_);
+                if (pixel) {
+                    pixel->retain(files_);
+                }
+                files_.link({hash, pixel ? std::optional{pixel->hash} : std::nullopt});
+                loadTranslation(slot, cacheFile(files_, *this, linkSettings(), pixel), [&] {
+                    return linkFitted(*this, pixel);
+                });
+            } catch (const shader::Error& e) {
+                slot.refusal = e.what();
+            }
+            slot.populated.store(true, std::memory_order_release);
+        }
+    }
+    return slot.get();
+}
+std::pair<bool, std::optional<LinkedShaders>> PipelineShader::linkCached(const PipelineShader* pixel,
+                                                                         bool make) const {
+    auto source = containerAgain();
+    auto fragment = pixel ? pixel->containerAgain() : nullptr;
+    auto file = cacheFile(files_, *this, linkSettings(), pixel);
+    std::error_code ec;
+    bool present = fs::is_regular_file(file, ec);
+    if (!present && !make) {
+        return {};
+    }
+    TranslationSlot slot;
+    loadTranslation(slot, file, [&] { return linkFitted(*this, pixel); });
+    if (!slot.refusal.empty()) {
+        return {present, std::nullopt};
+    }
+    return {present, std::move(slot.result)};
+}
+std::optional<LinkedShaders> PipelineShader::linkChanged(const PipelineShader* pixel,
+    const std::function<std::optional<std::vector<uint8_t>>(shader::Bytes)>& change) const {
+    try {
+        auto bytes = change(*containerAgain());
+        if (!bytes) {
+            return {};
+        }
+        PipelineShader changed(stage, *bytes, shaderDigest(*bytes), files_);
+        return changed.linkCached(pixel, true).second;
+    } catch (const shader::Error&) {
+        return {};
+    }
+}
+std::optional<Pipeline::ColdMeshStages> Pipeline::coldMeshStages() const {
+    if (!hasGraphics) {
+        return {};
+    }
+    ColdMeshStages work;
+    bool other = false;
+    for (auto& part : shaders) {
+        if (part->stage == ShaderStage::mesh) {
+            work.mesh = part;
+        } else if (part->stage == ShaderStage::pixel) {
+            work.pixel = part;
+        } else {
+            other = true;
+        }
+    }
+    if (work.mesh) {
+        if (other || work.mesh->linkedReady(work.pixel.get(), true)) {
+            return {};
+        }
+        return work;
+    }
+    auto cold = [](const ShaderRef& part) {
+        return (part->stage == ShaderStage::vertex || part->stage == ShaderStage::pixel) &&
+               !part->nativeInMemory();
+    };
+    if (guessed) {
+        std::ranges::copy_if(shaders, std::back_inserter(work.translate), cold);
+    }
+    return work.translate.empty() ? std::nullopt : std::optional(std::move(work));
+}
+ShaderRef ShaderCache::load(ShaderCode source, bool inTitle) {
+    auto [stage, code] = source;
+    if (!code.data || !code.size) {
+        return {};
     }
     shader::Bytes bytes{code.data, code.size};
-    auto hash =
-        std::hash<std::string_view>{}({reinterpret_cast<const char*>(code.data), code.size});
-    {
-        std::scoped_lock guard(lock_);
-        if (auto found = lookup(hash, bytes)) {
-            return found;
-        }
-    }
-    auto shader = std::make_shared<PipelineShader>(bytes);
+    auto key = std::pair{stage, shaderDigest(bytes)};
     std::scoped_lock guard(lock_);
-    if (auto found = lookup(hash, bytes)) {
-        return found;
+    auto found = cache_.find(key);
+    if (found == cache_.end()) {
+        auto shader = std::make_shared<PipelineShader>(stage, bytes, key.second, files);
+        found = cache_.emplace(key, std::move(shader)).first;
     }
-    cache_.emplace(hash, shader);
-    return shader;
+    if (inTitle) {
+        found->second->at.store(reinterpret_cast<uintptr_t>(code.data), relaxed);
+    }
+    return found->second;
 }
 } // namespace martini::xbox
 
@@ -307,36 +1359,259 @@ void GraphicsSettings::read(unsigned kind, shader::Bytes data) {
         break;
     }
 }
-static unsigned streamStage(unsigned kind) {
-    // Compute uses the first slot. The console numbers amplification and
-    // mesh 23 and 24, after the five standard graphics stages.
+static ShaderStage streamStage(unsigned kind) {
     if (kind == 6) {
-        return 0;
+        return ShaderStage::compute;
     }
-    return kind >= 23 ? kind - 18 : kind - 1;
+    return ShaderStage(kind >= 23 ? kind - 18 : kind - 1);
 }
-PipelineStream::PipelineStream(shader::Bytes stream) {
-    constexpr size_t sizes[] = {16, 24, 24, 24, 24, 24, 24, 40, 336, 8,  48, 56, 24,
-                                8,  8,  40, 8,  16, 8,  24, 8,  64,  32, 24, 24};
-    // pipeline.rs::read_stream keeps the complete prefix. An unknown console
-    // extension has no known size, so there is no safe next record to parse.
+namespace {
+constexpr size_t sizes[] = {16, 24, 24, 24, 24, 24, 24, 40, 336, 8,  48, 56, 24,
+                            8,  8,  40, 8,  16, 8,  24, 8,  64,  32, 24, 24};
+// Unknown extensions have no size; the prefix remains a complete description.
+void subobjects(shader::Bytes stream, auto visit) {
     while (stream.size() >= 8) {
         auto kind = field(stream.data(), 0);
         if (kind >= std::size(sizes) || sizes[kind] > stream.size()) {
             break;
         }
         auto bytes = stream.first(sizes[kind]);
+        visit(kind, bytes);
         stream = stream.subspan(bytes.size());
+    }
+}
+std::string hexText(shader::Bytes bytes) {
+    std::string text;
+    text.reserve(bytes.size() * 2);
+    for (auto byte : bytes) {
+        std::format_to(std::back_inserter(text), "{:02x}", byte);
+    }
+    return text;
+}
+void traceStream(shader::Bytes stream) {
+    static std::mutex lock;
+    static std::vector<std::vector<unsigned>> seen;
+    std::vector<unsigned> kinds;
+    for (size_t at = 0; at + 8 <= stream.size();) {
+        auto kind = field(stream.data(), at);
+        kinds.push_back(kind);
+        if (kind >= std::size(sizes)) {
+            break;
+        }
+        at += sizes[kind];
+    }
+    std::scoped_lock guard(lock);
+    if (seen.size() < 40 && !std::ranges::contains(seen, kinds)) {
+        auto text = hexText(stream.first(std::min<size_t>(stream.size(), 0x300)));
+        std::fprintf(stderr, "STREAM kinds=%s size=%#zx %s\n", std::format("{}", kinds).c_str(),
+                     stream.size(), text.c_str());
+        seen.push_back(std::move(kinds));
+    }
+}
+std::vector<uint8_t> stateBytes(shader::Bytes stream, bool compiled) {
+    std::vector<uint8_t> result;
+    subobjects(stream, [&](unsigned kind, shader::Bytes bytes) {
+        bool draw = kind == 10 || kind == 11 || kind == 21;
+        if (kind != 8 && (kind < 14 || kind > 17) && (compiled || !draw)) {
+            return;
+        }
+        auto data = result.size() + 4;
+        result.insert(result.end(), bytes.begin(), bytes.end());
+        // Tail bytes after the 8-bit masks contain uninitialized guest padding.
+        if (kind == 8) {
+            for (size_t i = 0; i < 8; ++i) {
+                std::fill_n(result.data() + data + 45 + i * 40, 3, 0);
+            }
+        } else if (kind == 11 || kind == 21) {
+            std::fill_n(result.data() + data + 18, 2, 0);
+        }
+    });
+    return result;
+}
+} // namespace
+PipelineStream::PipelineStream(shader::Bytes stream) {
+    if (std::getenv("BAREMETAL_TRACE_STREAM")) {
+        traceStream(stream);
+    }
+    subobjects(stream, [&](unsigned kind, shader::Bytes bytes) {
         if (!kind) {
             root = field<void*>(bytes.data(), 8);
         } else if (kind <= 6 || kind >= 23) {
-            auto index = streamStage(kind);
-            codes[index] = field<Bytecode>(bytes.data(), 8);
-            compute |= kind == 6 && codes[index].size != 0;
+            auto code = field<Bytecode>(bytes.data(), 8);
+            if (code.data && code.size) {
+                codes.push_back({streamStage(kind), code});
+                compute |= kind == 6;
+            }
         } else {
             settings.read(kind, bytes.subspan(4));
         }
+    });
+}
+std::vector<uint8_t> PipelineStream::plainState(shader::Bytes stream) {
+    return stateBytes(stream, false);
+}
+std::vector<uint8_t> PipelineStream::compiledState(shader::Bytes stream) {
+    return stateBytes(stream, true);
+}
+namespace {
+// Record only self-contained state. The stream may hold guest pointers; none
+// of those pointers, nor any shader bytes, belong in solid-pipelines.txt.
+std::optional<ShaderStage> recordedStage(const GraphicsSettings& settings) {
+    if (settings.depth[0] && settings.depth[1] && settings.colorCount == 6) {
+        return ShaderStage::mesh;
     }
+    constexpr uint32_t integer[] = {3,  4,  7,  8,  12, 14, 17, 18, 25, 30, 32,
+                                    36, 38, 42, 43, 50, 52, 57, 59, 62, 64};
+    auto formats = std::span(settings.colors).first(settings.colorCount);
+    if (settings.topology == 19 || std::ranges::any_of(formats, [&](auto format) {
+            return std::ranges::contains(integer, format);
+        })) {
+        return ShaderStage::vertex;
+    }
+    return {};
+}
+std::string compiledLine(std::string_view line) {
+    auto split = line.rfind(' ');
+    if (split == line.npos || (line.size() - split - 1) % 2) {
+        return {};
+    }
+    auto data = line.substr(split + 1);
+    std::vector<uint8_t> bytes(data.size() / 2);
+    for (auto& byte : bytes) {
+        auto end = data.data() + 2;
+        auto result = std::from_chars(data.data(), end, byte, 16);
+        if (result.ptr != end || result.ec != std::errc{}) {
+            return {};
+        }
+        data.remove_prefix(2);
+    }
+    return std::string(line.substr(0, split + 1)) + hexText(PipelineStream::compiledState(bytes));
+}
+void recordLine(const fs::path& file, const std::string& line) {
+    static std::mutex lock;
+    static std::map<fs::path, std::unordered_set<std::string>> files;
+    std::lock_guard guard(lock);
+    auto [it, fresh] = files.try_emplace(file);
+    if (fresh) {
+        std::ifstream input(file);
+        for (std::string existing; std::getline(input, existing);) {
+            it->second.insert(compiledLine(existing));
+        }
+    }
+    if (it->second.insert(compiledLine(line)).second) {
+        std::ofstream(file, std::ios::app) << line << '\n';
+    }
+}
+} // namespace
+void PipelineStream::note(shader::Bytes stream, const RetainedShaders& files) const {
+    auto value = option("BAREMETAL_COMPUTE_AHEAD");
+    if (value.empty() || files.directory.empty() || !settings.inputs.empty() ||
+        settings.sampleMask != UINT32_MAX) {
+        return;
+    }
+    uint64_t limit = 0;
+    auto parsed = std::from_chars(value.data(), value.data() + value.size(), limit);
+    if (!limit || parsed.ptr != value.data() + value.size() || parsed.ec != std::errc{}) {
+        return;
+    }
+    auto kind = recordedStage(settings);
+    if (!kind) {
+        return;
+    }
+    auto first = std::ranges::find(codes, *kind, &ShaderCode::stage);
+    auto pixel = std::ranges::find(codes, ShaderStage::pixel, &ShaderCode::stage);
+    if (first == codes.end() || codes.size() != 1 + size_t(pixel != codes.end())) {
+        return;
+    }
+    auto hash = [](const ShaderCode& stage) {
+        return RetainedShaders::hash({stage.code.data, stage.code.size});
+    };
+    recordLine(files.directory / "solid-pipelines.txt",
+               std::format("{} {} {}", hash(*first), pixel == codes.end() ? "none" : hash(*pixel),
+                           hexText(plainState(stream))));
+}
+std::vector<std::string> parseSkipHashes(std::string_view value) {
+    constexpr std::string_view space = " \t\n\r\v\f";
+    std::vector<std::string> hashes;
+    while (!value.empty()) {
+        auto comma = value.find(',');
+        auto text = value.substr(0, comma);
+        value.remove_prefix(comma == value.npos ? value.size() : comma + 1);
+        auto first = text.find_first_not_of(space);
+        if (first == text.npos) {
+            continue;
+        }
+        text = text.substr(first, text.find_last_not_of(space) - first + 1);
+        if (!RetainedShaders::valid(text)) {
+            std::fputs("BAREMETAL_SKIP_PIPELINES expects 16-digit shader hashes\n", stderr);
+            continue;
+        }
+        auto& hash = hashes.emplace_back(text);
+        std::ranges::transform(hash, hash.begin(), [](unsigned char ch) { return std::tolower(ch); });
+    }
+    return hashes;
+}
+ShaderRef Pipeline::computeShader() const {
+    return shaders.size() == 1 ? shaders.front() : nullptr;
+}
+ShaderRef Pipeline::hitShading() const {
+    auto part = computeShader();
+    return part && part->hitShading ? part : nullptr;
+}
+bool Pipeline::walksInSoftware() const {
+    return std::ranges::any_of(shaders, &PipelineShader::walksInSoftware);
+}
+bool Pipeline::isBuilder() const {
+    return shaders.size() == 1 && shaders.front()->builder;
+}
+bool Pipeline::isBuilderCopy() const {
+    return shaders.size() == 1 && shaders.front()->builderCopy;
+}
+std::optional<AmbientRole> Pipeline::ambientRole() const {
+    for (auto& part : shaders) {
+        if (part->ambient) {
+            return part->ambient;
+        }
+    }
+    return {};
+}
+bool Pipeline::bound(const void* object, uint64_t frame) const {
+    static const bool trace = !option("BAREMETAL_TRACE_BIND").empty() && option("BAREMETAL_TRACE_BIND") != "0";
+    if (trace) {
+        static std::atomic_uint64_t counts[2];
+        auto n = counts[hasGraphics].fetch_add(1, relaxed) + 1;
+        if (std::has_single_bit(n)) {
+            std::fprintf(stderr, "pipeline binds with_state=%u binds=%llu\n", hasGraphics, n);
+        }
+    }
+    if (!firstBind.exchange(false, relaxed)) {
+        return false;
+    }
+    if (trace) {
+        for (auto& part : shaders) {
+            std::fprintf(stderr, "first bind pipeline=%p frame=%llu stage=%s size=%zu hash=%s\n",
+                         object, frame, part->name().data(), part->size, part->hash.c_str());
+        }
+    }
+    return true;
+}
+bool Pipeline::hasShader(std::span<const std::string> hashes) const {
+    return std::ranges::any_of(shaders, [&](auto& part) { return std::ranges::contains(hashes, part->hash); });
+}
+bool Pipeline::skipped() const {
+    static const auto hashes = parseSkipHashes(option("BAREMETAL_SKIP_PIPELINES"));
+    return !hashes.empty() && hasShader(hashes);
+}
+std::vector<std::string_view> unreadStages(std::span<const Bytecode, 16> pieces) {
+    constexpr std::string_view names[] = {"ES", "HS", "LS", "FS"};
+    std::vector<std::string_view> result;
+    for (unsigned i = 0; i < 4; ++i) {
+        auto code = pieces[8 + 2 * i], meta = pieces[9 + 2 * i];
+        if (code.data || code.size || meta.data || meta.size) {
+            result.push_back(names[i]);
+        }
+    }
+    return result;
 }
 } // namespace martini::xbox
 namespace martini::xbox {
@@ -438,5 +1713,103 @@ std::vector<uint8_t> graphicsContainer(bool pixel, shader::Bytes code, shader::B
         word(0x30535452);
     }
     return shader::build(std::array{shader::Part{"ACCC", part}});
+}
+namespace {
+shader::Bytes piece(Bytecode part) {
+    if (!part.data || !part.size || part.size > 1u << 22) {
+        return {};
+    }
+    return {part.data, part.size};
+}
+void saveBytes(const char* directory, const std::string& name, shader::Bytes bytes) {
+    std::ofstream out(fs::path(directory) / name, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+}
+void tracePiece(unsigned slot, unsigned n, unsigned offset, uintptr_t address, size_t length) {
+    if (address < 0x100000000 || address >= 0x7fffffffffff || !length || length > 0x4000) {
+        return;
+    }
+    std::vector<uint8_t> bytes(length);
+    if (!readTitle(address, bytes.data(), length)) {
+        return;
+    }
+    if (auto* dir = std::getenv("BAREMETAL_DUMP_DESC_DIR"); dir && n < 12) {
+        saveBytes(dir, std::format("{:x}_{}_{:03x}.bin", slot, n, offset), bytes);
+    }
+    bytes.resize(std::min<size_t>(length, n < 3 ? 0x1000 : 48));
+    std::fprintf(stderr, "  BLOB +%#x ptr=%#lx len=%#zx %s\n", offset, address, length,
+                 hexText(bytes).c_str());
+}
+void traceState(unsigned offset, uintptr_t address, bool low) {
+    if ((low && address <= 0x10000) || (!low && (address < 0x100000000 || address >= 0x7fffffffffff))) {
+        return;
+    }
+    std::array<uint8_t, 0x100> bytes;
+    if (readTitle(address, bytes.data(), bytes.size())) {
+        std::fprintf(stderr, "  STATEPTR slot0+%#x %s %#lx %s\n", offset, low ? "low32" : "full",
+                     address, hexText(bytes).c_str());
+    }
+}
+} // namespace
+void dumpDescription(unsigned slot, const void* desc) {
+    if (!desc || !std::getenv("BAREMETAL_DUMP_DESC")) {
+        return;
+    }
+    static std::mutex lock;
+    static unsigned counts[2]{};
+    std::scoped_lock guard(lock);
+    auto n = counts[slot == 0x218]++;
+    std::array<uint64_t, 192> words;
+    if (n >= 50 || !readTitle(reinterpret_cast<uintptr_t>(desc), words.data(), sizeof(words))) {
+        return;
+    }
+    std::fprintf(stderr, "DESC %#x #%u\n", slot, n);
+    for (unsigned i = 0; i < words.size(); i += 4) {
+        std::fprintf(stderr, "  +%#05x %016llx %016llx %016llx %016llx\n", i * 8,
+                     words[i], words[i + 1], words[i + 2], words[i + 3]);
+    }
+    if (n < 6 && std::getenv("BAREMETAL_DUMP_STATE")) {
+        for (auto offset : {0x110, 0x118, 0x128, 0x130}) {
+            auto address = words[1 + offset / 8];
+            traceState(offset, address, false);
+            traceState(offset, uint32_t(address), true);
+        }
+    }
+    for (unsigned i = 0; i + 1 < words.size(); ++i) {
+        tracePiece(slot, n, 8 * i, words[i], words[i + 1]);
+    }
+}
+GraphicsContainers::GraphicsContainers(std::span<const Bytecode, 16> pieces, shader::Bytes root) {
+    auto image = piece(pieces[0]);
+    // The guessed base still applies when the register block is absent or
+    // newer than the two known layouts. This is not a shader refusal.
+    try {
+        settings.registers(image.size() <= 0x1000 ? image : shader::Bytes{});
+    } catch (const shader::Error&) {
+        settings.raster[1] = 1;
+        settings.depth[2] = 4;
+    }
+    auto missing = [](Bytecode part) { return !part.data && !part.size; };
+    auto valid = [&](unsigned i) { return !piece(pieces[i]).empty() && !piece(pieces[i + 1]).empty(); };
+    if (std::ranges::all_of(pieces.subspan<4, 4>(), missing)) {
+        return;
+    }
+    unsigned vs = valid(4) ? 4 : 6;
+    if (!valid(vs)) {
+        throw shader::Error("missing or invalid vertex code or metadata");
+    }
+    vertex = graphicsContainer(false, piece(pieces[vs]), piece(pieces[vs + 1]), image, root);
+    if (valid(2)) {
+        pixel = graphicsContainer(true, piece(pieces[2]), piece(pieces[3]), image, root);
+    } else if (!missing(pieces[2]) || !missing(pieces[3])) {
+        throw shader::Error("missing or invalid pixel code or metadata");
+    }
+    if (auto* dir = std::getenv("BAREMETAL_DUMP_DESC_DIR"); dir && !image.empty() && image.size() <= 0x1000) {
+        auto names = RetainedShaders::hash(vertex).substr(0, 8);
+        if (!pixel.empty()) {
+            names += "_" + RetainedShaders::hash(pixel).substr(0, 8);
+        }
+        saveBytes(dir, std::format("regs_{}_{:x}.bin", names, uintptr_t(image.data())), image);
+    }
 }
 } // namespace martini::xbox

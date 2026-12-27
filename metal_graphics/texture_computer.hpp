@@ -24,6 +24,11 @@ struct DetilePlan {
     bool rotateB4G4R4A4;
     std::array<uint32_t, 12> xBits, yBits;
     std::vector<DetileMip> mips;
+    uint32_t uploaded = 0;
+    uint64_t offset(const DetileMip& mip, uint32_t x, uint32_t y) const;
+    static std::optional<DetilePlan> build(const ResourceDesc& desc, const TextureLayout& layout,
+                                           std::span<const uint8_t> tiled, unsigned skip,
+                                           uint32_t previous, bool seriesX);
 };
 template <class Buffer, class Texture> struct PoolUpload {
     Buffer buffer;
@@ -60,6 +65,12 @@ TextureAddress textureAddressForConsole(const ResourceDesc& desc, const TextureL
 // Copy all slices of one mip. A dropped top mip need not be present in the tiled prefix.
 bool detileTexture(const TextureAddress& address, const uint8_t* src, size_t size, uint8_t* dst,
                    size_t pitch);
+// Host texture transfers convert packed formats, unlike XG CPU copies.
+bool detileHostTexture(const TextureAddress& address, uint32_t format, std::span<const uint8_t> src,
+                       std::span<uint8_t> dst, size_t pitch);
+bool tileHostTexture(const TextureAddress& address, uint32_t format, std::span<uint8_t> linear,
+                     std::span<uint8_t> tiled, size_t pitch);
+bool zeroTextureLevel(const TextureLayout& layout, unsigned level, std::span<const uint8_t> tiled);
 // Publish a completed write for each guest virtual range that can see the new data.
 void noteTextureWrite(uint64_t address, uint64_t size);
 // Advance one placement's cursor. A hit means confirm the snapshot before reusing it.

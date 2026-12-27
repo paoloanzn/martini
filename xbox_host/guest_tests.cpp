@@ -1081,6 +1081,31 @@ void testFrameClock(GuestObject root) {
               stats[0] == 0x10000 && stats[2] == token && stats[3] && stats[7] == 0x1000,
           "event statistics bounded output");
 }
+void testDescriptorHandoff() {
+    using Views = xbox::DescriptorViews;
+    Views::Handoff pending;
+    Views::View view{Views::placedShader, true};
+    view.words[0] = 3;
+    pending.watch(4096, 2);
+    pending.write(4096, &view, true);
+    pending.write(4096, &view, false);
+    pending.write(4096, nullptr, false);
+    pending.write(4128, &view, false);
+    pending.write(4128, &view, false);
+    pending.write(4160, &view, false);
+    pending.write(4160, &view, false);
+    std::vector<uint64_t> order;
+    auto consume = [&](const auto& change) { order.push_back(change.handle + change.created); };
+    pending.drain(consume);
+    check(order == std::vector<uint64_t>{4097, 4128, 4160, 4160},
+          "descriptor placement and last copy");
+    pending.forget(4096);
+    pending.write(4096, &view, false);
+    pending.write(4096, nullptr, false);
+    pending.drain(consume);
+    pending.drain(consume);
+    check(order.size() == 5 && order.back() == 4096, "retired heap no longer coalesces copies");
+}
 void testViewSlots() {
     xbox::DescriptorViews views;
     uint64_t slots[3][4]{};
@@ -1245,6 +1270,26 @@ struct CopyImages {
         check(!output(2), "release texture readback");
     }
 };
+void testResubmit(GuestObject root, GuestObject queue, GuestObject fence, unsigned offset) {
+    uint64_t allocator = 0, list = 0;
+    check(!root(9, {0, pointer(&allocatorId), pointer(&allocator)}) &&
+              !root(12, {1, 0, allocator, 0, pointer(&listId), pointer(&list)}),
+          "resubmitted command list");
+    GuestObject l{root.host, list}, a{root.host, allocator};
+    uint64_t mark = 0;
+    l(70 + offset, {pointer(&mark), 0x1234, 0, 0});
+    check(!l(9), "close resubmitted list");
+    queue(10, {1, pointer(&list)});
+    check(!queue(14 + offset, {fence.object, 57}) && !fence(9, {57, 0}) && mark == 0x1234,
+          "first recording");
+    mark = 0;
+    queue(10, {1, pointer(&list)});
+    check(!l(10, {allocator, 0}) && !l(9), "reset queued recording");
+    queue(10, {1, pointer(&list)});
+    check(!queue(14 + offset, {fence.object, 58}) && !fence(9, {58, 0}) && mark == 0x1234,
+          "queued replay survived reset");
+    check(!l(2) && !a(2), "release resubmitted list");
+}
 void testCopies(GuestObject root, GuestObject queue, GuestObject fence, unsigned n) {
     auto src = testBuffer(root, 2), mid = testBuffer(root, 1), dst = testBuffer(root, 3);
     uint64_t allocator = 0, list = 0;
@@ -1352,6 +1397,27 @@ GuestObject testSamplerHeap(GuestObject root, GuestObject list, unsigned mode) {
     list(38, {1, mode & 1, 0});
     return views;
 }
+struct GuessGraphics {
+    static constexpr auto key = "BAREMETAL_GUESS_GRAPHICS";
+    std::optional<std::string> saved;
+    explicit GuessGraphics(bool enabled) {
+        if (auto* value = std::getenv(key)) {
+            saved = value;
+        }
+        if (enabled) {
+            setenv(key, "1", 1);
+        } else {
+            unsetenv(key);
+        }
+    }
+    ~GuessGraphics() {
+        if (saved) {
+            setenv(key, saved->c_str(), 1);
+        } else {
+            unsetenv(key);
+        }
+    }
+};
 GuestObject testRasterPipeline(GuestObject device, unsigned sampled) {
     // Fetch an xyz float triple from slot zero. Each position is followed by
     // RGBA8 UNORM; a separate parameter export carries those four components.
@@ -1422,6 +1488,7 @@ GuestObject testRasterPipeline(GuestObject device, unsigned sampled) {
     }
     constexpr GuestIid pipelineId{0x4c6ff624765a30f3, 0x45246248e9ac28a8};
     uint64_t pipeline = 0;
+    GuessGraphics guess(true);
     check(!device(57, {pointer(&desc), pointer(&pipelineId), pointer(&pipeline)}) && pipeline,
           "raster pipeline");
     return {device.host, pipeline};
@@ -1502,7 +1569,11 @@ void verifyRectangle(const uint32_t* out, uint32_t expected, bool masked, uint32
         for (int x = 0; x < 8; ++x) {
             bool inside = x >= 1 && y >= 2 && x < 7 && y < 5;
             auto color = masked && ((x ^ y) & 1) ? background : expected;
-            check(out[64 * y + x] == (inside ? color : 0), "rectangle coverage and colors");
+            uint32_t wanted = inside ? color : 0;
+            if (out[64 * y + x] != wanted) {
+                throw std::runtime_error(std::format("rectangle ({},{}): {:08x} expected {:08x}", x,
+                                                     y, out[64 * y + x], wanted));
+            }
         }
     }
 }
@@ -1542,6 +1613,7 @@ void meshRectangle(GuestObject root, GuestObject l, GuestObject args, unsigned o
                            4};
     constexpr GuestIid pipelineId{0x4c6ff624765a30f3, 0x45246248e9ac28a8};
     uint64_t pipeline = 0;
+    GuessGraphics guess(true);
     check(!root(57, {pointer(pieces), pointer(&pipelineId), pointer(&pipeline)}) && pipeline,
           "mesh pipeline");
     l(25, {pipeline});
@@ -2140,8 +2212,184 @@ void testRetainedShaders() {
     check(saved.pairs() == std::vector<Pair>{{mesh, std::nullopt}, {mesh, pixel}},
           "linked mesh variants");
 }
+void testPipelineIdentity() {
+    using enum xbox::ShaderStage;
+    xbox::ShaderCache cache;
+    uint8_t bytes[] = {1, 2, 3}, other[] = {4, 5};
+    xbox::Bytecode code{bytes, sizeof(bytes)};
+    auto ms = cache.load({mesh, code}), ps = cache.load({pixel, code});
+    auto different = cache.load({pixel, {other, sizeof(other)}});
+    check(ms != ps && ms == cache.load({mesh, code}) && ms->hash == ps->hash,
+          "logical stage and full container identify a shader");
+    check(!ms->linkedReady(ps.get()), "cold mesh pair");
+    try {
+        ms->nativeLinked(ps.get());
+        check(false, "malformed mesh link must fail");
+    } catch (const shader::Error&) {
+        check(ms->linkedReady(ps.get()) && !ms->linkedReady(different.get()) &&
+                  !ms->linkedReady(nullptr),
+              "mesh refusal is pair-specific");
+    }
+    xbox::Pipeline pipeline;
+    pipeline.guessed = pipeline.hasGraphics = true;
+    pipeline.shaders = {cache.load({vertex, code}), ps};
+    auto cold = pipeline.coldMeshStages();
+    check(cold && cold->translate == pipeline.shaders, "cold guessed vertex and pixel stages");
+    for (auto& part : pipeline.shaders) {
+        part->warm();
+    }
+    check(!pipeline.coldMeshStages(), "refused stages do not repeat cold work");
+    check(xbox::parseSkipHashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,") ==
+              std::vector<std::string>{"0123456789abcdef", "0011223344556677"},
+          "only complete skip hashes");
+}
+void testPipelineStateBytes() {
+    std::array<uint8_t, 24 + 24 + 336 + 64 + 8 + 8> stream{};
+    uint8_t code[] = {7};
+    xbox::Bytecode bytes{code, sizeof(code)};
+    stream[0] = 24;
+    stream[24] = 2;
+    std::memcpy(&stream[8], &bytes, sizeof(bytes));
+    std::memcpy(&stream[32], &bytes, sizeof(bytes));
+    stream[48] = 8;
+    stream[48 + 49] = 17;
+    stream[48 + 49 + 7 * 40] = 23;
+    stream[384] = 21;
+    stream[384 + 22] = 65;
+    stream[448] = 14;
+    stream[452] = 3;
+    stream[456] = 25;
+    xbox::PipelineStream parsed(stream);
+    check(parsed.codes.size() == 2 && parsed.codes[0].stage == xbox::ShaderStage::mesh &&
+              parsed.codes[1].stage == xbox::ShaderStage::pixel && parsed.settings.topology == 3,
+          "stream order survives unknown suffix");
+    auto plain = xbox::PipelineStream::plainState(stream);
+    auto compiled = xbox::PipelineStream::compiledState(stream);
+    check(plain.size() == 408 && !plain[49] && !plain[329] && !plain[358] &&
+              compiled.size() == 344 && compiled[336] == 14,
+          "portable pipeline state padding");
+    std::array<xbox::Bytecode, 16> pieces{};
+    pieces[11] = pieces[12] = bytes;
+    check(xbox::unreadStages(pieces) == std::vector<std::string_view>{"HS", "LS"},
+          "unread graphics pieces");
+}
+std::vector<uint8_t> pipelineComputeCode(bool copy) {
+    uint32_t registers[] = {0, 0, 0, 32 | (1 << 16), 1 | (16 << 16), 1, 10};
+    uint32_t hash[5]{}, code = 0xbf810000;
+    uint32_t metadata[6 + 4 * 8] = {0x403, 0, 1, 0, 0, 0x40};
+    if (copy) {
+        metadata[6] = metadata[14] = metadata[22] = 0x41;
+        metadata[7] = 0x100;
+        metadata[11] = 0x1004;
+        metadata[15] = 0x103;
+        metadata[19] = 0x11204;
+        metadata[23] = 2;
+        metadata[27] = 0x21404;
+    }
+    metadata[copy ? 30 : 6] = 0x43;
+    auto part = [](const auto& data) {
+        return xbox::Bytecode{reinterpret_cast<const uint8_t*>(&data), sizeof(data)};
+    };
+    return xbox::computeContainer(
+        std::array{part(registers), part(hash), part(code), part(metadata)}, {});
+}
+void testPipelineContainers() {
+    using enum xbox::ShaderStage;
+    auto before = xbox::heldByKind();
+    auto counts = xbox::readBacks();
+    DriveRoot scratch;
+    auto bytes = pipelineComputeCode(false);
+    auto builder = pipelineComputeCode(true);
+    xbox::ShaderCache cache;
+    cache.files.directory = scratch.dir;
+    auto make = [&](xbox::ShaderStage stage, const auto& data) {
+        return cache.load({stage, {data.data(), data.size()}});
+    };
+    auto cs = make(compute, bytes);
+    check(!cs->builder && !cs->nativeReady(), "cold compute shader");
+    cs->warm();
+    check(cs->nativeReady() && !cs->nativeInMemory() && xbox::heldByKind() == before,
+          "unwanted prewarm persists only on disk");
+    check(cs->native()->source.contains("guest_compute") && cs->nativeInMemory(),
+          "cached compute shader translates after release");
+    check(cs->nativeThreads()->source.contains("dispatchCount") && cs->threadsReady(),
+          "thread-count translation is independent");
+    check(xbox::readBacks()[0] > counts[0], "thread-count variant reads disk");
+    xbox::Pipeline pipeline;
+    pipeline.shaders = {make(compute, builder)};
+    check(pipeline.isBuilder() && pipeline.isBuilderCopy() && !make(pixel, builder)->builder,
+          "spilled SRV to UAV builder copy is compute only");
+    std::ofstream(scratch.dir / "containers" / cs->hash, std::ios::binary) << "bad";
+    check(*cs->containerAgain() == bytes && xbox::readBacks()[1] > counts[1],
+          "damaged shader cache falls back to unchanged title memory");
+    bytes.back() ^= 1;
+    check(!cs->forCapture() && xbox::readBacks()[2] > counts[2], "reject changed title memory");
+    cs->at.store(16);
+    check(!cs->forCapture(), "reject unmapped title memory");
+}
+void testGraphicsContainers() {
+    uint32_t vertex[] = {0x7e0002f2, 0xf80008cf, 0, 0xbf810000};
+    uint32_t pixel[] = {0xf800100f, 0x00010100, 0xf8001811, 2, 0xbf810000};
+    uint32_t meta[] = {0, 0, 0, 0x40};
+    auto part = [](const auto& data) {
+        return xbox::Bytecode{reinterpret_cast<const uint8_t*>(&data), sizeof(data)};
+    };
+    std::array<xbox::Bytecode, 16> pieces{};
+    pieces[2] = part(pixel);
+    pieces[3] = part(meta);
+    check(xbox::GraphicsContainers(pieces, {}).pixel.empty(), "skip vertexless guessed pipeline");
+    pieces[4] = part(vertex);
+    try {
+        xbox::GraphicsContainers invalid(pieces, {});
+        check(false, "incomplete vertex pair must fail");
+    } catch (const shader::Error& e) {
+        check(std::string_view(e.what()).contains("vertex"), "report missing vertex metadata");
+    }
+    pieces[2] = pieces[3] = {};
+    pieces[5] = part(meta);
+    xbox::GraphicsContainers depth(pieces, {});
+    check(!depth.vertex.empty() && depth.pixel.empty(), "depth-only pipeline keeps vertex");
+    DriveRoot scratch;
+    xbox::ShaderCache cache;
+    cache.files.directory = scratch.dir;
+    auto load = [&](xbox::ShaderStage stage, const auto& data) {
+        return cache.load({stage, {data.data(), data.size()}}, false);
+    };
+    auto vs = load(xbox::ShaderStage::vertex, depth.vertex);
+    check(vs->native()->source.contains("guest_vertex") && !vs->rectReady(), "depth vertex");
+    check(vs->nativeRect()->source.contains("guest_rectangle") && vs->rectReady(),
+          "rectangle form");
+    auto extra = vs->translate({.step = 2, .first = 1, .extra = 4});
+    check(extra->source.contains("out.layer=1u+2u*instanceId") && extra->parameters == 4,
+          "instance layer and extra vertex output");
+    pieces[2] = part(pixel);
+    pieces[3] = part(meta);
+    pieces[6] = std::exchange(pieces[4], {});
+    pieces[7] = std::exchange(pieces[5], {});
+    xbox::GraphicsContainers pair(pieces, {});
+    check(pair.vertex == depth.vertex, "fallback graphics slot");
+    auto ps = load(xbox::ShaderStage::pixel, pair.pixel);
+    check(ps->native()->targets == 3 && !ps->at.load(), "host-built two-target pixel shader");
+    auto integer = ps->translate({.integer = 2});
+    check(integer->source.contains("float4 c0") && integer->source.contains("uint4 c1") &&
+              integer->source.contains("out.c1[0]=as_type<uint>(") && ps->cached({.integer = 2}),
+          "integer export preserves bits after container release");
+    std::array<uint8_t, 4> root{1, 2, 3, 4};
+    xbox::GraphicsContainers rooted(pieces, root);
+    for (auto* bytes : {&rooted.vertex, &rooted.pixel}) {
+        auto container = shader::Container::parse(*bytes);
+        auto payload = container.part("ACCC")->data;
+        check(std::ranges::equal(payload.last(12).first(4), root) &&
+                  !std::memcmp(payload.last(4).data(), "RTS0", 4),
+              "graphics root suffix");
+    }
+}
 void testFirstBindBudget() {
+    testGraphicsContainers();
     testRetainedShaders();
+    testPipelineIdentity();
+    testPipelineStateBytes();
+    testPipelineContainers();
     using namespace std::chrono_literals;
     xbox::FrameBudget budget;
     check(budget.left(5, 0) == 10s && budget.left(5, 8'000'000'000) == 2s, "time since first bind");
@@ -2187,7 +2435,14 @@ void testPipeline(GuestObject device, uint64_t signature) {
     check(!GuestObject{device.host, pipeline}(2), "pipeline release");
     pipeline = 0;
     metadata[2] = 2;
-    check(create() == 0x80070057 && !pipeline, "malformed shader rejected");
+    check(!create() && pipeline, "malformed shader refusal deferred until translation");
+    check(!GuestObject{device.host, pipeline}(2), "release deferred compute pipeline");
+    GuessGraphics guess(false);
+    pipeline = 0;
+    uint64_t graphics[33]{};
+    check(!device(57, {pointer(graphics), pointer(&pipelineId), pointer(&pipeline)}) && pipeline,
+          "graphics inference disabled still hands out an empty pipeline");
+    check(!GuestObject{device.host, pipeline}(2), "release empty graphics pipeline");
 }
 void testSignature(GuestObject device) {
     constexpr GuestIid rootId{0x4ee872dfc54a6b66, 0x149242a146a9e58b},
@@ -2350,6 +2605,7 @@ void testMetalQueue(bool newer) {
     }
     testSharedPass(root, q, f, offset);
     check(call(3, {wake}), "close fence event");
+    testResubmit(root, q, f, offset);
     testStoppedFence(q, f, offset);
     check(!f(2) && !q(2), "guest queue release");
 }
@@ -3713,6 +3969,7 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--metal-queue") {
             testFirstBindBudget();
+            testDescriptorHandoff();
             testMetalQueue(false);
             testMetalQueue(true);
             return 0;
@@ -3743,6 +4000,7 @@ int main(int argc, char** argv) {
         testUnwind();
         testHandlers();
         testExit();
+        testDescriptorHandoff();
         testViewSlots();
         testTexture(false);
         testTexture(true);

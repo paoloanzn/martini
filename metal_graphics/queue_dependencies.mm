@@ -6,8 +6,247 @@
 #include <charconv>
 #include <cstdlib>
 #include <mach/mach_vm.h>
+#include <pthread.h>
+#include <semaphore>
+#include <system_error>
 #include <utility>
 namespace martini::xbox {
+MetalFence::MetalFence(id<MTLSharedEvent> event, uint64_t initial) : original_(event) {
+    event.signaledValue = initial;
+    epochs_.push_back({event, 0, initial, initial});
+}
+void MetalFence::Epoch::advance(uint64_t value) {
+    last = std::max(last, value);
+    std::erase_if(waits, [value](uint64_t want) { return want <= value; });
+}
+uint64_t MetalFence::collect() {
+    size_t landed = 0;
+    uint64_t current = 0;
+    for (size_t i = 0; i < epochs_.size(); ++i) {
+        auto& run = epochs_[i];
+        auto raw = run.event.signaledValue;
+        if (raw >= run.offset) {
+            landed = i;
+            current = raw >= (1ull << 62) ? run.last : raw - run.offset;
+        }
+    }
+    epochs_.erase(epochs_.begin(), epochs_.begin() + landed);
+    std::erase_if(carry_, [](const Carried& item) { return item.point.reached(); });
+    return current;
+}
+void MetalFence::retire() {
+    auto& run = epochs_.back();
+    for (auto want : run.waits) {
+        Point point{run.event, run.raw(want)};
+        if (!point.reached()) {
+            carry_.push_back({point, want});
+        }
+    }
+    run.waits.clear();
+}
+void MetalFence::satisfy(uint64_t value, std::vector<Point>* gpu) {
+    std::erase_if(carry_, [&](const Carried& item) {
+        if (item.point.reached()) {
+            return true;
+        }
+        if (value < item.target) {
+            return false;
+        }
+        if (gpu) {
+            gpu->push_back(item.point);
+        } else {
+            item.point.event.signaledValue = item.point.raw;
+        }
+        return true;
+    });
+}
+uint64_t MetalFence::completed() {
+    if (initial_.load(std::memory_order_acquire)) {
+        auto raw = original_.signaledValue;
+        if (raw < (1ull << 62)) {
+            return raw;
+        }
+    }
+    std::scoped_lock guard(lock_);
+    return collect();
+}
+MetalFence::Point MetalFence::encodeWait(uint64_t value) {
+    if (!value) {
+        return {};
+    }
+    if (initial_.load(std::memory_order_acquire)) {
+        auto raw = original_.signaledValue;
+        if (raw < (1ull << 62) && raw >= value) {
+            return {};
+        }
+    }
+    std::scoped_lock guard(lock_);
+    if (collect() >= value && std::all_of(epochs_.begin() + 1, epochs_.end(),
+                                         [value](const Epoch& run) { return run.first > value; })) {
+        return {};
+    }
+    auto& run = epochs_.back();
+    Point point{run.event, run.raw(value)};
+    if (point.reached()) {
+        return {};
+    }
+    if (!std::ranges::contains(run.waits, value)) {
+        run.waits.push_back(value);
+    }
+    return point;
+}
+std::vector<MetalFence::Point> MetalFence::encodeSignal(uint64_t value) {
+    std::scoped_lock guard(lock_);
+    collect();
+    if (value <= epochs_.back().last) {
+        auto event = [original_.device newSharedEvent];
+        if (!event) {
+            return {};
+        }
+        initial_.store(false, std::memory_order_release);
+        retire();
+        epochs_.push_back({event, 1, value, value});
+    } else {
+        epochs_.back().advance(value);
+    }
+    auto& run = epochs_.back();
+    std::vector<Point> points{{run.event, run.raw(value)}};
+    satisfy(value, &points);
+    return points;
+}
+bool MetalFence::signal(uint64_t value) {
+    std::scoped_lock guard(lock_);
+    collect();
+    auto& run = epochs_.back();
+    auto raw = run.raw(value);
+    if (epochs_.size() == 1 && run.event.signaledValue <= raw) {
+        if (run.event.signaledValue < raw) {
+            run.event.signaledValue = raw;
+        }
+        run.advance(value);
+    } else {
+        auto event = [original_.device newSharedEvent];
+        if (!event) {
+            return false;
+        }
+        initial_.store(false, std::memory_order_release);
+        while (!epochs_.empty()) {
+            retire();
+            epochs_.pop_back();
+        }
+        event.signaledValue = value;
+        epochs_.push_back({event, 0, value, value});
+    }
+    satisfy(value, nullptr);
+    return true;
+}
+SubmitJobs::Options SubmitJobs::Options::launch() {
+    Options result;
+    if (auto text = std::getenv("BAREMETAL_SUBMIT_THREAD")) {
+        result.threaded = std::string_view(text) != "0";
+    }
+    if (auto text = std::getenv("BAREMETAL_SUBMIT_LOOKAHEAD")) {
+        result.frame = std::string_view(text) == "frame";
+    }
+    if (auto text = std::getenv("BAREMETAL_SUBMIT_LEAD")) {
+        std::string_view value(text);
+        constexpr std::string_view spaces = " \t\n\v\r\f";
+        auto start = value.find_first_not_of(spaces);
+        if (start != value.npos) {
+            auto end = value.data() + value.find_last_not_of(spaces) + 1;
+            auto [ptr, error] = std::from_chars(value.data() + start, end, result.lead);
+            if (error != std::errc{} || ptr != end) {
+                result.lead = 0;
+            }
+        }
+    }
+    return result;
+}
+void SubmitJobs::start() {
+    if (options_.threaded && !worker_.joinable()) {
+        try {
+            worker_ = std::thread([this] { serve(); });
+        } catch (const std::system_error&) {
+            options_.threaded = false;
+        }
+    }
+}
+bool SubmitJobs::room(Kind kind) const {
+    if (jobs_.size() >= (options_.frame || options_.lead ? 1024u : 48u)) {
+        return false;
+    }
+    if (kind == Kind::present && options_.frame && presents_) {
+        return false;
+    }
+    return kind == Kind::flush || !options_.lead || work_ < options_.lead;
+}
+bool SubmitJobs::send(Kind kind, std::function<void()> run) {
+    std::unique_lock lock(lock_);
+    if (closing_) {
+        return false;
+    }
+    start();
+    if (!options_.threaded) {
+        run();
+        return true;
+    }
+    changed_.wait(lock, [&] { return closing_ || room(kind); });
+    if (closing_) {
+        return false;
+    }
+    jobs_.push_back({kind, std::move(run)});
+    presents_ += kind == Kind::present;
+    work_ += kind != Kind::flush;
+    changed_.notify_all();
+    return true;
+}
+void SubmitJobs::serve() {
+    pthread_setname_np("martini submit");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    std::unique_lock lock(lock_);
+    for (;;) {
+        changed_.wait(lock, [this] { return closing_ || !jobs_.empty(); });
+        if (jobs_.empty()) {
+            return;
+        }
+        auto job = std::move(jobs_.front());
+        jobs_.pop_front();
+        work_ -= job.kind != Kind::flush;
+        changed_.notify_all();
+        lock.unlock();
+        @autoreleasepool {
+            job.run();
+            job.run = {};
+        }
+        lock.lock();
+        if (job.kind == Kind::present) {
+            --presents_;
+            changed_.notify_all();
+        }
+    }
+}
+void SubmitJobs::flush() {
+    std::binary_semaphore done(0);
+    if (send(Kind::flush, [&] { done.release(); })) {
+        done.acquire();
+    }
+}
+void SubmitJobs::finish() {
+    {
+        std::scoped_lock lock(lock_);
+        if (closing_) {
+            return;
+        }
+        closing_ = true;
+        changed_.notify_all();
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+}
+SubmitJobs::~SubmitJobs() {
+    finish();
+}
 namespace {
 uint64_t holdLimit() {
     const char* text = std::getenv("BAREMETAL_HOLD_LIMIT");

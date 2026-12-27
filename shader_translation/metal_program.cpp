@@ -1197,6 +1197,82 @@ struct SampleAddress {
     }
 };
 struct DescriptorIndices {
+    // Match memory_entry and memory_tail: a wide operation can visit unrelated
+    // pool pages. Resolve each dword independently; a missing dword is null.
+    static constexpr auto guestMemory = R"(
+struct GuestSpan { ulong start, end; device uchar* bytes; };
+static_assert(sizeof(GuestSpan)==24,"guest span layout");
+device packed_uchar4* guestAddress(device const GuestSpan* spans,ulong address){
+    address&=0xfffffffffffful;
+    if(address>0xfffffffffcul)return nullptr;
+    ulong lo=1ul,hi=spans[0].start+1ul;
+    while(lo<hi){
+        ulong mid=lo+(hi-lo)/2ul;
+        if(address<spans[mid].start)hi=mid;
+        else if(address>=spans[mid].end)lo=mid+1ul;
+        else {
+            if(spans[mid].end-address<4ul||spans[mid].bytes==nullptr)return nullptr;
+            return reinterpret_cast<device packed_uchar4*>(spans[mid].bytes+(address-spans[mid].start));
+        }
+    }
+    return nullptr;
+}
+uint guestRead(device const GuestSpan* spans,ulong address){
+    device packed_uchar4* p=guestAddress(spans,address);
+    if(p==nullptr)return 0u;
+    return as_type<uint>(*p);
+}
+// A shader-built buffer addresses guest pages, never a Metal resource ID.
+ulong viewAddress(uint4 desc,ulong offset,uint laneIndex,bool maySwizzle){
+    uint stride=(desc.y>>16u)&16383u;
+    ulong linear=ulong(laneIndex)*stride+offset;
+    ulong size=ulong(desc.z)*max(1u,stride);
+    if(linear+4ul>size)return ~0ul;
+    if(maySwizzle&&(desc.y&0x80000000u)){
+        uint group=8u<<((desc.w>>21u)&3u),element=2u<<((desc.w>>19u)&3u);
+        linear=ulong(laneIndex&~(group-1u))*stride+(offset/element)*element*group+
+               (laneIndex&(group-1u))*element+offset%element;
+    }
+    return (ulong(desc.x)|(ulong(desc.y&65535u)<<32u))+linear;
+}
+uint guestAtomicAdd(device const GuestSpan* spans,ulong address,uint word){
+    device packed_uchar4* p=guestAddress(spans,address);
+    if(p==nullptr||(address&3ul))return 0u;
+    return atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint*>(p),word,memory_order_relaxed);
+}
+// lower.rs global atomics: positive IEEE words compare as signed integers;
+// negative words compare in reversed unsigned order. The other update is neutral.
+void guestAtomicBound(device const GuestSpan* spans,ulong address,uint word,bool upper){
+    device packed_uchar4* p=guestAddress(spans,address);
+    if(p==nullptr||(address&3ul))return;
+    device atomic_int* s=reinterpret_cast<device atomic_int*>(p);
+    device atomic_uint* u=reinterpret_cast<device atomic_uint*>(p);
+    int x=as_type<int>(word);
+    if(upper){
+        atomic_fetch_max_explicit(s,x<0?as_type<int>(0x80000000u):x,memory_order_relaxed);
+        atomic_fetch_min_explicit(u,x<0?word:0xffffffffu,memory_order_relaxed);
+    }else{
+        atomic_fetch_min_explicit(s,x<0?0x7fffffff:x,memory_order_relaxed);
+        atomic_fetch_max_explicit(u,x<0?word:0u,memory_order_relaxed);
+    }
+}
+void guestWrite(device const GuestSpan* spans,ulong address,uint word){
+    device packed_uchar4* p=guestAddress(spans,address);
+    if(p!=nullptr)*p=as_type<packed_uchar4>(word);
+}
+)";
+
+    static void rememberPair(MetalProgram& result, Register n) {
+        if (n >= 127) {
+            return;
+        }
+        auto& slots = result.memoryInputs;
+        auto pos = std::ranges::lower_bound(slots, n);
+        if (pos == slots.end() || *pos != n) {
+            slots.insert(pos, uint8_t(n));
+        }
+    }
+
     // BMVI valu16_op and packed16 widen operands exactly, then round each result once.
     static inline const std::unordered_map<Name, Name> halfOperations = {
         {"v_med3_f16", "v_med3_f32"},   {"v_subrev_f16", "v_subrev_f32"},
@@ -1884,6 +1960,9 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
         }
     }
     void resourceUses(HeapInputs& h, const Operation& op) const {
+        if (op.machine.name().ends_with("_inv")) {
+            return;
+        }
         if (auto f = std::get_if<ImageAccess>(&op.fields)) {
             if (op.machine.name().starts_with("image_bvh")) {
                 return;
@@ -1969,6 +2048,59 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
                 h.vertex.insert(*input);
             }
         }
+    }
+    void memoryBase(const RegisterValues& graph, MetalProgram& result, const Operation& op,
+                    Operand base) const {
+        if (base.kind != Operand::scalar || base.value >= 106) {
+            return;
+        }
+        auto term = scalarWordOf(op, base, 0);
+        if (!term.source || tableRoots.contains(*term.source) || vertexRoot == term.source) {
+            return;
+        }
+        auto in = std::ranges::find(graph.inputs, *term.source, &Binding::value);
+        if (in != graph.inputs.end() && in->reg < 106) {
+            rememberPair(result, in->reg);
+        }
+    }
+    // A built descriptor takes its address from the first scalar pair,
+    // not from a resource heap. A literal control word distinguishes it
+    // from a view loaded as a complete four-word unit.
+    std::optional<Operand> bufferBase(const Operation& op) const {
+        if (auto f = std::get_if<BufferAccess>(&op.fields); f && f->data) {
+            return f->resource;
+        }
+        if (auto f = std::get_if<ScalarLoad>(&op.fields);
+            f && op.machine.name().starts_with("s_buffer_load_")) {
+            return f->base;
+        }
+        return {};
+    }
+    void memoryOperand(const RegisterValues& graph, MetalProgram& result,
+                       const Operation& op) const {
+        if (auto f = std::get_if<FlatAccess>(&op.fields)) {
+            return memoryBase(graph, result, op, f->saddr);
+        }
+        if (auto f = std::get_if<ScalarLoad>(&op.fields);
+            f && op.machine.name().starts_with("s_load_dword")) {
+            return memoryBase(graph, result, op, f->base);
+        }
+        auto buffer = bufferBase(op);
+        if (buffer && scalarWordOf(op, *buffer, 3).bits) {
+            memoryBase(graph, result, op, *buffer);
+        }
+    }
+    void memoryBases(const RegisterValues& graph, MetalProgram& result,
+                     std::span<const RootParameter> roots) const {
+        for (auto& body : graph.bodies) {
+            for (auto& op : body.operations) {
+                memoryOperand(graph, result, op);
+            }
+        }
+        std::erase_if(result.memoryInputs, [&](auto n) {
+            return std::ranges::any_of(
+                roots, [&](auto& p) { return n >= p.user && unsigned(n - p.user) < p.words; });
+        });
     }
     void inferHeaps(const RegisterValues& graph, std::span<const RootParameter> roots,
                     Program::Stage kind, const auto& bind) {
@@ -2184,6 +2316,88 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
         }
         checkChanged(words);
         return f;
+    }
+    uint32_t possibleBits(Term value, unsigned depth = 8) const {
+        if (value.bits) {
+            return *value.bits;
+        }
+        if (!depth) {
+            return UINT32_MAX;
+        }
+        auto bits = [&](Term part) { return possibleBits(part, depth - 1); };
+        if (auto pair = binary(value, "s_and_b32")) {
+            return bits(pair->x) & bits(pair->y);
+        }
+        if (auto pair = binary(value, "s_or_b32")) {
+            return bits(pair->x) | bits(pair->y);
+        }
+        if (auto pair = binary(value, "s_lshl_b32"); pair && pair->y.bits) {
+            return bits(pair->x) << (*pair->y.bits & 31);
+        }
+        for (auto name : {"s_add_u32", "s_addc_u32"}) {
+            if (auto pair = binary(value, name)) {
+                auto max = uint64_t(bits(pair->x)) + bits(pair->y) + (Name(name) == "s_addc_u32");
+                if (max >= UINT32_MAX) {
+                    return UINT32_MAX;
+                }
+                return uint32_t((uint64_t{1} << std::bit_width(max)) - 1);
+            }
+        }
+        return UINT32_MAX;
+    }
+    struct BuiltMemory {
+        uint32_t control;
+        bool swizzled;
+    };
+    std::optional<BuiltMemory> computedView(const Operation& op, Operand ref, const auto& bindings,
+                                            const auto& choices) const {
+        auto id = lookup(op.reads, reg(ref));
+        if (bindings.contains(id) || choices.contains(id)) {
+            return {};
+        }
+        auto control = scalarWordOf(op, ref, 3).bits;
+        if (!control) {
+            return {};
+        }
+        auto low = scalarWordOf(op, ref, 0);
+        if (low.source && (wordLoads.contains(*low.source) || tableRoots.contains(*low.source))) {
+            return {};
+        }
+        auto high = scalarWordOf(op, ref, 1);
+        return BuiltMemory{*control, (possibleBits(high) >> 30) != 0};
+    }
+    static string builtView(Operand ref, BuiltMemory built, const auto& read) {
+        auto word = [&](unsigned k) {
+            auto field = ref;
+            field.value += k;
+            field.words = 1;
+            return read(field);
+        };
+        return format("uint4({},{},{},{}u)", word(0), word(1), word(2), built.control);
+    }
+    static string viewLocation(const string& view, const string& offset, const string& index,
+                               BuiltMemory built, unsigned k) {
+        return format("viewAddress({},{}+{}ul,{},{})", view, offset, k * 4, index, built.swizzled);
+    }
+    static void viewWords(const BufferAccess& f, BuiltMemory built, auto&& read,
+                          const auto& consume) {
+        auto view = builtView(f.resource, built, read);
+        auto addr = f.addr;
+        auto index = f.idxen ? read(addr) : "0u";
+        addr.value += f.idxen;
+        auto offset =
+            format("(ulong({})+{}u+{})", read(f.soffset), f.offset, f.offen ? read(addr) : "0u");
+        for (unsigned k = 0; k < f.data.words; ++k) {
+            consume(k, viewLocation(view, offset, index, built, k));
+        }
+    }
+    static void scalarView(const ScalarLoad& f, BuiltMemory built, auto&& read,
+                           const auto& consume) {
+        auto view = builtView(f.base, built, read);
+        auto offset = format("(ulong({})+{}ul)", read(f.soffset), uint64_t(int64_t(f.offset)));
+        for (unsigned k = 0; k < f.data.words; ++k) {
+            consume(k, viewLocation(view, offset, "0u", built, k));
+        }
     }
     void selectOrigins(const Operation& op, const ScalarAlu& f, const auto& select) {
         noteSelection(op, f);
@@ -4160,7 +4374,6 @@ struct Emitter : DescriptorIndices {
             {slot, indices.at(first), indices.at(last), sample, binding, nextLimit(phi)});
         auto kind = sample ? "sampler" : textureDeclaration(binding) + "<float>";
         loopTypes += format("struct Item{}{{{} value;}};\n", slot, kind);
-        loopArgs += format(",constant Item{0}* items{0} [[buffer({0})]]", slot);
         return format("items{}[{}-{}].value", slot, name(phi), name(first));
     }
     std::optional<string> loopImage(const Operation& op, const ImageAccess& f,
@@ -4359,6 +4572,23 @@ struct Emitter : DescriptorIndices {
         imageResults(f, gathers(op.machine.name()), sampled,
                      [&](unsigned k, const string& x) { lane(op, f.data, k, x); });
     }
+    bool builtRasterView(const Operation& op, const auto& f, Operand base) {
+        auto built = computedView(op, base, pointers, pointerChoices);
+        if (!built) {
+            return false;
+        }
+        result.globalMemory = true;
+        auto source = [&](Operand a) { return read(op, a); };
+        auto load = [&](unsigned k, const string& address) {
+            lane(op, f.data, k, format("guestRead(memoryMap,{})", address));
+        };
+        if constexpr (std::is_same_v<std::decay_t<decltype(f)>, ScalarLoad>) {
+            scalarView(f, *built, source, load);
+        } else {
+            viewWords(f, *built, source, load);
+        }
+        return true;
+    }
     void loadConstants(const Operation& op, const ScalarLoad& f, Descriptor d) {
         if (d.kind != Descriptor::buffer) {
             throw Error("expected buffer descriptor");
@@ -4378,14 +4608,44 @@ struct Emitter : DescriptorIndices {
             lane(op, dst, k, format("codeDword({}+{}u)", address, 4 * k));
         }
     }
+    void loadGuest(const Operation& op, Operand dst, Operand base, Operand index, int32_t offset) {
+        auto high = base;
+        high.value++;
+        auto address =
+            format("((ulong({})|(ulong({}&65535u)<<32u))+{}ul+ulong({}))", read(op, base),
+                   read(op, high), uint64_t(int64_t(offset)), read(op, index));
+        result.globalMemory = true;
+        for (unsigned k = 0; k < dst.words; k++) {
+            lane(op, dst, k, format("guestRead(memoryMap,{}+{}u)", address, 4 * k));
+        }
+    }
     void emit(const Operation& op, const FlatAccess& f) {
-        auto base = codeOffset(op, f.addr);
         auto n = op.machine.name();
-        if (!base || f.lds || f.saddr.value != 125 || !n.starts_with("global_load_dword")) {
+        if (f.lds || !n.starts_with("global_load_dword")) {
             throw Error(string(n));
         }
-        auto offset = uint32_t(f.offset);
-        codeRead(op, f.dst, *base + offset, format("({}+{}u)", read(op, f.addr), offset));
+        if (f.saddr.value != 125) {
+            return loadGuest(op, f.dst, f.saddr, f.addr, f.offset);
+        }
+        if (auto base = codeOffset(op, f.addr)) {
+            auto offset = uint32_t(f.offset);
+            return codeRead(op, f.dst, *base + offset,
+                            format("({}+{}u)", read(op, f.addr), offset));
+        }
+        loadGuest(op, f.dst, f.addr, f.saddr, f.offset);
+    }
+    bool rasterMemory(const Operation& op, const ScalarLoad& f) {
+        auto id = lookup(op.reads, reg(f.base));
+        if (pointers.contains(id) || pointerChoices.contains(id)) {
+            return false;
+        }
+        if (auto input = inputs.find(id);
+            input != inputs.end() && !std::ranges::contains(result.memoryInputs, input->second) &&
+            !indices.contains(id)) {
+            return false;
+        }
+        loadGuest(op, f.data, f.base, f.soffset, f.offset);
+        return true;
     }
     void emit(const Operation& op, const ScalarLoad& inputLoad) {
         auto f = tableLoad(op, inputLoad, pointers);
@@ -4400,11 +4660,17 @@ struct Emitter : DescriptorIndices {
         }
         auto name = op.machine.name();
         if (name.starts_with("s_buffer_load_dword")) {
+            if (builtRasterView(op, f, f.base)) {
+                return;
+            }
             return withRasterDescriptor(op, f.base,
                                         [&](const Descriptor& d) { loadConstants(op, f, d); });
         }
         if (!name.starts_with("s_load_dword")) {
             throw Error(string(name));
+        }
+        if (rasterMemory(op, f)) {
+            return;
         }
         auto d = origin(op, f.base);
         if (d.kind == Descriptor::resourceHeap) {
@@ -4472,9 +4738,16 @@ struct Emitter : DescriptorIndices {
                         read(op, f.data), code);
     }
     void emit(const Operation& op, const BufferAccess& access) {
+        if (op.machine.name().ends_with("_inv")) {
+            return;
+        }
         auto f = bufferView(op, access);
         if (f.lds || f.tfe) {
             throw Error("unsupported buffer addressing");
+        }
+        if (op.machine.name().starts_with("buffer_load_dword") &&
+            builtRasterView(op, f, f.resource)) {
+            return;
         }
         withRasterDescriptor(op, f.resource,
                              [&](const Descriptor& d) { rasterBuffer(op, f, slot(d)); });
@@ -4827,16 +5100,19 @@ struct Emitter : DescriptorIndices {
             args += format(",tex{}", i);
         }
         args += samplerArguments(result, false, true);
-        if (!result.heapTextures.empty()) {
-            args += ",textureHeap";
-        }
         if (result.imageWords) {
             args += ",imageWords";
+        }
+        if (result.globalMemory) {
+            args += ",memoryMap";
+        }
+        if (!result.heapTextures.empty()) {
+            args += ",textureHeap";
         }
         if (result.heapSamplers) {
             args += ",samplerHeap";
         }
-        if (!result.constants.empty()) {
+        if (result.needsRoots()) {
             args += ",roots";
         }
         if (result.bufferTable) {
@@ -4897,6 +5173,12 @@ struct Emitter : DescriptorIndices {
                 signature += " [[buffer(23)]]";
             }
         }
+        if (result.globalMemory) {
+            signature += ",device const GuestSpan* memoryMap";
+            if (annotations) {
+                signature += " [[buffer(26)]]";
+            }
+        }
         if (!result.heapTextures.empty()) {
             signature += annotations ? textureParameter : ",device const TextureHeap* textureHeap";
         }
@@ -4909,7 +5191,7 @@ struct Emitter : DescriptorIndices {
     }
     string resources(bool annotations = true) const {
         auto signature = textureArguments(annotations);
-        if (!result.constants.empty()) {
+        if (result.needsRoots()) {
             signature +=
                 annotations ? ",constant uint* roots [[buffer(28)]]" : ",constant uint* roots";
         }
@@ -5081,6 +5363,19 @@ struct Emitter : DescriptorIndices {
     void prepareRasterInputs() {
         collectConstants(result, values, roots);
         initialAddresses();
+        memoryBases(values, result, roots);
+        // A signature-less raster program has the conventional table at s8
+        // and the vertex table at s0. These are not guest-memory pointers.
+        if (roots.empty()) {
+            std::erase(result.memoryInputs, 8);
+            if (stage == Program::vs) {
+                std::erase(result.memoryInputs, 0);
+            }
+        }
+        for (auto n : result.memoryInputs) {
+            hostInputs[n] = format("roots[{}]", n);
+            hostInputs[n + 1] = format("roots[{}]", n + 1);
+        }
         for (auto b : values.inputs) {
             inputs.emplace(b.value, b.reg);
             if (b.reg == 126 || b.reg == 127) {
@@ -5088,29 +5383,47 @@ struct Emitter : DescriptorIndices {
             }
         }
     }
-    void finalizeTables() {
-        auto available = result.constants.empty() ? 29u : 28u;
+    uint32_t availableArguments() const {
+        uint32_t slots = (1u << 29u) - 1u;
+        if (result.needsRoots()) {
+            slots &= ~(1u << 28u);
+        }
         if (!result.heapTextures.empty()) {
-            available = 27;
+            slots &= ~(1u << 27u);
+        }
+        if (result.globalMemory) {
+            slots &= ~(1u << 26u);
         }
         if (result.heapSamplers) {
-            available = 25;
+            slots &= ~(1u << 25u);
         }
         if (result.imageWords) {
-            available = 23;
+            slots &= ~(1u << 23u);
         }
+        return slots;
+    }
+    void finalizeTables() {
+        // Item names are stable while emitting. Only after walking every
+        // block do we know which Metal slots the other arguments occupy.
+        uint32_t free = availableArguments();
+        constexpr auto loopSlots = (1u << 28u) - 1u;
+        auto direct = std::countr_one(free);
+        auto needLoops =
+            !result.loopBindings.empty() && result.loopBindings.size() + result.buffers.size() >
+                                                unsigned(std::popcount(free & loopSlots));
+        result.bufferTable = result.buffers.size() > unsigned(direct) || needLoops;
+        if (result.bufferTable) {
+            free &= ~(1u << 24u);
+        }
+        free &= loopSlots;
         for (auto& table : result.loopBindings) {
-            if (table.buffer >= available) {
-                throw Error("raster heap and loop table collision");
+            if (!free) {
+                throw Error("descriptor loop limit");
             }
-            available = table.buffer;
-        }
-        // Every compact record carries its own range and the guest descriptor.
-        result.bufferTable = result.buffers.size() > available;
-        if (result.bufferTable &&
-            std::ranges::any_of(result.loopBindings,
-                                [](const LoopBinding& b) { return b.buffer == 24; })) {
-            throw Error("raster buffer and loop table collision");
+            auto slot = std::bit_width(free) - 1u;
+            free &= ~(1u << slot);
+            loopArgs += format(",constant Item{0}* items{0} [[buffer({1})]]", table.buffer, slot);
+            table.buffer = slot;
         }
     }
     MetalProgram run() {
@@ -5121,6 +5434,9 @@ struct Emitter : DescriptorIndices {
         finalizeTables();
         result.source = "#include <metal_stdlib>\nusing namespace metal;\n";
         result.source += byteLoads;
+        if (result.globalMemory) {
+            result.source += guestMemory;
+        }
         result.source += codeTable(stageCode);
         result.source += R"(
 uint packRtz(float2 x){
@@ -5867,6 +6183,50 @@ struct Compute : DescriptorIndices {
         }
         return proof;
     }
+    bool sameMaskSource(Value x, Value exec, unsigned part) const {
+        if (termOf(x) == termOf(exec)) {
+            return true;
+        }
+        auto branch = definition(exec);
+        if (branch && branch->machine.name().starts_with("s_mov_b")) {
+            auto src = std::get<ScalarAlu>(branch->fields).src[0];
+            return part < src.words && scalarWordOf(*branch, src, part) == termOf(x);
+        }
+        if (!branch || definition(x) != branch ||
+            !branch->machine.name().starts_with("s_andn2_wrexec")) {
+            return false;
+        }
+        auto& f = std::get<ScalarAlu>(branch->fields);
+        return part < f.dst.words && lookup(branch->writes, reg(f.dst) + part) == x;
+    }
+    // CMPX narrows EXEC in place. Its saved pre-loop mask and EXEC are
+    // two different phis, equal only if every incoming edge agrees.
+    void incomingMasks(Waterfall& proof, const Body& body) const {
+        for (unsigned k = 0; k < (values.wave64 ? 2u : 1u); ++k) {
+            auto exec =
+                std::ranges::find(body.merges, 126 + k, [](auto& m) { return m.result.reg; });
+            if (exec == body.merges.end()) {
+                continue;
+            }
+            for (auto& phi : body.merges) {
+                if (phi.result.reg >= 106) {
+                    continue;
+                }
+                auto same = [&](Value a, Value b) { return sameMaskSource(a, b, k); };
+                if (std::ranges::equal(phi.arguments, exec->arguments, same)) {
+                    proof.conditions[phi.result.reg] = 0;
+                }
+            }
+        }
+    }
+    void checkSelected(const Waterfall& proof, unsigned seen, unsigned width) const {
+        if (seen != width) {
+            throw Error("a waterfall loop nested in another or split over blocks");
+        }
+        if (!proof.matches(proof.required, values.wave64)) {
+            throw Error("waterfall compares do not select the access lanes");
+        }
+    }
     void checkWaterfall(const Operation& access, Operand src, unsigned width, size_t block) {
         auto& flow = values.flow.blocks[block];
         auto& ops = values.bodies[block].operations;
@@ -5875,11 +6235,11 @@ struct Compute : DescriptorIndices {
             throw Error("first lane descriptor outside a waterfall");
         }
         auto proof = waterfallWords(access, src, width);
+        incomingMasks(proof, values.bodies[block]);
         unsigned seen = 0;
         for (auto& op : ops) {
-            if (&op == &access &&
-                (seen != width || !proof.matches(proof.required, values.wave64))) {
-                throw Error("waterfall compares do not select the access lanes");
+            if (&op == &access) {
+                checkSelected(proof, seen, width);
             }
             if (!op.writes.empty() && proof.words.contains(op.writes.front().value)) {
                 if (!proof.matches(0, values.wave64)) {
@@ -5904,22 +6264,68 @@ struct Compute : DescriptorIndices {
             }
         }
     }
+    // A block reached on a lane path may write that path's value. A
+    // subsequent restriction of EXEC within it can leave an older value
+    // in the other lanes, even when the last write dominates the read.
+    void checkLaneWriter(const Operation& writer) const {
+        for (auto& body : values.bodies) {
+            auto at =
+                std::ranges::find_if(body.operations, [&](auto& op) { return &op == &writer; });
+            if (at == body.operations.end()) {
+                continue;
+            }
+            while (at != body.operations.begin()) {
+                auto& op = *--at;
+                if (!std::ranges::contains(op.writes, 126, &Binding::reg)) {
+                    continue;
+                }
+                auto n = op.machine.name();
+                if (n.starts_with("s_and") || n.starts_with("s_xor") || n.starts_with("v_cmpx_")) {
+                    throw Error(
+                        "a per-lane descriptor written where some lanes may keep the old one");
+                }
+                return;
+            }
+            return;
+        }
+    }
+    bool laneAddressesMatch(const Operation& a, const Operation& b, unsigned delta) const {
+        auto& x = std::get<FlatAccess>(a.fields);
+        auto& y = std::get<FlatAccess>(b.fields);
+        auto same = [&](Operand left, Operand right) {
+            if (left.words != right.words) {
+                return false;
+            }
+            for (unsigned k = 0; k < left.words; ++k) {
+                if (termOf(lookup(a.reads, reg(left) + k)) !=
+                    termOf(lookup(b.reads, reg(right) + k))) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (x.saddr.value == 125 || y.saddr.value == 125) {
+            if (x.saddr.value != y.saddr.value) {
+                return false;
+            }
+        } else if (!same(x.saddr, y.saddr)) {
+            return false;
+        }
+        return same(x.addr, y.addr) && uint32_t(x.offset) + delta == uint32_t(y.offset);
+    }
     void inspectLaneFetch(std::span<const Value> words, unsigned role) {
         auto load = definition(words[0]);
         if (!load || !load->machine.name().starts_with("global_load_dword")) {
             return;
         }
-        const auto& base = std::get<FlatAccess>(load->fields);
         for (unsigned i = 0; i < words.size();) {
             auto part = definition(words[i]);
             if (!part || !part->machine.name().starts_with("global_load_dword")) {
                 throw Error("partial lane descriptor load");
             }
             const auto& f = std::get<FlatAccess>(part->fields);
-            if (f.saddr.value != base.saddr.value ||
-                termOf(lookup(part->reads, reg(f.addr))) !=
-                    termOf(lookup(load->reads, reg(base.addr))) ||
-                uint32_t(f.offset) != uint32_t(base.offset) + 4 * i) {
+            checkLaneWriter(*part);
+            if (!laneAddressesMatch(*load, *part, 4 * i)) {
                 throw Error("misaligned lane descriptor loads");
             }
             validateLaneWords(*part, f.dst, words.subspan(i));
@@ -5930,19 +6336,37 @@ struct Compute : DescriptorIndices {
             i += f.dst.words;
         }
     }
-    void inspectLanePath(std::vector<Value> words, unsigned role, size_t loop, unsigned& budget) {
-        if (!budget) {
+    size_t laneMergeBlock(Value word) const {
+        for (auto index : values.flow.order) {
+            auto& phis = values.bodies[index].merges;
+            if (std::ranges::contains(phis, word, [](auto& m) { return m.result.value; })) {
+                return index;
+            }
+        }
+        throw Error("lane descriptor merge without a block");
+    }
+    void inspectLanePath(std::vector<Value> words, unsigned role, unsigned depth,
+                         unsigned& budget) {
+        if (!budget || depth > 8) {
             throw Error("per-lane descriptor join limit");
         }
         --budget;
-        if (!joins.contains(words.front())) {
+        auto first = std::ranges::find_if(words, [&](auto v) { return joins.contains(v); });
+        if (first == words.end()) {
             return inspectLaneFetch(words, role);
         }
-        auto phi = joins.at(words.front());
-        if (std::ranges::contains(values.bodies[loop].merges, phi->result.value,
-                                  [](auto& m) { return m.result.value; })) {
+        auto block = laneMergeBlock(*first);
+        auto& order = values.flow.order;
+        auto rank = [&](size_t b) { return std::ranges::find(order, b); };
+        auto back = [&](size_t pred) { return rank(pred) >= rank(block); };
+        if (std::ranges::any_of(values.flow.blocks[block].predecessors, back)) {
             throw Error("first lane descriptor from loop phi");
         }
+        auto other = [&](Value v) { return joins.contains(v) && laneMergeBlock(v) != block; };
+        if (std::ranges::any_of(words, other)) {
+            throw Error("a descriptor joined in several blocks");
+        }
+        auto phi = joins.at(*first);
         for (size_t edge = 0; edge < phi->arguments.size(); edge++) {
             auto branch = words;
             for (auto& id : branch) {
@@ -5950,7 +6374,7 @@ struct Compute : DescriptorIndices {
                     id = joins.at(id)->arguments[edge];
                 }
             }
-            inspectLanePath(std::move(branch), role, loop, budget);
+            inspectLanePath(std::move(branch), role, depth + 1, budget);
         }
     }
     std::unordered_map<const Operation*, unsigned> laneWriters;
@@ -5975,6 +6399,7 @@ struct Compute : DescriptorIndices {
         if (name != "v_mov_b32" && name != "v_cndmask_b32") {
             return;
         }
+        checkLaneWriter(*op);
         laneWriters[op] = role;
         auto& f = std::get<VectorAlu>(op->fields);
         for (unsigned i = 0; i < (name == "v_cndmask_b32" ? 2u : 1u); ++i) {
@@ -6010,14 +6435,14 @@ struct Compute : DescriptorIndices {
             words.push_back(laneValue(op, src, k));
         }
         unsigned budget = 256;
-        inspectLanePath(std::move(words), role, block, budget);
+        inspectLanePath(std::move(words), role, 0, budget);
         std::unordered_set<Value> seen;
         visitLaneWriter(lookup(first->reads, reg(lane)), role, seen);
     }
     void inspectImageSources() {
         for (size_t block = 0; block < values.bodies.size(); block++) {
             for (auto& op : values.bodies[block].operations) {
-                if (auto buf = std::get_if<BufferAccess>(&op.fields)) {
+                if (auto buf = std::get_if<BufferAccess>(&op.fields); buf && buf->data) {
                     inspectSource(op, buf->resource, 4, 4, block);
                 }
                 auto img = std::get_if<ImageAccess>(&op.fields);
@@ -6789,7 +7214,7 @@ struct Compute : DescriptorIndices {
     string heapLocals;
     struct Choice {
         Value selector;
-        BufferBinding yes, no;
+        std::vector<BufferBinding> alternatives;
     };
     std::unordered_map<Value, Choice> descriptorChoices;
     // lower.rs::heap_index: a sampler is a 16-byte heap record. Capture a
@@ -6832,45 +7257,70 @@ struct Compute : DescriptorIndices {
         lines += format("{}={};\n", slot, choice);
         samplerSlots[phi.result.value] = slot;
     }
-    // lower.rs uniform_heap_index: retain the selected incoming descriptor,
-    // not its register number (both arms normally load into the same SGPR).
-    void descriptorJoin(const Merge& phi, size_t first) {
+    // A selector belongs to its defining instruction. Flatten nested
+    // choices here so later SCC and predecessor changes cannot alter it.
+    std::optional<string> appendChoice(Choice& out, Value input) const {
+        auto first = out.alternatives.size();
+        if (auto it = descriptorChoices.find(input); it != descriptorChoices.end()) {
+            auto& nested = it->second;
+            out.alternatives.append_range(nested.alternatives);
+            return format("(choice{}+{}u)", nested.selector, first);
+        }
+        if (auto it = pointers.find(input); it != pointers.end()) {
+            out.alternatives.push_back(it->second);
+            return format("{}u", first);
+        }
+        return {};
+    }
+    void chooseView(Value id, std::span<const Value> inputs, const auto& condition) {
+        Choice out{id, {}};
+        string expr;
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            auto term = appendChoice(out, inputs[i]);
+            if (!term) {
+                return;
+            }
+            expr += i + 1 < inputs.size() ? condition(i) + "?" + *term + ":" : *term;
+        }
+        auto& first = out.alternatives.front();
+        if (std::ranges::all_of(out.alternatives, [&](auto& view) { return view == first; })) {
+            pointers[id] = first;
+            return;
+        }
+        if (out.alternatives.size() > 256) {
+            throw Error("a descriptor joined too often");
+        }
+        heapLocals += format("uint choice{}=0u;\n", id);
+        lines += format("choice{}={};\n", id, expr);
+        descriptorChoices[id] = std::move(out);
+    }
+    void descriptorJoin(const Merge& phi, std::span<const size_t> predecessors) {
         if (phi.arguments.empty() || phi.result.reg >= 128) {
             return;
         }
-        // Multiple control-flow edges can carry independent loads of the same view.
-        if (phi.arguments.size() != 2) {
-            auto firstView = pointers.find(phi.arguments.front());
-            if (firstView != pointers.end() && std::ranges::all_of(phi.arguments, [&](Value v) {
-                    auto view = pointers.find(v);
-                    return view != pointers.end() && view->second == firstView->second;
-                })) {
-                pointers.emplace(phi.result.value, firstView->second);
-            }
-            return;
+        auto branch = [&](size_t i) { return format("previous=={}u", predecessors[i]); };
+        if (phi.arguments.size() == 2) {
+            return bindChoice(phi.result.value, phi.arguments[0], phi.arguments[1], branch(0));
         }
-        bindChoice(phi.result.value, phi.arguments[0], phi.arguments[1],
-                   format("previous=={}u", first));
+        chooseView(phi.result.value, phi.arguments, branch);
     }
     void bindChoice(Value id, Value lhs, Value rhs, const string& test) {
-        if (!pointers.contains(lhs) || !pointers.contains(rhs)) {
-            return;
+        auto indirect = [&](Value v) {
+            return pointers.contains(v) && indexed(pointers.at(v)) &&
+                   !descriptorChoices.contains(v);
+        };
+        if (!indirect(lhs) || !indirect(rhs)) {
+            return chooseView(id, std::array{lhs, rhs}, [&](size_t) { return test; });
         }
         auto a = pointers.at(lhs), b = pointers.at(rhs);
-        if (a == b) {
-            pointers[id] = a;
-        } else if (indexed(a) && indexed(b)) {
+        if (a != b) {
             heapLocals += format("uint heapOffset{}=0u;\n", 129 + id);
             lines += format("heapOffset{}={}?heapOffset{}+{}u:heapOffset{}+{}u;\n", 129 + id, test,
                             a.index.user, a.offset, b.index.user, b.offset);
             a.offset = 0;
             a.index.user = 129 + id;
-            pointers[id] = a;
-        } else {
-            heapLocals += format("uint choice{}=0u;\n", id);
-            lines += format("choice{}={}?0u:1u;\n", id, test);
-            descriptorChoices[id] = {id, a, b};
         }
+        pointers[id] = a;
     }
     static bool indexed(const BufferBinding& d) {
         return d.heap && d.index.user > 128;
@@ -7167,6 +7617,17 @@ struct Compute : DescriptorIndices {
                  format("{}+{}+{}u", operand(f.base), operand(f.soffset), offset));
         return true;
     }
+    string laneRecord(unsigned role) {
+        if (role == 4) {
+            result.heapBuffers = true;
+            return "heap->entries[min(descriptorAt>>5u,heap->header.x)].descriptor";
+        }
+        if (role == 2) {
+            result.heapSamplers = result.samplerWords = true;
+            return heapWords("samplerHeap", "(descriptorAt>>4u)");
+        }
+        return heapWords("textureHeap", "(descriptorAt>>5u)");
+    }
     // resource.rs::fetched: keep the table-relative byte address associated
     // with the active lanes, independently of the visible descriptor words.
     void laneFetch(const Operation& op, const FlatAccess& f, LaneFetch fetch) {
@@ -7187,14 +7648,10 @@ struct Compute : DescriptorIndices {
             lines += format("{}=descriptorAt{};\n", laneVariable(f.dst.value, sampler),
                             sampler ? ">>4u" : "");
         }
-        if (sampler) {
-            result.heapSamplers = result.samplerWords = true;
-        }
-        auto record = heapWords(sampler ? "samplerHeap" : "textureHeap",
-                                sampler ? "(descriptorAt>>4u)" : "(descriptorAt>>5u)");
+        auto record = laneRecord(fetch.role);
         for (unsigned k = 0; k < f.dst.words; k++) {
-            auto expr = sampler ? format("{}[{}]", record, k + fetch.word)
-                                : metadataExpr(record, fetch.word + k);
+            auto expr = fetch.role == 1 ? metadataExpr(record, fetch.word + k)
+                                        : format("{}[{}]", record, k + fetch.word);
             lines += format("{}={};\n", operand(f.dst, k), expr);
         }
         lines += "}\n";
@@ -7282,58 +7739,6 @@ struct Compute : DescriptorIndices {
         }
         lines += "}\n";
     }
-    // Match memory_entry and memory_tail: a wide operation can visit unrelated
-    // pool pages. Resolve each dword independently; a missing dword is null.
-    static constexpr auto guestMemory = R"(
-struct GuestSpan { ulong start, end; device uchar* bytes; };
-static_assert(sizeof(GuestSpan)==24,"guest span layout");
-device packed_uchar4* guestAddress(device const GuestSpan* spans,ulong address){
-    address&=0xfffffffffffful;
-    if(address>0xfffffffffcul)return nullptr;
-    ulong lo=1ul,hi=spans[0].start+1ul;
-    while(lo<hi){
-        ulong mid=lo+(hi-lo)/2ul;
-        if(address<spans[mid].start)hi=mid;
-        else if(address>=spans[mid].end)lo=mid+1ul;
-        else {
-            if(spans[mid].end-address<4ul||spans[mid].bytes==nullptr)return nullptr;
-            return reinterpret_cast<device packed_uchar4*>(spans[mid].bytes+(address-spans[mid].start));
-        }
-    }
-    return nullptr;
-}
-uint guestRead(device const GuestSpan* spans,ulong address){
-    device packed_uchar4* p=guestAddress(spans,address);
-    if(p==nullptr)return 0u;
-    return as_type<uint>(*p);
-}
-uint guestAtomicAdd(device const GuestSpan* spans,ulong address,uint word){
-    device packed_uchar4* p=guestAddress(spans,address);
-    if(p==nullptr||(address&3ul))return 0u;
-    return atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint*>(p),word,memory_order_relaxed);
-}
-// lower.rs global atomics: positive IEEE words compare as signed integers;
-// negative words compare in reversed unsigned order. The other update is neutral.
-void guestAtomicBound(device const GuestSpan* spans,ulong address,uint word,bool upper){
-    device packed_uchar4* p=guestAddress(spans,address);
-    if(p==nullptr||(address&3ul))return;
-    device atomic_int* s=reinterpret_cast<device atomic_int*>(p);
-    device atomic_uint* u=reinterpret_cast<device atomic_uint*>(p);
-    int x=as_type<int>(word);
-    if(upper){
-        atomic_fetch_max_explicit(s,x<0?as_type<int>(0x80000000u):x,memory_order_relaxed);
-        atomic_fetch_min_explicit(u,x<0?word:0xffffffffu,memory_order_relaxed);
-    }else{
-        atomic_fetch_min_explicit(s,x<0?0x7fffffff:x,memory_order_relaxed);
-        atomic_fetch_max_explicit(u,x<0?word:0u,memory_order_relaxed);
-    }
-}
-void guestWrite(device const GuestSpan* spans,ulong address,uint word){
-    device packed_uchar4* p=guestAddress(spans,address);
-    if(p!=nullptr)*p=as_type<packed_uchar4>(word);
-}
-)";
-
     void loadSpillWord(const Operation& op, Operand dst, unsigned k, unsigned user) {
         auto param = std::ranges::find_if(stage.roots, [&](const RootParameter& root) {
             return root.user >= 16 && user >= root.user && user - root.user < root.words;
@@ -7408,6 +7813,54 @@ void guestWrite(device const GuestSpan* spans,ulong address,uint word){
         lines += "}\n";
         return true;
     }
+    bool builtScalar(const Operation& op, const ScalarLoad& f) {
+        auto built = computedView(op, f.base, pointers, descriptorChoices);
+        if (!built) {
+            return false;
+        }
+        result.globalMemory = true;
+        lines += "{\n";
+        // Loads can overwrite their own address or control pair.
+        scalarView(
+            f, *built, [](Operand a) { return operand(a); },
+            [&](unsigned k, const string& addr) {
+                lines += format("uint raw{}=guestRead(memoryMap,{});\n", k, addr);
+            });
+        for (unsigned i = 0; i < f.data.words; ++i) {
+            store(f.data, format("raw{}", i), i);
+        }
+        lines += "}\n";
+        return true;
+    }
+    bool builtBuffer(const Operation& op, const BufferAccess& f) {
+        auto built = computedView(op, f.resource, pointers, descriptorChoices);
+        if (!built) {
+            return false;
+        }
+        bool write = op.machine.name().starts_with("buffer_store_dword");
+        if (!write && !op.machine.name().starts_with("buffer_load_dword")) {
+            return false;
+        }
+        result.globalMemory = true;
+        result.globalWrites |= write;
+        lines += "if(active){\n";
+        viewWords(
+            f, *built, [](Operand a) { return operand(a); },
+            [&](unsigned k, const string& addr) {
+                if (write) {
+                    lines += format("guestWrite(memoryMap,{},{});\n", addr, operand(f.data, k));
+                } else {
+                    lines += format("uint raw{}=guestRead(memoryMap,{});\n", k, addr);
+                }
+            });
+        if (!write) {
+            for (unsigned k = 0; k < f.data.words; ++k) {
+                store(f.data, format("raw{}", k), k);
+            }
+        }
+        lines += "}\n";
+        return true;
+    }
     void emit(const Operation& op, const ScalarLoad& inputLoad) {
         auto f = tableLoad(op, inputLoad, pointers);
         if (spillLoad(op, f) || codeScalarLoad(op, f) || memoryScalarLoad(op, f)) {
@@ -7422,6 +7875,9 @@ void guestWrite(device const GuestSpan* spans,ulong address,uint word){
         }
         if (!n.starts_with("s_buffer_load_dword")) {
             throw Error(string(n));
+        }
+        if (builtScalar(op, f)) {
+            return;
         }
         withDescriptor(op, f.base, [&](const BufferBinding& d) { scalarBuffer(op, f, d); });
     }
@@ -7580,17 +8036,30 @@ void guestWrite(device const GuestSpan* spans,ulong address,uint word){
             return access(origin(op, resource));
         }
         validateSelection(op, resource);
-        lines += format("if(choice{}==0u){{\n", pair->second.selector);
-        access(pair->second.yes);
-        issuedSamplers.erase(16u + op.machine.offset);
-        lines += "}else{\n";
-        access(pair->second.no);
+        auto& choice = pair->second;
+        for (size_t i = 0; i < choice.alternatives.size(); ++i) {
+            if (i) {
+                lines += "}else ";
+                issuedSamplers.erase(16u + op.machine.offset);
+            }
+            if (i + 1 < choice.alternatives.size()) {
+                lines += format("if(choice{}=={}u)", choice.selector, i);
+            }
+            lines += "{\n";
+            access(choice.alternatives[i]);
+        }
         lines += "}\n";
     }
     void emit(const Operation& op, const BufferAccess& access) {
+        if (op.machine.name().ends_with("_inv")) {
+            return;
+        }
         auto f = bufferView(op, access);
         if (f.lds || f.tfe) {
             throw Error("buffer addressing mode");
+        }
+        if (builtBuffer(op, f)) {
+            return;
         }
         withDescriptor(op, f.resource,
                        [&](const BufferBinding& d) { boundBuffer(op.machine.name(), f, d); });
@@ -8249,7 +8718,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
                 joins[phi.result.value] = &phi;
                 copyJoinOrigin(phi, pointers, indices, samplerSlots, dynamicSamplers, spillAddress);
                 samplerJoin(phi, block.predecessors);
-                descriptorJoin(phi, block.predecessors.front());
+                descriptorJoin(phi, block.predecessors);
             }
         }
         for (auto& op : ops) {
@@ -8298,7 +8767,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         if (result.heapBuffers) {
             signature += ",device const BufferHeap* heap [[buffer(29)]]";
         }
-        if (!result.constants.empty()) {
+        if (result.needsRoots()) {
             signature += ",constant uint* roots [[buffer(28)]]";
         }
         if (result.bufferTable) {
@@ -8420,6 +8889,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         collectConstants(result, values, stage.roots);
         prepareSpill();
         prepareRoots();
+        memoryBases(values, result, stage.roots);
         inspectImageSources();
         lines = "uint s[128]={},v[256]={},hw[22]={},previous=0u;bool scc=false;\n";
         if (stage.stage == Program::ms) {
@@ -8427,6 +8897,9 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         } else {
             computeSize();
             groupLayout();
+        }
+        for (auto n : result.memoryInputs) {
+            lines += format("s[{0}]=roots[{0}];s[{1}]=roots[{1}];\n", n, n + 1);
         }
         for (auto& param : result.constants) {
             for (unsigned k = 0; k < param.words; k++) {
@@ -8497,7 +8970,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         if (!result.heapTextures.empty()) {
             return 27;
         }
-        return result.constants.empty() ? 29 : 28;
+        return result.needsRoots() ? 28 : 29;
     }
     void validateBindings() {
         if (result.buffers.size() > 64 || result.images.size() > 128) {

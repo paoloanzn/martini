@@ -1,3 +1,4 @@
+#import "metal_graphics/queue_dependencies.hpp"
 #import "presentation/present_planes.hpp"
 #include "shader_translation/metal_program.hpp"
 #import "telemetry/frame_events.hpp"
@@ -8,8 +9,11 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <ranges>
+#include <semaphore>
 #include <set>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 using namespace martini;
@@ -69,6 +73,72 @@ id<MTLTexture> solid(id<MTLDevice> device, uint32_t color) {
     uint32_t pair[]{color, color};
     [texture replaceRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0 withBytes:pair bytesPerRow:8];
     return texture;
+}
+void testSubmitJobs() {
+    using Jobs = xbox::SubmitJobs;
+    for (auto options : {Jobs::Options{false}, Jobs::Options{}, Jobs::Options{true, true},
+                         Jobs::Options{true, false, 1}}) {
+        std::vector<unsigned> seen;
+        Jobs jobs(options);
+        for (unsigned n = 0; n < 128; n++) {
+            auto kind = n % 3 ? Jobs::Kind::work : Jobs::Kind::present;
+            expect(jobs.send(kind, [&seen, n] { seen.push_back(n); }), "submit job rejected");
+        }
+        jobs.flush();
+        expect(seen.size() == 128 && std::ranges::equal(seen, std::views::iota(0u, 128u)),
+               "submission order");
+        jobs.finish();
+        expect(!jobs.send(Jobs::Kind::work, [] {}), "late submit after shutdown");
+    }
+}
+void testFrameLookahead() {
+    using Jobs = xbox::SubmitJobs;
+    Jobs jobs({true, true});
+    std::binary_semaphore running(0), release(0), queued(0), started(0);
+    jobs.send(Jobs::Kind::present, [&] {
+        running.release();
+        release.acquire();
+    });
+    running.acquire();
+    std::jthread submit([&] {
+        started.release();
+        jobs.send(Jobs::Kind::present, [] {});
+        queued.release();
+    });
+    started.acquire();
+    bool early = queued.try_acquire_for(std::chrono::milliseconds(10));
+    release.release();
+    submit.join();
+    jobs.flush();
+    expect(!early && queued.try_acquire(), "lookahead must wait for previous present");
+}
+void testOrderedPacing() {
+    auto device = MTLCreateSystemDefaultDevice();
+    auto queue = [device newCommandQueueWithMaxCommandBufferCount:96];
+    auto gate = [device newSharedEvent];
+    std::atomic_uint seen = 0;
+    xbox::QueueDependencies dependencies([] { return martini::now(); });
+    auto present = [&] {
+        ++seen;
+        return true;
+    };
+    for (unsigned i = 0; i < 64; i++) {
+        auto cb = [queue commandBuffer];
+        [cb encodeWaitForEvent:gate value:1];
+        dependencies.submit(cb);
+        if (i == 62) {
+            dependencies.ordered(queue, present);
+        }
+    }
+    dependencies.ordered(queue, present);
+    auto before = seen.load();
+    gate.signaledValue = 1;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (seen < 2 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    expect(before == 1 && seen == 2,
+           "ordered presents must run at 63, hold at 64 and resume on completion");
 }
 void testHiddenWindow(id<MTLDevice> device, id<MTLTexture> source) {
     PresentPlanes display;
@@ -948,7 +1018,13 @@ int main(int argc, char** argv) {
                 testPresentPair();
                 return 0;
             }
+            testSubmitJobs();
+            testFrameLookahead();
+            testOrderedPacing();
             testComposite();
+            if (argc == 2 && std::string_view(argv[1]) == "--presentation") {
+                return 0;
+            }
             testPixelProgram(false);
             testPixelProgram(true);
             testPixelProgram(false, true);

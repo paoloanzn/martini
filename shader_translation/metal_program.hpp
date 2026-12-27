@@ -143,6 +143,12 @@ struct MetalProgram {
     std::vector<ImageBinding> heapTextures;
     std::optional<TextureReach> textureReach{};
     std::optional<TextureList> textureList{};
+    // Undeclared live-in SGPR pairs: seed words n,n+1 in buffer(28) from
+    // this command's inline root snapshot before applying declared roots.
+    std::vector<uint8_t> memoryInputs;
+    bool needsRoots() const {
+        return !constants.empty() || !memoryInputs.empty();
+    }
 };
 constexpr uint32_t quadMask(uint64_t samples) {
     uint32_t bits = 0;
