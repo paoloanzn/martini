@@ -3,6 +3,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 
 namespace {
@@ -154,6 +155,26 @@ void emit(std::ostream& out, uint32_t rva, std::initializer_list<uint8_t> instru
     }
     out << translated.source;
 }
+void verifyImageLoads() {
+    DiscoveryImage test;
+    // Two RIP-relative reads from a read-only section; the second overlaps the IAT.
+    test.code(0x1000, {0x8b, 5, 0xfa, 0x10, 0, 0, 0x8b, 0x0d, 0xfc, 0x10, 0, 0, 0xc3});
+    test.put(0x108 + 12 * 8, 0x2108);
+    test.put(0x10c + 12 * 8, 8);
+    auto verify = [&](bool immutable) {
+        auto image = martini::xbox::Image::parse(test.bytes);
+        std::ostringstream unit;
+        auto report = martini::cpu::translate(image, image.functions, &unit);
+        auto code = unit.str();
+        if (report.lifted != 1 || code.contains("guest_load(") != immutable ||
+            !code.contains("guest_acquire(")) {
+            throw std::runtime_error("incorrect immutable image access");
+        }
+    };
+    verify(true);
+    test.put(0x1b0 + 36, 0xc0000040);
+    verify(false);
+}
 void orderingFixtures(std::ostream& out) {
     auto verify = [&](uint32_t rva, std::initializer_list<uint8_t> bytes,
                       std::initializer_list<std::string_view> expected) {
@@ -181,8 +202,16 @@ void orderingFixtures(std::ostream& out) {
            {"\"yield\" ::: \"memory\"", "guest_release(", "guest_acquire("});
     verify(0x2640, {0xc5, 0xfa, 0x10, 0x01, 0xc5, 0xfa, 0x11, 0x02, 0xc3},
            {"guest_acquire(", "guest_release("});
+    // A genuine frame is local, a heap pointer in RBP is not. Keep polls ordered for both.
+    verify(0x2650, {0x55, 0x48, 0x89, 0xe5, 0x89, 0x4d, 0xf8, 0x8b, 0x45, 0xf8, 0x5d, 0xc3},
+           {"guest_store((0ULL+c->r[5]", "guest_load((0ULL+c->r[5]"});
+    verify(0x2660, {0x55, 0x48, 0x89, 0xcd, 0x8b, 0x45, 8, 0x5d, 0xc3}, {"guest_acquire("});
+    verify(0x2670, {0x55, 0x48, 0x89, 0xe5, 0x83, 0x7d, 0xf8, 3, 0x75, 0xfa, 0x5d, 0xc3},
+           {"guest_acquire("});
+    verify(0x2680, {0x55, 0x48, 0x89, 0xe5, 0x48, 0x89, 0xcd, 0x89, 0x55, 8, 0x5d, 0xc3},
+           {"guest_release("});
     out << "const GuestEntry ordering[]={";
-    for (unsigned i = 0x2600; i <= 0x2640; i += 16) {
+    for (unsigned i = 0x2600; i <= 0x2680; i += 16) {
         out << "{" << i << ",fn_" << i << "},";
     }
     out << "};\n";
@@ -299,6 +328,7 @@ void generate(std::ostream& out) {
     verifyContinuations();
     recoveryFixtures(out);
     verifySwitches();
+    verifyImageLoads();
     orderingFixtures(out);
     integerFixtures(out);
     simdFixtures(out);

@@ -1222,6 +1222,141 @@ struct Emitter {
         }
     }
 };
+// RBP is a general register outside a proven stack frame. Accept a setup in
+// the entry block and only straight-line restores directly before a return.
+struct FrameProof {
+    enum Phase { Entry, Frame, Restoring, Done } phase = Entry;
+    static bool stackBase(const Operand& arg) {
+        return arg.type == ZYDIS_OPERAND_TYPE_MEMORY && arg.mem.base == ZYDIS_REGISTER_RSP &&
+               arg.mem.index == ZYDIS_REGISTER_NONE;
+    }
+    static bool setup(const Instruction& ins) {
+        if (ins.op.mnemonic == ZYDIS_MNEMONIC_ENTER) {
+            return true;
+        }
+        auto& dst = ins.args[0];
+        auto& src = ins.args[1];
+        if (dst.type != ZYDIS_OPERAND_TYPE_REGISTER || dst.reg.value != ZYDIS_REGISTER_RBP) {
+            return false;
+        }
+        if (ins.op.mnemonic == ZYDIS_MNEMONIC_LEA) {
+            return stackBase(src);
+        }
+        return ins.op.mnemonic == ZYDIS_MNEMONIC_MOV && src.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+               src.reg.value == ZYDIS_REGISTER_RSP;
+    }
+    static bool writes(const Instruction& ins) {
+        for (auto& arg : std::span(ins.args, ins.op.operand_count)) {
+            if (arg.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                (arg.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, arg.reg.value) ==
+                    ZYDIS_REGISTER_RBP) {
+                return true;
+            }
+        }
+        return false;
+    }
+    static bool uses(const Instruction& ins) {
+        for (auto& arg : std::span(ins.args, ins.op.operand_count_visible)) {
+            if (arg.type == ZYDIS_OPERAND_TYPE_MEMORY && arg.mem.base == ZYDIS_REGISTER_RBP) {
+                return true;
+            }
+        }
+        return false;
+    }
+    bool observe(const Instruction& ins) {
+        if (phase == Entry && setup(ins)) {
+            phase = Frame;
+            return true;
+        }
+        if (phase != Frame && uses(ins)) {
+            return false;
+        }
+        if (writes(ins)) {
+            if (phase != Frame || ins.args[0].type != ZYDIS_OPERAND_TYPE_REGISTER ||
+                ins.args[0].reg.value != ZYDIS_REGISTER_RBP) {
+                return false;
+            }
+            phase = Restoring;
+            return ins.op.mnemonic == ZYDIS_MNEMONIC_POP ||
+                   (ins.op.mnemonic == ZYDIS_MNEMONIC_MOV && stackBase(ins.args[1]));
+        }
+        return control(ins);
+    }
+    bool control(const Instruction& ins) {
+        if (phase == Entry) {
+            return !ins.terminal() && ins.op.meta.category != ZYDIS_CATEGORY_CALL &&
+                   ins.op.meta.category != ZYDIS_CATEGORY_COND_BR;
+        }
+        if (phase == Restoring) {
+            if (ins.op.mnemonic == ZYDIS_MNEMONIC_RET) {
+                phase = Done;
+                return true;
+            }
+            return ins.op.mnemonic == ZYDIS_MNEMONIC_NOP || ins.op.mnemonic == ZYDIS_MNEMONIC_ADD ||
+                   ins.op.mnemonic == ZYDIS_MNEMONIC_POP || ins.op.mnemonic == ZYDIS_MNEMONIC_LEA;
+        }
+        return phase == Frame || ins.op.mnemonic == ZYDIS_MNEMONIC_INT3 ||
+               ins.op.mnemonic == ZYDIS_MNEMONIC_NOP;
+    }
+    bool check(xbox::Bytes data) {
+        Instruction ins;
+        while (!data.empty()) {
+            if (!ins.decode(data) || !observe(ins)) {
+                return false;
+            }
+            data = data.subspan(ins.op.length);
+        }
+        return phase == Frame || phase == Done;
+    }
+};
+struct MemoryPolicy {
+    const xbox::Image* image = nullptr;
+    bool allowFrame = true;
+    std::optional<bool> frame{};
+    bool immutable(const Operand& arg, uint32_t next) const {
+        if (!image || arg.mem.base != ZYDIS_REGISTER_RIP || arg.mem.index != ZYDIS_REGISTER_NONE) {
+            return false;
+        }
+        const uint64_t start = uint64_t(next) + arg.mem.disp.value;
+        const uint64_t end = start + arg.size / 8;
+        if (start > UINT32_MAX || end > image->size) {
+            return false;
+        }
+        const auto iat = image->directories[12];
+        if (iat.rva && iat.length && start < uint64_t(iat.rva) + iat.length && end > iat.rva) {
+            return false;
+        }
+        auto section = image->section(start);
+        return section && !(section->flags & 0x80000000u) &&
+               end <= uint64_t(section->rva) + section->extent();
+    }
+    static void plain(string& code, string_view ordered, string_view local) {
+        if (auto pos = code.find(ordered); pos != string::npos) {
+            code.replace(pos, ordered.size(), local);
+        }
+    }
+    void simplify(const Instruction& ins, Fragment part, uint32_t pc, string& code) {
+        for (auto& arg : std::span(ins.args, ins.op.operand_count_visible)) {
+            if (arg.type != ZYDIS_OPERAND_TYPE_MEMORY || arg.size > 64) {
+                continue;
+            }
+            if (arg.mem.base == ZYDIS_REGISTER_RBP && arg.mem.index == ZYDIS_REGISTER_NONE &&
+                allowFrame) {
+                if (!frame.has_value()) {
+                    frame = FrameProof{}.check(part.bytes);
+                }
+                if (*frame) {
+                    plain(code, "guest_acquire(", "guest_load(");
+                    plain(code, "guest_release(", "guest_store(");
+                }
+            } else if (arg.id && !(arg.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                       immutable(arg, pc + ins.op.length)) {
+                plain(code, "guest_acquire(", "guest_load(");
+            }
+        }
+    }
+};
 // Only another thread can make progress in a short load/compare/branch loop.
 // A counter handed to workers by address is shared even when it lives on RSP.
 struct PollWindow {
@@ -1245,7 +1380,8 @@ struct PollWindow {
         }
     }
     static bool stackSlot(const Operand& arg) {
-        return arg.type == ZYDIS_OPERAND_TYPE_MEMORY && arg.mem.base == ZYDIS_REGISTER_RSP &&
+        return arg.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+               (arg.mem.base == ZYDIS_REGISTER_RSP || arg.mem.base == ZYDIS_REGISTER_RBP) &&
                arg.mem.index == ZYDIS_REGISTER_NONE;
     }
     struct Line {
@@ -1347,7 +1483,8 @@ struct Body {
         }
         return trailingTable(bytes, pc);
     }
-    void append(Fragment fragment, std::span<const Fragment> parts, string_view& problem) {
+    void append(Fragment fragment, std::span<const Fragment> parts, string_view& problem,
+                MemoryPolicy& memory) {
         Instruction ins;
         PollWindow poll{lines.size()};
         auto pc = fragment.start;
@@ -1361,6 +1498,7 @@ struct Body {
             Emitter emitter{ins,   ins.args, pc,      pc + ins.op.length,
                             parts, indirect, targets, problem};
             lines.push_back({pc, emitter.emit(), false});
+            memory.simplify(ins, fragment, pc, lines.back().code);
             poll.observe(ins, lines);
             bytes = bytes.subspan(ins.op.length);
             pc += ins.op.length;
@@ -1488,13 +1626,14 @@ Translation lift(xbox::Bytes bytes, uint32_t start) {
     const Fragment fragment{bytes, start};
     return lift(std::span(&fragment, 1));
 }
-static Translation linearLift(std::span<const Fragment> parts, uint32_t entry) {
+static Translation linearLift(std::span<const Fragment> parts, uint32_t entry,
+                              MemoryPolicy memory) {
     Body body;
     string_view problem = "decode";
     try {
         require(!parts.empty());
         for (const auto& fragment : parts) {
-            body.append(fragment, parts, problem);
+            body.append(fragment, parts, problem, memory);
         }
         problem = "branch boundary";
         return {body.finish(parts.front().start, entry), {}, body.lines.size()};
@@ -1502,8 +1641,10 @@ static Translation linearLift(std::span<const Fragment> parts, uint32_t entry) {
         return {{}, string(problem), body.lines.size()};
     }
 }
-static Translation liftAt(std::span<const Fragment> parts, uint32_t entry, auto&& recovery) {
-    auto original = linearLift(parts, entry);
+static Translation liftAt(std::span<const Fragment> parts, uint32_t entry, auto&& recovery,
+                          MemoryPolicy memory = {}) {
+    memory.allowFrame &= parts.size() == 1;
+    auto original = linearLift(parts, entry, memory);
     if (original.failure.empty() || parts.empty()) {
         return original;
     }
@@ -1517,7 +1658,7 @@ static Translation liftAt(std::span<const Fragment> parts, uint32_t entry, auto&
             })) {
             return original;
         }
-        auto pruned = linearLift(filtered, entry);
+        auto pruned = linearLift(filtered, entry, {memory.image, false});
         if (pruned.failure.empty()) {
             return pruned;
         }
@@ -1569,13 +1710,16 @@ static Translation group(const xbox::Image& image, const xbox::Function& f,
     };
     if (extra.empty()) {
         const Fragment fragment{first, f.begin};
-        return liftAt({&fragment, 1}, entry, recovery);
+        auto unwind = f.unwind ? image.bytes(f.unwind & ~1u, 1) : xbox::Bytes{};
+        bool frame =
+            !inside.contains(f.begin) && (!f.unwind || (!unwind.empty() && !(unwind[0] & 24)));
+        return liftAt({&fragment, 1}, entry, recovery, {&image, frame});
     }
     std::vector<Fragment> parts = {{first, f.begin}};
     for (auto& child : extra) {
         parts.push_back({image.bytes(child.begin, child.end - child.begin), child.begin});
     }
-    return liftAt(parts, entry, recovery);
+    return liftAt(parts, entry, recovery, {&image, false});
 }
 static void emitTable(std::ostream* output, const std::vector<uint32_t>& entries) {
     if (output) {
