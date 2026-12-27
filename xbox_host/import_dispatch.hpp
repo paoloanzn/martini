@@ -82,6 +82,13 @@ class AlignedTargets {
         }
         return functions_[index(rva)];
     }
+    GuestFunction replace(uint32_t rva, GuestFunction replacement) {
+        if (auto old = find(rva)) {
+            functions_[index(rva)] = replacement;
+            return old;
+        }
+        return nullptr;
+    }
     bool empty() const {
         return functions_.empty();
     }
@@ -116,6 +123,7 @@ class Host {
     void requireMethods(std::span<uint64_t> slots, std::string_view type);
     void setDisplay(std::shared_ptr<PresentPlanes> presenter);
     void setTelemetry(std::shared_ptr<Events> events);
+    void observeStreamingFrame(uint64_t draws);
     void inputBoundary(bool start);
     enum class Unimplemented { trap, zero };
     void installMissingImports(const Image& image, Unimplemented policy, bool diagnostic);
@@ -219,6 +227,8 @@ class Host {
     friend class EventProviders;
     std::shared_ptr<EventProviders> providers_;
     friend class VirtualMemory;
+    void installStreamingPasses();
+    void watchStreaming(bool start);
     std::shared_ptr<VirtualMemory> memoryManager_;
     friend class TitleDrives;
     std::shared_ptr<TitleDrives> drives_;

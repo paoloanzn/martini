@@ -145,6 +145,7 @@ Host::Host(const Image& image, const std::filesystem::path& title, const std::st
                   this};
 }
 Host::~Host() {
+    watchStreaming(false);
     stopThreads();
 }
 void Host::finishThread() {
@@ -217,6 +218,7 @@ void Host::install(GuestDispatch& dispatch, size_t size, std::span<const GuestEn
 }
 void Host::attach(std::span<const GuestEntry> entries) {
     install(interface_, memory_.size(), entries);
+    installStreamingPasses();
 }
 static std::string dllName(std::string_view input) {
     std::string name(input.substr(input.find_last_of("/\\") + 1));
@@ -407,12 +409,14 @@ void Host::startLibraries() {
         for (auto& [key, lib] : libraries_) {
             start(lib);
         }
+        watchStreaming(true);
     } catch (...) {
         stopLibraries();
         throw;
     }
 }
 void Host::stopLibraries() {
+    watchStreaming(false);
     while (!initialized_.empty()) {
         auto* lib = initialized_.back();
         initialized_.pop_back();

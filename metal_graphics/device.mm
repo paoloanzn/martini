@@ -3620,7 +3620,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],device const u
         }
         encode.end();
         Interval submit(events_.get(), Stage::submission, frame);
-        if (events_ && encoder.drawCount) {
+        if (encoder.drawCount) {
             draws_.fetch_add(encoder.drawCount, std::memory_order_relaxed);
         }
         track(command, frame);
@@ -3783,12 +3783,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],device const u
         }
         inspectPlanes(command, planes, frame);
         auto seq = ++command_;
+        auto draws = draws_.exchange(0, std::memory_order_relaxed);
+        host_.observeStreamingFrame(draws);
         if (events_) {
             trackCompletion(events_, command, drawable, frame, callbacks_, seq);
             events_->push({Event::submitted, frame, now(), 0, 0, events_->takeUploads(),
-                           Stage::submission, true, seq,
-                           draws_.exchange(0, std::memory_order_relaxed),
-                           uint32_t(planes.front().width), uint32_t(planes.front().height)});
+                           Stage::submission, true, seq, draws, uint32_t(planes.front().width),
+                           uint32_t(planes.front().height)});
         }
         if (drawable) {
             [command presentDrawable:drawable];

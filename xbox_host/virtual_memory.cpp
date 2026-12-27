@@ -2,12 +2,15 @@
 #include "xbox_host/thread_environment.hpp"
 
 #include <charconv>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <set>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
+#include <thread>
 #include <zlib.h>
 
 namespace martini::xbox {
@@ -339,40 +342,104 @@ class VirtualMemory {
         static constexpr uint32_t links = 0x71bfcd0, freeList = 0x71bfcd8, ready = 0x71bfab0;
         static constexpr uint32_t mutex = 0x71bfad8, take = 0x4b40, give = 0x4d9dab0,
                                   end = 0x1fffff;
+        static constexpr uint32_t peak = 0x75ddb98, refused = 0x98d26d0, held = 0x9c3e120;
+        static constexpr uint32_t regulator = 0x7455e68, waits = 0x7446278, forced = 0xab731e0;
+        static constexpr uint32_t squeezed = 0x98cc2a6, room = 0x98d2730;
+        static constexpr uint32_t passes[]{0xca3370, 0x110c740};
+        static constexpr uint32_t step = 1024; // 64 MiB per growth step
+        using Clock = std::chrono::steady_clock;
+        using Time = Clock::time_point;
+        std::atomic<uint64_t> calls{}, pictures{}, draws{};
         std::atomic<uint32_t> pending = 0;
-        uint32_t keep = 0;
-        static uint32_t requested() {
-            if (const char* value = std::getenv("BAREMETAL_STREAM_POOL_MB")) {
-                uint32_t mb = 0;
-                auto last = value + std::strlen(value);
-                auto [p, ec] = std::from_chars(value, last, mb);
-                return ec == std::errc{} && p == last && mb <= 1u << 20 ? mb * 16 : 0;
+        uint32_t keep = 0, maximum = 0, pages = 0, all = 0, limit = 0, attempts = 0;
+        uint64_t floor = 0;
+        bool goOn = false;
+        std::array<uint64_t, 10> original{};
+        GuestFunction originalPass[2]{};
+        Time since{}, fed{}, report{};
+        std::mutex growth;
+        struct Watch {
+            Time since = Clock::now();
+            uint64_t calls = 0, pictures = 0, draws = 0;
+            bool starved(Time now, uint64_t count, uint64_t frameCount, uint64_t total, bool full) {
+                auto average = (total - draws) / std::max<uint64_t>(1, frameCount - pictures);
+                bool waiting = full && count == calls && average >= 50 && average < 2000;
+                calls = count;
+                pictures = frameCount;
+                draws = total;
+                bool stalled = waiting && now - since >= std::chrono::seconds(2);
+                if (stalled || !waiting) {
+                    since = now;
+                }
+                return stalled;
             }
-            uint64_t ram = 0;
-            size_t len = sizeof(ram);
-            return !sysctlbyname("hw.memsize", &ram, &len, nullptr, 0) && ram < (24ULL << 30)
-                       ? 2000 * 16
-                       : 0;
+        };
+        std::jthread watcher;
+
+        static constexpr uint32_t number(std::string_view text) {
+            constexpr auto space = " \r\n\t\f\v";
+            text.remove_prefix(std::min(text.size(), text.find_first_not_of(space)));
+            text = text.substr(0, text.find_last_not_of(space) + 1);
+            if (text.starts_with('+')) {
+                text.remove_prefix(1);
+            }
+            uint32_t mb = 0;
+            const auto* last = text.data() + text.size();
+            auto [p, ec] = std::from_chars(text.data(), last, mb);
+            return ec == std::errc{} && p == last ? mb : 0;
         }
-        static bool matches(std::span<const uint8_t> image) {
-            // Same seven complete code ranges as baremetal-loader/stream_pool.
-            struct Site {
-                uint32_t start, length, crc;
-            };
-            static constexpr Site sites[]{
-                {0x2479690, 0xc2, 0x0481a28e}, {0x1e6c110, 0x3b7, 0xc297f0b3},
-                {0xf2c470, 0x8a8, 0xc8901f2b}, {0x14c640, 0x23a, 0x240578d4},
-                {take, 0xc9, 0x9927135d},      {give, 0x33, 0x97fec5e2},
-                {0x4fd51b0, 0xe, 0xd8d1c29a}};
-            if (image.size() < budget + 8) {
-                return false;
+        static constexpr std::pair<uint32_t, uint32_t> range(std::string_view text) {
+            auto split = text.find('-');
+            auto first = number(text.substr(0, split));
+            auto last = split == text.npos ? first : number(text.substr(split + 1));
+            if (!first || first > last || last > 1u << 20) {
+                return {};
             }
+            return {first * 16, last * 16};
+        }
+        struct Site {
+            uint32_t start, length, crc;
+        };
+        static bool matches(Bytes image, std::span<const Site> sites) {
             for (auto [start, length, crc] : sites) {
-                if (crc32(0, image.data() + start, length) != crc) {
+                if (start + length > image.size() ||
+                    crc32(0, image.data() + start, length) != crc) {
                     return false;
                 }
             }
             return true;
+        }
+        void configure(Bytes image) {
+            static constexpr Site books[]{
+                {0x2479690, 0xc2, 0x0481a28e}, {0x1e6c110, 0x3b7, 0xc297f0b3},
+                {0xf2c470, 0x8a8, 0xc8901f2b}, {0x14c640, 0x23a, 0x240578d4},
+                {take, 0xc9, 0x9927135d},      {give, 0x33, 0x97fec5e2},
+                {0x4fd51b0, 0xe, 0xd8d1c29a}};
+            static constexpr Site stop[]{{0x2279a30, 0x37d, 0xefe149b7},
+                                         {0x2279e50, 0x4cf, 0x1ae1fc63},
+                                         {0x48ebc0, 7, 0x2832f7f8},
+                                         {passes[0], 0x25, 0xcb5e51b1},
+                                         {passes[1], 0x21, 0x0f9c34e8}};
+            static constexpr Site squeeze[]{{0x3e446e0, 0x11e, 0x01a09f7b},
+                                            {0x3e44840, 0x176, 0x66722a82},
+                                            {0x5097550, 0xe, 0x649358e0}};
+            if (image.size() < held + 80 || !matches(image, books)) {
+                return;
+            }
+            uint64_t ram = 0;
+            size_t len = sizeof(ram);
+            bool small = !sysctlbyname("hw.memsize", &ram, &len, nullptr, 0) && ram < (24ULL << 30);
+            const auto* requested = std::getenv("BAREMETAL_STREAM_POOL_MB");
+            std::tie(keep, maximum) = range(requested ? requested : (small ? "2000" : "0"));
+            if (!keep || image.size() <= forced || !matches(image, stop)) {
+                return;
+            }
+            const auto* enabled = std::getenv("BAREMETAL_STREAM_POOL_GO_ON");
+            goOn = enabled ? std::string_view(enabled) == "1" : small;
+            if (matches(image, squeeze)) {
+                const auto* value = std::getenv("BAREMETAL_STREAM_SQUEEZE_FLOOR_MB");
+                floor = uint64_t(value ? number(value) : (small ? 256 : 0)) << 20;
+            }
         }
         static void setNext(uint64_t* words, uint32_t page, uint32_t next) {
             auto& word = words[page / 3];
@@ -411,43 +478,207 @@ class VirtualMemory {
             list[2] = retained.size();
             return true;
         }
-        bool lower(uint64_t base, uint32_t total) const {
-            auto bytes = keep * granule;
+        void budgets(uint64_t base, uint32_t count) {
+            guest_store(base + budget, 64, count * granule);
+            for (size_t i = 0; i < original.size(); ++i) {
+                uint64_t own = original[i];
+                auto scaled = (own * count / all) & ~(granule - 1);
+                guest_store(base + categories + i * 8, 64,
+                            std::max(scaled, std::min<uint64_t>(own, 16 << 20)));
+            }
+            pages = count;
+        }
+        bool lower(uint64_t base, uint32_t total) {
             if (guest_load(base + budget, 64) != total * granule ||
-                guest_load(base + used, 64) > bytes) {
+                guest_load(base + used, 64) > keep * granule) {
                 return false;
             }
             auto* words = reinterpret_cast<uint64_t*>(guest_load(base + links, 64));
             if (!shorten(words, reinterpret_cast<uint32_t*>(base + freeList), keep, total)) {
                 return false;
             }
-            guest_store(base + budget, 64, bytes);
-            for (unsigned i = 0; i < 10; ++i) {
-                auto at = base + categories + i * 8;
-                uint64_t own = guest_load(at, 64);
-                auto scaled = (own * keep / total) & ~(granule - 1);
-                guest_store(at, 64, std::max(scaled, std::min<uint64_t>(own, 16 << 20)));
+            all = total;
+            maximum = std::min(maximum, total);
+            limit = std::min(total, maximum + 4 * step);
+            for (size_t i = 0; i < original.size(); ++i) {
+                original[i] = guest_load(base + categories + i * 8, 64);
+            }
+            budgets(base, keep);
+            since = Clock::now();
+            return true;
+        }
+        static bool lengthen(uint64_t* words, uint32_t* list, uint32_t from, uint32_t to) {
+            if (!words || from >= to || list[2] > from ||
+                (list[2] ? list[1] >= from : list[1] != end)) {
+                return false;
+            }
+            if (list[1] == end) {
+                list[0] = from;
+            } else {
+                setNext(words, list[1], from);
+            }
+            for (auto page = from; page < to; ++page) {
+                setNext(words, page, page + 1 == to ? end : page + 1);
+            }
+            list[1] = to - 1;
+            list[2] += to - from;
+            return true;
+        }
+        void resize(Host& host, uint32_t total, uint32_t to) {
+            // No host mapping lock can be held over the title's recursive lock.
+            std::array args{host.address(mutex)};
+            if (!host.invoke(take, args)) {
+                return;
+            }
+            auto base = host.address(0);
+            if (total) {
+                lower(base, total);
+            } else if (lengthen(reinterpret_cast<uint64_t*>(guest_load(base + links, 64)),
+                                reinterpret_cast<uint32_t*>(base + freeList), pages, to)) {
+                budgets(base, to);
+                maximum = std::max(maximum, to);
+            }
+            host.invoke(give, args);
+            if (host.diagnostic()) {
+                std::fprintf(stderr, "stream pool: original_mib=%u active_mib=%u\n",
+                             (all ? all : total) / 16, (pages ? pages : total) / 16);
+            }
+        }
+        bool due(Time now) {
+            ++attempts;
+            auto elapsed = std::chrono::duration<double>(now - since).count();
+            if (elapsed < 1) {
+                return false;
+            }
+            bool circles = attempts >= 200 * elapsed;
+            attempts = 0;
+            since = now;
+            return circles && pages < maximum;
+        }
+        void onScatter(Host& host) {
+            if (!keep) {
+                return;
+            }
+            calls.fetch_add(1, std::memory_order_relaxed);
+            if (!guest_load(host.address(ready), 64)) {
+                return;
+            }
+            std::unique_lock lock(growth, std::try_to_lock);
+            if (!lock) {
+                return;
+            }
+            if (auto total = pending.exchange(0)) {
+                resize(host, total, keep);
+            }
+            if (pages && guest_load(host.address(refused), 8) && due(Clock::now())) {
+                resize(host, 0, std::min(maximum, pages + step));
+            }
+        }
+        bool inspect(Host& host, Watch& seen) {
+            std::scoped_lock lock(growth);
+            if (!pages) {
+                return true;
+            }
+            bool full = guest_load(host.address(refused), 8) &&
+                        guest_load(host.address(used), 64) / granule + 2 * step > pages;
+            if (seen.starved(Clock::now(), calls.load(std::memory_order_relaxed),
+                             pictures.load(std::memory_order_relaxed),
+                             draws.load(std::memory_order_relaxed), full)) {
+                if (pages >= limit) {
+                    return false;
+                }
+                resize(host, 0, std::min(pages + step, pages < maximum ? maximum : limit));
             }
             return true;
         }
-        void onScatter(Host& host) {
-            if (!pending.load(std::memory_order_acquire) || !guest_load(host.address(ready), 64)) {
+        void watch(Host& host) {
+            const auto* enabled = std::getenv("BAREMETAL_STREAM_POOL_STARVED");
+            if (!keep || watcher.joinable() || (enabled && std::string_view(enabled) == "0")) {
                 return;
             }
-            auto total = pending.exchange(0);
-            if (!total) {
+            watcher = std::jthread([this, &host](std::stop_token stop) {
+                Watch seen;
+                std::condition_variable_any wake;
+                std::mutex sleep;
+                std::unique_lock lock(sleep);
+                do {
+                    wake.wait_for(lock, stop, std::chrono::milliseconds(500), [] { return false; });
+                } while (!stop.stop_requested() && !host.exitCode() && inspect(host, seen));
+            });
+        }
+        static uint64_t allowance(uint64_t total, uint64_t busy, uint64_t levels,
+                                  uint64_t minimum) {
+            return std::min(total, busy + minimum - std::min(busy + minimum, levels));
+        }
+        void relief(Host& host, Time now) {
+            bool beyond = pages >= limit;
+            auto wait = std::chrono::milliseconds(beyond ? 2000 : 500);
+            if (pages >= all || (fed != Time{} && now - fed < wait)) {
                 return;
             }
-            // Do not call into title code with the host's mappings lock held.
-            std::array args{host.address(mutex)};
-            if (host.invoke(take, args)) {
-                bool done = lower(host.address(0), total);
-                host.invoke(give, args);
-                if (host.diagnostic()) {
-                    std::fprintf(stderr, "stream pool: original_mib=%u active_mib=%u\n", total / 16,
-                                 (done ? keep : total) / 16);
+            fed = now;
+            if (beyond) {
+                limit = std::min(all, pages + step);
+            }
+            resize(host, 0, std::min(pages + step, pages < maximum ? maximum : limit));
+        }
+        static uint64_t stopping(uint64_t base) {
+            if (!guest_load(base + refused, 8) ||
+                (guest_load(base + waits, 8) < 2 && !guest_load(base + forced, 8))) {
+                return 0;
+            }
+            auto object = guest_load(base + regulator, 64);
+            return object && guest_load(object + 0xdf0, 32) >= 3 ? object : 0;
+        }
+        void reportPass(Host& host, uint64_t base, uint64_t busy, uint64_t levels) {
+            if (!host.diagnostic() || Clock::now() < report) {
+                return;
+            }
+            report = Clock::now() + std::chrono::seconds(5);
+            std::fprintf(
+                stderr,
+                "stream pass: used_mib=%llu peak_mib=%llu levels_mib=%llu refused=%u "
+                "squeezed=%u wait=%u forced=%u\n",
+                busy >> 20, guest_load(base + peak, 64) >> 20, levels >> 20,
+                unsigned(guest_load(base + refused, 8)), unsigned(guest_load(base + squeezed, 8)),
+                unsigned(guest_load(base + waits, 8)), unsigned(guest_load(base + forced, 8)));
+        }
+        void beforePass(Host& host) {
+            auto base = host.address(0);
+            auto stop = goOn ? stopping(base) : 0;
+            std::unique_lock lock(growth, std::try_to_lock);
+            if (lock) {
+                uint64_t levels = 0;
+                for (unsigned i = 0; i < original.size(); ++i) {
+                    levels += guest_load(base + held + i * 8, 64);
+                }
+                auto busy = guest_load(base + used, 64);
+                reportPass(host, base, busy, levels);
+                if (floor) {
+                    guest_store(base + room, 64,
+                                allowance(guest_load(base + budget, 64), busy, levels, floor));
+                }
+                if (stop) {
+                    relief(host, Clock::now());
                 }
             }
+            if (stop) {
+                guest_store(stop + 0xdf0, 32, 0);
+            }
+        }
+        template <size_t I> static int pass(GuestDispatch* d, GuestCpu* cpu) {
+            auto& host = *static_cast<Host*>(d->host);
+            auto& pool = host.memoryManager_->pool_;
+            pool.beforePass(host);
+            return pool.originalPass[I](d, cpu);
+        }
+        void install(AlignedTargets& targets) {
+            if ((!goOn && !floor) || originalPass[0] || !targets.find(passes[0]) ||
+                !targets.find(passes[1])) {
+                return;
+            }
+            originalPass[0] = targets.replace(passes[0], pass<0>);
+            originalPass[1] = targets.replace(passes[1], pass<1>);
         }
     } pool_;
     static uint32_t allocatePages(uint64_t, uint64_t* count, uint64_t* ids) {
@@ -576,9 +807,7 @@ class VirtualMemory {
 
   public:
     explicit VirtualMemory(Host& host) {
-        if (StreamingPool::matches(host.mapping())) {
-            pool_.keep = StreamingPool::requested();
-        }
+        pool_.configure(host.mapping());
         host.bind("D3D12ConfigureVirtualMemoryX", "i>w", configure);
         host.bind("GlobalMemoryStatusEx", "i>w", memoryStatus);
         host.bind("XMemAllocatePhysicalPages", "iii>w", allocatePages);
@@ -605,6 +834,22 @@ class VirtualMemory {
 };
 std::shared_ptr<VirtualMemory> bindMemory(Host& host) {
     return std::make_shared<VirtualMemory>(host);
+}
+void Host::observeStreamingFrame(uint64_t draws) {
+    auto& pool = memoryManager_->pool_;
+    pool.draws.fetch_add(draws, std::memory_order_relaxed);
+    pool.pictures.fetch_add(1, std::memory_order_relaxed);
+}
+void Host::watchStreaming(bool start) {
+    auto& pool = memoryManager_->pool_;
+    if (start) {
+        pool.watch(*this);
+    } else {
+        pool.watcher = {};
+    }
+}
+void Host::installStreamingPasses() {
+    memoryManager_->pool_.install(primary_);
 }
 bool Host::mapPool(std::span<const PageRun> plan) {
     auto& memory = *memoryManager_;
