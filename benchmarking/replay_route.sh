@@ -175,7 +175,7 @@ def candidate(label,start,diagnostic=False):
         # Match tools/macos/run-native.sh for normal play. A probe must still
         # stop on the first unimplemented import to identify missing behavior.
         if not diagnostic: cmd.extend(['--unimplemented','zero'])
-        env=dict(os.environ,MARTINI_KEYS=','.join(keys))
+        env=dict(os.environ,MARTINI_KEYS=','.join(keys),BAREMETAL_TITLE_ASYNC='0')
         env.pop('MARTINI_FAILED_SHADER',None)
         env.pop('MARTINI_FINAL_FRAME',None)
         if snapshot:env['MARTINI_FINAL_FRAME']=str(snapshot)

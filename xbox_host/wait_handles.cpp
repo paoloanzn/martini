@@ -68,6 +68,94 @@ uint32_t error(uint32_t code) {
     ThreadEnvironment::setError(code);
     return 0;
 }
+// The title reads this switch multiple times while building a frame. Only
+// change it at the render graph release, after recording has completed.
+struct AsyncPlaces {
+    uint64_t byte = 0, recorded = 0, fence = 0, context = 0, lists = 0, built = 0, graph = 0,
+             first = 0;
+    struct Site {
+        uint32_t at;
+        const char* name;
+        int behind;
+        unsigned length;
+        std::array<uint8_t, 16> expected;
+        constexpr uint64_t resolve(uint64_t base) const {
+            uint32_t delta = 0;
+            for (unsigned i = 0; i < 4; ++i) {
+                delta |= uint32_t(expected[length - 4 + i]) << (i * 8);
+            }
+            return behind < 0 ? uint64_t(delta) : base + at + length + int32_t(delta) + behind;
+        }
+        constexpr bool matches(Bytes code) const {
+            return code.size() >= length &&
+                   std::equal(expected.begin(), expected.begin() + length, code.begin());
+        }
+    };
+    // Signature and displacement rules from baremetal-loader/title_async.rs.
+    static constexpr std::array<Site, 8> sites{
+        {{0x522ddf7, "the async compute byte", 0, 6, {0x8a, 0x05, 0x5c, 0x5b, 0x71, 0x05}},
+         {0x23ceeb0,
+          "the end of a recorded frame",
+          0,
+          7,
+          {0x48, 0x8b, 0x0d, 0x41, 0x1e, 0xe4, 0x07}},
+         {0x25c4d94,
+          "a fence of the second queue",
+          0,
+          7,
+          {0x48, 0x8b, 0x0d, 0xcd, 0xf1, 0x0e, 0x05}},
+         {0x43c38c0, "the recording threads", 0x30, 7, {0x4c, 0x8d, 0x2d, 0xa9, 0x9d, 0x87, 0x05}},
+         {0x23cf4c6, "the draw lists", 0, 7, {0x48, 0x8b, 0x05, 0x73, 0xc2, 0x86, 0x07}},
+         {0x23cf4d0,
+          "the wait for the draw lists",
+          -1,
+          7,
+          {0x48, 0x8b, 0x88, 0xc0, 0x04, 0x00, 0x00}},
+         {0x3d97315, "the render graph", 0, 7, {0x48, 0x8b, 0x0d, 0x0c, 0xc3, 0x65, 0x05}},
+         {0x3d973c1,
+          "the render graph's end",
+          -1,
+          16,
+          {0xe8, 0x7a, 0xa6, 0x77, 0xfc, 0x66, 0xb8, 0x01, 0x00, 0x66, 0x89, 0x86, 0xe0, 0x0f, 0x00,
+           0x00}}}};
+    static constexpr bool checkSites() {
+        constexpr std::array<uint32_t, 8> values{0xa943959, 0xa210cf8, 0x76b3f68, 0x9c3d6a0,
+                                                 0x9c3b740, 0x4c0,     0x93f3628, 0xfe0};
+        for (size_t i = 0; i < sites.size(); ++i) {
+            auto& site = sites[i];
+            auto wrong = site.expected;
+            wrong[site.length - 1] ^= 1;
+            if (!site.matches(site.expected) || site.matches(wrong) || site.matches({}) ||
+                site.resolve(0) != values[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    static AsyncPlaces requested(Host& host) {
+        const auto* value = std::getenv("BAREMETAL_TITLE_ASYNC");
+        if (!value || std::string_view(value) != "0") {
+            return {};
+        }
+        auto image = host.mapping();
+        std::array<uint64_t, 8> found{};
+        for (size_t i = 0; i < sites.size(); ++i) {
+            const auto& site = sites[i];
+            if (site.at > image.size() || !site.matches(image.subspan(site.at))) {
+                std::fprintf(stderr,
+                             "BAREMETAL_TITLE_ASYNC: mismatch at %s (+%x), keeping title mode\n",
+                             site.name, site.at);
+                return {};
+            }
+            found[i] = site.resolve(host.address(0));
+        }
+        if (image.size() <= 0xa943959) {
+            return {};
+        }
+        return {found[0], found[1], found[2], found[3], found[4], found[5], found[6], found[7]};
+    }
+};
+static_assert(AsyncPlaces::checkSites());
 } // namespace
 class WaitHandles {
     friend class Host;
@@ -124,9 +212,45 @@ class WaitHandles {
         }
         return create({Kind::semaphore, initial, maximum});
     }
+    AsyncPlaces async_;
+    steady_clock::time_point retry_{};
+    Handle recordedFrame(uint64_t id) {
+        if (!guest_load(async_.byte, 8) || !guest_load(async_.fence, 64) ||
+            !guest_load(async_.context, 64)) {
+            return {};
+        }
+        auto lists = guest_load(async_.lists, 64);
+        if (!lists || guest_load(lists + async_.built, 64) != id) {
+            return {};
+        }
+        auto graph = guest_load(async_.graph, 64);
+        if (!graph || guest_load(graph + async_.first, 16) || steady_clock::now() < retry_) {
+            return {};
+        }
+        return lookup(guest_load(async_.recorded, 64));
+    }
+    void finishGraph(std::unique_lock<std::mutex>& lock, uint64_t id) {
+        auto frame = recordedFrame(id);
+        if (!frame) {
+            return;
+        }
+        // Observe the count under lock; the title must still consume it on
+        // the next frame, equivalent to BareMetalVI's wait and give_back.
+        bool idle = changed_.wait_for(lock, milliseconds(250),
+                                      [&] { return interrupted_ || frame->available(); });
+        if (idle && !interrupted_) {
+            guest_store(async_.byte, 8, 0);
+            retry_ = {};
+        } else {
+            retry_ = steady_clock::now() + seconds(1);
+        }
+        if (ThreadEnvironment::currentHost().diagnostic()) {
+            std::fprintf(stderr, "title async compute: idle=%d\n", int(idle));
+        }
+    }
     static uint32_t post(uint64_t id, int n, int* previous) {
         auto& self = current();
-        std::scoped_lock guard(self.lock_);
+        std::unique_lock guard(self.lock_);
         auto item = self.lookup(id);
         if (!item || item->kind != Kind::semaphore) {
             return error(invalidHandle);
@@ -142,6 +266,9 @@ class WaitHandles {
         }
         item->count += n;
         self.changed_.notify_all();
+        if (self.async_.byte) {
+            self.finishGraph(guard, id);
+        }
         return 1;
     }
     static uint64_t mutex(uint64_t, int initial, uint64_t) {
@@ -754,7 +881,7 @@ class WaitHandles {
             changed_.notify_all();
         }
     }
-    explicit WaitHandles(Host& host) {
+    explicit WaitHandles(Host& host) : async_(AsyncPlaces::requested(host)) {
         host.bind("Sleep", "w>v", sleepGuest);
         bindScheduling(host);
         bindThreads(host);

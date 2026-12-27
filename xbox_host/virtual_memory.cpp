@@ -1,11 +1,14 @@
 #include "xbox_host/import_dispatch.hpp"
 #include "xbox_host/thread_environment.hpp"
 
+#include <charconv>
 #include <cstring>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <set>
 #include <sys/mman.h>
+#include <sys/sysctl.h>
+#include <zlib.h>
 
 namespace martini::xbox {
 namespace {
@@ -327,6 +330,126 @@ class VirtualMemory {
         self.transferred_ += (bytes + large - 1) & ~(large - 1);
         return 1;
     }
+    // BareMetalVI's low-memory preset keeps the title's physical page IDs but
+    // trims the free list and the ten budgets together on its first scatter.
+    // Mach allocations are demand paged: retaining the unused virtual tail
+    // lets the original pool keep working if the title's books don't match.
+    struct StreamingPool {
+        static constexpr uint32_t budget = 0x9c3e060, used = 0x98d26d8, categories = 0x98d26e0;
+        static constexpr uint32_t links = 0x71bfcd0, freeList = 0x71bfcd8, ready = 0x71bfab0;
+        static constexpr uint32_t mutex = 0x71bfad8, take = 0x4b40, give = 0x4d9dab0,
+                                  end = 0x1fffff;
+        std::atomic<uint32_t> pending = 0;
+        uint32_t keep = 0;
+        static uint32_t requested() {
+            if (const char* value = std::getenv("BAREMETAL_STREAM_POOL_MB")) {
+                uint32_t mb = 0;
+                auto last = value + std::strlen(value);
+                auto [p, ec] = std::from_chars(value, last, mb);
+                return ec == std::errc{} && p == last && mb <= 1u << 20 ? mb * 16 : 0;
+            }
+            uint64_t ram = 0;
+            size_t len = sizeof(ram);
+            return !sysctlbyname("hw.memsize", &ram, &len, nullptr, 0) && ram < (24ULL << 30)
+                       ? 2000 * 16
+                       : 0;
+        }
+        static bool matches(std::span<const uint8_t> image) {
+            // Same seven complete code ranges as baremetal-loader/stream_pool.
+            struct Site {
+                uint32_t start, length, crc;
+            };
+            static constexpr Site sites[]{
+                {0x2479690, 0xc2, 0x0481a28e}, {0x1e6c110, 0x3b7, 0xc297f0b3},
+                {0xf2c470, 0x8a8, 0xc8901f2b}, {0x14c640, 0x23a, 0x240578d4},
+                {take, 0xc9, 0x9927135d},      {give, 0x33, 0x97fec5e2},
+                {0x4fd51b0, 0xe, 0xd8d1c29a}};
+            if (image.size() < budget + 8) {
+                return false;
+            }
+            for (auto [start, length, crc] : sites) {
+                if (crc32(0, image.data() + start, length) != crc) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        static void setNext(uint64_t* words, uint32_t page, uint32_t next) {
+            auto& word = words[page / 3];
+            auto shift = (page % 3) * 21;
+            word = (word & ~(uint64_t(end) << shift)) | (uint64_t(next) << shift);
+        }
+        static bool shorten(uint64_t* words, uint32_t* list, uint32_t keepPages, uint32_t total) {
+            if (!words || list[2] > total || total <= keepPages) {
+                return false;
+            }
+            // A link occupies 21 bits, three per word. Validate first so failure
+            // never leaves a half rewritten list or loses a page in use.
+            std::vector<uint32_t> retained;
+            retained.reserve(keepPages);
+            uint32_t last = end, count = 0;
+            for (auto at = list[0]; at != end; at = (words[at / 3] >> ((at % 3) * 21)) & end) {
+                if (at >= total || count == list[2]) {
+                    return false;
+                }
+                if (at < keepPages) {
+                    retained.push_back(at);
+                }
+                last = at;
+                ++count;
+            }
+            if (retained.empty() || last != list[1] || count != list[2] ||
+                count - retained.size() != total - keepPages) {
+                return false;
+            }
+            for (size_t i = 1; i < retained.size(); ++i) {
+                setNext(words, retained[i - 1], retained[i]);
+            }
+            setNext(words, retained.back(), end);
+            list[0] = retained.front();
+            list[1] = retained.back();
+            list[2] = retained.size();
+            return true;
+        }
+        bool lower(uint64_t base, uint32_t total) const {
+            auto bytes = keep * granule;
+            if (guest_load(base + budget, 64) != total * granule ||
+                guest_load(base + used, 64) > bytes) {
+                return false;
+            }
+            auto* words = reinterpret_cast<uint64_t*>(guest_load(base + links, 64));
+            if (!shorten(words, reinterpret_cast<uint32_t*>(base + freeList), keep, total)) {
+                return false;
+            }
+            guest_store(base + budget, 64, bytes);
+            for (unsigned i = 0; i < 10; ++i) {
+                auto at = base + categories + i * 8;
+                uint64_t own = guest_load(at, 64);
+                auto scaled = (own * keep / total) & ~(granule - 1);
+                guest_store(at, 64, std::max(scaled, std::min<uint64_t>(own, 16 << 20)));
+            }
+            return true;
+        }
+        void onScatter(Host& host) {
+            if (!pending.load(std::memory_order_acquire) || !guest_load(host.address(ready), 64)) {
+                return;
+            }
+            auto total = pending.exchange(0);
+            if (!total) {
+                return;
+            }
+            // Do not call into title code with the host's mappings lock held.
+            std::array args{host.address(mutex)};
+            if (host.invoke(take, args)) {
+                bool done = lower(host.address(0), total);
+                host.invoke(give, args);
+                if (host.diagnostic()) {
+                    std::fprintf(stderr, "stream pool: original_mib=%u active_mib=%u\n", total / 16,
+                                 (done ? keep : total) / 16);
+                }
+            }
+        }
+    } pool_;
     static uint32_t allocatePages(uint64_t, uint64_t* count, uint64_t* ids) {
         if (!count || !ids || !*count) {
             return fail(87);
@@ -344,6 +467,12 @@ class VirtualMemory {
             KERN_SUCCESS) {
             *count = 0;
             return fail(8);
+        }
+        auto& pool = self.pool_;
+        if (pool.keep && n > pool.keep &&
+            guest_load(ThreadEnvironment::currentHost().address(StreamingPool::budget), 64) ==
+                n * granule) {
+            pool.pending.store(n, std::memory_order_release);
         }
         for (uint64_t i = 0; i < n; ++i) {
             auto id = self.takePageNumber();
@@ -439,11 +568,17 @@ class VirtualMemory {
         return mapPages(at, nullptr, n, ids) ? at : 0;
     }
     static uint32_t scatter(const uint64_t* addresses, uint64_t n, const uint64_t* ids) {
+        if (addresses && ids) {
+            current().pool_.onScatter(ThreadEnvironment::currentHost());
+        }
         return addresses && (!n || mapPages(0, addresses, n, ids));
     }
 
   public:
     explicit VirtualMemory(Host& host) {
+        if (StreamingPool::matches(host.mapping())) {
+            pool_.keep = StreamingPool::requested();
+        }
         host.bind("D3D12ConfigureVirtualMemoryX", "i>w", configure);
         host.bind("GlobalMemoryStatusEx", "i>w", memoryStatus);
         host.bind("XMemAllocatePhysicalPages", "iii>w", allocatePages);
