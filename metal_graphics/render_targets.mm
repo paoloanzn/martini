@@ -214,22 +214,22 @@ id<MTLTexture> newTexture(id<MTLDevice> device, const ResourceDesc& desc, uint32
     texture.arrayLength = desc.dimension == 4 ? 1 : desc.depth;
     texture.mipmapLevelCount = mipCount(desc);
     texture.sampleCount = std::max(desc.samples, 1u);
-    // gfx.rs::new_texture uses CPU-visible storage for direct mip uploads.
-    // Keep renderable, depth and unordered resources on the ordered GPU path.
-    bool upload = !(desc.flags & 7) && texture.sampleCount == 1 && !depthFormat(kind);
-    texture.storageMode = upload ? MTLStorageModeShared : MTLStorageModePrivate;
-    texture.usage = MTLTextureUsagePixelFormatView | MTLTextureUsageShaderRead;
+    // gfx.rs::new_texture builds the full usage mask before allocating the
+    // shared UINT parent. Atomic usage is an allocation-time requirement.
+    MTLTextureUsage usage = MTLTextureUsagePixelFormatView | MTLTextureUsageShaderRead;
     if (desc.flags & 3) {
-        texture.usage |= MTLTextureUsageRenderTarget;
+        usage |= MTLTextureUsageRenderTarget;
     }
     if (desc.flags & 4) {
-        texture.usage |= MTLTextureUsageShaderWrite;
-        // gfx.rs: the device must know about image atomics at allocation
-        // time, including when a later UAV selects only one depth slice.
+        usage |= MTLTextureUsageShaderWrite;
         if (kind == MTLPixelFormatR32Uint || kind == MTLPixelFormatRG32Uint) {
-            texture.usage |= MTLTextureUsageShaderAtomic;
+            usage |= MTLTextureUsageShaderAtomic;
         }
     }
+    texture.usage = usage;
+    bool upload = !(desc.flags & 7) && !depthFormat(kind);
+    bool shared = texture.sampleCount == 1 && (upload || (usage & MTLTextureUsageShaderAtomic));
+    texture.storageMode = shared ? MTLStorageModeShared : MTLStorageModePrivate;
     return [device newTextureWithDescriptor:texture];
 }
 namespace {

@@ -515,6 +515,8 @@ struct Payload {
     std::unique_ptr<Pipeline> program;
     std::unique_ptr<RenderPipeline> render;
     std::unique_ptr<ComputePipeline> compute;
+    std::atomic_flag reportedRefusal{};
+    std::atomic_bool translationRefused{};
     std::vector<uint8_t> blob;
     std::unique_ptr<RootSignature> reader;
     std::shared_ptr<GraphicsObject> parentHeap;
@@ -741,7 +743,8 @@ class GraphicsDevice {
                          frame, stage, draws.load(), mesh.load(), indirect.load(),
                          dispatches.load());
         }
-    } recorded_, encoded_;
+    } recorded_, encoded_, refused_;
+    std::atomic_flag capturedBatch_;
     // A boot probe needs to distinguish an empty guest stream from missing
     // Metal commands without enabling plane readbacks on every probe.
     bool inspectWork_ =
@@ -750,6 +753,7 @@ class GraphicsDevice {
         if (inspectWork_ && host_.diagnostic() && frame % 64 == 0) {
             recorded_.report(frame, "recorded");
             encoded_.report(frame, "encoded");
+            refused_.report(frame, "refused");
         }
     }
     std::atomic_uint64_t command_{0}, frame_{0}, draws_{0};
@@ -4098,8 +4102,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto events = device.events_.get();
             std::scoped_lock lock(data.lock);
             if (!data.render) {
-                data.render =
-                    std::make_unique<RenderPipeline>(device.metal_, *data.program, events, frame);
+                try {
+                    data.render = std::make_unique<RenderPipeline>(device.metal_, *data.program,
+                                                                   events, frame);
+                } catch (const shader::Error&) {
+                    data.translationRefused = true;
+                    throw;
+                }
             }
             auto& render = *data.render;
             auto& settings = data.program->settings;
@@ -4347,8 +4356,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 device.allocateTexture(data, format, 0);
                 return data.texture;
             }
-            if (old.pixelFormat == pixelFormat(format) &&
-                (old.usage & MTLTextureUsageShaderAtomic)) {
+            // newTexture always requests ShaderAtomic for UINT UAV parents.
+            // Metal need not report that creation hint back in texture.usage.
+            if (old.pixelFormat == pixelFormat(format)) {
                 return old;
             }
             auto source = [old newTextureViewWithPixelFormat:pixelFormat(format)];
@@ -4386,11 +4396,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (ref.writable && !(tex.usage & MTLTextureUsageShaderWrite)) {
                 throw shader::Error("missing UAV texture usage");
             }
-            auto required = ref.wideAtomic ? MTLPixelFormatRG32Uint : MTLPixelFormatR32Uint;
-            if (ref.atomic && (format != required || !(tex.usage & MTLTextureUsageShaderAtomic))) {
-                throw shader::Error(ref.wideAtomic
-                                        ? "image atomic requires an RG32_UINT atomic UAV"
-                                        : "image atomic requires an R32_UINT atomic UAV");
+            if (ref.atomic && tex.pixelFormat != format) {
+                throw shader::Error("atomic UAV parent format mismatch");
             }
         }
         // native/host.rs::Decoded::Image: clear the entry for a D3D12
@@ -5255,8 +5262,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto& data = work.pipeline->data();
             std::scoped_lock lock(data.lock);
             if (!data.compute) {
-                data.compute = std::make_unique<ComputePipeline>(
-                    device.metal_, *data.program, device.events_.get(), device.frame_.load());
+                try {
+                    data.compute = std::make_unique<ComputePipeline>(
+                        device.metal_, *data.program, device.events_.get(), device.frame_.load());
+                } catch (const shader::Error&) {
+                    data.translationRefused = true;
+                    throw;
+                }
             }
             auto& pipeline = *data.compute;
             auto images = sampledImages(work.bindings, true, pipeline.translated);
@@ -5325,8 +5337,15 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 [enc dispatchThreadgroups:grid threadsPerThreadgroup:pipeline.group];
             }
         }
+        // A refused title pipeline drops its own work, not the command list.
+        // Retry binding failures on later draws; only translation is immutable.
         bool encode(const ShaderWork& work) {
             end();
+            auto& data = work.pipeline->data();
+            if (data.translationRefused) {
+                device.refused_.add(work);
+                return false;
+            }
             try {
                 if (work.kind == ShaderWork::dispatch) {
                     dispatchWork(work);
@@ -5338,7 +5357,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
                 return true;
             } catch (const shader::Error& e) {
-                if (device.host_.diagnostic()) {
+                end();
+                device.refused_.add(work);
+                if (device.host_.diagnostic() && !data.reportedRefusal.test_and_set()) {
                     std::fprintf(stderr, "shader work kind=%u topology=%u error=%.230s\n",
                                  unsigned(work.kind), work.bindings.topology, e.what());
                     reportBindings(work);
@@ -5603,6 +5624,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         dependencies_.submit(command, waitAfter);
         keepToBudget(frame, encoder.serial);
     }
+    void captureRefusal(Encoder& encoder, const ListRecord& list) {
+        if (host_.diagnostic() && !capturedBatch_.test_and_set()) {
+            encoder.saveBatch(list);
+        }
+    }
     bool encodeList(ListRecord& list, std::optional<Encoder>& encoder, uint64_t frame) {
         std::scoped_lock lock(list.lock);
         if (!list.closed || list.invalidCommands) {
@@ -5619,10 +5645,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     return false;
                 }
             } else if (!std::visit([&](auto& item) { return encoder->encode(item); }, op)) {
-                if (host_.diagnostic()) {
-                    encoder->saveBatch(list);
+                captureRefusal(*encoder, list);
+                if (!std::holds_alternative<ShaderWork>(op)) {
+                    return false;
                 }
-                return false;
             }
         }
         encoder->end();
