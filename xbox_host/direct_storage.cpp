@@ -992,14 +992,35 @@ class DirectStorage {
         if (!(r.flags & pageDestination)) {
             return decode(job, r.output, size);
         }
+        return decodePages(job, size);
+    }
+    uint32_t decodePages(const Job& job, size_t size) {
+        const auto& r = job.request;
+        auto* ids = reinterpret_cast<const uint64_t*>(r.output);
+        auto offset = r.firstPageOffset & 65535;
+        if (auto window = host_.pageWindow(ids, offset, size)) {
+            return decode(job, window.get(), size);
+        }
+        // Fragmented allocations need a scatter copy. The title can finish
+        // filling the page list after enqueue, so retry only missing IDs.
         std::vector<uint8_t> data(size);
         if (auto error = decode(job, data.data(), size)) {
             return error;
         }
-        auto* pages = reinterpret_cast<const uint64_t*>(r.output);
-        return host_.writePhysical(pages, r.firstPageOffset & 65535, Bytes(data.data(), size))
-                   ? 0
-                   : invalid;
+        auto count = (offset + size + 65535) / 65536;
+        std::vector<uint64_t> pages(count);
+        for (unsigned attempt = 0; attempt <= 8; ++attempt) {
+            if (attempt) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            std::copy_n(ids, count, pages.begin());
+            if (!std::ranges::contains(pages, 0)) {
+                return host_.writePhysical(pages.data(), offset, Bytes(data.data(), size))
+                           ? 0
+                           : invalid;
+            }
+        }
+        return invalid;
     }
     std::shared_ptr<Lane> next() {
         std::shared_ptr<Lane> result;

@@ -2596,6 +2596,16 @@ void testPhysicalPages() {
     }
     auto base = call(6, 0, page * 4, 0x20402000, 3, 4);
     check(base && call(2, base, 2, ptr(ids)) == base, "physical map");
+    auto window = host.pageWindow(ids, page - 1, 2);
+    uint64_t reverse[] = {ids[1], ids[0]};
+    check(window && !host.pageWindow(reverse, page - 1, 2), "contiguous storage window");
+    window.get()[0] = 4;
+    window.get()[1] = 3;
+    check(guest_load(base + page - 1, 16) == 0x304, "page window crosses into next slice");
+    uint8_t bytes[] = {5, 6};
+    check(host.writePhysical(reverse, page - 1, bytes) && guest_load(base + 2 * page - 1, 8) == 5 &&
+              guest_load(base, 8) == 6,
+          "scattered physical write");
     uint64_t dest[2] = {base + 3 * page, base + 2 * page};
     check(call(3, ptr(dest), 2, ptr(ids)), "scatter alias");
     guest_store(base, 64, 123);
@@ -2612,6 +2622,7 @@ void testPhysicalPages() {
     check(call(4, 0, 1) && call(5, 0, ptr(stats)) && stats[0] == (7774ULL << 20) && stats[1],
           "title working set");
     check(call(1, 2, ptr(ids)) && !call(2, base, 2, ptr(ids)), "stale page IDs");
+    check(window.get()[0] == 4 && !host.pageWindow(ids, 0, 1), "live storage window outlasts IDs");
     auto reused = ids[0];
     count = 1;
     check(call(0, 0, ptr(&count), ptr(ids)) && ids[0] == reused && call(1, 1, ptr(ids)),

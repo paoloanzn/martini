@@ -151,6 +151,7 @@ class Host {
         uint64_t destination, source, size;
     };
     bool mapPool(std::span<const PageRun> plan);
+    std::shared_ptr<uint8_t> pageWindow(const uint64_t* pages, size_t offset, size_t length);
     bool writePhysical(const uint64_t* pages, size_t offset, Bytes data);
     bool closeFile(uint64_t id);
     uint64_t createAutoEvent();

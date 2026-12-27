@@ -268,7 +268,15 @@ class VirtualMemory {
         firstUnused_ += frames;
         return id;
     }
-    std::unordered_map<uint64_t, uint64_t> pages_;
+    // Every slice shares the allocation. A decompressor can retain a window
+    // while the mapping lock is released, even if the guest returns its IDs.
+    using Page = std::shared_ptr<uint8_t>;
+    std::unordered_map<uint64_t, Page> pages_;
+    static bool adjacent(const Page& first, const Page& page, size_t distance) {
+        return !first.owner_before(page) && !page.owner_before(first) &&
+               reinterpret_cast<uint64_t>(first.get()) + distance ==
+                   reinterpret_cast<uint64_t>(page.get());
+    }
     struct GraphicsMemory {
         uint32_t flags, tablePages, preservedBytes, padding;
         uint64_t lowest, highest;
@@ -743,10 +751,13 @@ class VirtualMemory {
                 n * granule) {
             pool.pending.store(n, std::memory_order_release);
         }
+        Page allocation(reinterpret_cast<uint8_t*>(ptr), [n](uint8_t* addr) {
+            mach_vm_deallocate(mach_task_self(), reinterpret_cast<uint64_t>(addr), n * granule);
+        });
         for (uint64_t i = 0; i < n; ++i) {
             auto id = self.takePageNumber();
             ids[i] = id;
-            self.pages_.emplace(id, ptr + granule * i);
+            self.pages_.emplace(id, Page(allocation, allocation.get() + granule * i));
         }
         return 1;
     }
@@ -761,7 +772,6 @@ class VirtualMemory {
             if (pos == self.pages_.end()) {
                 return fail(87);
             }
-            mach_vm_deallocate(mach_task_self(), pos->second, granule);
             self.recycled_.insert(pos->first);
             self.pages_.erase(pos);
         }
@@ -799,7 +809,7 @@ class VirtualMemory {
             if (it == pages_.end()) {
                 return false;
             }
-            src = it->second;
+            src = reinterpret_cast<uint64_t>(it->second.get());
         }
         if (!plan.empty()) {
             auto& prev = plan.back();
@@ -874,9 +884,6 @@ class VirtualMemory {
         host.bind("XMemVirtualQuery", "iii>w", query);
     }
     ~VirtualMemory() {
-        for (auto& [id, source] : pages_) {
-            mach_vm_deallocate(mach_task_self(), source, granule);
-        }
         for (auto& [base, r] : regions_) {
             mach_vm_deallocate(mach_task_self(), base, r.end - base);
         }
@@ -932,13 +939,32 @@ bool Host::mapPool(std::span<const PageRun> plan) {
     }
     return true;
 }
-bool Host::writePhysical(const uint64_t* ids, size_t offset, Bytes data) {
+std::shared_ptr<uint8_t> Host::pageWindow(const uint64_t* ids, size_t offset, size_t length) {
+    if (!ids || !length || offset >= granule || length > SIZE_MAX - offset) {
+        return {};
+    }
     auto& memory = *memoryManager_;
     std::scoped_lock guard(memory.lock_);
+    auto first = memory.pages_.find(ids[0]);
+    if (first == memory.pages_.end()) {
+        return {};
+    }
+    for (size_t i = 1; i <= (offset + length - 1) / granule; ++i) {
+        auto page = memory.pages_.find(ids[i]);
+        if (page == memory.pages_.end() ||
+            !VirtualMemory::adjacent(first->second, page->second, i * granule)) {
+            return {};
+        }
+    }
+    return {first->second, first->second.get() + offset};
+}
+bool Host::writePhysical(const uint64_t* ids, size_t offset, Bytes data) {
+    auto& memory = *memoryManager_;
+    std::unique_lock guard(memory.lock_);
     if (!ids || offset >= granule) {
         return false;
     }
-    std::vector<uint64_t> targets;
+    std::vector<VirtualMemory::Page> targets;
     for (size_t n = 0; n < (offset + data.size() + granule - 1) / granule; ++n) {
         auto it = memory.pages_.find(ids[n]);
         if (it == memory.pages_.end()) {
@@ -946,9 +972,10 @@ bool Host::writePhysical(const uint64_t* ids, size_t offset, Bytes data) {
         }
         targets.push_back(it->second);
     }
-    for (auto target : targets) {
+    guard.unlock();
+    for (const auto& target : targets) {
         auto size = std::min<size_t>(data.size(), granule - offset);
-        std::memcpy(reinterpret_cast<void*>(target + offset), data.data(), size);
+        std::memcpy(target.get() + offset, data.data(), size);
         data = data.subspan(size);
         offset = 0;
     }
