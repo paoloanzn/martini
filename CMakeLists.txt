@@ -49,7 +49,7 @@ add_library(dxbc STATIC shader_translation/dxbc.cpp shader_translation/gfx10.cpp
 target_link_libraries(dxbc PUBLIC ZLIB::ZLIB)
 add_library(frame-events STATIC telemetry/frame_events.cpp telemetry/process_memory.c
     telemetry/metal_completion.mm presentation/metal_window.m presentation/present_planes.mm presentation/render_frame.mm)
-target_link_libraries(frame-events PUBLIC "-framework Metal" "-framework Foundation"
+target_link_libraries(frame-events PUBLIC "-framework Metal" "-framework MetalFX" "-framework Foundation"
     "-framework QuartzCore" "-framework AppKit")
 add_executable(martini launch/command_line.mm)
 target_link_libraries(martini PRIVATE frame-events dxbc xbox-host)
