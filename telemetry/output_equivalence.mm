@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <set>
 #include <stdexcept>
@@ -98,10 +99,11 @@ void testComposite() {
            "premultiplied output from straight alpha");
 }
 id<MTLFunction> translateStage(id<MTLDevice> device, shader::Program::Stage kind,
-                               std::initializer_list<uint32_t> code, uint32_t address = 0) {
+                               std::initializer_list<uint32_t> code, uint32_t address = 0,
+                               bool mask = false) {
     auto ssa = shader::buildValues(
         {reinterpret_cast<const uint8_t*>(code.begin()), code.size() * 4}, true, 8);
-    auto program = shader::metalProgram(kind, ssa, {}, address);
+    auto program = shader::metalProgram(kind, ssa, {}, address, {}, {}, 0, false, mask);
     auto options = [MTLCompileOptions new];
     options.mathMode = MTLMathModeSafe;
     NSError* error = nil;
@@ -303,6 +305,138 @@ void testIndependentWaves() {
         expect(values[n] == (n < 64 ? 2.f : 1.f), "independent wave64 vote");
     }
 }
+void testCubeAddresses() {
+    // Equal magnitudes choose +Z. Scaling the layer by six leaves a 2D array;
+    // only eight packs the layer above the three-bit cube face.
+    for (auto scale : {0x40c00000u, 0x41000000u}) {
+        uint32_t words[] = {0xf40c0400, 0xfa000000, 0xbe880380, 0xbe890380, 0xbe8a0380, 0xbe8b0380,
+                            0x7e0802f2, 0x7e0a02f2, 0x7e0c02f2, 0xd5440002, 0x041a0b04, 0xd54b0002,
+                            0x0409ff05, scale,      0x7e0202f2, 0xf09c0128, 0x00440300, 0xbf810000};
+        auto bytes = reinterpret_cast<const uint8_t*>(words);
+        shader::Program stage{shader::Program::cs, 64, 8, 24, {bytes, bytes + sizeof(words)}};
+        stage.threads = {64, 1, 1};
+        stage.configuration = (2 << 1) | (1 << 11);
+        stage.roots.push_back({3, 0, 1, 0, 0, 0});
+        auto src = shader::computeProgram(stage, shader::buildValues(stage.code, true, 8));
+        expect(src.images.size() == 1 &&
+                   src.images[0].dimension ==
+                       (scale == 0x41000000u ? shader::ImageBinding::cubeArray : 5),
+               "packed cube array");
+        NSError* error = nil;
+        auto device = MTLCreateSystemDefaultDevice();
+        auto lib = [device newLibraryWithSource:@(src.source.c_str()) options:nil error:&error];
+        if (!lib) {
+            throw std::runtime_error(error.localizedDescription.UTF8String);
+        }
+    }
+}
+void testEarlyDepth() {
+    const uint32_t code[] = {0xf8001890u, 0, 0xbf810000};
+    auto ssa = shader::buildValues({reinterpret_cast<const uint8_t*>(code), sizeof(code)}, true, 4);
+    auto lower = [&](unsigned control, unsigned inputs, bool enabled) {
+        return shader::metalProgram(shader::Program::ps, ssa, {}, inputs, {}, {}, control, enabled)
+            .source;
+    };
+    auto off = lower(4096, 0, false);
+    auto on = lower(4096, 0, true);
+    expect(!off.contains("early_fragment_tests") && on.contains("early_fragment_tests"),
+           "early depth flag");
+    for (auto invalid : {1, 2, 4, 256, 65536}) {
+        expect(lower(4096 | invalid, 0, true) == off, "incompatible early depth");
+    }
+    expect(lower(0, 0, true) == off && lower(4096, 1u << 14, true) == off, "coverage before depth");
+    NSError* error = nil;
+    auto device = MTLCreateSystemDefaultDevice();
+    auto lib = [device newLibraryWithSource:@(on.c_str()) options:nil error:&error];
+    if (!lib) {
+        throw std::runtime_error(error.localizedDescription.UTF8String);
+    }
+    expect([lib newFunctionWithName:@"guest_fragment"] != nil, "early fragment entry");
+}
+void testWideComparisons() {
+    // s2=34: bits one and five set. Then make a mask spanning bits 33..38.
+    for (auto instr : {0xbf0da102u, 0xbf0ca002u, 0xbf0ebf02u, 0xbf0fa602u, 0xbf0ea602u}) {
+        const uint32_t words[] = {0xf40c0200, 0xfa000000, 0x9282a186, 0xbe8203a2,
+                                  instr,      0x850281a2, 0x7e040202, 0x7e040b02,
+                                  0xf0201108, 0x00020200, 0xbf810000};
+        auto pixels = wavePixels(words);
+        float expected = instr == 0xbf0ea602u ? 1.f : 34.f;
+        expect(std::ranges::all_of(pixels, [&](auto v) { return v == expected; }),
+               "scalar bit comparison");
+    }
+    const uint32_t words[] = {0xf40c0200, 0xfa000000, 0x9282a186, 0xd7000002, 0x020004a1,
+                              0x7e040b02, 0xf0201108, 0x00020200, 0xbf810000};
+    auto pixels = wavePixels(words);
+    expect(std::ranges::all_of(pixels, [](auto v) { return v == 63.f; }), "64-bit mask shift");
+}
+void testScalarBits() {
+    // Set bit 37 modulo 32. Test both first-set and count. Clearing it
+    // must produce -1 from FF1, not the host ctz(0) result of 32.
+    struct Example {
+        uint32_t instr;
+        bool clear;
+        float expected;
+    };
+    constexpr Example cases[] = {{0xbe861307u, false, 5.f},
+                                 {0xbe861307u, true, -1.f},
+                                 {0xbe860f07u, false, 1.f},
+                                 {0xbe860f07u, true, 0.f}};
+    for (auto [instr, clear, expected] : cases) {
+        const uint32_t words[] = {
+            0xf40c0200, 0xfa000000, 0xbe870380, 0xbe871da5, clear ? 0xbe871b85u : 0xbf800000u,
+            instr,      0x7e040206, 0x7e040b02, 0xf0201108, 0x00020200,
+            0xbf810000};
+        auto pixels = wavePixels(words);
+        expect(std::ranges::all_of(pixels, [&](auto v) { return v == expected; }),
+               "scalar first bit and count");
+    }
+}
+void testSharedBounds() {
+    // M0=0; each lane writes its own index, then reads using byte offset 3.
+    // One append reserves all 64 entries; consume must return that old count.
+    struct Case {
+        uint32_t operation;
+        int expected;
+    };
+    constexpr Case cases[] = {
+        {0xdac40003u, -1}, {0xdac40200u, 0}, {0xd8f40000u, 64}, {0xd8f40200u, 0}};
+    for (auto [operation, expected] : cases) {
+        const uint32_t words[] = {0xf40c0200, 0xfa000000, 0xbefc0380, 0xdac00000, 0x00000000,
+                                  0xbf8a0000, 0xd8f80000, 0x03000000, operation,  0x02000000,
+                                  0x7e040d02, 0xf0201108, 0x00020200, 0xbf810000};
+        auto pixels = wavePixels(words, 1);
+        for (unsigned n = 0; n < 64; n++) {
+            expect(pixels[n] == (expected < 0 ? float(n ? n : 64) : float(expected)),
+                   "LDS address and wave counter");
+        }
+    }
+}
+void testLaneSpill() {
+    // Only lane zero is active. Spill 37 into lane 42, then broadcast that
+    // lane's value and restore all lanes. Both SIMD groups must receive it.
+    const uint32_t words[] = {0xf40c0200, 0xfa000000, 0xbe8703a5, 0xbefe0481, 0xd7610004,
+                              0x02015407, 0xd7600006, 0x02015504, 0xbefe04c1, 0x7e040206,
+                              0x7e040b02, 0xf0201108, 0x00020200, 0xbf810000};
+    auto pixels = wavePixels(words);
+    expect(std::ranges::all_of(pixels, [](auto x) { return x == 37.f; }),
+           "cross-half SGPR spill and reload");
+}
+void testLaneShuffles() {
+    // LDS size is zero. Shuffle index xor 9, reverse each quad and read
+    // (byte address + 4) within each 32-lane half of a 64-lane wave.
+    for (auto opcode : {0xd8d4241fu, 0xd8d4801bu, 0xdacc0004u}) {
+        bool permute = opcode == 0xdacc0004;
+        const uint32_t words[] = {
+            0xf40c0200, 0xfa000000, 0x340a0082, opcode,    permute ? 0x02000005u : 0x02000000u,
+            0x7e040d02, 0xf0201108, 0x00020200, 0xbf810000};
+        auto pixels = wavePixels(words);
+        for (unsigned n = 0; n < 64; ++n) {
+            unsigned expected =
+                permute ? ((n & 32) | ((n + 1) & 31)) : (n ^ (opcode == 0xd8d4241f ? 9 : 3));
+            expect(pixels[n] == float(expected), "lane shuffle in 32-lane half");
+        }
+    }
+}
 void testSharedWaves() {
     // Each lane stores its index, waits for all 128 stores, then reads
     // the corresponding lane of the other wave (byte address XOR 256).
@@ -405,7 +539,8 @@ void arrayData(id<MTLDevice> device, id<MTLRenderCommandEncoder> draw) {
     }
     [draw setFragmentTexture:texture atIndex:0];
 }
-void verifyPixels(const std::array<uint32_t, 64>& pixels, bool position, bool array) {
+void verifyPixels(const std::array<uint32_t, 64>& pixels, bool position, bool array,
+                  unsigned samples) {
     for (size_t n = 0; n < pixels.size(); n++) {
         uint32_t expected = 0xff0080ff;
         if (position) {
@@ -414,10 +549,102 @@ void verifyPixels(const std::array<uint32_t, 64>& pixels, bool position, bool ar
         if (array) {
             expected = 0xff880000u + uint32_t(n);
         }
-        expect(pixels[n] == expected, "translated fragment pixels");
+        auto lane = (n % 2) + 2 * ((n / 8) % 2);
+        if (!(samples & (1u << lane))) {
+            expected = 0;
+        }
+        if (pixels[n] != expected) {
+            throw std::runtime_error(
+                std::format("translated fragment pixel {} with mask {}: {:08x} != {:08x}", n,
+                            samples, pixels[n], expected));
+        }
     }
 }
-void testPixelProgram(bool position, bool attributed = false, bool array = false) {
+void gatherData(id<MTLDevice> device, id<MTLRenderCommandEncoder> draw) {
+    auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                width:4
+                                                               height:4
+                                                            mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    auto texture = [device newTextureWithDescriptor:d];
+    std::array<uint32_t, 16> data{};
+    for (unsigned i = 0; i < 16; ++i) {
+        data[i] = 0xffee00dd | (i << 8);
+    }
+    [texture replaceRegion:MTLRegionMake2D(0, 0, 4, 4)
+               mipmapLevel:0
+                 withBytes:data.data()
+               bytesPerRow:16];
+    [draw setFragmentTexture:texture atIndex:0];
+    auto sampler = [MTLSamplerDescriptor new];
+    [draw setFragmentSamplerState:[device newSamplerStateWithDescriptor:sampler] atIndex:0];
+}
+id<MTLTexture> testShadowMap(id<MTLDevice> device, id<MTLCommandBuffer> commands) {
+    auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                width:4
+                                                               height:4
+                                                            mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    auto depth = [device newTextureWithDescriptor:d];
+    auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.depthAttachment.texture = depth;
+    pass.depthAttachment.clearDepth = 0.75;
+    pass.depthAttachment.loadAction = MTLLoadActionClear;
+    pass.depthAttachment.storeAction = MTLStoreActionStore;
+    [[commands renderCommandEncoderWithDescriptor:pass] endEncoding];
+    return depth;
+}
+void sampleTextures(id<MTLDevice> device, id<MTLRenderCommandEncoder> draw, id<MTLTexture> depth) {
+    if (!depth) {
+        return gatherData(device, draw);
+    }
+    auto sampler = [MTLSamplerDescriptor new];
+    sampler.compareFunction = MTLCompareFunctionLess;
+    [draw setFragmentTexture:depth atIndex:0];
+    [draw setFragmentSamplerState:[device newSamplerStateWithDescriptor:sampler] atIndex:0];
+}
+uint32_t sampledPixels(unsigned mode) {
+    constexpr uint32_t values[] = {0,          0x05060a09, 0x02030706, 0xffffffff,
+                                   0,          0xffffffff, 0x00ee05dd, 0xffee0add,
+                                   0xffee0add, 0xffee0add, 0x80800000};
+    return values[mode];
+}
+id<MTLFunction> gatherStage(id<MTLDevice> device, unsigned gather) {
+    if (gather == 6) {
+        // Pack three D16 components in two VGPRs. The unused half must be zero.
+        return translateStage(device, shader::Program::ps,
+                              {0xf40c0604, 0xfa000000, 0x7e040281, 0x7e060281, 0xf0000708,
+                               0x80060402, 0xf8000c0f, 0x00000504, 0xbf810000});
+    }
+    if (gather >= 7) {
+        // Gradient, bias, explicit level, and the clamped/unclamped LOD pair.
+        constexpr uint32_t ops[] = {0xf0880f08, 0xf0940f08, 0xf0900f08, 0xf1800308};
+        return translateStage(device, shader::Program::ps,
+                              {0xf40c0604, 0xfa000000, 0xbe8803ff, 0x3092, 0xbe890380, 0xbe8a03ff,
+                               0x04000000, 0xbe8b0380, 0x7e0402f0, 0x7e0602f0, 0x7e0802f0,
+                               0x7e0a02f0, 0x7e0c02f0, 0x7e0e02f0, ops[gather - 7], 0x00460402,
+                               0xf800080f, 0x07060504, 0xbf810000});
+    }
+    if (gather > 2) {
+        // SampleCmpLevelZero (pass), SampleCmp (fail), and GatherCmp (all pass).
+        constexpr uint32_t ops[] = {0xf0bc0108, 0xf0a00108, 0xf13c0108};
+        return translateStage(device, shader::Program::ps,
+                              {0xf40c0604, 0xfa000000, 0xbe8803ff, 0x3092, 0xbe890380, 0xbe8a03ff,
+                               0x04000000, 0xbe8b0380, gather == 4 ? 0x7e0202f2u : 0x7e0202f0u,
+                               0x7e0402f0, 0x7e0602f0, ops[gather - 3], 0x00460401, 0xf800080f,
+                               gather == 5 ? 0x07060504u : 0x04040404u, 0xbf810000});
+    }
+    // Green selected. Offsets +1 and -1 are packed into the low six
+    // bits of the first two bytes of v1. Export all four neighbours.
+    return translateStage(
+        device, shader::Program::ps,
+        {0xf40c0604, 0xfa000000, 0xbe8803ff, 0x3092, 0xbe890380, 0xbe8a03ff, 0x04000000, 0xbe8b0380,
+         0x7e0202ff, 0x3f01, 0x7e0402f0, 0x7e0602f0, gather == 1 ? 0xf11c0208u : 0xf15c0208u,
+         gather == 1 ? 0x00460402u : 0x00460401u, 0xf800080f, 0x07060504, 0xbf810000});
+}
+void testPixelProgram(bool position, bool attributed = false, bool array = false,
+                      unsigned gather = 0, unsigned samples = 15) {
     // Set RGB to 1, 0.5, 0; alpha to 1. The readback checks every channel.
     auto device = MTLCreateSystemDefaultDevice();
     auto descriptor = [MTLRenderPipelineDescriptor new];
@@ -425,9 +652,11 @@ void testPixelProgram(bool position, bool attributed = false, bool array = false
     // Pack both results for the same render target as the mixed-precision pair.
     descriptor.fragmentFunction =
         translateStage(device, shader::Program::ps,
-                       {0xc8080000, 0xc8090001, 0x7c0c04f2, 0x7e0a02f2, 0x02040a80, 0x7c0c0af0,
-                        0x020c0af0, 0x5e060d02, 0xcc210004, 0x02010102, 0xcc220004, 0x0201e502,
-                        0xf8000c0f, 0x00000403, 0xbf810000});
+                       {0x9282a186, 0xbf0fa602, 0x85868002, 0xd7000008, 0x02000ca1, 0x7e100d08,
+                        0x101010ff, 0x3c820821, 0xc8080000, 0xc8090001, 0x7c0c04f2, 0x7e0a0308,
+                        0x02040a80, 0x7c0c0af0, 0x020c0af0, 0x5e060d02, 0xcc210004, 0x02010102,
+                        0xcc220004, 0x0201e502, 0xf8000c0f, 0x00000403, 0xbf810000},
+                       0, samples != 15);
     if (position) {
         // Barycentrics occupy v0-v1, so X and Y follow at v2 and v3.
         descriptor.fragmentFunction =
@@ -460,6 +689,9 @@ void testPixelProgram(bool position, bool attributed = false, bool array = false
                             0xf800080f, 0x07060504, 0xbf810000},
                            0x8002);
     }
+    if (gather) {
+        descriptor.fragmentFunction = gatherStage(device, gather);
+    }
     descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     NSError* error = nil;
     auto state = [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
@@ -476,11 +708,22 @@ void testPixelProgram(bool position, bool attributed = false, bool array = false
     auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = output;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     auto queue = [device newCommandQueue];
     auto commands = [queue commandBuffer];
+    id<MTLTexture> depth = nil;
+    if (gather > 2 && gather < 6) {
+        depth = testShadowMap(device, commands);
+    }
     auto draw = [commands renderCommandEncoderWithDescriptor:pass];
     [draw setRenderPipelineState:state];
+    if (samples != 15) {
+        [draw setFragmentBytes:&samples length:sizeof(samples) atIndex:29];
+    }
+    if (gather) {
+        sampleTextures(device, draw, depth);
+    }
     if (array) {
         arrayData(device, draw);
     }
@@ -497,7 +740,15 @@ void testPixelProgram(bool position, bool attributed = false, bool array = false
           fromRegion:MTLRegionMake2D(0, 0, 8, 8)
          mipmapLevel:0];
     expect(commands.status == MTLCommandBufferStatusCompleted, "translated fragment command");
-    verifyPixels(pixels, position, array);
+    if (gather) {
+        uint32_t expected = sampledPixels(gather);
+        expect(
+            std::ranges::all_of(pixels, [&](auto v) { return v == expected; }),
+            std::format("texture mode {}: got {:08x}, expected {:08x}", gather, pixels[0], expected)
+                .c_str());
+    } else {
+        verifyPixels(pixels, position, array, samples);
+    }
 }
 void testRender() {
     char dir[] = "/tmp/martini-output.XXXXXXXX";
@@ -536,11 +787,31 @@ int main() {
             testMeshTriangle(false);
             testMeshTriangle(true, true);
             testMeshTriangle(false, true);
+            testPixelProgram(false, false, false, 1);
+            testPixelProgram(false, false, false, 2);
+            testPixelProgram(false, false, false, 3);
+            testPixelProgram(false, false, false, 4);
+            testPixelProgram(false, false, false, 5);
+            for (unsigned mode = 6; mode <= 10; ++mode) {
+                testPixelProgram(false, false, false, mode);
+            }
+            static_assert(shader::quadMask(0xfffe000100000001ull) == 5);
+            static_assert(shader::quadMask(0xffff0000ffff0000ull) == 10);
+            testPixelProgram(false, false, false, 0, 5);
+            testPixelProgram(false, false, false, 0, 10);
+            testPixelProgram(false, false, false, 0, 6);
             testWaveBranch();
             testHalfModes();
             testPlacedHalf();
             testIndependentWaves();
             testSharedWaves();
+            testSharedBounds();
+            testLaneShuffles();
+            testLaneSpill();
+            testScalarBits();
+            testWideComparisons();
+            testEarlyDepth();
+            testCubeAddresses();
             testPairedSharedWaves();
             testMaskedWave();
             testBufferFetch();

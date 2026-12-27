@@ -67,9 +67,40 @@ void stageOutputs(Program& program, Bytes tail, uint32_t local) {
                         read(tail, 0x194),       local};
     }
 }
+// The console installs per-target output conversions at PSO creation.
+// As in native.rs, use the full-width variant and leave conversion to Metal.
+void exportPatches(Program& program, Bytes tail) {
+    constexpr size_t table = 0x14c, slotBytes = 10 * 4, entry = 4 + 10 * slotBytes;
+    if (tail.size() < table) {
+        return;
+    }
+    auto words = read(tail, 0x148);
+    if (words > 10) {
+        throw Error("implausible export patch size");
+    }
+    if (!words) {
+        return;
+    }
+    for (unsigned target = 0; target < 8; target++) {
+        auto at = table + target * entry;
+        auto word = read(tail, at);
+        if (word == UINT32_MAX) {
+            continue;
+        }
+        if ((size_t(word) + words) * 4 > program.code.size()) {
+            throw Error("export patch outside the code");
+        }
+        auto patch = range(tail, at + 4 + 9 * slotBytes, words * 4, "incomplete export patch");
+        program.exports.push_back({target, word, {patch.begin(), patch.end()}});
+    }
+}
 void shaderInput(Program& program, Bytes tail) {
     if (program.stage == Program::ps && tail.size() >= 0x138) {
         program.pixelAddress = read(tail, 0x134);
+        if (tail.size() >= 0x13c) {
+            program.depthControl = read(tail, 0x138);
+        }
+        exportPatches(program, tail);
         auto count = read(tail, 0x124);
         if (count > 32) {
             throw Error("implausible pixel input count");
@@ -460,6 +491,9 @@ void assignHalfSlots(const Part* signature, auto& values) {
 std::vector<Program> nativeStages(const Container& container, Bytes payload) {
     auto result = programs(payload);
     for (auto& stage : result) {
+        for (auto& patch : stage.exports) {
+            std::ranges::copy(patch.bytes, stage.code.begin() + 4 * size_t(patch.offset));
+        }
         assignHalfSlots(container.part("ISG1"), stage.pixelInputs);
         assignHalfSlots(container.part("OSG1"), stage.outputs);
         if (stage.stage != Program::ms) {

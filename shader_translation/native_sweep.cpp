@@ -147,7 +147,7 @@ std::string extract(shader::Bytes data) {
         if (!part) {
             return result;
         }
-        for (const auto& program : shader::nativeStages(container, part->data)) {
+        for (const auto& program : shader::programs(part->data)) {
             uint64_t hash = 0xcbf29ce484222325ULL;
             for (auto value : program.code) {
                 hash = (hash ^ value) * 0x100000001b3ULL;
@@ -193,7 +193,8 @@ std::string emitStage(const shader::Program& program, id<MTLDevice> device) {
         (program.stage == shader::Program::ms || program.stage == shader::Program::cs)
             ? shader::computeProgram(program, values)
             : shader::metalProgram(program.stage, values, program.roots, program.pixelAddress,
-                                   program.attributes, program.pixelInputs);
+                                   program.attributes, program.pixelInputs, program.depthControl,
+                                   shader::earlyDepthEnabled());
     if (metal.source.empty()) {
         throw shader::Error("empty Metal output");
     }

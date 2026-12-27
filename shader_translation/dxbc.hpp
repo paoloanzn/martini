@@ -64,6 +64,13 @@ struct Program {
     std::vector<PixelInput> pixelInputs{};
     std::vector<ParameterOutput> outputs{};
     MeshLimits mesh{};
+    uint32_t depthControl = 0;
+    struct ExportPatch {
+        unsigned target;
+        uint32_t offset;
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<ExportPatch> exports{};
 };
 Program graphicsRecord(Program::Stage stage, Bytes code);
 std::vector<Program> programs(Bytes dxil);

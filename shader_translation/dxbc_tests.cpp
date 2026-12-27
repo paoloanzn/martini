@@ -1,6 +1,7 @@
 #include "shader_translation/control_flow.hpp"
 #include "shader_translation/dxbc.hpp"
 #include "shader_translation/instruction_operands.hpp"
+#include "shader_translation/metal_program.hpp"
 #include "shader_translation/register_values.hpp"
 
 #include <algorithm>
@@ -53,6 +54,91 @@ void testContainer() {
 }
 std::vector<Instruction> decodeWords(std::initializer_list<uint32_t> code) {
     return decode({reinterpret_cast<const uint8_t*>(code.begin()), code.size() * 4});
+}
+void testRootAddressPair() {
+    // Copy low/high separately, set the stride in the high word, then
+    // issue a scalar load. A write to the NULL scalar register has no result.
+    const uint32_t words[] = {0xbefd0381, 0xbe83030c, 0xbe82030b, 0xbe8c0302, 0x880dff03,
+                              0x10000,    0xbe8e03c1, 0xbe8f0380, 0xf4200006, 0xfa000000,
+                              0x7e080200, 0xf80000cf, 0x04040404, 0xbf810000};
+    auto ssa = buildValues({reinterpret_cast<const uint8_t*>(words), sizeof(words)}, true, 8);
+    RootParameter address{1, 0, 2, 0, 11, 3};
+    auto src = metalProgram(Program::vs, ssa, {&address, 1});
+    check(src.buffers.size() == 1 && src.buffers.front().direct && src.buffers.front().slot == 3);
+    check(src.source.contains("ranges[1][1]") && src.source.contains("read32(b0"));
+}
+void testLoopBindings() {
+    // Synthetic PS: visit [start,end), reading texture and sampler numbers
+    // from a table of pairs. Return the last sample, or black on an empty range.
+    const uint32_t words[] = {0xf4080504, 0xfa000000, 0xf424048a, 0xfa000000, 0x7e0402f0,
+                              0x7e0602f0, 0x7e080280, 0x7e0a0280, 0x7e0c0280, 0x7e0e0280,
+                              0xbf0a1312, 0xbf84000e, 0x8f098312, 0xf424070a, 0x12000008,
+                              0x8f1e851c, 0x8f1f841d, 0xf40c0806, 0x3c000000, 0xf4080a07,
+                              0x3e000000, 0xf09c0f08, 0x1480402,  0x80128112, 0xbf0a1312,
+                              0xbf85fff2, 0xf800080f, 0x7060504,  0xbf810000};
+    auto ssa = buildValues({reinterpret_cast<const uint8_t*>(words), sizeof(words)}, true, 48);
+    RootParameter roots[] = {{3, 0, 1, 0, 8, 0}, {5, 0, 1, 0, 12, 252}, {6, 0, 1, 0, 14, 254}};
+    auto result = metalProgram(Program::ps, ssa, roots);
+    check(result.loopBindings.size() == 2 && result.images.empty() &&
+          result.samplerIndices.empty());
+    auto data = [](unsigned src, unsigned at) {
+        check(src == 0 && at % 4 == 0);
+        return at / 4 + 5;
+    };
+    auto& tex = result.loopBindings[0];
+    auto& sampler = result.loopBindings[1];
+    check(!tex.nextLimit && !sampler.nextLimit);
+    check(tex.buffer == 27 && !tex.sampler && sampler.buffer == 26 && sampler.sampler);
+    check(tex.first.evaluate(0, data) == 5 && tex.end.evaluate(0, data) == 6);
+    check(tex.image.origin.index.evaluate(5, data) == 17 * 32);
+    check(sampler.image.origin.index.evaluate(5, data) == 18 * 16);
+}
+void testNextRecordBindings() {
+    // s22 = i + 1. Only a taken s22 < end path can read either descriptor.
+    const uint32_t words[] = {
+        0xf4080504, 0xfa000000, 0xf424048a, 0xfa000000, 0x7e0402f0, 0x7e0602f0, 0x7e080280,
+        0x7e0a0280, 0x7e0c0280, 0x7e0e0280, 0xbf0a1312, 0xbf840011, 0x80168112, 0xbf0a1316,
+        0xbf84000b, 0x8f098316, 0xf424070a, 0x12000008, 0x8f1e851c, 0x8f1f841d, 0xf40c0806,
+        0x3c000000, 0xf4080a07, 0x3e000000, 0xf09c0f08, 0x1480402,  0x80128112, 0xbf0a1312,
+        0xbf85ffef, 0xf800080f, 0x7060504,  0xbf810000};
+    auto ssa = buildValues({reinterpret_cast<const uint8_t*>(words), sizeof(words)}, true, 48);
+    RootParameter roots[] = {{3, 0, 1, 0, 8, 0}, {5, 0, 1, 0, 12, 252}, {6, 0, 1, 0, 14, 254}};
+    auto result = metalProgram(Program::ps, ssa, roots);
+    check(result.loopBindings.size() == 2);
+    for (auto& table : result.loopBindings) {
+        check(table.nextLimit == table.end);
+        auto data = [](unsigned src, unsigned at) {
+            check(src == 0 && at % 4 == 0);
+            return at / 4 + 5;
+        };
+        check(table.image.origin.index.evaluate(5, data) == (table.sampler ? 20 * 16 : 19 * 32));
+    }
+}
+void testDescriptorPaths() {
+    // s6 + 8 is the byte address of an index in a CBV at slot one.
+    // Shift the index by 5 for the resource heap's 32-byte stride.
+    uint32_t words[] = {0x81078806, 0xf42001c4, 0x0e000000, 0x8f078507, 0xf40c0406,
+                        0x0e000000, 0xf0000108, 0x00040200, 0xbf810000};
+    Program p{};
+    p.stage = Program::cs;
+    p.waveSize = 32;
+    p.vectorRegisters = 8;
+    p.threads = {8, 4, 1};
+    p.configuration = (2u << 11);
+    p.roots = {{0, 0, 1, 0, 6, 0}, {1, 0, 2, 0, 8, 1}, {5, 0, 1, 0, 12, 2}};
+    p.code.resize(sizeof(words));
+    std::memcpy(p.code.data(), words, sizeof(words));
+    auto result = computeProgram(p, buildValues(p.code, false, 8));
+    check(result.images.size() == 1 && result.buffers.size() == 1 && result.buffers[0].direct &&
+          result.buffers[0].slot == 1);
+    auto& ix = result.images[0].origin.index;
+    check(ix.user == 6);
+    auto read = [](unsigned source, unsigned at) {
+        check(source == 0);
+        return at + 1;
+    };
+    check(ix.evaluate(28, read) == 37 * 32);
+    check(ix.evaluate(0xfffffffcu, read) == 5 * 32);
 }
 void testDecoder() {
     constexpr uint32_t stop = 0xbf810000, branch = 0xbf820001, conditional = 0xbf840001;
@@ -136,6 +222,37 @@ void testOperands() {
           exp.src[3].value == 2);
     rejects([&] { operands({Encoding::exp, 0, 2}, {}, false); }, "instruction truncated");
 }
+void testStaticSamplers() {
+    auto decode = StaticSampler::fromWords;
+    check(decode({0x3088, 0x00540100, 0x14000080, 0x80000000}) ==
+          StaticSampler{0, {1, 2, 3}, .5f, 1, 4, 2, 1, 5.25f});
+    check(decode({0x369e, 0x00fff000, 0x18f03e00, 0x80000000}) ==
+          StaticSampler{0x55, {4, 5, 3}, -2, 8, 4, 2, 0, 4095.f / 256});
+    auto cmp = decode({0x3006, 0xfff000, 0x14500000, 0x40000000});
+    check(cmp.filter == 0x14 && cmp.border == 1 && cmp.address == std::array<unsigned, 3>{4, 1, 1});
+    auto max = decode({0x40003800, 0xfff000, 0x18f00f00, 0x80000000});
+    check(max.filter == 0x1d5 && max.anisotropy == 16 && max.bias == 15);
+    check(decode({0x20003003, 0xfff000, 0x18500000, 0x80000000}).filter == 0x115);
+    check(decode({0x3002, 0, 0x18100000, 0x80000000}).filter == 5);
+    check(decode({0, 0, (1 << 26) | (1 << 22) | (2 << 20), 0}).filter == 0x54);
+}
+void testMipFilters() {
+    for (auto reduction : {0u, 1u, 2u}) {
+        auto base = std::array{0x54u, 0x154u, 0x1d4u}[reduction];
+        for (unsigned mip = 0; mip < 3; mip++) {
+            auto s =
+                StaticSampler::fromWords({reduction << 29, 0x00540100, (mip << 26) | 0xf00000, 0});
+            check(s.hostFilter(true) == (base | unsigned(mip == 2)));
+            check(s.hostFilter(false) == (base | 1));
+            check(s.minLod == (mip ? 1.f : 0.f) && s.maxLod == (mip ? 5.25f : 0.f));
+        }
+    }
+    StaticSampler sampler{};
+    for (unsigned i = 0; i < 512; i++) {
+        sampler.filter = i;
+        check(sampler.hostFilter(false) == (i + unsigned((i & 127) == 0x54)));
+    }
+}
 void testMeshLayout() {
     // The FSPG metadata gives offsets relative to the mesh user-data base.
     std::array<uint32_t, 22> data = {0x47505346, 0,          24,         48, 0x2c0a0a87,
@@ -206,6 +323,61 @@ void testCompute() {
     put(100, 2);
     rejects([&] { programs(data); }, "FSPX code size disagrees");
 }
+std::vector<uint8_t> pixelContainer(uint32_t words, uint32_t offset) {
+    std::array<uint8_t, 4096> decoded{};
+    auto put = [&](size_t at, uint32_t value) { std::memcpy(decoded.data() + at, &value, 4); };
+    std::memcpy(decoded.data(), "FSSM", 4);
+    put(4, 257);
+    put(8, decoded.size() - 16);
+    put(16, 6);
+    for (auto at : {8, 16, 24, 32, 40, 72, 96}) {
+        put(16 + at, 0xdeadbeef);
+        put(20 + at, 0xdeadbeef);
+    }
+    put(16 + 48, 104);
+    constexpr size_t record = 16 + 104, tail = record + 0x54;
+    put(record, 4048);
+    put(record + 8, 12);
+    put(record + 0x50, 8);
+    put(4064, 0x11111111);
+    put(tail + 0x138, 4096);
+    put(tail + 0x148, words);
+    for (unsigned i = 0; i < 8; i++) {
+        put(tail + 0x14c + 404 * i, UINT32_MAX);
+    }
+    auto patch = tail + 0x14c + 404;
+    put(patch, offset);
+    put(patch + 4, 0x1234);
+    put(patch + 364, 0x4567);
+    put(patch + 368, 0x89ab);
+    std::vector<uint8_t> data(1024);
+    std::memcpy(data.data() + 24, "XDAT", 4);
+    data[28] = 1;
+    data[36] = 13;
+    data[40] = 48;
+    std::memcpy(data.data() + 48, "XBCH", 4);
+    data[52] = 3;
+    uint32_t raw = decoded.size();
+    std::memcpy(data.data() + 64, &raw, 4);
+    uLongf length = data.size() - 72;
+    check(compress(data.data() + 72, &length, decoded.data(), decoded.size()) == Z_OK);
+    uint32_t bytes = length;
+    std::memcpy(data.data() + 56, &bytes, 4);
+    bytes += 24;
+    std::memcpy(data.data() + 44, &bytes, 4);
+    return data;
+}
+void testPixelExports() {
+    auto blob = pixelContainer(2, 1);
+    auto raw = programs(blob).at(0);
+    auto patched = nativeStages({}, blob).at(0);
+    check(raw.stage == Program::ps && raw.depthControl == 4096 && raw.exports.size() == 1 &&
+          raw.exports[0].target == 1);
+    check(raw.code[4] == 0 && patched.code[0] == 0x11 && patched.code[4] == 0x67 &&
+          patched.code[8] == 0xab);
+    rejects([] { programs(pixelContainer(2, 2)); }, "export patch outside the code");
+    rejects([] { programs(pixelContainer(11, 0)); }, "implausible export patch size");
+}
 void testNative() {
     std::array<uint8_t, 208> decoded{};
     std::memcpy(decoded.data(), "FSSM", 4);
@@ -255,10 +427,17 @@ int main() {
     try {
         testContainer();
         testNative();
+        testPixelExports();
         testCompute();
+        testStaticSamplers();
+        testMipFilters();
         testMeshLayout();
         testGraphicsLayout();
         testDecoder();
+        testDescriptorPaths();
+        testLoopBindings();
+        testNextRecordBindings();
+        testRootAddressPair();
         testOperands();
         testFlow();
         testRegisterValues();
