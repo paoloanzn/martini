@@ -1428,74 +1428,66 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
     }
     // resource.rs::spilled: a VGPR can hold different SGPRs in its lanes.
     // Walk only writes to the selected lane, meeting equal origins at joins.
+    struct Term {
+        std::optional<uint32_t> bits;
+        std::optional<Value> source;
+        bool operator==(const Term&) const = default;
+        explicit operator bool() const {
+            return bool(bits) || bool(source);
+        }
+    };
     struct LaneSave {
-        Value previous, source;
+        Value previous;
+        Term source;
         unsigned index;
     };
     std::unordered_map<Value, LaneSave> laneSaves;
     std::unordered_map<Value, const Merge*> joins;
     void saveLane(const Operation& op, const VectorAlu& f) {
-        auto lane = literalMask(f.src[1]);
-        if (!lane || f.src[0].kind != Operand::scalar || f.src[0].value == 125) {
+        auto lane = immediateWord(f.src[1], 0).bits;
+        if (!lane) {
+            return;
+        }
+        auto src = f.src[0];
+        Term value = immediateWord(src, 0);
+        if (src.kind == Operand::scalar && src.value != 125) {
+            value.source = lookup(op.reads, reg(src));
+        }
+        if (!value) {
             return;
         }
         auto dst = reg(f.dst);
-        laneSaves[lookup(op.writes, dst)] = {lookup(op.reads, dst), lookup(op.reads, reg(f.src[0])),
-                                             *lane};
+        laneSaves[lookup(op.writes, dst)] = {lookup(op.reads, dst), value, *lane};
     }
-    static bool equalOrigins(const auto& origins, Value a, Value b) {
-        return a == b ||
-               (origins.contains(a) && origins.contains(b) && origins.at(a) == origins.at(b));
-    }
-    std::optional<Value> savedSource(Value id, unsigned lane, unsigned mask) const {
-        while (laneSaves.contains(id)) {
-            const auto& save = laneSaves.at(id);
-            if (((lane ^ save.index) & mask) == 0) {
-                return save.source;
-            }
-            id = save.previous;
-        }
-        return {};
-    }
-    std::optional<Value> restored(const RegisterValues& graph, const Operation& op,
-                                  const VectorAlu& f, const auto& origins) const {
-        auto lane = literalMask(f.src[1]);
-        if (!lane || f.src[0].kind != Operand::vector) {
-            return {};
-        }
-        unsigned mask = graph.wave64 ? 63u : 31u;
-        auto id = lookup(op.reads, reg(f.src[0]));
-        if (auto src = savedSource(id, *lane, mask)) {
-            return src;
-        }
-        return spilledJoin(id, *lane, mask, origins);
-    }
-    std::optional<Value> spilledJoin(Value id, unsigned lane, unsigned mask,
-                                     const auto& origins) const {
-        std::optional<Value> source;
+    std::optional<Term> laneOrigin(Value id, unsigned lane, unsigned mask) const {
         std::vector<Value> work{id};
         std::unordered_set<Value> seen;
+        Term source{};
         while (!work.empty()) {
             auto v = work.back();
             work.pop_back();
             if (!seen.insert(v).second) {
                 continue;
             }
-            if (auto it = joins.find(v); it != joins.end()) {
-                work.append_range(it->second->arguments);
+            if (auto join = joins.find(v); join != joins.end()) {
+                work.append_range(join->second->arguments);
                 continue;
             }
-            auto save = laneSaves.find(v);
-            if (save == laneSaves.end()) {
+            auto it = laneSaves.find(v);
+            if (it == laneSaves.end()) {
                 return {};
             }
-            const auto& entry = save->second;
-            if (((entry.index ^ lane) & mask) != 0) {
-                work.push_back(entry.previous);
-            } else if (source && !equalOrigins(origins, *source, entry.source)) {
+            auto& save = it->second;
+            if (((lane ^ save.index) & mask) != 0) {
+                work.push_back(save.previous);
+                continue;
+            }
+            auto term = resolved(save.source);
+            if (term && source && term != source) {
                 return {};
-            } else {
-                source = entry.source;
+            }
+            if (term) {
+                source = term;
             }
         }
         return source;
@@ -1691,7 +1683,14 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
     // exact identities without changing the emitted instruction or its SCC.
     std::unordered_map<Value, uint32_t> literals;
     std::unordered_map<Value, Value> aliases;
-    std::unordered_map<Value, std::array<Value, 2>> xors;
+    std::unordered_map<Value, std::array<Term, 2>> xors;
+    std::vector<Term> propagated;
+    Term resolved(Term raw) const {
+        if (!raw.source) {
+            return raw;
+        }
+        return termOf(*raw.source);
+    }
     static uint32_t extractField(uint32_t x, uint32_t y) {
         auto count = std::min(32u, (y >> 16) & 127u);
         return (x >> (y & 31u)) & uint32_t((1ull << count) - 1);
@@ -1728,10 +1727,6 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
         }
         return fn->second(x, y);
     }
-    struct Term {
-        std::optional<uint32_t> bits;
-        std::optional<Value> source;
-    };
     static Term immediateWord(Operand src, unsigned part) {
         if (src.kind == Operand::literal) {
             if (part && src.value >= 0x80000000u) {
@@ -1739,8 +1734,8 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
             }
             return {part ? 0u : src.value, {}};
         }
-        if (src.kind == Operand::constant &&
-            (src.value <= 208 || (src.value >= 240 && src.value <= 248))) {
+        if (src.kind == Operand::constant && ((src.value >= 128 && src.value <= 208) ||
+                                              (!part && src.value >= 240 && src.value <= 248))) {
             auto value = literal(src.value);
             return {part ? uint32_t(int32_t(value) >> 31) : value, {}};
         }
@@ -1763,47 +1758,120 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
         return termOf(it->value);
     }
     Term termOf(Value id) const {
+        if (!propagated.empty()) {
+            return propagated.at(id);
+        }
+        if (auto known = literals.find(id); known != literals.end()) {
+            return {known->second, {}};
+        }
         if (aliases.contains(id)) {
             id = aliases.at(id);
         }
-        if (literals.contains(id)) {
-            return {literals.at(id), id};
-        }
         return {{}, id};
     }
-    void recordWord(Value dest, Term t) {
-        if (t.bits) {
-            literals[dest] = *t.bits;
+    // resource.rs::picked: the condition belongs to the defining instruction,
+    // not to the subsequent use. CMOV retains the old destination when clear.
+    struct Pick {
+        Value test;
+        Term set, clear;
+    };
+    std::unordered_map<Value, Pick> picks;
+    void noteSelection(const Operation& op, const ScalarAlu& f) {
+        auto n = op.machine.name();
+        if (!n.starts_with("s_cselect_") && !n.starts_with("s_cmov_")) {
+            return;
         }
-        if (t.source && *t.source != dest) {
-            aliases[dest] = *t.source;
+        auto otherwise = n.starts_with("s_cmov_") ? f.dst : f.src[1];
+        for (auto out : op.writes) {
+            if (out.reg < 128) {
+                auto k = out.reg - reg(f.dst);
+                picks[out.value] = {lookup(op.reads, condition), scalarWordOf(op, f.src[0], k),
+                                    scalarWordOf(op, otherwise, k)};
+            }
         }
     }
-    bool undoXor(Value dest, Value a, Value b) {
-        auto found = xors.find(a);
-        if (found == xors.end()) {
-            return false;
+    const Pick* selection(Term t) const {
+        if (t.source && picks.contains(*t.source)) {
+            return &picks.at(*t.source);
         }
-        auto [x, y] = found->second;
-        if (b != x && b != y) {
-            return false;
-        }
-        recordWord(dest, termOf(b == x ? y : x));
-        return true;
+        return nullptr;
     }
-    void foldXor(Value dest, Value a, Value b) {
-        if (a == b) {
-            literals[dest] = 0;
-        } else if (!undoXor(dest, a, b) && !undoXor(dest, b, a)) {
-            xors[dest] = {a, b};
+    void validateSelection(const Operation& op, Operand ref) const {
+        auto first = selection(scalarWordOf(op, ref, 0));
+        if (!first || !first->set.source || !first->clear.source) {
+            return;
+        }
+        for (unsigned k = 1; k < ref.words; ++k) {
+            auto part = scalarWordOf(op, ref, k);
+            auto pick = selection(part);
+            if (pick && pick->test != first->test) {
+                throw Error("a descriptor chosen by several conditions");
+            }
+            checkSelectedWord(first->set, pick ? pick->set : part, k);
+            checkSelectedWord(first->clear, pick ? pick->clear : part, k);
+        }
+    }
+    std::unordered_map<Value, const Operation*> wordLoads;
+    void checkSelectedWord(Term first, Term part, unsigned k) const {
+        auto found = wordLoads.find(*first.source);
+        if (found == wordLoads.end()) {
+            return;
+        }
+        const auto& writes = found->second->writes;
+        auto start = std::ranges::find(writes, *first.source, &Binding::value);
+        if (size_t(writes.end() - start) <= k || start[k].value != part.source) {
+            throw Error(format("a descriptor changed after loading: dword {} comes from another "
+                               "load or place in it",
+                               k));
+        }
+    }
+    void selectOrigins(const Operation& op, const ScalarAlu& f, const auto& select) {
+        noteSelection(op, f);
+        for (auto output : op.writes) {
+            auto it = picks.find(output.value);
+            if (it == picks.end() || !it->second.set.source || !it->second.clear.source) {
+                continue;
+            }
+            select(output.value, *it->second.set.source, *it->second.clear.source, it->second.test);
+        }
+    }
+    // Like resource.rs::cancel_xor, bound expansion and cancel terms in
+    // pairs. A real descriptor edit retains its own SSA identity.
+    void foldXor(Value dest, Term a, Term b) {
+        if (!a || !b) {
+            return;
+        }
+        xors[dest] = {a, b};
+        uint32_t mask = 0;
+        std::vector<Term> work{a, b};
+        std::unordered_set<Value> leaves;
+        unsigned visits = 1;
+        while (!work.empty()) {
+            if (++visits > 64) {
+                return;
+            }
+            auto part = work.back();
+            work.pop_back();
+            if (part.bits) {
+                mask ^= *part.bits;
+            } else if (auto found = xors.find(*part.source); found != xors.end()) {
+                work.append_range(found->second);
+            } else if (!leaves.erase(*part.source)) {
+                leaves.insert(*part.source);
+            }
+        }
+        if (leaves.empty()) {
+            propagated[dest] = {mask, {}};
+        } else if (leaves.size() == 1 && !mask) {
+            propagated[dest] = {{}, *leaves.begin()};
         }
     }
     void identity(Value dest, Name n, Term x, Term y) {
         if (x.bits && !y.bits && (n == "s_or_b32" || n == "s_and_b32" || n == "s_xor_b32")) {
             std::swap(x, y);
         }
-        if (n == "s_xor_b32" && x.source && y.source) {
-            foldXor(dest, *x.source, *y.source);
+        if (n == "s_xor_b32") {
+            return foldXor(dest, x, y);
         }
         if (!y.bits) {
             return;
@@ -1816,31 +1884,32 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
     }
     void applyMask(Value dest, Name n, Term x, uint32_t y) {
         if (n == "s_and_b32" && y == UINT32_MAX) {
-            recordWord(dest, x);
+            propagated[dest] = x;
         }
         if ((n == "s_or_b32" || n == "s_xor_b32") && y == 0) {
-            recordWord(dest, x);
+            propagated[dest] = x;
         }
         if (n == "s_and_b32" && y == 0) {
-            literals[dest] = 0;
+            propagated[dest] = {0u, {}};
         }
         if (n == "s_or_b32" && y == UINT32_MAX) {
-            literals[dest] = UINT32_MAX;
+            propagated[dest] = {UINT32_MAX, {}};
         }
     }
     void foldOperation(Value dest, Name n, Term x, Term y) {
         if (n == "s_mov_b32") {
-            return recordWord(dest, x);
+            propagated[dest] = x;
+            return;
         }
         if (n == "s_not_b32" && x.bits) {
-            literals[dest] = ~*x.bits;
+            propagated[dest] = {~*x.bits, {}};
         }
         if (n == "s_brev_b32" && x.bits) {
-            literals[dest] = __builtin_bitreverse32(*x.bits);
+            propagated[dest] = {__builtin_bitreverse32(*x.bits), {}};
         }
         if (x.bits && y.bits) {
             if (auto v = folded(n, *x.bits, *y.bits)) {
-                literals[dest] = *v;
+                propagated[dest] = {*v, {}};
             }
         } else {
             identity(dest, n, x, y);
@@ -1853,9 +1922,9 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
         }
         auto mask = f.dst.words == 2 ? 63u : 31u;
         uint64_t bits = ((1ull << (*x.bits & mask)) - 1) << (*y.bits & mask);
-        literals[id] = uint32_t(bits);
+        propagated[id] = {uint32_t(bits), {}};
         if (mask == 63) {
-            literals[lookup(op.writes, reg(f.dst) + 1)] = uint32_t(bits >> 32);
+            propagated[lookup(op.writes, reg(f.dst) + 1)] = {uint32_t(bits >> 32), {}};
         }
     }
     void foldWords(const Operation& op, const ScalarAlu& f) {
@@ -1865,7 +1934,7 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
         auto n = op.machine.name();
         auto id = lookup(op.writes, reg(f.dst));
         if (n == "s_movk_i32") {
-            literals[id] = uint32_t(int16_t(f.immediate));
+            propagated[id] = {uint32_t(int16_t(f.immediate)), {}};
             return;
         }
         if (n == "s_bfm_b32" || n == "s_bfm_b64") {
@@ -1882,22 +1951,175 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
             foldOperation(id, n, scalarWordOf(op, f.src[0], 0), scalarWordOf(op, f.src[1], 0));
         }
     }
-    void propagateCopies(const RegisterValues& graph) {
-        for (auto block : graph.flow.order) {
-            auto& body = graph.bodies[block];
-            for (auto& phi : body.merges) {
-                constantJoin(phi, literals);
+    void copyInstruction(const Operation& op, unsigned laneMask) {
+        if (auto f = std::get_if<ScalarAlu>(&op.fields)) {
+            return foldWords(op, *f);
+        }
+        if (op.machine.name() != "v_readlane_b32") {
+            return;
+        }
+        auto& f = std::get<VectorAlu>(op.fields);
+        auto lane = immediateWord(f.src[1], 0).bits;
+        if (!lane || f.src[0].kind != Operand::vector) {
+            return;
+        }
+        auto word = laneOrigin(lookup(op.reads, reg(f.src[0])), *lane, laneMask);
+        if (word) {
+            propagated[lookup(op.writes, reg(f.dst))] = *word;
+        }
+    }
+    // A skip over a restore of the original coverage inside WQM is taken
+    // only by helper lanes. As in edge_taken, control flow still executes
+    // normally; exclude that incoming value only from descriptor provenance.
+    std::unordered_set<Value> descriptorWords;
+    void noteDescriptor(const Operation& op, Operand ref) {
+        if (!ref || ref.kind != Operand::scalar) {
+            return;
+        }
+        for (auto r : op.reads) {
+            if (r.reg >= ref.value && r.reg < ref.value + ref.words) {
+                descriptorWords.insert(r.value);
             }
-            for (auto& op : body.operations) {
-                if (auto f = std::get_if<ScalarAlu>(&op.fields)) {
-                    foldWords(op, *f);
-                }
-                if (auto v = std::get_if<VectorAlu>(&op.fields);
-                    v && op.machine.name() == "v_writelane_b32") {
-                    saveLane(op, *v);
+        }
+    }
+    bool originalCoverage(const RegisterValues& graph, const Operation& op) const {
+        auto n = op.machine.name();
+        if (n != (graph.wave64 ? "s_and_saveexec_b64" : "s_and_saveexec_b32")) {
+            return false;
+        }
+        auto src = std::get<ScalarAlu>(op.fields).src[0];
+        if (src.kind != Operand::scalar || src.value >= 126) {
+            return false;
+        }
+        for (unsigned k = 0; k < (graph.wave64 ? 2u : 1u); ++k) {
+            auto input = std::ranges::find(graph.inputs, 126 + k, &Binding::reg);
+            auto v = termOf(lookup(op.reads, reg(src) + k));
+            if (input == graph.inputs.end() || v.source != input->value) {
+                return false;
+            }
+        }
+        return true;
+    }
+    bool helperSkip(const RegisterValues& graph, size_t from, size_t to) const {
+        auto& pred = graph.flow.blocks[from];
+        auto& ops = graph.bodies[from].operations;
+        if (pred.exit != Block::branch || pred.targets[0] != to || pred.targets[1] == to ||
+            ops.size() < 2) {
+            return false;
+        }
+        if (ops.back().machine.name() != "s_cbranch_execz") {
+            return false;
+        }
+        return originalCoverage(graph, ops[ops.size() - 2]);
+    }
+    void takeDescriptorEdge(const Body& body, unsigned edge) {
+        for (const auto& phi : body.merges) {
+            if (descriptorWords.contains(phi.result.value)) {
+                propagated[phi.result.value] = termOf(phi.arguments[edge]);
+            }
+        }
+    }
+    void takenDescriptors(const RegisterValues& graph) {
+        for (auto b : graph.flow.order) {
+            const auto& block = graph.flow.blocks[b];
+            if (block.predecessors.size() != 2 || graph.bodies[b].merges.empty()) {
+                continue;
+            }
+            for (unsigned i = 0; i < 2; ++i) {
+                if (helperSkip(graph, block.predecessors[i], b)) {
+                    takeDescriptorEdge(graph.bodies[b], 1 - i);
                 }
             }
         }
+    }
+    void copyJoin(const Merge& merge, bool pinning) {
+        auto id = merge.result.value;
+        auto& old = propagated[id];
+        Term self{{}, id};
+        if (pinning && old == self) {
+            return;
+        }
+        Term result;
+        for (auto v : merge.arguments) {
+            auto t = termOf(v);
+            if (!t || t == self) {
+                continue;
+            }
+            if (result && result != t) {
+                result = self;
+                break;
+            }
+            result = t;
+        }
+        if (!result) {
+            return;
+        }
+        old = pinning && old && old != result ? self : result;
+    }
+    void copyBody(const Body& body, bool pinning, unsigned laneMask) {
+        for (auto& phi : body.merges) {
+            copyJoin(phi, pinning);
+        }
+        for (auto& op : body.operations) {
+            for (auto w : op.writes) {
+                propagated[w.value] = {{}, w.value};
+            }
+            copyInstruction(op, laneMask);
+        }
+    }
+    void publishCopies() {
+        for (Value id = 0; id < propagated.size(); ++id) {
+            auto term = propagated[id];
+            if (term.bits) {
+                literals[id] = *term.bits;
+            }
+            if (term.source && *term.source != id) {
+                aliases[id] = *term.source;
+            }
+        }
+        propagated.clear();
+        xors.clear();
+    }
+    // The optimistic meet is needed for restore -> spill backedges. As in
+    // resource.rs, pin a merge which still oscillates after 64 sweeps to
+    // itself. This loses a copy, never invents a descriptor origin.
+    // Numbering precedes trivial-merge elimination, so surviving SSA ids
+    // need not be dense. Size by the greatest id, not the number of writes.
+    size_t collectDefinitions(const RegisterValues& graph) {
+        size_t count = 0;
+        auto include = [&](Binding b) { count = std::max(count, size_t(b.value) + 1); };
+        std::ranges::for_each(graph.inputs, include);
+        for (auto& body : graph.bodies) {
+            for (auto& merge : body.merges) {
+                include(merge.result);
+            }
+            for (auto& op : body.operations) {
+                std::ranges::for_each(op.writes, include);
+                if (op.machine.name() == "v_writelane_b32") {
+                    saveLane(op, std::get<VectorAlu>(op.fields));
+                }
+            }
+        }
+        return count;
+    }
+    void propagateCopies(const RegisterValues& graph) {
+        auto count = collectDefinitions(graph);
+        propagated.resize(count);
+        for (auto b : graph.inputs) {
+            propagated.at(b.value) = {{}, b.value};
+        }
+        std::vector<Term> previous;
+        for (size_t round = 0; round < 64 + 2 * count + 2; ++round) {
+            previous = propagated;
+            for (auto block : graph.flow.order) {
+                copyBody(graph.bodies[block], round >= 64, graph.wave64 ? 63u : 31u);
+            }
+            if (previous == propagated || joins.empty()) {
+                takenDescriptors(graph);
+                return publishCopies();
+            }
+        }
+        throw Error("copies that do not settle");
     }
     void copyOrigins(const Operation& op, auto&... maps) const {
         for (auto w : op.writes) {
@@ -1918,18 +2140,26 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
         }
         return true;
     }
-    static void constantJoin(const Merge& phi, std::unordered_map<Value, uint32_t>& literals) {
-        if (phi.arguments.empty() || !literals.contains(phi.arguments.front())) {
-            return;
-        }
-        auto first = literals.at(phi.arguments.front());
-        if (std::ranges::all_of(phi.arguments, [&](Value v) {
-                return literals.contains(v) && literals.at(v) == first;
-            })) {
-            literals[phi.result.value] = first;
+    void copyJoinOrigin(const Merge& phi, auto&... maps) const {
+        auto id = phi.result.value;
+        if (aliases.contains(id)) {
+            inherit(id, aliases.at(id), maps...);
         }
     }
     void inspectWords(const Operation& op) {
+        if (auto img = std::get_if<ImageAccess>(&op.fields)) {
+            noteDescriptor(op, img->resource);
+            noteDescriptor(op, img->sampler);
+        } else if (auto buf = std::get_if<BufferAccess>(&op.fields)) {
+            noteDescriptor(op, buf->resource);
+        } else if (auto load = std::get_if<ScalarLoad>(&op.fields)) {
+            noteDescriptor(op, load->base);
+            if (op.machine.name().starts_with("s_load_dword")) {
+                for (auto out : op.writes) {
+                    wordLoads[out.value] = &op;
+                }
+            }
+        }
         for (auto src : op.reads) {
             if (src.reg < 106 && readsWord(op, src.reg)) {
                 wordReads.insert(src.value);
@@ -2163,10 +2393,12 @@ struct Emitter : DescriptorIndices {
         }
         return name(id);
     }
+    bool conditionalAccess = false;
+    std::unordered_set<Value> conditionalOutputs;
     void define(Value id, const string& expr) {
-        if (values.bodies.size() == 1) {
+        if (values.bodies.size() == 1 && !conditionalAccess) {
             lines += "uint ";
-        } else {
+        } else if (!conditionalAccess || conditionalOutputs.insert(id).second) {
             declarations += format("uint {};\n", name(id));
         }
         lines += format("{}={};\n", name(id), expr);
@@ -2323,7 +2555,8 @@ struct Emitter : DescriptorIndices {
         const auto& body = values.bodies.at(index);
         lines += format("case {}u:{{\n", index);
         for (auto& merge : body.merges) {
-            constantJoin(merge, literals);
+            copyJoinOrigin(merge, pointers, indices, samplerSlots, dynamicSamplers, pointerChoices,
+                           choiceTags);
             declarations += format("uint {};\n", name(merge.result.value));
         }
         for (auto& op : body.operations) {
@@ -2606,9 +2839,13 @@ struct Emitter : DescriptorIndices {
         assign(op, f.dst, value);
     }
     void readLane(const Operation& op, const VectorAlu& f) {
-        auto source = restored(values, op, f, pointers);
-        if (source) {
-            auto dest = lookup(op.writes, reg(f.dst));
+        auto dest = lookup(op.writes, reg(f.dst));
+        auto restored = termOf(dest);
+        if (restored.bits) {
+            return assign(op, f.dst, format("{}u", *restored.bits));
+        }
+        auto source = restored.source;
+        if (source && *source != dest) {
             inherit(dest, *source, indices, dynamicSamplers, samplerSlots, literals);
             if (pointers.contains(*source)) {
                 return note(op, f.dst, pointers.at(*source));
@@ -3012,7 +3249,7 @@ struct Emitter : DescriptorIndices {
             return rasterPermute(op, f);
         }
         if (stage == Program::ps && n == "v_writelane_b32") {
-            return saveLane(op, f);
+            return;
         }
         if (stage == Program::ps && n == "v_readlane_b32") {
             return readLane(op, f);
@@ -3100,6 +3337,49 @@ struct Emitter : DescriptorIndices {
     // each incoming edge, and use that tag at the access. The tag is local
     // to the join, never an address or a guest descriptor dword.
     std::unordered_map<Value, std::vector<Descriptor>> pointerChoices;
+    std::unordered_map<Value, string> choiceTags;
+    void rasterSelection(const Operation& op, const ScalarAlu& f) {
+        copyOrigins(op, pointers, indices, samplerSlots, dynamicSamplers, pointerChoices,
+                    choiceTags);
+        propagateIndex(op, f);
+        selectOrigins(op, f, [&](Value dst, Value x, Value y, Value test) {
+            if (samplerSlots.contains(x) && samplerSlots.contains(y)) {
+                samplerSlots[dst] =
+                    format("({}?{}:{})", fromValue(test), samplerSlots.at(x), samplerSlots.at(y));
+            }
+            if (!pointers.contains(x) || !pointers.contains(y)) {
+                return;
+            }
+            pointers[dst] = pointers.at(x);
+            pointerChoices[dst] = {pointers.at(x), pointers.at(y)};
+            choiceTags[dst] = format("({}?0u:1u)", fromValue(test));
+            if (numericWords.contains(x) && numericWords.contains(y)) {
+                numericWords.insert(dst);
+            }
+        });
+    }
+    void withRasterDescriptor(const Operation& op, Operand ref, const auto& access) {
+        auto id = lookup(op.reads, reg(ref));
+        auto found = pointerChoices.find(id);
+        if (found == pointerChoices.end() || found->second.size() < 2) {
+            return access(origin(op, ref));
+        }
+        validateSelection(op, ref);
+        auto tag = choiceTags.contains(id) ? choiceTags.at(id) : name(id);
+        conditionalAccess = true;
+        for (size_t k = 0; k < found->second.size(); ++k) {
+            if (k) {
+                lines += "else ";
+            }
+            if (k + 1 < found->second.size()) {
+                lines += format("if({}=={}u)", tag, k);
+            }
+            lines += "{\n";
+            access(found->second[k]);
+            lines += "}\n";
+        }
+        conditionalAccess = false;
+    }
     std::unordered_map<Value, Value> samplerWords;
     string descriptorEdge(Value dest, Value src) {
         if (wordReads.contains(dest) && (!pointers.contains(src) || numericWords.contains(src))) {
@@ -3613,10 +3893,12 @@ struct Emitter : DescriptorIndices {
         if (it == pointerChoices.end()) {
             return rasterImage(op, f, origin(op, f.resource));
         }
+        validateSelection(op, f.resource);
+        auto tag = choiceTags.contains(id) ? choiceTags.at(id) : name(id);
         string expression;
         for (size_t i = 0; i < it->second.size(); ++i) {
             if (i + 1 < it->second.size()) {
-                expression += format("{}=={}u?", name(id), i);
+                expression += format("{}=={}u?", tag, i);
             }
             expression += rasterImage(op, f, it->second[i]);
             if (i + 1 < it->second.size()) {
@@ -3670,12 +3952,12 @@ struct Emitter : DescriptorIndices {
         auto fn = imageAtomicFunction(n);
         lines += format("tex{}.atomic_fetch_{}(pos,uint4({},0u,0u,0u));}}\n", tex, fn, low);
     }
-    void rasterImageWrite(const Operation& op, const ImageAccess& f) {
+    void rasterImageWrite(const Operation& op, const ImageAccess& f, const Descriptor& d) {
         auto exec = laneMask(lookup(op.reads, 126));
         if (!exec || (f.dim != 1 && f.dim != 2) || f.d16 || !f.dmask) {
             throw Error(string(op.machine.name()));
         }
-        auto tex = image(op, f, origin(op, f.resource));
+        auto tex = image(op, f, d);
         auto depth = f.dim == 2 ? format(",tex{}.get_depth()", tex) : "";
         lines += format("if(({0})&&!simd_is_helper_thread()){{auto pos={1};"
                         "if(all(pos<uint{2}(tex{3}.get_width(),tex{3}.get_height(){4})))",
@@ -3703,7 +3985,8 @@ struct Emitter : DescriptorIndices {
             throw Error("image sampling mode");
         }
         if (n.starts_with("image_atomic_") || n == "image_store") {
-            return rasterImageWrite(op, f);
+            return withRasterDescriptor(op, f.resource,
+                                        [&](const Descriptor& d) { rasterImageWrite(op, f, d); });
         }
         auto sampled = format("sample{}", lookup(op.writes, reg(f.data)));
         lines += format("float4 {}={};\n", sampled, chosenImage(op, f));
@@ -3745,17 +4028,18 @@ struct Emitter : DescriptorIndices {
             return codeRead(op, f.data, *base + offset,
                             format("({}+{}+{}u)", read(op, f.base), read(op, f.soffset), offset));
         }
-        auto d = origin(op, f.base);
         if (f.soffset.kind != Operand::scalar) {
             throw Error("invalid SMEM register");
         }
         auto name = op.machine.name();
         if (name.starts_with("s_buffer_load_dword")) {
-            return loadConstants(op, f, d);
+            return withRasterDescriptor(op, f.base,
+                                        [&](const Descriptor& d) { loadConstants(op, f, d); });
         }
         if (!name.starts_with("s_load_dword")) {
             throw Error(string(name));
         }
+        auto d = origin(op, f.base);
         if (d.kind == Descriptor::resourceHeap) {
             return resourceLoad(op, f);
         }
@@ -3824,7 +4108,10 @@ struct Emitter : DescriptorIndices {
         if (f.lds || f.tfe) {
             throw Error("unsupported buffer addressing");
         }
-        auto at = slot(origin(op, f.resource));
+        withRasterDescriptor(op, f.resource,
+                             [&](const Descriptor& d) { rasterBuffer(op, f, slot(d)); });
+    }
+    void rasterBuffer(const Operation& op, const BufferAccess& f, unsigned at) {
         auto offset = bufferOffset(f, at, [&](Operand src) { return read(op, src); });
         auto n = op.machine.name();
         if (n.starts_with("buffer_atomic_") || n == "buffer_store_format_xyzw") {
@@ -3965,8 +4252,7 @@ struct Emitter : DescriptorIndices {
         if (mnemonic == "s_branch" || mnemonic.starts_with("s_cbranch_")) {
             return;
         }
-        copyOrigins(op, pointers, indices, samplerSlots, dynamicSamplers);
-        propagateIndex(op, f);
+        rasterSelection(op, f);
         if (coverageMove(op, f) || specialWord(op, f) || scalarMask(op, f)) {
             return;
         }
@@ -4027,7 +4313,9 @@ struct Emitter : DescriptorIndices {
             return highWord(src, [&](Operand a) { return read(op, a); });
         };
         lane(op, f.dst, 0, format("({}?{}:{})", test, read(op, f.src[0]), read(op, f.src[1])));
-        lane(op, f.dst, 1, format("({}?{}:{})", test, high(f.src[0]), high(f.src[1])));
+        if (f.dst.words == 2) {
+            lane(op, f.dst, 1, format("({}?{}:{})", test, high(f.src[0]), high(f.src[1])));
+        }
     }
     void emitAdd(const Operation& op, Operand dst, Name mnemonic, const string& a,
                  const string& b) {
@@ -4045,6 +4333,11 @@ struct Emitter : DescriptorIndices {
             if (f.src[i]) {
                 args[i] = read(op, f.src[i]);
             }
+        }
+        if (mnemonic.starts_with("s_cmov_")) {
+            auto retained = f;
+            retained.src[1] = f.dst;
+            return pairSelect(op, retained);
         }
         auto expression = scalarBits(mnemonic, args[0], args[1], [&] { return read(op, f.dst); });
         if (!expression.empty()) {
@@ -5326,11 +5619,9 @@ struct Compute : DescriptorIndices {
         emitVector(op, f, n);
     }
     void singleLane(const Operation& op, const VectorAlu& f, bool write) {
-        if (write) {
-            saveLane(op, f);
-        } else if (auto src = restored(values, op, f, pointers)) {
-            inherit(lookup(op.writes, reg(f.dst)), *src, pointers, indices, literals, samplerSlots,
-                    dynamicSamplers, spillAddress, codeOffsets);
+        if (!write) {
+            copyOrigins(op, pointers, indices, samplerSlots, dynamicSamplers, spillAddress,
+                        codeOffsets);
         }
         auto lane = format("({}&(waveSize-1u))", operand(f.src[1]));
         // Unlike ordinary VALU writes this updates the selected lane even
@@ -5549,9 +5840,10 @@ struct Compute : DescriptorIndices {
         lines += "scc=" + any(exec) + ";}\n";
     }
     void selectOrPack(Name n, const ScalarAlu& f, const string& x, const string& y) {
-        if (n == "s_cselect_b32" || n == "s_cselect_b64") {
+        if (n.starts_with("s_cselect_") || n.starts_with("s_cmov_")) {
+            auto other = n.starts_with("s_cmov_") ? f.dst : f.src[1];
             for (unsigned k = 0; k < f.dst.words; k++) {
-                store(f.dst, format("(scc?{}:{})", word(f.src[0], k), word(f.src[1], k)), k);
+                store(f.dst, format("(scc?{}:{})", word(f.src[0], k), word(other, k)), k);
             }
             return;
         }
@@ -5605,7 +5897,7 @@ struct Compute : DescriptorIndices {
         if (scalarTest(n)) {
             return scalarCompare(n, f, x, y);
         }
-        if (n.starts_with("s_cselect_") || n.starts_with("s_pack_")) {
+        if (n.starts_with("s_cselect_") || n.starts_with("s_cmov_") || n.starts_with("s_pack_")) {
             return selectOrPack(n, f, x, y);
         }
         if (scalarWithStatus(n, f.dst, x, y)) {
@@ -5651,8 +5943,17 @@ struct Compute : DescriptorIndices {
         if (!spillAddress.empty() && f.dst && f.dst.value != 125) {
             spillCopy(op, f, n);
         }
-        copyOrigins(op, pointers, indices, samplerSlots, dynamicSamplers);
+        copyOrigins(op, pointers, indices, samplerSlots, dynamicSamplers, descriptorChoices);
         propagateIndex(op, f);
+        selectOrigins(op, f, [&](Value dst, Value x, Value y, Value) {
+            bindChoice(dst, x, y, "scc");
+            if (samplerSlots.contains(x) && samplerSlots.contains(y)) {
+                auto slot = format("samplerSlot{}", dst);
+                heapLocals += format("uint {}=0u;\n", slot);
+                lines += format("{}=scc?{}:{};\n", slot, samplerSlots.at(x), samplerSlots.at(y));
+                samplerSlots[dst] = slot;
+            }
+        });
     }
     void emit(const Operation& op, const ScalarAlu& f) {
         auto n = op.machine.name();
@@ -5746,7 +6047,11 @@ struct Compute : DescriptorIndices {
     // A computed heap offset is sampled at the scalar load, before any
     // destination aliases its source. Its SSA identity follows SGPR copies.
     string heapLocals;
-    std::unordered_map<Value, std::array<BufferBinding, 2>> descriptorChoices;
+    struct Choice {
+        Value selector;
+        BufferBinding yes, no;
+    };
+    std::unordered_map<Value, Choice> descriptorChoices;
     // lower.rs::heap_index: a sampler is a 16-byte heap record. Capture a
     // lane-derived byte offset before its source SGPR can be overwritten.
     void computeSamplerLoad(const Operation& op, const ScalarLoad& f) {
@@ -5804,26 +6109,27 @@ struct Compute : DescriptorIndices {
             }
             return;
         }
-        auto x = pointers.find(phi.arguments[0]);
-        auto y = pointers.find(phi.arguments[1]);
-        if (x == pointers.end() || y == pointers.end()) {
+        bindChoice(phi.result.value, phi.arguments[0], phi.arguments[1],
+                   format("previous=={}u", first));
+    }
+    void bindChoice(Value id, Value lhs, Value rhs, const string& test) {
+        if (!pointers.contains(lhs) || !pointers.contains(rhs)) {
             return;
         }
-        auto a = x->second, b = y->second;
-        auto id = phi.result.value;
+        auto a = pointers.at(lhs), b = pointers.at(rhs);
         if (a == b) {
             pointers[id] = a;
         } else if (indexed(a) && indexed(b)) {
             heapLocals += format("uint heapOffset{}=0u;\n", 129 + id);
-            lines += format("heapOffset{}=previous=={}u?heapOffset{}+{}u:heapOffset{}+{}u;\n",
-                            129 + id, first, a.index.user, a.offset, b.index.user, b.offset);
+            lines += format("heapOffset{}={}?heapOffset{}+{}u:heapOffset{}+{}u;\n", 129 + id, test,
+                            a.index.user, a.offset, b.index.user, b.offset);
             a.offset = 0;
             a.index.user = 129 + id;
             pointers[id] = a;
-        } else if (!indexed(a) && !indexed(b)) {
-            heapLocals += format("bool first{}=false;\n", id);
-            lines += format("first{}=previous=={}u;\n", id, first);
-            descriptorChoices[id] = {a, b};
+        } else {
+            heapLocals += format("uint choice{}=0u;\n", id);
+            lines += format("choice{}={}?0u:1u;\n", id, test);
+            descriptorChoices[id] = {id, a, b};
         }
     }
     static bool indexed(const BufferBinding& d) {
@@ -6326,15 +6632,14 @@ void guestWrite(device const GuestSpan* spans,ulong address,uint word){
         if (f.soffset.kind != Operand::scalar) {
             throw Error("dynamic scalar offset");
         }
-        auto d = origin(op, f.base);
         auto n = op.machine.name();
         if (n.starts_with("s_load_dword")) {
-            return loadView(op, f, d);
+            return loadView(op, f, origin(op, f.base));
         }
         if (!n.starts_with("s_buffer_load_dword")) {
             throw Error(string(n));
         }
-        scalarBuffer(op, f, d);
+        withDescriptor(op, f.base, [&](const BufferBinding& d) { scalarBuffer(op, f, d); });
     }
     void loadView(const Operation& op, const ScalarLoad& f, BufferBinding d) {
         if (d.samplerHeap) {
@@ -6480,10 +6785,12 @@ void guestWrite(device const GuestSpan* spans,ulong address,uint word){
         if (pair == descriptorChoices.end()) {
             return access(origin(op, resource));
         }
-        lines += format("if(first{}){{\n", id);
-        access(pair->second[0]);
+        validateSelection(op, resource);
+        lines += format("if(choice{}==0u){{\n", pair->second.selector);
+        access(pair->second.yes);
+        issuedSamplers.erase(16u + op.machine.offset);
         lines += "}else{\n";
-        access(pair->second[1]);
+        access(pair->second.no);
         lines += "}\n";
     }
     void emit(const Operation& op, const BufferAccess& f) {
@@ -7145,7 +7452,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         if (!block.predecessors.empty()) {
             for (auto& phi : values.bodies[index].merges) {
                 joins[phi.result.value] = &phi;
-                constantJoin(phi, literals);
+                copyJoinOrigin(phi, pointers, indices, samplerSlots, dynamicSamplers, spillAddress);
                 samplerJoin(phi, block.predecessors);
                 descriptorJoin(phi, block.predecessors.front());
             }
@@ -7384,9 +7691,6 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
             throw Error("compute binding limit");
         }
         result.bufferTable = result.buffers.size() > directBufferLimit();
-        if (result.bufferTable && stage.stage != Program::cs) {
-            throw Error("mesh buffer binding limit");
-        }
     }
     MetalProgram run() {
         trackWords(values);

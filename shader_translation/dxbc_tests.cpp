@@ -140,28 +140,54 @@ void testDescriptorPaths() {
     check(ix.evaluate(28, read) == 37 * 32);
     check(ix.evaluate(0xfffffffcu, read) == 5 * 32);
 }
+MetalProgram translated(std::initializer_list<uint32_t> words,
+                        const std::vector<RootParameter>& roots) {
+    Program p{};
+    p.stage = Program::cs;
+    p.waveSize = 32;
+    p.vectorRegisters = 8;
+    p.threads = {8, 1, 1};
+    p.roots = roots;
+    p.code.resize(words.size() * 4);
+    std::memcpy(p.code.data(), words.begin(), p.code.size());
+    return computeProgram(p, buildValues(p.code, false, 8));
+}
+void testDescriptorSelection() {
+    // resource.rs: The first pair selects the address and stride. The second
+    // must pick the records and format from the very same load on both paths.
+    const std::vector<RootParameter> roots{{3, 0, 1, 0, 9, 0}, {0, 0, 1, 0, 14, 1}};
+    auto choose = [&](uint32_t upper) {
+        return translated({0xbe8c0309, 0xbe8d0380, 0xf4080006, 0xfa000000, 0xf4080106, 0xfa000010,
+                           0xbf06800e, 0x85880400, upper, 0xbf06800d, 0xf4200404, 0xfa000000,
+                           0xbf810000},
+                          roots);
+    };
+    auto selected = choose(0x858a0602);
+    check(selected.buffers.size() == 2 && selected.buffers[0].offset == 0 &&
+          selected.buffers[1].offset == 16);
+    check(selected.source.contains("=scc?0u:1u;") && selected.source.contains("read32(b0,") &&
+          selected.source.contains("read32(b1,"));
+    auto joined =
+        translated({0xbe820309, 0xbe830380, 0xbf06800e, 0xbf850003, 0xf4080001, 0xfa000000,
+                    0xbf820002, 0xf4080001, 0xfa000010, 0xf4200100, 0xfa000000, 0xbf810000},
+                   roots);
+    check(joined.buffers.size() == 2 && joined.source.contains("read32(b0,") &&
+          joined.source.contains("read32(b1,"));
+    rejects([&] { choose(0x858a0202); },
+            "a descriptor changed after loading: dword 2 comes from another load or place in it");
+}
 void testDescriptorData() {
     // A numeric use of a descriptor word must expose guest metadata alongside
     // its binding. The query consumes a mip field, not a Metal texture ID.
-    auto translated = [](std::initializer_list<uint32_t> words) {
-        Program p{};
-        p.stage = Program::cs;
-        p.waveSize = 32;
-        p.vectorRegisters = 8;
-        p.threads = {8, 1, 1};
-        p.roots = {{3, 0, 1, 0, 8, 0}, {6, 0, 1, 0, 14, 254}};
-        p.code.resize(words.size() * 4);
-        std::memcpy(p.code.data(), words.begin(), p.code.size());
-        return computeProgram(p, buildValues(p.code, false, 8));
-    };
-    auto image = translated({0xf40c0404, 0xfa000000, 0x87018315, 0xbf810000});
+    const std::vector<RootParameter> roots{{3, 0, 1, 0, 8, 0}, {6, 0, 1, 0, 14, 254}};
+    auto image = translated({0xf40c0404, 0xfa000000, 0x87018315, 0xbf810000}, roots);
     check(image.imageWords && !image.samplerWords && image.images.size() == 1);
     check(image.source.contains("imageWords [[buffer(23)]]") && image.source.contains("0x400000u"));
-    auto sampler = translated({0xf4080407, 0xfa000030, 0x87018311, 0xbf810000});
+    auto sampler = translated({0xf4080407, 0xfa000030, 0x87018311, 0xbf810000}, roots);
     check(sampler.samplerWords && sampler.heapSamplers && !sampler.imageWords);
     check(sampler.source.contains("samplerHeap [[buffer(25)]]") &&
           sampler.source.contains("header.y>>4u"));
-    auto plain = translated({0xf40c0404, 0xfa000000, 0xbf810000});
+    auto plain = translated({0xf40c0404, 0xfa000000, 0xbf810000}, roots);
     check(!plain.imageWords && !plain.samplerWords && plain.images.empty());
 }
 void testDecoder() {
@@ -460,6 +486,7 @@ int main() {
         testDecoder();
         testDescriptorPaths();
         testDescriptorData();
+        testDescriptorSelection();
         testLoopBindings();
         testNextRecordBindings();
         testRootAddressPair();
