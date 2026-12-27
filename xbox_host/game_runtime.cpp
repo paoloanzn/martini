@@ -863,8 +863,13 @@ uint32_t GameRuntime::complete(AsyncBlock* block, Result result) {
     if (!block) {
         return invalid;
     }
+    Completion target{};
     {
         std::lock_guard lock(lock_);
+        if (calls_.contains(block) || occupied(block)) {
+            return invalid;
+        }
+        target = {block, block->queue, block->callback};
         block->internal[1] = uint32_t(result.status);
         block->internal[2] = result.data.size();
         if (result.data.empty() || int32_t(result.status) < 0) {
@@ -874,7 +879,8 @@ uint32_t GameRuntime::complete(AsyncBlock* block, Result result) {
         }
     }
     published_.notify_all();
-    return postCompletion(block);
+    postCompletion(target);
+    return 0;
 }
 uint32_t GameRuntime::finish(AsyncBlock* block, Operation op, size_t size, uint8_t* out,
                              uint32_t* count) {

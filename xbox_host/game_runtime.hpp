@@ -174,7 +174,12 @@ class GameRuntime {
     std::array<uint64_t, 31> taskMethods_{};
     Area taskArea_{taskMethods_.data(), this};
     void bindTasks();
-    uint32_t postCompletion(AsyncBlock*);
+    struct Completion {
+        AsyncBlock* block;
+        uint64_t queue, callback;
+    };
+    bool occupied(AsyncBlock*) const;
+    void postCompletion(Completion);
     void bindUser();
     void userServices();
     static uint32_t localUser(Area*, bool, uint64_t*);

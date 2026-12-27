@@ -382,12 +382,22 @@ void GameRuntime::stopQueues() {
         queues_->shutdown();
     }
 }
-uint32_t GameRuntime::postCompletion(AsyncBlock* block) {
-    if (!block->callback) {
-        return 0;
+// A zeroed block can reuse the address of an abandoned completed call.
+// A pending block or a block with unconsumed bytes still belongs to its provider.
+bool GameRuntime::occupied(AsyncBlock* b) const {
+    return dialogs_.contains(b) ||
+           (results_.contains(b) &&
+            std::ranges::any_of(b->internal, [](auto x) { return x != 0; }));
+}
+void GameRuntime::postCompletion(Completion target) {
+    if (!target.callback) {
+        return;
     }
-    return queues_->submit(block->queue, 1, 0, [this, block, fn = block->callback](bool) {
-        if (!host_.invokeAddress(fn, std::array{reinterpret_cast<uint64_t>(block)})) {
+    // The title can recycle the block as soon as it sees completion. Never
+    // fetch a callback or a queue from its new contents.
+    queues_->submit(target.queue, 1, 0, [this, target](bool) {
+        if (!host_.invokeAddress(target.callback,
+                                 std::array{reinterpret_cast<uint64_t>(target.block)})) {
             host_.requestExit(0xc0000005);
         }
     });
@@ -402,9 +412,10 @@ uint32_t GameRuntime::textEntry(AsyncBlock* b, TextRequest input) {
     auto request = std::make_shared<TextRequest>(std::move(input));
     {
         std::lock_guard guard(lock_);
-        if (calls_.contains(b) || !dialogs_.emplace(b, request).second) {
+        if (calls_.contains(b) || occupied(b)) {
             return invalid;
         }
+        dialogs_.emplace(b, request);
         results_.erase(b);
         b->internal[1] = pending;
         b->internal[2] = 0;
@@ -416,12 +427,14 @@ uint32_t GameRuntime::textEntry(AsyncBlock* b, TextRequest input) {
 }
 void GameRuntime::endDialog(AsyncBlock* b, const std::shared_ptr<TextRequest>& request,
                             Result value) {
+    Completion target{};
     {
         std::lock_guard guard(lock_);
         auto found = dialogs_.find(b);
         if (found == dialogs_.end() || found->second != request) {
             return;
         }
+        target = {b, b->queue, b->callback};
         dialogs_.erase(found);
         b->internal[1] = uint32_t(value.status);
         b->internal[2] = value.data.size();
@@ -430,7 +443,7 @@ void GameRuntime::endDialog(AsyncBlock* b, const std::shared_ptr<TextRequest>& r
         }
     }
     published_.notify_all();
-    postCompletion(b);
+    postCompletion(target);
 }
 uint32_t GameRuntime::asyncStatus(AsyncBlock* b, bool wait) {
     if (!b) {
@@ -469,6 +482,9 @@ uint32_t GameRuntime::begin(AsyncBlock* b, uint64_t ctx, uint64_t identity, uint
     Call prior;
     {
         std::lock_guard guard(lock_);
+        if (occupied(b)) {
+            return invalid;
+        }
         auto& currentCall = calls_[b];
         if (currentCall) {
             if (!currentCall->done ||
@@ -517,26 +533,26 @@ void GameRuntime::publish(AsyncBlock* b, uint32_t status, size_t size, Call expe
         return;
     }
     bool cleanup = int32_t(status) < 0 || !size;
-    Call call;
-    {
-        std::lock_guard guard(lock_);
-        auto it = calls_.find(b);
-        if (it == calls_.end() || it->second->done || (expected && it->second != expected)) {
-            return;
-        }
-        call = it->second;
-        call->done = true;
-        if (cleanup) {
-            calls_.erase(it);
-        }
-        b->internal[2] = size;
-        b->internal[1] = status;
+    std::unique_lock guard(lock_);
+    auto it = calls_.find(b);
+    if (it == calls_.end() || it->second->done || (expected && it->second != expected)) {
+        return;
     }
+    auto call = it->second;
+    call->done = true;
+    Completion target{b, b->queue, b->callback};
     if (cleanup) {
+        // Cleanup can re-enter the host and may still need the old block.
+        guard.unlock();
         invoke(call, 4, b);
+        guard.lock();
+        calls_.erase(b);
     }
+    b->internal[2] = size;
+    b->internal[1] = status;
+    guard.unlock();
     published_.notify_all();
-    postCompletion(b);
+    postCompletion(target);
 }
 void GameRuntime::cancel(AsyncBlock* b) {
     std::shared_ptr<TextRequest> dialog;

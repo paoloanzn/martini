@@ -198,6 +198,28 @@ void testProvider(SaveInterface& api, uint64_t q) {
               ctx.done == 2,
           "provider canceled");
 }
+void testCleanupOrder(SaveInterface& api, uint64_t q) {
+    struct Events {
+        uint64_t blockStatus = 0, callbacks = 0;
+    } events;
+    auto callback =
+        api.host.method("i>v", +[](uint64_t* b) { ++reinterpret_cast<Events*>(b[1])->callbacks; });
+    auto provider = api.host.method(
+        "wi>w", +[](uint32_t op, uint64_t* args) {
+            if (op == 4) {
+                auto* b = reinterpret_cast<uint64_t*>(args[0]);
+                reinterpret_cast<Events*>(args[3])->blockStatus = b[4];
+                b[2] = 0;
+            }
+            return op == 0 ? 0x80004005u : 0u;
+        });
+    uint64_t block[] = {q, ptr(&events), callback, 0, 0, 0, 0};
+    auto b = ptr(block);
+    check(!api.method(7, {b, ptr(&events), 22, 0, provider}) && api.method(3, {b, 1}) == 0x80004005,
+          "publish failed begin");
+    check(events.blockStatus == 0x8000000a && events.callbacks == 1,
+          "cleanup before status, completion from original block");
+}
 void testTaskQueues() {
     Workspace tmp;
     SaveInterface api(tmp.dir, "");
@@ -207,6 +229,7 @@ void testTaskQueues() {
     uint64_t q = 0, work = 0, done = 0, composite = 0;
     check(!api.method(12, {0, 3, ptr(&q)}) && q, "task queue");
     testProvider(api, q);
+    testCleanupOrder(api, q);
     check(!api.method(14, {q, 0, ptr(&work)}) && !api.method(14, {q, 1, ptr(&done)}) &&
               !api.method(13, {done, work, ptr(&composite)}),
           "composite ports");
@@ -250,8 +273,9 @@ void testUser() {
     check(!api.host.invoke(0x2500, std::array{ptr(id), ptr(id), ptr(&api.area)}).value().r[0],
           "user lookup");
     uint64_t block[7]{}, user = 0, copy = 0, uid = 0, n = 0;
-    check(!api.method(7, {1, ptr(block)}) && !api.method(8, {ptr(block), ptr(&user)}) && user,
-          "offline user");
+    check(!api.method(7, {1, ptr(block)}) && api.method(7, {0, ptr(block)}) == 0x80070057,
+          "unclaimed user result survives a rejected begin");
+    check(!api.method(8, {ptr(block), ptr(&user)}) && user, "offline user");
     check(!api.method(3, {user, ptr(&copy)}) && copy == user, "duplicate user");
     check(!api.method(11, {user, ptr(&uid)}) && uid == 0x9000000000001 &&
               api.method(12, {uid + 1, ptr(&copy)}) == 0x89245104,
