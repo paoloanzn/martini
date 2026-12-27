@@ -18,6 +18,10 @@ case "$mode" in
         : "${MARTINI_BUILD:?Set MARTINI_BUILD to the build directory}"
         : "${MARTINI_UNIT:?Set MARTINI_UNIT to the translated executable}"
         : "${MARTINI_DLLS:?Set MARTINI_DLLS to the translated DLL directory}"
+        # Match the Series S hardware-ray profile on machines below 24 GiB.
+        if (( $(/usr/sbin/sysctl -n hw.memsize) < 24 * 1073741824 )); then
+            export BAREMETAL_METAL_TEXTURE_BUDGET_MB=${BAREMETAL_METAL_TEXTURE_BUDGET_MB:-2400}
+        fi
         ;;
     collect|time|validate|diagnose)
         ref=$(cd "$1" && pwd -P)
