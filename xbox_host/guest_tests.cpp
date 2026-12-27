@@ -827,6 +827,50 @@ void testOfflineHttp() {
               fields[9] == 8443 && fields[8] == 3 && fields[20] == 5 && fields[24] == 2,
           "HTTP URL components");
 }
+void testLoopback() {
+    xbox::Image main;
+    main.size = 0x3000;
+    constexpr std::array<uint16_t, 13> ordinals{115, 23, 2, 6, 20, 17, 18, 10, 111, 3, 7, 21, 116};
+    for (unsigned i = 0; i < ordinals.size(); ++i) {
+        main.imports.push_back({"WS2_32.dll", "", 0x2100 + 8 * i, ordinals[i]});
+    }
+    xbox::Host host(main);
+    host.attach(imports);
+    check(host.link(main) == ordinals.size(), "datagram socket ordinals");
+    auto call = [&](unsigned i, std::array<uint64_t, 6> args = {}) {
+        return host.invoke(imports[i].rva, args).value().r[0];
+    };
+    check(call(1, {2, 2}) == UINT64_MAX && call(8) == 10093 && !call(0, {0x202}), "socket startup");
+    auto rx = call(1, {2, 2}), tx = call(1, {2, 2});
+    uint32_t address[4]{2}, size = 16;
+    check(!call(2, {rx, pointer(address), 16}) &&
+              !call(3, {rx, pointer(address), pointer(&size)}) && address[1] == 0x0100007f &&
+              (address[0] >> 16),
+          "wildcard narrows to loopback");
+    uint32_t mode = 1, optionLength = 4;
+    check(!call(7, {rx, 0x8004667e, pointer(&mode)}) &&
+              !call(11, {rx, 65535, 4, pointer(&mode), 4}) &&
+              !call(10, {rx, 65535, 0x1008, pointer(&mode), pointer(&optionLength)}) && mode == 2,
+          "nonblocking socket options");
+    char data[8]{};
+    check(call(5, {rx, pointer(data), 8}) == UINT32_MAX && call(8) == 10035,
+          "nonblocking empty receive");
+    address[1] = 0x010200c0;
+    check(call(4, {tx, pointer("offline"), 7, 0, pointer(address), 16}) == UINT32_MAX &&
+              call(8) == 10051,
+          "reject non-local datagram");
+    address[1] = 0x0100007f;
+    check(call(4, {tx, pointer("local"), 5, 0, pointer(address), 16}) == 5, "send local datagram");
+    uint64_t set[]{2, tx, rx}, timeout = 1;
+    check(call(6, {0, pointer(set), 0, 0, pointer(&timeout)}) == 1 && set[0] == 1 && set[1] == rx,
+          "guest socket readiness");
+    check(!call(7, {rx, 0x4004667f, pointer(&mode)}) &&
+              call(5, {rx, pointer(data), 8, 0, pointer(address), pointer(&size)}) == 5 &&
+              std::string_view(data) == "local",
+          "receive local datagram");
+    check(!call(9, {rx}) && call(9, {rx}) == UINT32_MAX && call(8) == 10038 && !call(12),
+          "retire socket handles");
+}
 void testResolver() {
     xbox::Image main;
     main.size = 0x3000;
@@ -2899,6 +2943,7 @@ int main(int argc, char** argv) {
         testDsp();
         testOpus();
         testResolver();
+        testLoopback();
         testOfflineHttp();
         testRandom();
         testProcessor();
