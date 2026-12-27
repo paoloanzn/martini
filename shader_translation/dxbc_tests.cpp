@@ -628,6 +628,34 @@ void testCompactDispatch() {
     auto scheduled = computeProgram(p, graph).source;
     check(!scheduled.contains("blockMap") && scheduled.contains("case 4095u:{"));
 }
+void testBlockLoops() {
+    // Backward edges 3 -> 1 and 5 -> 2 cross. The outer loop must wait
+    // for both latches. Jumping straight to 1 must skip blocks 4 and 5.
+    std::vector<uint32_t> words(80 * 1024 / 4 - 512, 0xbf800000u);
+    words.push_back(0xbf068080u);
+    auto start = words.size();
+    words.insert(words.end(), 512, 0xbf820000u);
+    words[start + 3] = 0xbf84fffdu;
+    words[start + 5] = 0xbf84fffcu;
+    words.back() = 0xbf810000u;
+    Program p{};
+    p.stage = Program::cs;
+    p.waveSize = 32;
+    p.threads = {32, 1, 1};
+    p.code.resize(words.size() * 4);
+    std::memcpy(p.code.data(), words.data(), p.code.size());
+    auto graph = buildValues(p.code, false, 8);
+    auto compute = computeProgram(p, graph).source;
+    auto pixel = metalProgram(Program::ps, graph, {}).source;
+    for (auto* source : {&compute, &pixel}) {
+        check(!source->contains("switch(pc)"));
+        check(source->contains("do{\nif(pc==1u)"));
+        check(source->contains("do{\nif(pc==2u)"));
+        check(source->contains("}while(pc==2u);\n}while(pc==1u);\nif(pc==6u)"));
+    }
+    check(compute.contains("previous=3u;pc=(!scc)?1u:4u;"));
+    check(pixel.contains("pc=~0u;"));
+}
 void testCompactRegisters() {
     // Unrolled copies alternate s8/v10 and s9/v11. Repeated reads must use
     // the same column as the write, without folding the two register banks.
@@ -1004,6 +1032,7 @@ int main() {
         testFlow();
         testCompactDispatch();
         testCompactRegisters();
+        testBlockLoops();
         testRegisterValues();
         return 0;
     } catch (const std::exception& e) {

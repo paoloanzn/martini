@@ -4164,7 +4164,72 @@ uint2 volumeBounds(uint word,uint depth){
         return staticSampler(result, knownWords, op, src);
     }
 };
+// A giant switch makes every block look like a possible successor of every
+// other block. In particular, thousands of pixel temporaries then appear to
+// cross the same loop latch. Keep the real edges: forward jumps skip guarded
+// blocks, and only a jump to a loop header repeats that interval.
+struct BlockLoops {
+    std::vector<size_t> tail, starts;
+    explicit operator bool() const {
+        return !tail.empty();
+    }
+    void plan(const ControlFlow& flow) {
+        tail.resize(flow.blocks.size());
+        for (size_t i = 0; i < tail.size(); ++i) {
+            for (auto target : flow.blocks[i].successors()) {
+                if (target <= i) {
+                    tail[target] = i + 1;
+                }
+            }
+        }
+        // If two backward edges cross, enclose the later loop in the earlier
+        // one. A jump to the outer header skips the remaining inner guards.
+        for (size_t i = tail.size(); i-- > 0;) {
+            for (size_t j = i + 1; j < tail[i]; ++j) {
+                tail[i] = std::max(tail[i], tail[j]);
+            }
+        }
+    }
+    string begin(size_t pc, size_t offset) {
+        if (tail.empty()) {
+            return format("case {}u:{{\n", pc);
+        }
+        starts.push_back(offset);
+        return format("if(pc=={}u){{\n", pc);
+    }
+    void inserted(size_t at, size_t count) {
+        for (auto& start : starts) {
+            if (start > at) {
+                start += count;
+            }
+        }
+    }
+    // Lower in dominance order so descriptor and phi inference is unchanged.
+    // Only the final text is arranged by guest block number.
+    string arrange(const ControlFlow& flow, Name text) const {
+        std::vector<Name> bodies(tail.size());
+        for (size_t i = 0; i < starts.size(); ++i) {
+            size_t end = i + 1 == starts.size() ? text.size() : starts[i + 1];
+            bodies[flow.order[i]] = text.substr(starts[i], end - starts[i]);
+        }
+        string result(text.substr(0, starts.front()));
+        std::vector<size_t> open;
+        for (size_t i = 0; i < bodies.size(); ++i) {
+            if (tail[i]) {
+                result += "do{\n";
+                open.push_back(i);
+            }
+            result += bodies[i];
+            while (!open.empty() && tail[open.back()] == i + 1) {
+                result += format("}}while(pc=={}u);\n", open.back());
+                open.pop_back();
+            }
+        }
+        return result;
+    }
+};
 struct Emitter : DescriptorIndices {
+    BlockLoops loops;
     Program::Stage stage;
     const RegisterValues& values;
     MetalProgram result{};
@@ -4452,7 +4517,7 @@ struct Emitter : DescriptorIndices {
         for (auto& phi : values.bodies.at(to).merges) {
             lines += format("t{0}=edge{0};\n", phi.result.value);
         }
-        lines += format("pc={}u;continue;\n", to);
+        lines += format("pc={}u;{}\n", to, loops ? "" : "continue;");
     }
     string branchTest(const Operation& op) const {
         Name m = op.machine.name();
@@ -4473,7 +4538,7 @@ struct Emitter : DescriptorIndices {
         currentRaster = index;
         const auto& block = values.flow.blocks.at(index);
         const auto& body = values.bodies.at(index);
-        lines += format("case {}u:{{\n", index);
+        lines += loops.begin(index, lines.size());
         for (auto& phi : body.merges) {
             maskSites[phi.result.value] = lines.size();
         }
@@ -4487,7 +4552,7 @@ struct Emitter : DescriptorIndices {
         }
         switch (block.exit) {
         case Block::end:
-            lines += "break;\n";
+            lines += loops ? "pc=~0u;\n" : "break;\n";
             break;
         case Block::jump:
             transition(index, block.targets[0]);
@@ -4891,8 +4956,10 @@ struct Emitter : DescriptorIndices {
         for (auto [at, id] : pending) {
             declarations += format("uint maskBits{};\n", id);
             auto predicate = laneMask(id).value();
-            lines.insert(at, format("maskBits{}=uint((simd_vote::vote_t)simd_ballot({}));\n", id,
-                                    predicate));
+            auto code =
+                format("maskBits{}=uint((simd_vote::vote_t)simd_ballot({}));\n", id, predicate);
+            loops.inserted(at, code.size());
+            lines.insert(at, code);
         }
     }
     void recordMask(Value id, bool high) {
@@ -6970,13 +7037,18 @@ struct Emitter : DescriptorIndices {
                 std::visit([&](auto& f) { emit(op, f); }, op.fields);
             }
         } else {
-            lines = "uint pc=0;while(true){switch(pc){\n";
+            if (stage == Program::ps && values.bodies.size() >= 512) {
+                loops.plan(values.flow);
+            }
+            lines = loops ? "uint pc=0;" : "uint pc=0;while(true){switch(pc){\n";
             for (auto i : values.flow.order) {
                 rasterBlock(i);
             }
             // Only transitions continue the dispatch loop. End blocks share
             // the epilogue, which also handles fragments with no return value.
-            lines += "default:break;}break;}\n";
+            if (!loops) {
+                lines += "default:break;}break;}\n";
+            }
         }
     }
     void prepareRasterInputs() {
@@ -7059,6 +7131,9 @@ struct Emitter : DescriptorIndices {
         loopCounters();
         emitBlocks();
         emitBallots();
+        if (loops) {
+            lines = loops.arrange(values.flow, lines);
+        }
         finalizeTables();
         result.source = "#include <metal_stdlib>\nusing namespace metal;\n";
         appendResources(result);
@@ -7220,6 +7295,7 @@ struct Compute : DescriptorIndices {
     const RegisterValues& values;
     MetalProgram result{};
     string lines;
+    BlockLoops loops;
     std::unordered_map<Value, BufferBinding> pointers;
     unsigned lanes = 0;
     explicit Compute(const Program& program, const RegisterValues& graph)
@@ -10504,8 +10580,9 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
     void body(size_t index) {
         const auto& block = values.flow.blocks.at(index);
         auto& ops = values.bodies.at(index).operations;
-        lines += format("case {}u:{{\n", index);
+        lines += loops.begin(index, lines.size());
         instructions(index);
+        auto next = loops ? "" : "break;";
         switch (block.exit) {
         case Block::end:
             if (scheduled) {
@@ -10515,12 +10592,12 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
             }
             break;
         case Block::jump:
-            lines += format("previous={}u;pc={}u;break;\n", index, block.targets[0]);
+            lines += format("previous={}u;pc={}u;{}\n", index, block.targets[0], next);
             break;
         case Block::branch:
-            lines +=
-                format("previous={}u;pc=({})?{}u:{}u;break;\n", index,
-                       conditionFor(ops.back().machine.name()), block.targets[0], block.targets[1]);
+            lines += format("previous={}u;pc=({})?{}u:{}u;{}\n", index,
+                            conditionFor(ops.back().machine.name()), block.targets[0],
+                            block.targets[1], next);
             break;
         case Block::indirect:
             throw Error("indirect compute branch");
@@ -10600,11 +10677,14 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
                 return compactBlocks(true);
             }
         }
-        if (!scheduled) {
+        if (!scheduled && !loops) {
             lines += "switch(pc){\n";
         }
         for (auto index : values.flow.order) {
             body(index);
+        }
+        if (loops) {
+            lines = loops.arrange(values.flow, lines);
         }
         return {};
     }
@@ -10792,6 +10872,11 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         if (scheduled) {
             lines += "bool done=false,waiting=false;uint "
                      "pc=0;while(true){if(!waiting&&!done){switch(pc){\n";
+        } else if (stage.stage == Program::cs && stage.waveSize == 32 &&
+                   values.bodies.size() >= 512 && values.bodies.size() < 4096 &&
+                   stage.code.size() >= (80u << 10)) {
+            loops.plan(values.flow);
+            lines += "uint pc=0;";
         } else {
             lines += "uint pc=0;while(true){";
         }
@@ -10898,7 +10983,7 @@ uint fixed32(device const uchar* p,uint4 r,ulong a){
             }
             result.source += "}\n";
         } else {
-            result.source += "default:return;}}}\n";
+            result.source += loops ? "}\n" : "default:return;}}}\n";
         }
         return std::move(result);
     }
