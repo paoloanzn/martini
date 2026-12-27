@@ -6,6 +6,8 @@
 #import <AppKit/AppKit.h>
 #include <algorithm>
 #include <bit>
+#include <csignal>
+#include <execinfo.h>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -1013,8 +1015,16 @@ void testRender() {
     }
     fs::remove(dir);
 }
+// The test still dies of the signal; only the log says where.
+void reportCrash(int signal) {
+    std::array<void*, 48> frames{};
+    backtrace_symbols_fd(frames.data(), backtrace(frames.data(), frames.size()), 2);
+    std::signal(signal, SIG_DFL);
+    std::raise(signal);
+}
 } // namespace
 int main(int argc, char** argv) {
+    std::signal(SIGSEGV, reportCrash);
     @autoreleasepool {
         if (!MTLCreateSystemDefaultDevice()) {
             return 77;

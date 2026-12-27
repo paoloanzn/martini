@@ -2153,6 +2153,17 @@ void dispatchRecords(GuestObject root, GuestObject list, GuestObject args, unsig
     list(59 + n, {sig, 1, args.object, 32, args.object, 8});
     check(!GuestObject{root.host, sig}(2), "recorded signature released");
 }
+// Which lanes are wrong tells a lane order, a wait and a binding fault apart.
+void verifyTiledCopy(const uint32_t* out, auto color) {
+    bool same = true;
+    for (unsigned i = 0; i < 64; ++i) {
+        same &= out[64 * (i / 8) + i % 8] == (color(i % 8, i / 8) | 0xff000000u);
+    }
+    for (unsigned i = 0; !same && i < 64; ++i) {
+        std::fprintf(stderr, "%08x%c", out[64 * (i / 8) + i % 8], i % 8 == 7 ? '\n' : ' ');
+    }
+    check(same, "tiled compute copy");
+}
 void testDispatch(GuestObject root, GuestObject queue, GuestObject fence, unsigned n) {
     auto dst = testBuffer(root, 3, 2048), pipeline = testComputePipeline(root);
     uint64_t texture = 0, allocator = 0, list = 0;
@@ -2205,11 +2216,7 @@ void testDispatch(GuestObject root, GuestObject queue, GuestObject fence, unsign
     check(!queue(14 + n, {fence.object, 48}) && !fence(9, {48, 0}), "compute fence");
     check(root.host.encoders()[1] == encoders + 1, "one encoder for filters and dispatches");
     auto* out = reinterpret_cast<uint32_t*>(dst(11));
-    for (unsigned y = 0; y < 8; y++) {
-        for (unsigned x = 0; x < 8; x++) {
-            check(out[64 * y + x] == (color(x, y) | 0xff000000u), "tiled compute copy");
-        }
-    }
+    verifyTiledCopy(out, color);
     // Reuse the recorded work, replacing its object UAV with a placed view
     // of the same memory. A private duplicate would leave the readback stale.
     std::ranges::fill(in, 0);
