@@ -324,7 +324,8 @@ void testInstalledPackage() {
     check(!api.method(5, {ptr(id), 0, 0, 0, 0, ptr(&monitor)}) && monitor, "installation monitor");
     uint64_t progress[4]{};
     api.method(7, {monitor, ptr(progress)});
-    check(progress[0] == 11 && progress[1] == 11 && progress[2] == 11 &&
+    auto installed = 11 + root.string().size();
+    check(progress[0] == installed && progress[1] == installed && progress[2] == installed &&
               (progress[3] & 65535) == 257,
           "installed sizes and links");
     uint64_t block[7]{};
@@ -337,6 +338,42 @@ void testInstalledPackage() {
           "missing extra content");
     check(!api.method(34, {ptr(id)}) && fs::is_regular_file(root / "first"),
           "package uninstall denied");
+}
+void testPackageProgress() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    constexpr uint64_t provider[] = {0x4aa8e850af406016, 0x7eac9dcb3d2f8da8},
+                       iid[] = {0x43f4ab700b9d556e, 0x40b04cac9999a0ba};
+    check(!api.host.invoke(0x2500, std::array{ptr(provider), ptr(iid), ptr(&api.area)})
+                  .value()
+                  .r[0] &&
+              api.method(4, {}),
+          "packaged title");
+    char id[33]{};
+    check(!api.method(3, {sizeof id, ptr(id)}), "active installation");
+    uint64_t monitor = 0;
+    check(!api.method(5, {ptr(id), 0, 0, 0, 0, ptr(&monitor)}) && monitor != api.area,
+          "opaque monitor");
+    for (auto wait : {0u, 1u}) {
+        uint64_t token = 0;
+        check(!api.method(9, {monitor, 0, 1, ptr(&token)}) && token &&
+                  api.method(10, {monitor, token, wait}),
+              "unregister completed installation");
+    }
+    uint32_t ready = 9;
+    check(!api.method(12, {ptr(id), 0, 0, ptr(&ready)}) && !ready &&
+              api.method(12, {ptr("dlc"), 0, 0, ptr(&ready)}) == 0x89245208,
+          "available chunks");
+    uint8_t confirm = 1;
+    check(api.method(18, {ptr(id), 0, 0, 0, ptr(&confirm)}) == 0x80070057 && !confirm,
+          "no confirmation when size absent");
+    uint64_t bytes = 12;
+    check(!api.method(18, {ptr(id), 0, 0, ptr(&bytes), 0}) && !bytes, "nothing to download");
+    check(!api.method(14, {ptr(id), 0, 0}) && !api.method(19, {ptr(id), 0, 0}),
+          "offline chunk management");
+    check(api.method(25, {0, 0, 0}) == 0x80070057 && !api.method(39, {1, 0, 0, 1}),
+          "no content packages");
+    api.method(6, {monitor});
 }
 void testDisplay() {
     Workspace tmp;
@@ -740,6 +777,7 @@ int main(int argc, char** argv) {
             testLaunchRequest();
             testOfflineCatalog();
             testInstalledPackage();
+            testPackageProgress();
             testDisplay();
             testShell();
             testDialogs();

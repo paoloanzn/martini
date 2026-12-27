@@ -926,12 +926,8 @@ static uint64_t packageSize(int parent, const char* name, unsigned depth) {
         if (fstatat(fd, file, &st, AT_SYMLINK_NOFOLLOW) != 0) {
             continue;
         }
-        if (S_ISREG(st.st_mode)) {
-            bytes += st.st_size;
-        }
-        if (S_ISDIR(st.st_mode)) {
-            bytes += packageSize(fd, file, depth + 1);
-        }
+        // Count the entry itself, never the contents of a symbolic link's target.
+        bytes += S_ISDIR(st.st_mode) ? packageSize(fd, file, depth + 1) : uint64_t(st.st_size);
     }
     return bytes;
 }

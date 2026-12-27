@@ -394,6 +394,7 @@ void GameRuntime::bindSpeech() {
     host_.requireMethods(m, "XSpeech");
 }
 constexpr uint32_t noPackage = 0x89245208u;
+static uint8_t installationMonitor;
 bool GameRuntime::ownsPackage(const char* id) const {
     return id && std::format("{:08X}", titleId_) == id;
 }
@@ -431,11 +432,11 @@ void GameRuntime::bindPackage() {
             if (!area->owner->ownsPackage(id)) {
                 return noPackage;
             }
-            if (!bytes) {
-                return invalid;
-            }
             if (confirm) {
                 *confirm = 0;
+            }
+            if (!bytes) {
+                return invalid;
             }
             *bytes = 0;
             return 0u;
@@ -456,14 +457,14 @@ void GameRuntime::bindPackageEvents() {
     };
     m[5] = host_.method(
         "iiwiwii>w",
-        +[](Area* area, const char* id, uint32_t, uint64_t, uint32_t, uint64_t, Area** monitor) {
+        +[](Area* area, const char* id, uint32_t, uint64_t, uint32_t, uint64_t, uint8_t** monitor) {
             if (!area->owner->ownsPackage(id)) {
                 return noPackage;
             }
             if (!monitor) {
                 return invalid;
             }
-            *monitor = area;
+            *monitor = &installationMonitor;
             return 0u;
         });
     m[6] = m[26] = host_.method("ii>v", +[](Area*, uint64_t) {});
@@ -497,9 +498,7 @@ void GameRuntime::bindInstallation() {
             Result result{Operation::install, SaveStatus(noPackage), {}};
             if (area->owner->ownsPackage(id)) {
                 result.status = SaveStatus::ok;
-                auto address = reinterpret_cast<uint64_t>(area);
-                result.data.resize(sizeof(address));
-                std::memcpy(result.data.data(), &address, sizeof(address));
+                result.data = word(reinterpret_cast<uint64_t>(&installationMonitor));
             }
             return area->owner->complete(block, std::move(result));
         });
