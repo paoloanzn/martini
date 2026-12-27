@@ -1,5 +1,5 @@
 #pragma once
-#include "shader_translation/register_values.hpp"
+#include "shader_translation/dxbc.hpp"
 
 #include <array>
 #include <memory>
@@ -16,11 +16,7 @@ std::vector<uint8_t> graphicsContainer(bool pixel, shader::Bytes code, shader::B
                                        shader::Bytes image, shader::Bytes root);
 struct PipelineShader {
     std::vector<uint8_t> container;
-    struct Stage {
-        shader::Program program;
-        size_t blocks, operations;
-    };
-    std::vector<Stage> stages;
+    std::vector<shader::Program> stages;
     explicit PipelineShader(shader::Bytes bytes);
 };
 struct GraphicsSettings {

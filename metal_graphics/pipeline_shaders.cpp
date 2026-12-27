@@ -32,15 +32,9 @@ PipelineShader::PipelineShader(shader::Bytes bytes) : container(bytes.begin(), b
     if (!part) {
         throw shader::Error("missing shader payload");
     }
-    for (auto& program : shader::nativeStages(parsed, part->data)) {
-        auto values =
-            shader::buildValues(program.code, program.waveSize == 64, program.vectorRegisters);
-        size_t ops = 0;
-        for (auto& block : values.bodies) {
-            ops += block.operations.size();
-        }
-        stages.push_back({std::move(program), values.bodies.size(), ops});
-    }
+    // Validate the container now. The title creates tens of thousands of
+    // pipelines; only the stages bound for actual work need register analysis.
+    stages = shader::nativeStages(parsed, part->data);
     if (stages.empty()) {
         throw shader::Error("missing native stages");
     }

@@ -2450,9 +2450,8 @@ class GraphicsDevice {
         auto stage = shaders_.load(code);
         if (host_.diagnostic()) {
             for (auto& program : stage->stages) {
-                std::fprintf(stderr, "guest shader: kind=%u wave=%u blocks=%zu operations=%zu\n",
-                             unsigned(program.program.stage), program.program.waveSize,
-                             program.blocks, program.operations);
+                std::fprintf(stderr, "guest shader: kind=%u wave=%u bytes=%zu\n",
+                             unsigned(program.stage), program.waveSize, program.code.size());
             }
         }
         return stage;
@@ -4300,7 +4299,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return;
             }
             auto filename = std::string(path);
-            if (!part.stages.empty() && part.stages.front().program.stage == shader::Program::ps) {
+            if (!part.stages.empty() && part.stages.front().stage == shader::Program::ps) {
                 filename += ".ps";
             }
             if (auto* file = std::fopen(filename.c_str(), "wbx")) {
@@ -4311,19 +4310,33 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
             }
         }
+        static void diagnoseStage(const shader::Program& stage) {
+            auto values =
+                shader::buildValues(stage.code, stage.waveSize == 64, stage.vectorRegisters);
+            size_t operations = 0;
+            for (const auto& body : values.bodies) {
+                operations += body.operations.size();
+            }
+            std::set<std::string_view> names;
+            for (const auto& op : shader::decode(stage.code)) {
+                names.insert(op.name());
+            }
+            std::fprintf(stderr, "shader requirements stage=%u blocks=%zu ops=%zu",
+                         unsigned(stage.stage), values.bodies.size(), operations);
+            for (auto name : names) {
+                std::fprintf(stderr, " %.*s", int(name.size()), name.data());
+            }
+            std::fputc('\n', stderr);
+        }
         static void diagnose(const PipelineShader& part) {
             saveShader(part);
             for (const auto& stage : part.stages) {
-                std::set<std::string_view> names;
-                for (const auto& op : shader::decode(stage.program.code)) {
-                    names.insert(op.name());
+                try {
+                    diagnoseStage(stage);
+                } catch (const shader::Error& e) {
+                    std::fprintf(stderr, "shader requirements stage=%u unavailable=%.230s\n",
+                                 unsigned(stage.stage), e.what());
                 }
-                std::fprintf(stderr, "shader requirements stage=%u blocks=%zu ops=%zu",
-                             unsigned(stage.program.stage), stage.blocks, stage.operations);
-                for (auto name : names) {
-                    std::fprintf(stderr, " %.*s", int(name.size()), name.data());
-                }
-                std::fputc('\n', stderr);
             }
         }
         static bool scratchFormat(MTLPixelFormat fmt) {

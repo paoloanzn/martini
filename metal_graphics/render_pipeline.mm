@@ -76,8 +76,8 @@ static const shader::Program& computeStage(const Pipeline& pipeline) {
     for (auto& obj : pipeline.shaders) {
         if (obj) {
             for (auto& part : obj->stages) {
-                if (part.program.stage == shader::Program::cs) {
-                    return part.program;
+                if (part.stage == shader::Program::cs) {
+                    return part;
                 }
             }
         }
@@ -301,7 +301,7 @@ RenderPipeline::RenderPipeline(id<MTLDevice> device, const Pipeline& pipeline, E
             continue;
         }
         for (auto& part : obj->stages) {
-            compile(device, part.program);
+            compile(device, part);
         }
     }
     geometrySamplers_ = staticSamplers(device, translated_[0]);
