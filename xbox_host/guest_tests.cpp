@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <barrier>
 #include <bit>
+#include <csignal>
+#include <execinfo.h>
 #include <format>
 #include <fstream>
 #include <iostream>
@@ -1628,7 +1630,28 @@ void submitRectangle(GuestObject root, GuestObject list, GuestObject args, unsig
     }
     list(12, {3, 1, 0, 0});
 }
+// TEMPORARY EXPERIMENT, removed once the answer is known.
+void reportCrash(int signal) {
+    std::array<void*, 40> frames{};
+    backtrace_symbols_fd(frames.data(), backtrace(frames.data(), int(frames.size())), 2);
+    std::signal(signal, SIG_DFL);
+    std::raise(signal);
+}
+void installReport() {
+    static std::array<char, 131072> stack;
+    stack_t spare{.ss_sp = stack.data(), .ss_size = stack.size(), .ss_flags = 0};
+    sigaltstack(&spare, nullptr);
+    struct sigaction action{};
+    action.sa_handler = reportCrash;
+    action.sa_flags = SA_ONSTACK;
+    sigaction(SIGSEGV, &action, nullptr);
+    sigaction(SIGBUS, &action, nullptr);
+}
+bool meshDraws = false;
 void meshRectangle(GuestObject root, GuestObject l, GuestObject args, unsigned offset) {
+    if (!meshDraws) {
+        return;
+    }
     // Synthetic covering triangle. The FSPG group offset in v5 is shifted
     // by six, supplying the compact packet's 64-thread layout. Group
     // offset zero selects position W=1; later groups are clipped.
@@ -1751,6 +1774,11 @@ void testPresentQueue(GuestObject queue, unsigned offset, uint64_t texture) {
     auto [updated, recorded] = queue.host.drawn();
     check(updated == presents + 2 && recorded == draws, "PresentX counters with tracing off");
 }
+void verifyMesh(const uint32_t* out, bool masked) {
+    if (meshDraws) {
+        verifyRectangle(out + 3072, 0xff0000ff, masked);
+    }
+}
 void testRectangle(GuestObject root, GuestObject queue, GuestObject fence, unsigned n,
                    unsigned sampled) {
     auto dst = testBuffer(root, 3, sampled == 7 ? 14336 : 2048), vertices = testBuffer(root, 2),
@@ -1825,7 +1853,7 @@ void testRectangle(GuestObject root, GuestObject queue, GuestObject fence, unsig
         for (size_t i = 1; i < loops.table.size(); ++i) {
             verifyRectangle(out + 512 * (i + 1), 0, masked, 0xffff0000);
         }
-        verifyRectangle(out + 3072, 0xff0000ff, masked);
+        verifyMesh(out, masked);
     }
     if (!sampled) {
         testPresentQueue(queue, n, texture);
@@ -2644,11 +2672,15 @@ void testMetalQueue(bool newer) {
     testClear(root, q, f, offset);
     testRectangle(root, q, f, offset, 0);
     testPageMapping(q, f, offset);
+    std::fprintf(stderr, "graphics round newer=%d mesh=%d\n", int(newer), int(meshDraws));
     testDispatch(root, q, f, offset);
     for (unsigned mode = 1; mode <= 7; mode++) {
+        std::fprintf(stderr, "rectangle %u\n", mode);
         testRectangle(root, q, f, offset, mode);
     }
+    std::fprintf(stderr, "shared pass\n");
     testSharedPass(root, q, f, offset);
+    std::fprintf(stderr, "shared pass done\n");
     check(call(3, {wake}), "close fence event");
     testResubmit(root, q, f, offset);
     testStoppedFence(q, f, offset);
@@ -4019,6 +4051,7 @@ int main(int argc, char** argv) {
             testMetalQueue(true);
             return 0;
         }
+        installReport();
         testEnvironment();
         testCRuntime();
         testLibraries();
@@ -4076,6 +4109,10 @@ int main(int argc, char** argv) {
         testCallTargets();
         testImage(argc == 3 && std::string_view(argv[1]) == "--make-fixture" ? argv[2] : nullptr);
         testExecution();
+        std::fprintf(stderr, "everything but mesh draws passed\n");
+        meshDraws = true;
+        testMetalQueue(false);
+        testMetalQueue(true);
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
