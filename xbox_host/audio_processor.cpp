@@ -872,14 +872,25 @@ class Decoder {
         }
         return bits.pos <= length && bits.pos <= bits.end;
     }
-    void emit(unsigned frames, std::deque<int16_t>& pcm) const {
-        for (unsigned i = 0; i < frames; ++i) {
-            for (unsigned c = 0; c < channels_; ++c) {
-                auto sample = std::round(ch_[c].out[i] * 32768.f);
-                pcm.push_back(std::isnan(sample) ? 0
-                                                 : int16_t(std::clamp(sample, -32768.f, 32767.f)));
+    // A frame, a loop trim and the overlap tail are all whole 128-sample
+    // blocks. The worker drains them before the next decode, so reuse a
+    // contiguous buffer instead of pushing each sample through a queue.
+    std::array<int16_t, 2 * frameSamples> samples_;
+    static int16_t sample(float v) {
+        auto value = std::round(v * 32768.f);
+        return std::isnan(value) ? 0 : int16_t(std::clamp(value, -32768.f, 32767.f));
+    }
+    void emit(unsigned frames, std::span<const int16_t>& pcm) {
+        if (channels_ == 1) {
+            std::transform(ch_[0].out.begin(), ch_[0].out.begin() + frames, samples_.begin(),
+                           sample);
+        } else {
+            for (unsigned i = 0; i < frames; ++i) {
+                samples_[2 * i] = sample(ch_[0].out[i]);
+                samples_[2 * i + 1] = sample(ch_[1].out[i]);
             }
         }
+        pcm = std::span(samples_).first(frames * channels_);
     }
 
   public:
@@ -893,7 +904,7 @@ class Decoder {
             }
         }
     }
-    bool decode(std::span<const uint8_t> data, size_t bits, std::deque<int16_t>& pcm) {
+    bool decode(std::span<const uint8_t> data, size_t bits, std::span<const int16_t>& pcm) {
         bool ok = parse({data, 0, std::min(bits, data.size() * 8)});
         if (!ok) {
             for (auto& ch : ch_) {
@@ -906,7 +917,7 @@ class Decoder {
         }
         return ok;
     }
-    void flush(std::deque<int16_t>& pcm) {
+    void flush(std::span<const int16_t>& pcm) {
         emit(frameSamples / 2, pcm);
         ch_ = {};
     }
@@ -985,7 +996,7 @@ struct VoiceTrace {
 };
 struct Voice {
     std::unique_ptr<Decoder> decoder;
-    std::deque<int16_t> pcm;
+    std::span<const int16_t> pcm;
     size_t skip;
     bool ended = false;
     std::optional<VoiceTrace> trace;
@@ -1004,20 +1015,20 @@ struct Voice {
         ctx.set(2, 26, 6, 0x24);
         return !pcm.empty();
     }
-    void append(Context ctx, unsigned input, const Frame& frame, unsigned channels, size_t first) {
+    void append(Context ctx, unsigned input, const Frame& frame, unsigned channels) {
         auto next = frame.next;
         auto loops = ctx.field(0, 12, 8);
         bool looping = loops && ctx.loopsAt(frame);
         if (looping) {
             auto keep = (1 + ctx.field(1, 12, 2)) * subframeSamples * channels;
-            pcm.resize(std::min(pcm.size(), first + keep));
+            pcm = pcm.first(std::min(pcm.size(), keep));
             next = ctx.field(3, 0, 26);
             if (loops != 255) {
                 ctx.set(0, 12, 8, loops - 1);
             }
         }
-        auto drop = std::min(skip * channels, pcm.size() - first);
-        pcm.erase(pcm.begin() + first, pcm.begin() + first + drop);
+        auto drop = std::min(skip * channels, pcm.size());
+        pcm = pcm.subspan(drop);
         skip = looping ? ctx.field(1, 17, 3) * subframeSamples : skip - drop / channels;
         if (!next) {
             ctx.set(0, 20 + input, 1, 0);
@@ -1028,7 +1039,7 @@ struct Voice {
         std::array<int16_t, blockSamples> out{};
         auto count = std::min(pcm.size(), blockSamples);
         std::copy_n(pcm.begin(), count, out.begin());
-        pcm.erase(pcm.begin(), pcm.begin() + count);
+        pcm = pcm.subspan(count);
         if (trace) {
             trace->produced += blockSamples;
             for (int sample : out) {
@@ -1300,7 +1311,6 @@ class AudioProcessor {
         if (!voice->decoder) {
             voice->decoder = std::make_unique<xma::Decoder>(channels, rate);
         }
-        auto first = voice->pcm.size();
         bool ok = voice->decoder->decode({frame.bytes.data(), (frame.bits + 7) / 8}, frame.bits,
                                          voice->pcm);
         lock.lock();
@@ -1311,7 +1321,7 @@ class AudioProcessor {
         if (voice->trace) {
             voice->trace->decoded(index, frame, ok);
         }
-        voice->append(ctx, input, frame, channels, first);
+        voice->append(ctx, input, frame, channels);
         return true;
     }
     bool publish(xma::Context ctx, xma::Voice& voice, uint32_t size) {
