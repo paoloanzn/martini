@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <shared_mutex>
 
 namespace martini::xbox {
 namespace {
@@ -28,6 +30,66 @@ struct Status {
 };
 struct Device {
     uint32_t limit, active;
+};
+// The IR is the guest's data, not the optional synthetic convolution tail.
+// Capture it once, separately from the per-stream block and output budget.
+struct Capture {
+    static constexpr size_t limit = 64u << 20;
+    std::string prefix;
+    size_t written = 0;
+    static bool append(const std::string& path, std::span<const float> first,
+                       std::span<const float> second = {}) {
+        auto* file = std::fopen(path.c_str(), "ab");
+        if (!file) {
+            return false;
+        }
+        auto write = [&](auto data) {
+            return data.empty() ||
+                   std::fwrite(data.data(), 1, data.size_bytes(), file) == data.size_bytes();
+        };
+        bool ok = write(first) && write(second);
+        return std::fclose(file) == 0 && ok;
+    }
+    void block(const char* suffix, std::span<const float> first,
+               std::span<const float> second = {}) {
+        auto bytes = first.size_bytes() + second.size_bytes();
+        if (bytes > limit - written) {
+            written = limit;
+            return;
+        }
+        if (append(prefix + suffix, first, second)) {
+            written += bytes;
+        }
+    }
+    static std::optional<Capture> start(const Description& desc) {
+        auto* dir = std::getenv("BAREMETAL_DUMP_DSP");
+        if (!dir || !*dir) {
+            return std::nullopt;
+        }
+        std::error_code error;
+        std::filesystem::create_directories(dir, error);
+        if (error) {
+            return std::nullopt;
+        }
+        static std::atomic_uint next = 0;
+        Capture capture{
+            (std::filesystem::path(dir) / ("stream" + std::to_string(next++) + "_")).string()};
+        if (desc.kind == 1 && desc.impulse) {
+            append(capture.prefix + "ir.f32",
+                   {desc.impulse, std::min<size_t>(size_t(desc.length), 1u << 24)});
+        }
+        return capture;
+    }
+    static void trace(const Description& desc) {
+        if (desc.kind != 1 || !desc.impulse || !std::getenv("BAREMETAL_TRACE_DSP")) {
+            return;
+        }
+        std::fprintf(stderr, "DSP impulse response (%u floats):", desc.length);
+        for (uint32_t n = 0; n < desc.length && n < 8; ++n) {
+            std::fprintf(stderr, " %.9g", desc.impulse[n]);
+        }
+        std::fputc('\n', stderr);
+    }
 };
 // BareMetalVI's optional reverb uses a deterministic 100 ms response. Keep it
 // independent of host audio device settings, and never enable it implicitly.
@@ -120,8 +182,31 @@ class DspConvolution {
         size_t samples;
         std::unique_ptr<Convolver> filter;
         Status status{};
+        std::mutex lock;
+        std::optional<Capture> capture;
+        bool configured = false;
+        void process(const Command& cmd) {
+            if (capture) {
+                std::span<const float> input;
+                if (cmd.input) {
+                    input = {cmd.input, samples};
+                }
+                capture->block("blocks.f32", cmd.gains, input);
+            }
+            if (!cmd.output) {
+                return;
+            }
+            if (cmd.input && filter && (configured || std::getenv("BAREMETAL_GUESS_DSP"))) {
+                filter->process(cmd);
+            } else {
+                std::fill_n(cmd.output, samples, 0.f);
+            }
+            if (capture) {
+                capture->block("out.f32", {cmd.output, samples});
+            }
+        }
     };
-    std::mutex lock_;
+    std::shared_mutex lock_;
     std::map<Device*, std::shared_ptr<Device>> devices_;
     std::map<Stream*, std::unique_ptr<Stream>> streams_;
     static DspConvolution& current() {
@@ -164,14 +249,20 @@ class DspConvolution {
         if (found == self.devices_.end() || !desc || !valid(*desc)) {
             return invalid;
         }
+        Capture::trace(*desc);
+        auto capture = Capture::start(*desc);
         if (dev->active >= dev->limit) {
             return exhausted;
         }
         auto stream = std::make_unique<Stream>();
         stream->parent = found->second;
         stream->samples = desc->frames * desc->channels;
+        stream->capture = std::move(capture);
+        // Keep Martini's activation setting in addition to the reference's
+        // per-command switch. Silence remains the default in both cases.
         const char* guess = std::getenv("MARTINI_GUESS_DSP");
-        if (desc->kind == 1 && guess && std::string_view(guess) == "1") {
+        stream->configured = guess && std::string_view(guess) == "1";
+        if (desc->kind == 1) {
             stream->filter =
                 std::make_unique<Convolver>(size_t(desc->frames), size_t(desc->channels));
             if (!stream->filter->ready()) {
@@ -186,17 +277,12 @@ class DspConvolution {
     }
     static uint32_t submit(Stream* stream, const Command* cmd, uint32_t* ticket) {
         auto& self = current();
-        std::scoped_lock lock(self.lock_);
+        std::shared_lock guard(self.lock_);
         if (!cmd || !self.streams_.contains(stream)) {
             return invalid;
         }
-        if (cmd->output) {
-            if (cmd->input && stream->filter) {
-                stream->filter->process(*cmd);
-            } else {
-                std::fill_n(cmd->output, stream->samples, 0.0f);
-            }
-        }
+        std::scoped_lock lock(stream->lock);
+        stream->process(*cmd);
         auto& s = stream->status;
         auto value = std::atomic_ref(s.submitted).fetch_add(1, std::memory_order_relaxed) + 1;
         std::atomic_ref(s.result).store(0, std::memory_order_relaxed);
