@@ -5,10 +5,13 @@
 #include <charconv>
 #include <cstdlib>
 #include <format>
+#include <map>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 namespace martini::shader {
 // emit/sampler.rs: SQ_IMG_SAMP_WORD0..3. The comparison operation is
 // selected by the instruction, not by the sampler's default compare function.
@@ -34,6 +37,94 @@ namespace {
 using std::format;
 using std::string;
 using Name = std::string_view;
+Name option(const char* key, Name fallback = {}) {
+    auto p = std::getenv(key);
+    return p ? Name(p) : fallback;
+}
+Name trimmed(Name input) {
+    constexpr Name space = " \t\n\v\r\f";
+    auto first = input.find_first_not_of(space);
+    if (first == input.npos) {
+        return {};
+    }
+    return input.substr(first, input.find_last_not_of(space) - first + 1);
+}
+bool numericSwitch(Name input) {
+    auto text = trimmed(input);
+    if (text.empty()) {
+        return false;
+    }
+    if (text.front() == '+') {
+        text.remove_prefix(1);
+    }
+    unsigned n = 0;
+    auto end = text.data() + text.size();
+    auto [rest, ec] = std::from_chars(text.data(), end, n);
+    return ec == std::errc{} && rest == end && n != 0;
+}
+// native/shaders.rs: use the same normalized switch values for compilation
+// and retention. In particular, "true" is not a request to build a BVH.
+struct NativeOptions {
+    enum Fence : uint8_t { automatic, combined, split, lds };
+    static Fence barrierFence(Name value) {
+        value = trimmed(value);
+        if (value == "combined") {
+            return combined;
+        }
+        if (value == "split") {
+            return split;
+        }
+        if (value == "lds") {
+            return lds;
+        }
+        return automatic;
+    }
+    static uint32_t readBits() {
+        auto text = trimmed(option("BAREMETAL_SHADER_OPT", "1024"));
+        if (text.empty()) {
+            return 0;
+        }
+        bool hex = text.starts_with("0x");
+        uint32_t bits = 0;
+        auto end = text.data() + text.size();
+        auto [ptr, ec] = std::from_chars(text.data() + (hex ? 2 : 0), end, bits, hex ? 16 : 10);
+        return ec == std::errc{} && ptr == end ? bits : 0;
+    }
+    uint32_t shaderBits = readBits();
+    bool builder = numericSwitch(option("BAREMETAL_BVH_BUILDER"));
+    bool paired = trimmed(option("BAREMETAL_PAIRED_WAVES")) != "0";
+    bool graphicsMemory = option("BAREMETAL_GFX_PAGE_TABLE") != "0";
+    bool half = numericSwitch(option("BAREMETAL_NATIVE_F16"));
+    bool volume = option("BAREMETAL_VOLUME_UAV_RANGE") == "1";
+    bool localWaves = numericSwitch(option("BAREMETAL_SHADER_PARTICLE_LOCAL_WAVES"));
+    bool ifConvert = !numericSwitch(option("BAREMETAL_NO_IF_CONVERT"));
+    bool syncLoops = !numericSwitch(option("BAREMETAL_NO_SYNC_LOOPS"));
+    bool commWaves = !numericSwitch(option("BAREMETAL_NO_COMM_WAVES"));
+    bool wideExits = option("BAREMETAL_SHADER_WIDE_LOOP_EXITS") != "0";
+    bool waterLighting = option("BAREMETAL_SHADER_WATER_TILE_LIGHTING") != "0";
+    bool shadow = numericSwitch(option("BAREMETAL_SHADER_SHADOW_OCCLUSION"));
+    bool init = numericSwitch(option("BAREMETAL_LDS_FIRST_INIT"));
+    bool bounds = numericSwitch(option("BAREMETAL_LDS_BOUNDS"));
+    Fence fence = barrierFence(option("BAREMETAL_BARRIER_FENCE"));
+    unsigned branch() const {
+        auto mode = trimmed(option("BAREMETAL_BVH_BRANCH"));
+        return !builder ? 0u : unsigned(mode == "1") + 2u * unsigned(mode == "2");
+    }
+    unsigned bvhBranch = branch();
+    uint64_t key() const {
+        return uint64_t(builder) | (uint64_t(paired) << 1) | (uint64_t(graphicsMemory) << 2) |
+               (uint64_t(half) << 3) | (uint64_t(volume) << 4) | (uint64_t(init) << 5) |
+               (uint64_t(bounds) << 6) | (uint64_t(fence) << 7) | (uint64_t(bvhBranch) << 9) |
+               (uint64_t(shadow) << 11) | (uint64_t(localWaves) << 12) |
+               (uint64_t(ifConvert) << 13) | (uint64_t(syncLoops) << 14) |
+               (uint64_t(commWaves) << 15) | (uint64_t(wideExits) << 16) |
+               (uint64_t(waterLighting) << 17) | (uint64_t(shaderBits) << 32);
+    }
+};
+const NativeOptions& nativeOptions() {
+    static const NativeOptions options;
+    return options;
+}
 uint32_t literal(unsigned n) {
     if (n >= 128 && n <= 192) {
         return n - 128;
@@ -1197,6 +1288,175 @@ struct SampleAddress {
         return format(",gradient2d({},{})", xy(0), xy(2));
     }
 };
+// A condition describes one lane, not whether the entire wave took a branch.
+// Terminals 0/1 and ordered, interned nodes let a path share the predicates of
+// its predecessors. The split budget is conservative: exhaustion never proves
+// that an incoming descriptor or an unwritten lane is impossible.
+struct LaneConditions {
+    using Test = unsigned;
+    using Known = std::vector<std::pair<Test, bool>>;
+    using Node = std::array<unsigned, 3>;
+    std::vector<Node> nodes{{~0u, 0, 0}, {~0u, 1, 1}};
+    std::map<Node, Test> ids, choices;
+    unsigned next = 0;
+    Test node(unsigned atom, Test lo, Test hi) {
+        if (lo == hi) {
+            return lo;
+        }
+        auto [it, inserted] = ids.try_emplace({atom, lo, hi}, nodes.size());
+        if (inserted) {
+            if (nodes.size() >= 1u << 21) {
+                throw Error("too many lane conditions");
+            }
+            nodes.push_back(it->first);
+        }
+        return it->second;
+    }
+    Test fresh() {
+        return node(next++, 0, 1);
+    }
+    Test split(Test x, unsigned atom, bool high) const {
+        auto& n = nodes[x];
+        return n[0] == atom ? n[1 + high] : x;
+    }
+    Test choose(Test x, Test yes, Test no) {
+        if (x < 2 || yes == no) {
+            return x ? yes : no;
+        }
+        if (yes == 1 && !no) {
+            return x;
+        }
+        Node key{x, yes, no};
+        if (auto it = choices.find(key); it != choices.end()) {
+            return it->second;
+        }
+        auto top = std::min({nodes[x][0], nodes[yes][0], nodes[no][0]});
+        auto side = [&](bool high) {
+            return choose(split(x, top, high), split(yes, top, high), split(no, top, high));
+        };
+        auto value = node(top, side(false), side(true));
+        choices.emplace(key, value);
+        return value;
+    }
+    Test both(Test x, Test y) {
+        return choose(x, y, 0);
+    }
+    Test either(Test x, Test y) {
+        return choose(x, 1, y);
+    }
+    Test invert(Test x) {
+        return choose(x, 0, 1);
+    }
+    Test different(Test x, Test y) {
+        return choose(x, invert(y), y);
+    }
+    Test logic(Name n, Test x, Test y) {
+        if (n.starts_with("s_mov_")) {
+            return x;
+        }
+        if (n.starts_with("s_not_")) {
+            return invert(x);
+        }
+        if (n.starts_with("s_and_")) {
+            return both(x, y);
+        }
+        if (n.starts_with("s_andn2_")) {
+            return both(x, invert(y));
+        }
+        if (n.starts_with("s_or_")) {
+            return either(x, y);
+        }
+        if (n.starts_with("s_orn2_")) {
+            return either(x, invert(y));
+        }
+        if (n.starts_with("s_nor_")) {
+            return invert(either(x, y));
+        }
+        if (n.starts_with("s_nand_")) {
+            return invert(both(x, y));
+        }
+        if (n.starts_with("s_xor_")) {
+            return different(x, y);
+        }
+        if (n.starts_with("s_xnor_")) {
+            return invert(different(x, y));
+        }
+        return fresh();
+    }
+    bool fewAtoms(Test b) const {
+        std::vector<unsigned> atoms, todo{b};
+        unsigned visited = 0;
+        while (!todo.empty()) {
+            auto f = todo.back();
+            todo.pop_back();
+            if (f < 2) {
+                continue;
+            }
+            auto [atom, lo, hi] = nodes[f];
+            if (!std::ranges::contains(atoms, atom)) {
+                atoms.push_back(atom);
+            }
+            if (++visited > 32 || atoms.size() > 4) {
+                return false;
+            }
+            todo.push_back(lo);
+            todo.push_back(hi);
+        }
+        return true;
+    }
+    static bool consistent(Known& all) {
+        if (std::ranges::any_of(all, [](auto x) { return x.first == unsigned(!x.second); })) {
+            return false;
+        }
+        std::erase_if(all, [](auto x) { return x.first < 2; });
+        std::ranges::sort(all);
+        all.erase(std::unique(all.begin(), all.end()), all.end());
+        return std::ranges::adjacent_find(all, [](auto a, auto b) { return a.first == b.first; }) ==
+               all.end();
+    }
+    bool search(Known all, unsigned& budget, std::set<Known>& impossible) const {
+        if (!consistent(all)) {
+            return false;
+        }
+        if (all.size() <= 1 || !budget) {
+            return true;
+        }
+        if (impossible.contains(all)) {
+            return false;
+        }
+        --budget;
+        unsigned top = ~0u;
+        for (auto item : all) {
+            top = std::min(top, nodes[item.first][0]);
+        }
+        for (bool high : {false, true}) {
+            auto part = all;
+            for (auto& item : part) {
+                item.first = split(item.first, top, high);
+            }
+            if (search(std::move(part), budget, impossible)) {
+                return true;
+            }
+        }
+        impossible.insert(std::move(all));
+        return false;
+    }
+    bool possible(Known conditions) const {
+        unsigned budget = 1u << 16;
+        std::set<Known> impossible;
+        return search(std::move(conditions), budget, impossible);
+    }
+    bool meet(const Known& conditions) const {
+        Known small;
+        for (auto item : conditions) {
+            if (fewAtoms(item.first)) {
+                small.push_back(item);
+            }
+        }
+        return (small.size() == conditions.size() || possible(std::move(small))) &&
+               possible(conditions);
+    }
+};
 struct DescriptorIndices {
     // Match memory_entry and memory_tail: a wide operation can visit unrelated
     // pool pages. Resolve each dword independently; a missing dword is null.
@@ -1345,7 +1605,30 @@ void guestWrite(device const GuestSpan* spans,ulong address,uint word){
         }
         return f.neg >> i & 1 ? "(-" + x + ")" : x;
     }
-    static string halfResult(Name op, VectorAlu f, bool high, const auto& read) {
+    static string halfNative(Name op, const std::array<string, 3>& args, bool clamp) {
+        if (op == "v_fma_f32" || op == "v_fmac_f32") {
+            auto fused = format("fma(half({}),half({}),half({}))", args[0], args[1], args[2]);
+            return clamp ? "saturate(" + fused + ")" : fused;
+        }
+        if (clamp) {
+            return {};
+        }
+        if (op == "v_add_f32") {
+            return format("(half({})+half({}))", args[0], args[1]);
+        }
+        if (op == "v_mul_f32") {
+            return format("(half({})*half({}))", args[0], args[1]);
+        }
+        if (op == "v_sub_f32") {
+            return format("(half({})-half({}))", args[0], args[1]);
+        }
+        if (op == "v_subrev_f32") {
+            return format("(half({})-half({}))", args[1], args[0]);
+        }
+        return {};
+    }
+    static string halfResult(Name op, VectorAlu f, bool high, const auto& read,
+                             bool native = false) {
         if (high) {
             f.select = f.selectHigh;
             f.neg = f.negHigh;
@@ -1363,7 +1646,16 @@ void guestWrite(device const GuestSpan* spans,ulong address,uint word){
             x = format("halfTurns({}, {})", args[0], op == "v_sin_f32" ? "true" : "false");
         }
         x = outputScale(x, f.modifier);
-        return format("narrow16({},hw[1])", f.clamp ? "saturate(" + x + ")" : x);
+        auto fallback = format("narrow16({},hw[1])", f.clamp ? "saturate(" + x + ")" : x);
+        if (native && !f.modifier) {
+            auto direct = halfNative(op, args, f.clamp);
+            if (!direct.empty()) {
+                // The native fused operation rounds once. For non-default
+                // modes retain the guest's explicit narrow16 conversion.
+                return format("((hw[1]&12u)==0u?uint(as_type<ushort>({})):({}))", direct, fallback);
+            }
+        }
+        return fallback;
     }
 
     static constexpr auto textureTable = R"(
@@ -2557,52 +2849,174 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
             }
         }
     }
-    bool originalCoverage(const RegisterValues& graph, const Operation& op) const {
-        auto n = op.machine.name();
-        if (n != (graph.wave64 ? "s_and_saveexec_b64" : "s_and_saveexec_b32")) {
-            return false;
+    struct LanePaths : LaneConditions {
+        std::vector<Test> reach, branch;
+        std::unordered_map<Value, Test> masks;
+        std::unordered_map<const Operation*, size_t> blockOf;
+        const RegisterValues& graph;
+        Test flag(Value id) {
+            auto [it, inserted] = masks.try_emplace(id);
+            if (inserted) {
+                it->second = fresh();
+            }
+            return it->second;
         }
-        auto src = std::get<ScalarAlu>(op.fields).src[0];
-        if (src.kind != Operand::scalar || src.value >= 126) {
-            return false;
+        Test read(const Operation& op, unsigned r) {
+            auto it = std::ranges::find(op.reads, r, &Binding::reg);
+            return it == op.reads.end() ? fresh() : flag(it->value);
         }
-        for (unsigned k = 0; k < (graph.wave64 ? 2u : 1u); ++k) {
-            auto input = std::ranges::find(graph.inputs, 126 + k, &Binding::reg);
-            auto v = termOf(lookup(op.reads, reg(src) + k));
-            if (input == graph.inputs.end() || v.source != input->value) {
-                return false;
+        Test input(const Operation& op, Operand a, unsigned k) {
+            if (a.kind == Operand::scalar && k < a.words) {
+                return read(op, reg(a) + k);
+            }
+            auto bits = immediateWord(a, k).bits;
+            return bits == 0u || bits == ~0u ? unsigned(bits == ~0u) : fresh();
+        }
+        Test scalarMask(const Operation& op, const ScalarAlu& f, Register r) {
+            auto n = op.machine.name();
+            if (r == condition) {
+                return fresh();
+            }
+            bool exec = r >= 126;
+            unsigned k = exec ? r - 126 : r - f.dst.value;
+            auto x = input(op, f.src[0], k);
+            if (n.contains("saveexec")) {
+                auto active = read(op, 126 + k);
+                return exec ? logic(n, active, x) : active;
+            }
+            if (n.contains("wrexec")) {
+                return logic(n, x, read(op, 126 + k));
+            }
+            return logic(n, x, input(op, f.src[1], k));
+        }
+        void instruction(const Operation& op, size_t b) {
+            blockOf[&op] = b;
+            auto scalar = std::get_if<ScalarAlu>(&op.fields);
+            auto compare = op.machine.name().starts_with("v_cmp");
+            for (auto dst : op.writes) {
+                if (dst.reg >= firstVector) {
+                    continue;
+                }
+                if (scalar) {
+                    masks[dst.value] = scalarMask(op, *scalar, dst.reg);
+                } else if (compare) {
+                    masks[dst.value] = both(read(op, 126 + (dst.reg & 1)), fresh());
+                }
             }
         }
-        return true;
-    }
-    bool helperSkip(const RegisterValues& graph, size_t from, size_t to) const {
-        auto& pred = graph.flow.blocks[from];
-        auto& ops = graph.bodies[from].operations;
-        if (pred.exit != Block::branch || pred.targets[0] != to || pred.targets[1] == to ||
-            ops.size() < 2) {
-            return false;
-        }
-        if (ops.back().machine.name() != "s_cbranch_execz") {
-            return false;
-        }
-        return originalCoverage(graph, ops[ops.size() - 2]);
-    }
-    void takeDescriptorEdge(const Body& body, unsigned edge) {
-        for (const auto& phi : body.merges) {
-            if (descriptorWords.contains(phi.result.value)) {
-                propagated[phi.result.value] = termOf(phi.arguments[edge]);
+        Test taken(const Operation& op) {
+            auto name = op.machine.name();
+            if (name.ends_with("scc1")) {
+                return read(op, condition);
             }
+            if (name.ends_with("scc0")) {
+                return invert(read(op, condition));
+            }
+            auto value = read(op, name.contains("exec") ? 126 : 106);
+            return name.ends_with("nz") ? value : invert(value);
+        }
+        void edge(Known& known, size_t from, size_t to) const {
+            auto& out = graph.flow.blocks[from];
+            known.emplace_back(reach[from], true);
+            if (out.exit == Block::branch && out.targets[0] != out.targets[1]) {
+                known.emplace_back(branch[from], out.targets[0] == to);
+            }
+        }
+        Test along(size_t from, size_t to) {
+            auto& out = graph.flow.blocks[from];
+            if (out.exit != Block::branch || out.targets[0] == out.targets[1]) {
+                return reach[from];
+            }
+            auto test = branch[from];
+            return both(reach[from], out.targets[0] == to ? test : invert(test));
+        }
+        void enter(size_t b) {
+            auto& preds = graph.flow.blocks[b].predecessors;
+            bool loop = std::ranges::any_of(preds, [&](auto q) { return reach[q] == ~0u; });
+            auto live = unsigned(b == 0);
+            for (auto q : preds) {
+                if (reach[q] != ~0u) {
+                    live = either(live, along(q, b));
+                }
+            }
+            reach[b] = live;
+            if (loop) {
+                return;
+            }
+            for (auto& phi : graph.bodies[b].merges) {
+                if (phi.result.reg >= firstVector) {
+                    continue;
+                }
+                Test mask = 0;
+                for (size_t k = 0; k < preds.size(); ++k) {
+                    mask = either(mask, both(along(preds[k], b), flag(phi.arguments[k])));
+                }
+                masks[phi.result.value] = mask;
+            }
+        }
+        explicit LanePaths(const RegisterValues& g)
+            : reach(g.bodies.size(), ~0u), branch(g.bodies.size()), graph(g) {
+            for (auto inputValue : g.inputs) {
+                if (inputValue.reg == 126 || inputValue.reg == 127) {
+                    masks[inputValue.value] = 1;
+                }
+            }
+            for (auto b : g.flow.order) {
+                enter(b);
+                auto& ops = g.bodies[b].operations;
+                for (auto& op : ops) {
+                    instruction(op, b);
+                }
+                if (g.flow.blocks[b].exit == Block::branch) {
+                    branch[b] = taken(ops.back());
+                }
+            }
+        }
+        void runs(const Operation& op, const Known& known) {
+            auto skips = known;
+            skips.emplace_back(reach.at(blockOf.at(&op)), true);
+            skips.emplace_back(read(op, 126), false);
+            if (meet(skips)) {
+                throw Error("a per-lane descriptor written where some lanes may keep the old one");
+            }
+        }
+    };
+    std::optional<LanePaths> paths;
+    using Known = LaneConditions::Known;
+    // A skip edge carrying no live lane can contain arbitrary descriptor
+    // values. Only propagate an origin when all feasible predecessors agree.
+    void takeDescriptorEdges(const Merge& merge, const std::vector<size_t>& live) {
+        if (live.empty() || live.size() == merge.arguments.size()) {
+            return;
+        }
+        auto source = termOf(merge.arguments.at(live.front()));
+        auto same = [&](size_t k) { return termOf(merge.arguments.at(k)) == source; };
+        if (std::ranges::all_of(live, same)) {
+            propagated.at(merge.result.value) = source;
         }
     }
     void takenDescriptors(const RegisterValues& graph) {
+        auto descriptor = [&](const Merge& m) { return descriptorWords.contains(m.result.value); };
         for (auto b : graph.flow.order) {
-            const auto& block = graph.flow.blocks[b];
-            if (block.predecessors.size() != 2 || graph.bodies[b].merges.empty()) {
+            auto& phis = graph.bodies[b].merges;
+            if (!std::ranges::any_of(phis, descriptor)) {
                 continue;
             }
-            for (unsigned i = 0; i < 2; ++i) {
-                if (helperSkip(graph, block.predecessors[i], b)) {
-                    takeDescriptorEdge(graph.bodies[b], 1 - i);
+            if (!paths) {
+                paths.emplace(graph);
+            }
+            auto& preds = graph.flow.blocks[b].predecessors;
+            std::vector<size_t> live;
+            for (size_t k = 0; k < preds.size(); ++k) {
+                Known edge;
+                paths->edge(edge, preds[k], b);
+                if (paths->possible(std::move(edge))) {
+                    live.push_back(k);
+                }
+            }
+            for (auto& phi : phis) {
+                if (descriptor(phi)) {
+                    takeDescriptorEdges(phi, live);
                 }
             }
         }
@@ -5480,8 +5894,6 @@ ulong attributeOffset(uint vid,uint iid,uint4 r,uint4 layout){
         return std::move(result);
     }
 };
-// A conditional GFX branch tests the mask for the whole wave. In particular a
-// wave64 program must not take two different edges on the two Apple SIMD groups.
 // A bitwise function of up to six scalar words, as a truth table. Lane masks
 // built by different instructions compare equal when they always hold the same
 // lanes, for example EXEC before a branch and after its restore.
@@ -5846,26 +6258,47 @@ class HalfWaves {
         }
         return next && next == input(op, rule.inputs[1], word, known) ? second : both;
     }
-    bool demand(const Operation& op, const Rule& rule) {
+    // Input i of word k, when the halves in next read the result.
+    bool demandInput(const Operation& op, const Rule& rule, unsigned k, unsigned i, uint8_t next,
+                     uint8_t stored) {
+        if (rule.inputs[i].kind != Operand::scalar) {
+            return false;
+        }
+        auto choice = choices.at(&op)[k];
+        bool used = choice == both || choice == (i ? second : first);
+        uint8_t halves = used ? next : 0;
+        if (rule.saves && i) {
+            halves |= stored;
+        }
+        return raise(lookup(op.reads, reg(rule.inputs[i]) + k), halves);
+    }
+    bool demandWord(const Operation& op, const Rule& rule, unsigned k) {
+        auto stored = needs[lookup(op.writes, rule.result.value + k)];
+        uint8_t next = rule.writesExec() ? needs[lookup(op.writes, exec + k)] : 0;
+        next |= rule.saves ? 0 : stored;
+        // SCC tells whether either word has a lane.
+        if (std::ranges::any_of(op.writes,
+                                [&](auto& w) { return w.reg == condition && needs[w.value]; })) {
+            next = 3;
+        }
+        bool changed = demandInput(op, rule, k, 0, next, stored);
+        changed |= demandInput(op, rule, k, 1, next, stored);
+        if (rule.select && next) {
+            changed |= raise(lookup(op.reads, condition), 3);
+        }
+        return changed;
+    }
+    bool demand(size_t block, const Operation& op) {
+        if (auto it = rules.find(&op); it != rules.end()) {
+            bool low = demandWord(op, it->second, 0);
+            return demandWord(op, it->second, 1) || low;
+        }
         bool changed = false;
-        bool tested = std::ranges::any_of(
-            op.writes, [&](auto& w) { return w.reg == condition && needs[w.value]; });
-        for (unsigned k = 0; k < 2; ++k) {
-            auto stored = needs[lookup(op.writes, rule.result.value + k)];
-            uint8_t next = rule.writesExec() ? needs[lookup(op.writes, exec + k)] : 0;
-            next |= rule.saves ? 0 : stored;
-            // SCC tells whether either word has a lane.
-            next |= tested ? 3 : 0;
-            auto choice = choices.at(&op)[k];
-            for (unsigned i = 0; i < 2; ++i) {
-                bool used = choice == both || choice == (i ? second : first);
-                if (rule.inputs[i].kind == Operand::scalar) {
-                    uint8_t halves = (used ? next : 0) | (rule.saves && i ? stored : 0);
-                    changed |= raise(lookup(op.reads, reg(rule.inputs[i]) + k), halves);
-                }
-            }
-            if (rule.select && next) {
-                changed |= raise(lookup(op.reads, condition), 3);
+        bool branch = follows(block) && &op == &program.bodies[block].operations.back();
+        for (auto& read : op.reads) {
+            if (read.reg <= condition) {
+                bool own = branch && read.reg / 2 == exec / 2;
+                changed |= raise(read.value, own ? 1u << (read.reg & 1) : readers(op, read.reg));
             }
         }
         return changed;
@@ -5873,18 +6306,7 @@ class HalfWaves {
     bool demand(size_t block) {
         bool changed = false;
         for (auto& op : program.bodies[block].operations | std::views::reverse) {
-            if (auto it = rules.find(&op); it != rules.end()) {
-                changed |= demand(op, it->second);
-                continue;
-            }
-            for (auto& read : op.reads) {
-                if (read.reg <= condition) {
-                    bool own = read.reg / 2 == exec / 2 && follows(block) &&
-                               &op == &program.bodies[block].operations.back();
-                    changed |=
-                        raise(read.value, own ? 1u << (read.reg & 1) : readers(op, read.reg));
-                }
-            }
+            changed |= demand(block, op);
         }
         for (auto& phi : scalars(program.bodies[block])) {
             for (auto v : phi.arguments) {
@@ -5959,37 +6381,45 @@ class HalfWaves {
             }
         }
     }
+    std::unordered_set<Value> written(size_t block) const {
+        std::unordered_set<Value> made;
+        for (auto& phi : scalars(program.bodies[block])) {
+            made.insert(phi.result.value);
+        }
+        for (auto& op : program.bodies[block].operations) {
+            for (auto& w : op.writes) {
+                if (w.reg <= condition) {
+                    made.insert(w.value);
+                }
+            }
+        }
+        return made;
+    }
+    void keepRead(size_t block, const std::unordered_set<Value>* made) {
+        for (auto& op : program.bodies[block].operations) {
+            for (auto& read : op.reads) {
+                if (read.reg <= condition) {
+                    reaches(read.value, block, made);
+                }
+            }
+        }
+        auto& preds = program.flow.blocks[block].predecessors;
+        for (auto& phi : scalars(program.bodies[block])) {
+            for (size_t i = 0; i < preds.size(); ++i) {
+                reaches(phi.arguments[i], preds[i], made);
+            }
+        }
+    }
     // Scalar words that hold a value some later instruction reads when control
     // enters each block, other than its own merges.
     void findLive() {
         std::vector<std::unordered_set<Value>> made(program.bodies.size());
         for (size_t id = 0; id < made.size(); ++id) {
-            for (auto& phi : scalars(program.bodies[id])) {
-                made[id].insert(phi.result.value);
-            }
-            for (auto& op : program.bodies[id].operations) {
-                for (auto& w : op.writes) {
-                    if (w.reg <= condition) {
-                        made[id].insert(w.value);
-                    }
-                }
-            }
+            made[id] = written(id);
         }
         live.resize(made.size());
         for (size_t id = 0; id < made.size(); ++id) {
-            for (auto& op : program.bodies[id].operations) {
-                for (auto& read : op.reads) {
-                    if (read.reg <= condition) {
-                        reaches(read.value, id, made.data());
-                    }
-                }
-            }
-            auto& preds = program.flow.blocks[id].predecessors;
-            for (auto& phi : scalars(program.bodies[id])) {
-                for (size_t i = 0; i < preds.size(); ++i) {
-                    reaches(phi.arguments[i], preds[i], made.data());
-                }
-            }
+            keepRead(id, made.data());
         }
     }
     // Follows a half without lanes through a region that hardware would take
@@ -6089,9 +6519,8 @@ class HalfWaves {
             for (auto& [v, t] : next) {
                 state[v] = t;
             }
-            return std::ranges::all_of(op.writes, [&](auto& w) {
-                return w.reg != exec + half || empty(state[w.value]);
-            });
+            return std::ranges::all_of(
+                op.writes, [&](auto& w) { return w.reg != exec + half || empty(state[w.value]); });
         }
         bool harmless() {
             if (!follow(region.branch, region.enter, {})) {
@@ -6200,7 +6629,10 @@ class HalfWaves {
         return it == choices.end() ? both : it->second[word];
     }
 };
+// A conditional GFX branch tests the mask for the whole wave. In particular a
+// wave64 program must not take two different edges on the two Apple SIMD groups.
 struct Compute : DescriptorIndices {
+    ComputeOptions options{};
     const Program& stage;
     const RegisterValues& values;
     MetalProgram result{};
@@ -6268,21 +6700,47 @@ struct Compute : DescriptorIndices {
         lines +=
             format("pc={}u;waiting={};break;}}case {}u:{{\n", next, guest ? "true" : "false", next);
     }
+    bool fencesUav = false;
+    bool writesUav() const {
+        for (auto& block : values.bodies) {
+            for (auto& op : block.operations) {
+                bool resource = std::holds_alternative<ImageAccess>(op.fields) ||
+                                std::holds_alternative<BufferAccess>(op.fields) ||
+                                (scheduled && std::holds_alternative<FlatAccess>(op.fields));
+                auto name = op.machine.name();
+                if (resource && (name.contains("store") || name.contains("atomic"))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    string guestBarrier() const {
+        constexpr Name local = "threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+        if (!fencesUav || nativeOptions().fence == NativeOptions::lds) {
+            return string(local);
+        }
+        if (nativeOptions().fence == NativeOptions::split) {
+            return string(deviceFence) + string(local);
+        }
+        return "threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup|mem_flags::"
+               "mem_texture);\n";
+    }
     void synchronize() {
         if (scheduled) {
             pause(true);
         } else {
-            lines += "threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+            lines += guestBarrier();
         }
     }
     // Rounds alternate between two sets of states. No lane can overwrite a
     // set before the barrier of the next round, when all have read it.
-    static string scheduler() {
+    string scheduler() const {
         return R"(
         default:done=true;break;}}
         if((tid%waveSize)==0u)states[odd][wave]=uint(done)*2u+uint(waiting);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        bool finished=true,blocked=true;
+        )" + guestBarrier() +
+               R"(bool finished=true,blocked=true;
         for(uint i=0u;i<waveCount;i++){
             finished=finished&&(states[odd][i]==2u);
             blocked=blocked&&(states[odd][i]!=0u);
@@ -6575,7 +7033,7 @@ struct Compute : DescriptorIndices {
         return pending;
     }
     void orderShared() {
-        if (!sharedBytes() || lanes > stage.waveSize || guestBarrier()) {
+        if (!sharedBytes() || lanes > stage.waveSize || hasGuestBarrier()) {
             return;
         }
         std::vector<std::vector<SharedUse>> after(values.bodies.size());
@@ -6773,9 +7231,13 @@ struct Compute : DescriptorIndices {
             return !i && (f.mode == VectorAlu::row || f.mode == VectorAlu::lanes) ? string("value")
                                                                                   : operand(a);
         };
-        auto low = halfResult(op, f, false, read);
+        bool native =
+            nativeOptions().half || (stage.stage == Program::cs &&
+                                     ((options.additional | nativeOptions().shaderBits) & 65536u));
+        auto low = halfResult(op, f, false, read, native);
         if (n.starts_with("v_pk_")) {
-            return store(f.dst, format("({}|({}<<16u))", low, halfResult(op, f, true, read)));
+            return store(f.dst,
+                         format("({}|({}<<16u))", low, halfResult(op, f, true, read, native)));
         }
         store(f.dst, place16(f, low, [&] { return operand(f.dst); }));
     }
@@ -6898,74 +7360,66 @@ struct Compute : DescriptorIndices {
     // move preserves the selectors of lanes which did not take that edge.
     std::unordered_set<Value> sampleSources, imageSources;
     std::unordered_set<unsigned> samplerLanes, imageLanes;
-    // A bit in a proof mask stands for equality with the first lane for
-    // one descriptor dword. AND collects requirements. A valid retry is
-    // exactly the original EXEC minus the lanes that matched every word.
-    struct Waterfall {
-        static constexpr unsigned unknown = ~0u, retry = 1u << 30;
-        unsigned required = 0;
-        std::unordered_map<Value, std::pair<Value, unsigned>> words;
-        std::array<unsigned, 128> conditions{};
-        explicit Waterfall() {
-            conditions.fill(unknown);
-            conditions[126] = conditions[127] = 0;
+    // Each equality is independent. Check the selection and retry on both
+    // halves of EXEC, including equivalent OR/AND-NOT and CMPX forms.
+    struct Waterfall : LaneConditions {
+        std::unordered_map<Value, std::pair<Value, Test>> words;
+        std::array<Test, 128> conditions{};
+        Test remaining = fresh(), required = remaining;
+        Waterfall() {
+            conditions.fill(~0u);
+            conditions[126] = conditions[127] = remaining;
         }
-        unsigned comparison(const Operation& op, const VectorAlu& f) const {
+        void add(Value id, Value lane) {
+            auto match = fresh();
+            words[id] = {lane, match};
+            required = both(required, match);
+        }
+        Test comparison(const Operation& op, const VectorAlu& f) {
             auto a = f.src[0], b = f.src[1];
             if (a.kind == Operand::vector) {
                 std::swap(a, b);
             }
             if (a.kind != Operand::scalar || b.kind != Operand::vector ||
                 f.mode != VectorAlu::plain || f.neg || f.absolute) {
-                return unknown;
+                return fresh();
             }
-            unsigned matched = 0;
+            Test matched = 1;
             for (unsigned k = 0; k < a.words; k++) {
                 auto it = words.find(lookup(op.reads, reg(a) + k));
                 if (it == words.end() || it->second.first != lookup(op.reads, reg(b) + k)) {
-                    return unknown;
+                    return fresh();
                 }
-                matched |= it->second.second;
+                matched = both(matched, it->second.second);
             }
             return matched;
         }
-        unsigned scalar(Name n, unsigned x, unsigned y, unsigned active) const {
-            if (n.starts_with("s_mov_b")) {
-                return x;
+        Test source(Operand a, unsigned k) {
+            if (a.kind != Operand::scalar) {
+                auto bits = immediateWord(a, k).bits;
+                if (bits == 0u || bits == ~0u) {
+                    return unsigned(bits == ~0u);
+                }
+                return fresh();
             }
-            if (n.starts_with("s_and_saveexec")) {
-                return active;
+            auto& x = conditions.at(a.value + k);
+            if (x == ~0u) {
+                x = fresh();
             }
-            if (n.starts_with("s_and_b")) {
-                return x | y;
-            }
-            if (n.starts_with("s_xor_b") &&
-                ((x == required && y == 0) || (x == 0 && y == required))) {
-                return retry;
-            }
-            if (n.starts_with("s_andn2_wrexec")) {
-                y = active;
-            }
-            if (n.starts_with("s_andn2_") && x == 0 && y == required) {
-                return retry;
-            }
-            return unknown;
+            return x;
         }
         void stepScalar(Name n, const ScalarAlu& f) {
             for (unsigned k = 0; k < f.dst.words; k++) {
-                auto get = [&](Operand a) {
-                    return a.kind == Operand::scalar ? conditions.at(a.value + k) : unknown;
-                };
-                auto x = get(f.src[0]), y = get(f.src[1]);
+                auto x = source(f.src[0], k), y = source(f.src[1], k);
                 auto& active = conditions.at(126 + k);
-                auto value = scalar(n, x, y, active);
-                if (n.starts_with("s_and_saveexec")) {
-                    active |= x;
+                auto& dst = conditions.at(f.dst.value + k);
+                if (n.contains("saveexec")) {
+                    dst = std::exchange(active, logic(n, active, x));
+                } else if (n.starts_with("s_andn2_wrexec")) {
+                    dst = active = both(x, invert(active));
+                } else {
+                    dst = logic(n, x, y);
                 }
-                if (n.starts_with("s_andn2_wrexec")) {
-                    active = value;
-                }
-                conditions.at(f.dst.value + k) = value;
             }
         }
         void step(const Operation& op) {
@@ -6975,19 +7429,20 @@ struct Compute : DescriptorIndices {
                 stepScalar(n, *f);
                 return;
             }
-            unsigned equality = unknown;
-            if (n.starts_with("v_cmp_eq_") || n.starts_with("v_cmpx_eq_")) {
-                equality = comparison(op, std::get<VectorAlu>(op.fields));
-            }
-            unsigned k = 0;
+            auto equal = n.starts_with("v_cmp_eq_") || n.starts_with("v_cmpx_eq_");
+            auto eq = equal ? comparison(op, std::get<VectorAlu>(op.fields)) : fresh();
             for (auto dst : op.writes) {
                 if (dst.reg < 128) {
-                    conditions[dst.reg] = equality | conditions[126 + (k++ & 1)];
+                    conditions[dst.reg] = both(eq, conditions[126 + (dst.reg & 1)]);
                 }
             }
         }
-        bool matches(unsigned value, bool wide) const {
-            return conditions[126] == value && (!wide || conditions[127] == value);
+        bool matches(Test expected, bool wide) const {
+            auto same = [&](Test x) {
+                return x != ~0u && !meet({{x, true}, {expected, false}}) &&
+                       !meet({{x, false}, {expected, true}});
+            };
+            return same(conditions[126]) && (!wide || same(conditions[127]));
         }
     };
     struct LaneFetch {
@@ -7014,8 +7469,7 @@ struct Compute : DescriptorIndices {
                 throw Error("partial lane descriptor load");
             }
             auto lane = std::get<VectorAlu>(read->fields).src[0];
-            proof.words[id] = {lookup(read->reads, reg(lane)), 1u << k};
-            proof.required |= 1u << k;
+            proof.add(id, lookup(read->reads, reg(lane)));
             matchedReads.insert(id);
         }
         return proof;
@@ -7051,7 +7505,7 @@ struct Compute : DescriptorIndices {
                 }
                 auto same = [&](Value a, Value b) { return sameMaskSource(a, b, k); };
                 if (std::ranges::equal(phi.arguments, exec->arguments, same)) {
-                    proof.conditions[phi.result.reg] = 0;
+                    proof.conditions[phi.result.reg] = proof.remaining;
                 }
             }
         }
@@ -7079,14 +7533,15 @@ struct Compute : DescriptorIndices {
                 checkSelected(proof, seen, width);
             }
             if (!op.writes.empty() && proof.words.contains(op.writes.front().value)) {
-                if (!proof.matches(0, values.wave64)) {
+                if (!proof.matches(proof.remaining, values.wave64)) {
                     throw Error("masked first lane descriptor read");
                 }
                 ++seen;
             }
             proof.step(op);
         }
-        if (!proof.matches(Waterfall::retry, values.wave64)) {
+        if (!proof.matches(proof.both(proof.remaining, proof.invert(proof.required)),
+                           values.wave64)) {
             throw Error("incorrect waterfall retry mask");
         }
     }
@@ -7099,31 +7554,6 @@ struct Compute : DescriptorIndices {
             if (lookup(part.writes, reg(dst) + k) != words[k]) {
                 throw Error("partial lane descriptor load");
             }
-        }
-    }
-    // A block reached on a lane path may write that path's value. A
-    // subsequent restriction of EXEC within it can leave an older value
-    // in the other lanes, even when the last write dominates the read.
-    void checkLaneWriter(const Operation& writer) const {
-        for (auto& body : values.bodies) {
-            auto at =
-                std::ranges::find_if(body.operations, [&](auto& op) { return &op == &writer; });
-            if (at == body.operations.end()) {
-                continue;
-            }
-            while (at != body.operations.begin()) {
-                auto& op = *--at;
-                if (!std::ranges::contains(op.writes, 126, &Binding::reg)) {
-                    continue;
-                }
-                auto n = op.machine.name();
-                if (n.starts_with("s_and") || n.starts_with("s_xor") || n.starts_with("v_cmpx_")) {
-                    throw Error(
-                        "a per-lane descriptor written where some lanes may keep the old one");
-                }
-                return;
-            }
-            return;
         }
     }
     bool laneAddressesMatch(const Operation& a, const Operation& b, unsigned delta) const {
@@ -7150,7 +7580,7 @@ struct Compute : DescriptorIndices {
         }
         return same(x.addr, y.addr) && uint32_t(x.offset) + delta == uint32_t(y.offset);
     }
-    void inspectLaneFetch(std::span<const Value> words, unsigned role) {
+    void inspectLaneFetch(std::span<const Value> words, unsigned role, const Known& known) {
         auto load = definition(words[0]);
         if (!load || !load->machine.name().starts_with("global_load_dword")) {
             return;
@@ -7161,7 +7591,7 @@ struct Compute : DescriptorIndices {
                 throw Error("partial lane descriptor load");
             }
             const auto& f = std::get<FlatAccess>(part->fields);
-            checkLaneWriter(*part);
+            paths->runs(*part, known);
             if (!laneAddressesMatch(*load, *part, 4 * i)) {
                 throw Error("misaligned lane descriptor loads");
             }
@@ -7182,17 +7612,7 @@ struct Compute : DescriptorIndices {
         }
         throw Error("lane descriptor merge without a block");
     }
-    void inspectLanePath(std::vector<Value> words, unsigned role, unsigned depth,
-                         unsigned& budget) {
-        if (!budget || depth > 8) {
-            throw Error("per-lane descriptor join limit");
-        }
-        --budget;
-        auto first = std::ranges::find_if(words, [&](auto v) { return joins.contains(v); });
-        if (first == words.end()) {
-            return inspectLaneFetch(words, role);
-        }
-        auto block = laneMergeBlock(*first);
+    void validateLaneJoin(size_t block, std::span<const Value> words) const {
         auto& order = values.flow.order;
         auto rank = [&](size_t b) { return std::ranges::find(order, b); };
         auto back = [&](size_t pred) { return rank(pred) >= rank(block); };
@@ -7203,25 +7623,52 @@ struct Compute : DescriptorIndices {
         if (std::ranges::any_of(words, other)) {
             throw Error("a descriptor joined in several blocks");
         }
-        auto phi = joins.at(*first);
-        for (size_t edge = 0; edge < phi->arguments.size(); edge++) {
+        for (auto id : words) {
+            auto op = definition(id);
+            if (op && rank(paths->blockOf.at(op)) >= rank(block)) {
+                throw Error("a descriptor partly joined by control flow");
+            }
+        }
+    }
+    void inspectLanePath(std::vector<Value> words, unsigned role, unsigned depth, unsigned& budget,
+                         const Known& known) {
+        if (!budget || depth > 8) {
+            throw Error("per-lane descriptor join limit");
+        }
+        --budget;
+        auto first = std::ranges::find_if(words, [&](auto v) { return joins.contains(v); });
+        if (first == words.end()) {
+            inspectLaneFetch(words, role, known);
+            std::unordered_set<Value> seen;
+            return visitLaneWriter(words.front(), role, seen, known);
+        }
+        auto block = laneMergeBlock(*first);
+        validateLaneJoin(block, words);
+        auto& preds = values.flow.blocks[block].predecessors;
+        for (size_t edge = 0; edge < preds.size(); ++edge) {
+            auto path = known;
+            paths->edge(path, preds[edge], block);
+            if (!paths->meet(path)) {
+                continue;
+            }
             auto branch = words;
             for (auto& id : branch) {
-                if (joins.contains(id) && joins.at(id)->arguments.size() == phi->arguments.size()) {
-                    id = joins.at(id)->arguments[edge];
+                if (joins.contains(id)) {
+                    id = joins.at(id)->arguments.at(edge);
                 }
             }
-            inspectLanePath(std::move(branch), role, depth + 1, budget);
+            inspectLanePath(std::move(branch), role, depth + 1, budget, path);
         }
     }
     std::unordered_map<const Operation*, unsigned> laneWriters;
-    void visitLaneWriter(Value id, unsigned role, std::unordered_set<Value>& seen) {
+    void visitLaneWriter(Value id, unsigned role, std::unordered_set<Value>& seen,
+                         const Known& known) {
         if (!seen.insert(id).second) {
             return;
         }
         if (joins.contains(id)) {
             for (auto arg : joins.at(id)->arguments) {
-                visitLaneWriter(arg, role, seen);
+                visitLaneWriter(arg, role, seen, known);
             }
             return;
         }
@@ -7236,12 +7683,12 @@ struct Compute : DescriptorIndices {
         if (name != "v_mov_b32" && name != "v_cndmask_b32") {
             return;
         }
-        checkLaneWriter(*op);
+        paths->runs(*op, known);
         laneWriters[op] = role;
         auto& f = std::get<VectorAlu>(op->fields);
         for (unsigned i = 0; i < (name == "v_cndmask_b32" ? 2u : 1u); ++i) {
             if (f.src[i].kind == Operand::vector) {
-                visitLaneWriter(lookup(op->reads, reg(f.src[i])), role, seen);
+                visitLaneWriter(lookup(op->reads, reg(f.src[i])), role, seen, known);
             }
         }
     }
@@ -7272,9 +7719,10 @@ struct Compute : DescriptorIndices {
             words.push_back(laneValue(op, src, k));
         }
         unsigned budget = 256;
-        inspectLanePath(std::move(words), role, 0, budget);
-        std::unordered_set<Value> seen;
-        visitLaneWriter(lookup(first->reads, reg(lane)), role, seen);
+        if (!paths) {
+            paths.emplace(values);
+        }
+        inspectLanePath(std::move(words), role, 0, budget, {{paths->reach[block], true}});
     }
     void inspectImageSources() {
         for (size_t block = 0; block < values.bodies.size(); block++) {
@@ -9277,9 +9725,32 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
 }
 )";
     bool usesBvh = false;
+    void emptyNode(const ImageAccess& f, bool wide) {
+        // With the structure builder off, never address an unbuilt node. The
+        // destination can overlap both the node type and the extent inputs.
+        lines += format("if(active){{uint kind={}&7u;uint4 "
+                        "hit=kind<4u?uint4(0x7f800000u,0x3f800000u,0u,0u):uint4(~0u);",
+                        component(f, 0, false));
+        if (nativeOptions().shadow) {
+            lines += format("float extent={};float t=extent*0.996f;t=t<1e38f?t:1e38f;",
+                            component(f, wide ? 2 : 1, true));
+            lines += "if(t>0.0f&&t<extent){if(kind<4u)hit=as_type<uint4>(float4(t,1.0f,0.25f,0.25f)"
+                     ");else if(kind<6u)hit.x=8u;}";
+        }
+        writeNode(f);
+    }
+    void writeNode(const ImageAccess& f) {
+        for (unsigned k = 0; k < 4; ++k) {
+            lines += format("{}=hit[{}];\n", operand(f.data, k), k);
+        }
+        lines += "}\n";
+    }
     void intersectRay(const ImageAccess& f, bool wide) {
         if (f.a16 || f.data.words != 4 || f.resource.kind != Operand::scalar) {
             throw Error("unsupported BVH intersection operands");
+        }
+        if (!nativeOptions().builder) {
+            return emptyNode(f, wide);
         }
         usesBvh = true;
         result.globalMemory = true;
@@ -9295,10 +9766,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
                         operand(f.resource), operand(f.resource, 1), component(f, 0, false),
                         wide ? component(f, 1, false) : "0u", component(f, start, true),
                         vector(start + 1), vector(start + 4), vector(start + 7));
-        for (unsigned k = 0; k < 4; ++k) {
-            lines += format("{}=hit[{}];\n", operand(f.data, k), k);
-        }
-        lines += "}\n";
+        writeNode(f);
     }
     void emit(const Operation& op, const ImageAccess& f) {
         if (!f.tfe && !f.lwe && op.machine.name().starts_with("image_bvh")) {
@@ -9557,6 +10025,32 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         return;
         )";
     }
+    static bool coherentLoad(const Operation& op) {
+        auto n = op.machine.name();
+        if (auto f = std::get_if<BufferAccess>(&op.fields)) {
+            return n.starts_with("buffer_load") && (f->cache.glc || f->cache.dlc);
+        }
+        if (auto f = std::get_if<FlatAccess>(&op.fields)) {
+            return n.starts_with("global_load") && (f->cache.glc || f->cache.dlc);
+        }
+        return false;
+    }
+    static constexpr Name deviceFence =
+        "atomic_thread_fence(mem_flags::mem_device,memory_order_acq_rel,memory_scope_device);\n";
+    void emitOperation(const Operation& op) {
+        // Builder waves can be divergent. Use a memory fence, not a group
+        // rendezvous, around their atomic accesses and before coherent loads.
+        bool builder = options.builder && nativeOptions().builder;
+        auto n = op.machine.name();
+        bool fenced = builder && (n.starts_with("buffer_atomic") || n.starts_with("global_atomic"));
+        if (fenced || (builder && coherentLoad(op))) {
+            lines += deviceFence;
+        }
+        std::visit([&](auto& f) { emit(op, f); }, op.fields);
+        if (fenced) {
+            lines += deviceFence;
+        }
+    }
     void body(size_t index) {
         const auto& block = values.flow.blocks.at(index);
         auto& ops = values.bodies.at(index).operations;
@@ -9571,7 +10065,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         }
         for (auto& op : ops) {
             current = &op;
-            std::visit([&](auto& f) { emit(op, f); }, op.fields);
+            emitOperation(op);
             if (std::ranges::any_of(op.writes,
                                     [](const auto& w) { return w.reg == 126 || w.reg == 127; })) {
                 lines += "active=((s[126u+halfWave]>>(tid&31u))&1u)!=0u;\n";
@@ -9703,14 +10197,14 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
             bindAddressRoot(root);
         }
     }
-    bool guestBarrier() const {
+    bool hasGuestBarrier() const {
         return std::ranges::any_of(values.bodies, [](auto& body) {
             return std::ranges::any_of(body.operations,
                                        [](auto& op) { return op.machine.name() == "s_barrier"; });
         });
     }
     void groupLayout() {
-        if (stage.waveSize != 64 || lanes <= 64 || sharedBytes() || guestBarrier()) {
+        if (stage.waveSize != 64 || lanes <= 64 || sharedBytes() || hasGuestBarrier()) {
             return;
         }
         // Independent waves must never share a Metal group barrier: control
@@ -9782,7 +10276,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         waves = several ? (lanes + stage.waveSize - 1) / stage.waveSize : 1;
         separateHalves();
         // Waves that never stop for one another need no common rounds.
-        scheduled = several && (halves ? halves->meet() : guestBarrier());
+        scheduled = several && (halves ? halves->meet() : hasGuestBarrier());
         if (scheduled && lanes % stage.waveSize) {
             throw Error("partial multiwave group");
         }
@@ -9808,6 +10302,12 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         }
     }
     unsigned directBufferLimit() const {
+        if (!result.querySources.empty()) {
+            return 14;
+        }
+        if (options.rayCounters) {
+            return 22;
+        }
         if (result.imageWords) {
             return 23;
         }
@@ -9831,6 +10331,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
     MetalProgram run() {
         trackWords(values);
         prepare();
+        fencesUav = writesUav();
         for (auto i : values.flow.order) {
             body(i);
         }
@@ -9874,38 +10375,24 @@ using namespace metal;
     }
 };
 } // namespace
+uint64_t nativeOptionKey() {
+    return nativeOptions().key();
+}
 bool quadMaskEnabled() {
-    static const bool enabled = [] {
-        auto flag = std::getenv("BAREMETAL_SAMPLE_MASK");
-        return flag && Name(flag) == "1";
-    }();
+    static const bool enabled = numericSwitch(option("BAREMETAL_SAMPLE_MASK"));
     return enabled;
 }
 bool earlyDepthEnabled() {
-    // The pinned profile and the library's default both set bit 1024.
-    static const bool enabled = [] {
-        auto value = std::getenv("BAREMETAL_SHADER_OPT");
-        if (!value) {
-            return true;
-        }
-        Name input = value;
-        constexpr Name space = " \t\n\r";
-        if (input.find_first_not_of(space) == Name::npos) {
-            return false;
-        }
-        input.remove_prefix(input.find_first_not_of(space));
-        input = input.substr(0, input.find_last_not_of(space) + 1);
-        bool hex = input.starts_with("0x");
-        uint32_t bits = 0;
-        auto end = input.data() + input.size();
-        auto [ptr, ec] = std::from_chars(input.data() + (hex ? 2 : 0), end, bits, hex ? 16 : 10);
-        return ec == std::errc{} && ptr == end && (bits & 1024) != 0;
-    }();
-    return enabled;
+    return (nativeOptions().shaderBits & 1024u) != 0;
 }
 MetalProgram computeProgram(const Program& stage, const RegisterValues& values,
                             const RasterWidths* link) {
+    return computeProgram(stage, values, link, {});
+}
+MetalProgram computeProgram(const Program& stage, const RegisterValues& values,
+                            const RasterWidths* link, ComputeOptions options) {
     Compute emit(stage, values);
+    emit.options = options;
     emit.link = link;
     return emit.run();
 }

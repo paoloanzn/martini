@@ -88,6 +88,40 @@ std::array<size_t, 4> heldByKind();
 std::array<size_t, 3> readBacks();
 std::vector<std::string_view> unreadStages(std::span<const Bytecode, 16> pieces);
 void dumpDescription(unsigned slot, const void* desc);
+struct GraphicsSettings;
+struct ShaderStats {
+    struct Counts {
+        uint64_t pipelines = 0, cached = 0, putOff = 0, meshOverLimit = 0, refusedPastCap = 0,
+                 meshSplit = 0, formsLate = 0, shaderHits = 0, shaderMisses = 0;
+        std::vector<std::pair<std::string, uint64_t>> refused;
+        uint64_t refusals() const;
+    };
+    void made(bool split = false);
+    void hit();
+    void deferred();
+    void translated(bool cached, bool form);
+    void refuse(std::string_view what, std::string_view reason);
+    void meshLimit(std::string_view name, unsigned bytes);
+    Counts snapshot() const;
+
+  private:
+    mutable std::mutex lock_;
+    Counts counts_;
+    std::unordered_set<std::string> meshLimits_;
+};
+ShaderStats& shaderStats();
+struct RayCount {
+    static constexpr unsigned walks = 8, words = 256, programs = 32;
+    uint32_t rays = 0;
+    uint64_t hits = 0;
+    double share = 0, mean = 0;
+    std::array<double, 3> at{};
+    static RayCount of(std::span<const uint32_t> data);
+};
+void noteRayCounts(std::span<const uint32_t> data);
+void registerSecondForm(std::string_view hash);
+bool secondFormSelected(std::string_view hash, bool enabled, size_t phase = 0);
+std::optional<std::string> secondFormsByPlace();
 struct RasterStage;
 struct ComputePipeline;
 struct PipelineShader;
@@ -147,6 +181,10 @@ struct PipelineShader {
     bool linkedReady(const PipelineShader* pixel, bool memoryOnly = false) const;
     MetalShader native() const;
     MetalShader nativeThreads() const;
+    MetalShader nativeSecond(const MetalShader& first, bool threadCounts = false) const;
+    std::optional<unsigned> rayCounterBase() const;
+    void checkRectangle(const GraphicsSettings& settings, bool guessed = false) const;
+    void checkMesh(const LinkedShaders& linked) const;
     MetalShader nativeRect() const;
     MetalShader translate(const ShaderForm& form) const;
     bool cached(const ShaderForm& form) const;
@@ -228,6 +266,7 @@ struct Pipeline {
     std::vector<uint8_t> root;
     std::vector<ShaderRef> shaders;
     bool compute = false, hasGraphics = false, guessed = false;
+    void checkGraphicsBindings() const;
     ShaderRef computeShader() const;
     ShaderRef hitShading() const;
     bool walksInSoftware() const;

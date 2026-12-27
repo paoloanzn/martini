@@ -24,11 +24,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <format>
 #include <mach/mach_time.h>
 #include <mach/mach_vm.h>
+#include <map>
 #include <ranges>
 #include <set>
+#include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 
 namespace martini::xbox {
@@ -657,17 +661,18 @@ struct TextureProbe {
         backoff = 0;
         loaded = true;
     }
-    bool changed(const ResourceDesc& desc, const TextureLayout& layout, uint64_t address,
-                 std::vector<uint8_t>& snapshot, ProbeRound& round, bool notified) {
+    bool needsRead(const ResourceDesc& desc, const TextureLayout& layout, uint64_t address,
+                   ProbeRound& round, bool notified) {
         // Always consume the write journal first. A reported page overrides
         // frame throttling, even for an otherwise cold, unreadable mip.
         residentBytes = layout.size;
         seriesX = round.seriesX;
         notified |= std::exchange(forceWhole, false);
         notified |= textureWrittenSince(cursor, address, layout.size);
-        if (loaded && !notified && !due(desc, layout, address, round)) {
-            return false;
-        }
+        return !loaded || notified || due(desc, layout, address, round);
+    }
+    bool readChanged(const ResourceDesc& desc, const TextureLayout& layout, uint64_t address,
+                     std::vector<uint8_t>& snapshot, uint64_t serial) {
         skipped = 0;
         snapshot.resize(layout.size);
         sparse = !read(address, snapshot, sparse);
@@ -680,7 +685,7 @@ struct TextureProbe {
             return false;
         }
         newContent(desc, hash, sample(desc, layout, address, snapshot),
-                   std::ranges::all_of(snapshot, [](uint8_t v) { return !v; }), round.serial);
+                   std::ranges::all_of(snapshot, [](uint8_t v) { return !v; }), serial);
         return true;
     }
 };
@@ -818,6 +823,32 @@ struct TextureCharge {
         live->fetch_sub(bytes, std::memory_order_relaxed);
     }
 };
+// Two generations per backing. Fit ranges before looking up the view;
+// draw tables retain evicted child views until the command completes.
+struct ImageViews {
+    using Key = std::array<NSUInteger, 8>;
+    std::map<Key, id<MTLTexture>> hot, cold;
+    void clear() {
+        hot.clear();
+        cold.clear();
+    }
+    id<MTLTexture> get(const Key& key, const auto& make) {
+        if (auto hit = hot.find(key); hit != hot.end()) {
+            return hit->second;
+        }
+        auto previous = cold.extract(key);
+        id<MTLTexture> view = previous.empty() ? make() : previous.mapped();
+        if (!view) {
+            throw shader::Error("compute image view");
+        }
+        if (hot.size() >= 128) {
+            hot.swap(cold);
+            hot.clear();
+        }
+        hot.emplace(key, view);
+        return view;
+    }
+};
 struct Payload {
     uint32_t stride = 0;
     std::vector<IndirectArgument> arguments;
@@ -835,7 +866,7 @@ struct Payload {
     HeapDesc heap{};
     id<MTLTexture> texture = nil;
     std::map<std::array<unsigned, 4>, id<MTLTexture>> targetViews;
-    std::map<std::array<NSUInteger, 7>, id<MTLTexture>> imageViews;
+    ImageViews imageViews;
     std::shared_ptr<TextureCharge> textureBytes, twinBytes;
     std::shared_ptr<DepthTwin> twin;
     void forgetTwin() {
@@ -1069,6 +1100,22 @@ class GraphicsDevice {
     std::array<uint64_t, 24> allocators_{};
     std::array<uint64_t, 160> lists_{}, newLists_{};
     id<MTLDevice> metal_ = nil;
+    id<MTLBuffer> rayCounters_ = nil;
+    std::mutex rayLock_;
+    id<MTLBuffer> rayCounters() {
+        std::scoped_lock guard(rayLock_);
+        if (!rayCounters_) {
+            constexpr uint64_t bytes = 65536 * sizeof(uint32_t);
+            rayCounters_ = allocateBuffer(metal_, events_, Owner::descriptor, bytes);
+            if (!rayCounters_) {
+                throw shader::Error("ray counter buffer");
+            }
+            std::memset(rayCounters_.contents, 0, bytes);
+            rayCounters_.label = @"Martini query counters";
+        }
+        return rayCounters_;
+    }
+    MetalBackend backend_;
     std::atomic_bool newer_ = false, removed_ = false;
     std::shared_ptr<Events> events_;
     std::shared_ptr<UploadBlocks> uploadBlocks_ = std::make_shared<UploadBlocks>();
@@ -1077,6 +1124,9 @@ class GraphicsDevice {
     std::stop_source shutdown_;
     std::unordered_map<Object*, std::shared_ptr<Object>> objects_;
     dispatch_group_t callbacks_ = dispatch_group_create();
+    // Trace handlers only own Events. A lost command must not keep the
+    // guest alive solely for a GPU timestamp which will never arrive.
+    dispatch_group_t traceCallbacks_ = dispatch_group_create();
     PipelineCompiler compiler_;
     // Compare the guest's command stream with Metal encoding. A list can
     // legally be reset before submission or executed more than once.
@@ -1247,9 +1297,13 @@ class GraphicsDevice {
         std::scoped_lock guard(self.lock_);
         if (!self.metal_) {
             self.metal_ = MTLCreateSystemDefaultDevice();
+            if (self.metal_ && !self.backend_.open(self.metal_)) {
+                self.metal_ = nil;
+            }
             if (self.metal_) {
                 self.compiler_.open(self.metal_, self.events_, self.host_.diagnostic());
                 self.shaders_.files = self.compiler_.files();
+                self.precompileGate();
             }
         }
         if (!self.metal_) {
@@ -1347,7 +1401,7 @@ class GraphicsDevice {
         auto queue = std::make_shared<Record>();
         queue->value = desc->kind;
         queue->data().desc = *desc;
-        queue->data().queue = [self.metal_ newCommandQueue];
+        queue->data().queue = self.backend_.makeQueue();
         if (!queue->data().queue) {
             return fail;
         }
@@ -1415,12 +1469,15 @@ class GraphicsDevice {
         return 0;
     }
     void track(id<MTLCommandBuffer> command, uint64_t frame) {
+        if (backend_.traceFails(frame, false) && !command.label) {
+            command.label = [NSString stringWithFormat:@"guest frame %llu", frame];
+        }
         if (events_) {
-            trackCompletion(events_, command, nil, frame, callbacks_, ++command_, false);
+            trackCompletion(events_, command, nil, frame, traceCallbacks_, ++command_, false);
         }
     }
     id<MTLCommandBuffer> guestCommand(id<MTLCommandQueue> queue) const {
-        if (!inspectWork_ || !host_.diagnostic()) {
+        if ((!inspectWork_ || !host_.diagnostic()) && !backend_.traceFails(frame_.load(), true)) {
             return [queue commandBuffer];
         }
         auto desc = [MTLCommandBufferDescriptor new];
@@ -1428,7 +1485,8 @@ class GraphicsDevice {
         return [queue commandBufferWithDescriptor:desc];
     }
     void labelWork(id<MTLCommandEncoder> encoder, const Pipeline& pipeline) const {
-        if (!inspectWork_ || !host_.diagnostic()) {
+        if (!backend_.tracesFills() && (!inspectWork_ || !host_.diagnostic()) &&
+            !backend_.traceFails(frame_.load(), false)) {
             return;
         }
         auto label = [NSMutableString stringWithString:pipeline.compute ? @"compute" : @"render"];
@@ -1438,6 +1496,9 @@ class GraphicsDevice {
             }
         }
         encoder.label = label;
+        if (backend_.tracesFills()) {
+            backend_.namePipeline(uint32_t(uintptr_t(&pipeline)), label.UTF8String);
+        }
     }
     static void encoderErrors(NSError* error) {
         for (id<MTLCommandBufferEncoderInfo> item in error
@@ -1453,7 +1514,8 @@ class GraphicsDevice {
         if (removed_.exchange(true)) {
             return;
         }
-        if (host_.diagnostic()) {
+        if (host_.diagnostic() || backend_.traceFails(frame_.load(), false) ||
+            backend_.tracesFills()) {
             auto error = work.error;
             encoderErrors(error);
             std::fprintf(stderr, "Metal guest command failed %s status=%lu error=%ld %.240s\n",
@@ -1503,24 +1565,26 @@ class GraphicsDevice {
                 }
                 for (auto& point : points) {
                     [command encodeSignalEvent:point.event value:point.raw];
+                    MetalQueue::owe(command, point.event, point.raw);
                 }
             }
             self.track(command, self.frame_.load());
             auto callbacks = self.callbacks_;
             dispatch_group_enter(callbacks);
-            [command addCompletedHandler:^(id<MTLCommandBuffer> work) {
-                if (work.status != MTLCommandBufferStatusCompleted) {
+            MetalQueue::onRetire(command, ^(id<MTLCommandBuffer> work) {
+                if (work && work.status != MTLCommandBufferStatusCompleted) {
                     fence->data().device->commandFailed(work);
                     fence->data().reached.notify_all();
                 } else if (write) {
                     publish(fence.get(), fence->data().fenceTimeline->completed());
                 }
                 dispatch_group_leave(callbacks);
-            }];
+            });
             if (write) {
                 self.dependencies_.signal(command);
             } else {
                 auto point = timeline.encodeWait(value);
+                MetalQueue::trackEvent(point.event);
                 self.dependencies_.wait(command, point.event, point.raw);
             }
         }
@@ -1960,7 +2024,8 @@ class GraphicsDevice {
         auto& p = recording(list);
         std::scoped_lock lock(p.lock);
         p.bindings.colors = std::move(colors);
-        p.bindings.depth = std::move(dsv);
+        static const bool noDepth = std::getenv("BAREMETAL_DEBUG_NO_DEPTH_ATTACH") != nullptr;
+        p.bindings.depth = noDepth ? decltype(dsv){} : std::move(dsv);
     }
     static void clear(Object* list, ClearTarget action, uint32_t count, const TargetRect* rects) {
         if (!action.view.resource || count > 65536 || (count && !rects)) {
@@ -2183,6 +2248,56 @@ class GraphicsDevice {
         slots[47] = host_.method("ii>v", indexBuffer);
         slots[48] = host_.method("iwwi>v", vertexBuffers);
     }
+    bool skippedDraw(const Pipeline& pipeline, ShaderWork::Kind kind) const {
+        static const bool indexed = std::getenv("BAREMETAL_DEBUG_ONLY_INDEXED") != nullptr;
+        static const bool alternate = std::getenv("BAREMETAL_SKIP_DRAWS_ALTERNATE") != nullptr;
+        static const auto hashes = [] {
+            auto input = std::getenv("BAREMETAL_SKIP_DRAWS");
+            return parseSkipHashes(input ? input : "");
+        }();
+        if (kind == ShaderWork::draw && indexed) {
+            return true;
+        }
+        if (hashes.empty() || (alternate && presents_.load(std::memory_order_relaxed) % 2)) {
+            return false;
+        }
+        return pipeline.hasShader(hashes);
+    }
+    static auto depthSuffixes() {
+        std::vector<std::pair<std::string, bool>> suffixes;
+        auto input = std::getenv("BAREMETAL_DEBUG_DEPTH_ALWAYS");
+        std::string_view text = input ? input : "";
+        while (!text.empty()) {
+            auto split = text.find(',');
+            auto h = text.substr(0, split);
+            text.remove_prefix(split == text.npos ? text.size() : split + 1);
+            bool write = h.ends_with("+w");
+            if (write) {
+                h.remove_suffix(2);
+            }
+            if (!h.empty()) {
+                suffixes.emplace_back(h, write);
+            }
+        }
+        return suffixes;
+    }
+    static void depthOverride(Pipeline& program) {
+        static const auto list = depthSuffixes();
+        if (list.empty() || program.compute) {
+            return;
+        }
+        for (auto& stage : program.shaders) {
+            auto it = std::ranges::find_if(
+                list, [&](auto& entry) { return stage->hash.ends_with(entry.first); });
+            if (it != list.end()) {
+                auto& depth = program.settings.depth;
+                depth[0] = 1;
+                depth[1] = it->second;
+                depth[2] = 8;
+                return;
+            }
+        }
+    }
     static void issue(Object* list, ShaderWork::Kind kind, std::array<uint32_t, 5> args,
                       IndirectRecords records = {}) {
         auto& p = recording(list);
@@ -2192,7 +2307,7 @@ class GraphicsDevice {
             return;
         }
         auto& program = *p.pipeline->data().program;
-        if (program.skipped()) {
+        if (program.skipped() || (!program.compute && p.device->skippedDraw(program, kind))) {
             return;
         }
         if (program.compute != (kind == ShaderWork::dispatch)) {
@@ -2202,6 +2317,7 @@ class GraphicsDevice {
         ShaderWork work{kind, args, p.pipeline, p.bindings, {}, std::move(records)};
         auto* base = program.compute ? p.commands.compute : p.commands.graphics;
         std::copy_n(base, work.inlineRoot.size(), work.inlineRoot.begin());
+        p.device->traceRootMemory(work);
         p.device->recorded_.add(work);
         p.operations.emplace_back(std::move(work));
     }
@@ -2707,6 +2823,110 @@ class GraphicsDevice {
         resources_[11] = host_.method("i>i", +[](Object* obj) { return obj->data().address; });
         resources_[14] = host_.method("iii>w", properties);
         host_.requireMethods(resources_, "D3D12Resource");
+    }
+    // gfx.rs::encode_color_clear_rects. Queues execute independently; share
+    // scratch across ordered commands only, retaining it through completion.
+    struct ClearScratch {
+        id<MTLTexture> tex = nil;
+        std::unique_ptr<Allocation> charge;
+    };
+    std::mutex clearCacheLock_;
+    using ClearKey = std::array<NSUInteger, 4>;
+    std::map<ClearKey, std::shared_ptr<ClearScratch>> clearCache_;
+    void trimClearCache() {
+        if (clearCache_.size() < 64) {
+            return;
+        }
+        for (auto& [_, old] : clearCache_) {
+            if (old->charge) {
+                old->charge->defer();
+            }
+        }
+        clearCache_.clear();
+    }
+    id<MTLTexture> clearScratch(id<MTLCommandBuffer> command, MTLPixelFormat format, size_t w,
+                                size_t h) {
+        auto width = std::bit_ceil(w), height = std::bit_ceil(h);
+        ClearKey key{reinterpret_cast<NSUInteger>((__bridge void*)command.commandQueue), format,
+                     width, height};
+        std::scoped_lock lock(clearCacheLock_);
+        auto it = clearCache_.find(key);
+        if (it == clearCache_.end()) {
+            auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                        width:width
+                                                                       height:height
+                                                                    mipmapped:NO];
+            d.storageMode = MTLStorageModePrivate;
+            d.usage = MTLTextureUsageRenderTarget;
+            auto entry = std::make_shared<ClearScratch>();
+            entry->tex = [metal_ newTextureWithDescriptor:d];
+            if (!entry->tex) {
+                return nil;
+            }
+            if (events_ && events_->enabled()) {
+                entry->charge =
+                    std::make_unique<Allocation>(*events_, Owner::target, entry->tex.allocatedSize);
+            }
+            trimClearCache();
+            it = clearCache_.emplace(key, entry).first;
+        }
+        auto held = it->second;
+        auto events = events_;
+        [command addCompletedHandler:^(id<MTLCommandBuffer>) {
+            (void)events;
+            (void)held;
+        }];
+        return held->tex;
+    }
+    // gfx.rs::detile_from_pool / detile_batch. Each grid point is one
+    // format element (a 4x4 block for BC). The same XG bit equations drive
+    // DetilePlan::offset and this kernel, including the packed tail.
+    std::once_flag detileOnce_;
+    id<MTLComputePipelineState> detileState_ = nil;
+    id<MTLComputePipelineState> detileState() {
+        std::call_once(detileOnce_, [this] {
+            static constexpr auto source = R"msl(
+#include <metal_stdlib>
+using namespace metal;
+struct Mip {
+    ulong start, limit, destination;
+    uint row, bytes, blockW, blockH, shift, blocks, tailX, tailY, baseXor, rotateNibbles;
+    uint xBits[12], yBits[12];
+};
+kernel void untile(device const uchar* src [[buffer(0)]], device uchar* dst [[buffer(1)]],
+                   constant Mip& m [[buffer(2)]], uint2 id [[thread_position_in_grid]]) {
+    uint x = id.x + m.tailX, y = id.y + m.tailY, bits = m.baseXor;
+    for (uint i = 0; i < 12; ++i) {
+        if ((x >> i) & 1u) bits ^= m.xBits[i];
+        if ((y >> i) & 1u) bits ^= m.yBits[i];
+    }
+    ulong tile = ulong(y / m.blockH) * m.blocks + x / m.blockW;
+    ulong offset = m.start + (tile << m.shift) + bits;
+    ulong outAt = m.destination + ulong(id.y) * m.row + ulong(id.x) * m.bytes;
+    if (offset > m.limit || m.limit - offset < m.bytes) return;
+    if (m.rotateNibbles) {
+        uint v = src[offset] | (uint(src[offset + 1]) << 8);
+        dst[outAt] = uchar((v << 4) | (v >> 12));
+        dst[outAt + 1] = uchar(v >> 4);
+        return;
+    }
+    for (uint i = 0; i < m.bytes; ++i) dst[outAt + i] = src[offset + i];
+}
+)msl";
+            NSError* failure = nil;
+            auto library = [metal_ newLibraryWithSource:[NSString stringWithUTF8String:source]
+                                                options:nil
+                                                  error:&failure];
+            auto fn = [library newFunctionWithName:@"untile"];
+            if (fn) {
+                detileState_ = [metal_ newComputePipelineStateWithFunction:fn error:&failure];
+            }
+            if (!detileState_) {
+                std::fprintf(stderr, "Metal texture detile unavailable: %s\n",
+                             failure.localizedDescription.UTF8String ?: "missing kernel");
+            }
+        });
+        return detileState_;
     }
     struct TexturePlacement {
         uint64_t address;
@@ -3809,6 +4029,7 @@ class GraphicsDevice {
             }
         }
         if (!program.shaders.empty()) {
+            depthOverride(program);
             startKnownPipeline(obj);
         }
         return expose(std::move(obj), pipelines_.data(), out);
@@ -3889,6 +4110,7 @@ class GraphicsDevice {
                 std::fprintf(stderr, "unknown graphics variant tag=%u\n", tag);
             }
         }
+        depthOverride(*obj->program);
         return self.expose(std::move(obj), self.pipelines_.data(), out);
     }
     static void setPipeline(Object* list, Object* pipeline) {
@@ -4132,10 +4354,7 @@ class GraphicsDevice {
             }
             auto size =
                 (data.resource.width + extra + vm_page_size - 1) & ~size_t(vm_page_size - 1);
-            data.buffer = [metal_ newBufferWithBytesNoCopy:reinterpret_cast<void*>(address - extra)
-                                                    length:size
-                                                   options:MTLResourceStorageModeShared
-                                               deallocator:nil];
+            data.buffer = backend_.alias(reinterpret_cast<void*>(address - extra), size);
             trackBuffer(data.buffer);
             data.bufferOffset = extra;
         }
@@ -4315,8 +4534,39 @@ class GraphicsDevice {
         }
         return result;
     }
+    struct GateRing {
+        std::mutex lock;
+        std::vector<id<MTLBuffer>> ready;
+        id<MTLBuffer> take(size_t bytes) {
+            std::scoped_lock guard(lock);
+            auto pos = std::ranges::find_if(ready, [&](auto b) { return b.length >= bytes; });
+            if (pos == ready.end()) {
+                return nil;
+            }
+            auto result = *pos;
+            *pos = ready.back();
+            ready.pop_back();
+            return result;
+        }
+        void put(id<MTLBuffer> buffer) {
+            std::scoped_lock guard(lock);
+            ready.push_back(buffer);
+        }
+    };
+    std::shared_ptr<GateRing> gates_ = std::make_shared<GateRing>();
     std::mutex indirectLock_;
     id<MTLComputePipelineState> filter_ = nil;
+    void precompileGate() {
+        // Pre-warm once at device creation. A compiler refusal must not keep
+        // direct draws from running; report it if an indirect gate is used.
+        try {
+            (void)recordFilter();
+        } catch (const shader::Error& e) {
+            if (host_.diagnostic()) {
+                std::fprintf(stderr, "Metal indirect gate: %s\n", e.what());
+            }
+        }
+    }
     id<MTLComputePipelineState> recordFilter() {
         std::scoped_lock lock(indirectLock_);
         if (filter_) {
@@ -4331,6 +4581,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                           device const uint* count [[buffer(1)]],
                           device uint* result [[buffer(2)]],
                           constant uint4& spec [[buffer(3)]],
+#if TRACE_GATE
+                          device atomic_uint* stats [[buffer(4)]],
+                          constant uint& tag [[buffer(5)]],
+#endif
                           uint i [[thread_position_in_grid]]) {
     bool active = !(spec.w & 1u) || i < *count;
     uint r[5] = {};
@@ -4344,11 +4598,28 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         ulong plane = ulong(r[0]) * r[1];
         active = active && plane <= 4194304ul && plane * r[2] <= 4194304ul &&
                  ulong(r[0]) * spec.z <= 0xfffffffful;
+#if TRACE_GATE
+        if (!(spec.w & 1u) || i < *count) {
+            uint base = active ? 0u : 5u;
+            uint groups = uint(min(min(plane, 0xfffffffful) * r[2], 0xfffffffful));
+            if (atomic_fetch_max_explicit(stats + base, groups, memory_order_relaxed) < groups) {
+                atomic_store_explicit(stats + base + 1u, tag, memory_order_relaxed);
+                for (uint w = 0; w < 3; ++w) {
+                    atomic_store_explicit(stats + base + 2u + w, r[w], memory_order_relaxed);
+                }
+            }
+        }
+#endif
         r[0] *= spec.z;
     } else {
         active = active && r[1] <= (1u << 20) && ulong(r[0]) * r[1] <= (1ul << 26);
     }
-    if (spec.w & 4u) {
+    if (spec.w & 8u) {
+        active = active && r[0] >= 3 && r[0] <= 5 && long(r[2]) + int(r[3]) == 0;
+        r[0] = 6;
+        r[2] = 0;
+        r[3] = r[4];
+    } else if (spec.w & 4u) {
         // Each rectangle is three guest vertices expanded to two triangles.
         ulong vertices = ulong(r[0] / 3u) * 6u;
         ulong first = ulong(r[2]) * 2u;
@@ -4357,13 +4628,15 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         r[2] = uint(first);
     }
     for (uint w = 0; w < spec.y; ++w) {
-        result[ulong(i) * spec.y + w] = active ? r[w] : 0u;
+        result[ulong(i) * 10u + w] = active ? r[w] : 0u;
     }
 }
 )metal";
         NSError* error = nil;
+        auto options = [MTLCompileOptions new];
+        options.preprocessorMacros = @{@"TRACE_GATE" : @(int(backend_.tracesFills()))};
         auto lib = [metal_ newLibraryWithSource:[NSString stringWithUTF8String:code]
-                                        options:nil
+                                        options:options
                                           error:&error];
         auto fn = [lib newFunctionWithName:@"selectRecords"];
         if (fn) {
@@ -4377,16 +4650,49 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     struct Encoder {
         GraphicsDevice& device;
         id<MTLCommandBuffer> command;
+        EncoderOrder order{device.backend_.residencySets() ? device.metal_ : nil};
         id<MTLBlitCommandEncoder> blit = nil;
         void endBlit() {
-            [blit endEncoding];
-            blit = nil;
+            if (blit) {
+                order.finish(blit);
+                blit = nil;
+            }
         }
         bool openBlit() {
             if (!blit) {
+                order.barrier();
                 blit = [command blitCommandEncoder];
+                if (blit) {
+                    order.wait(blit);
+                }
             }
             return blit != nil;
+        }
+        struct ComputePolicy {
+            static bool on(const char* key) {
+                auto flag = std::getenv(key);
+                return !flag || std::string_view(flag) != "0";
+            }
+            bool concurrent = on("BAREMETAL_CONCURRENT_COMPUTE");
+            bool batchGates = on("BAREMETAL_COMPUTE_BATCH_GATES");
+            bool bufferBarriers = concurrent && on("BAREMETAL_COMPUTE_BUFFER_BARRIERS");
+            bool narrow = [] {
+                auto flag = std::getenv("BAREMETAL_COMPUTE_NARROW_BARRIERS");
+                return flag && std::string_view(flag) == "1";
+            }();
+        };
+        static const ComputePolicy& computePolicy() {
+            static const ComputePolicy p;
+            return p;
+        }
+        static void computeBarrier(id<MTLComputeCommandEncoder> enc, bool bufferOnly) {
+            auto& policy = computePolicy();
+            // A serial encoder already runs one dispatch after another.
+            if (policy.concurrent) {
+                [enc memoryBarrierWithScope:bufferOnly && policy.narrow
+                                                ? MTLBarrierScopeBuffers
+                                                : MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+            }
         }
         // Everything recorded so far is in the command buffer afterwards.
         void end() {
@@ -4577,6 +4883,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!openBlit()) {
                 return false;
             }
+            if (device.backend_.tracesFills()) {
+                auto address = reinterpret_cast<uint64_t>(dest.buffer.contents) + dest.offset;
+                device.backend_.noteFill(address, std::format("{:#x} {} bytes of {:#x}", address,
+                                                              fill.length, fill.byte));
+                device.backend_.encodedFill(command, address);
+            }
+            MetalQueue::oweFill(command, dest.buffer, dest.offset, fill.length, fill.byte);
             [blit fillBuffer:dest.buffer
                        range:NSMakeRange(dest.offset, fill.length)
                        value:fill.byte];
@@ -4619,17 +4932,43 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         static MTLOrigin origin(const CopyEndpoint& point) {
             return MTLOriginMake(point.origin[0], point.origin[1], point.origin[2]);
         }
-        BufferSlice transfer(const CopyEndpoint& p, MTLSize size) {
-            auto f = p.element();
-            auto block = f.block;
-            auto rows = (size.height + block - 1) / block;
-            auto length = (size.depth - 1) * p.imagePitch() + (rows - 1) * p.footprint.rowPitch +
-                          ((size.width + block - 1) / block) * f.bytes;
+        struct TransferRows : BufferSlice {
+            size_t row = 0, image = 0;
+        };
+        // gfx.rs::fits_buffer_transfer. Validate the guest footprint before
+        // converting it to the physical texture's dimensions and pitches.
+        TransferRows transfer(const CopyEndpoint& p, MTLSize size, id<MTLTexture> tex,
+                              MTLSize region) {
+            auto footprint = p.footprint;
+            if (pixelFormat(footprint.format) == MTLPixelFormatDepth32Float_Stencil8) {
+                footprint.format = 39;
+            }
+            auto span = footprint.span(
+                p.origin, {uint32_t(size.width), uint32_t(size.height), uint32_t(size.depth)});
             auto& data = p.resource->data();
-            if (!validRange(data, p.offset(), length)) {
+            if (!span || !validRange(data, footprint.offset, span->end)) {
                 return {};
             }
-            return device.slice(data, p.offset(), length);
+            auto length = span->end - span->begin;
+            auto bytes = device.slice(data, footprint.offset + span->begin, length);
+            if (!bytes.buffer || bytes.offset > bytes.buffer.length ||
+                length > bytes.buffer.length - bytes.offset) {
+                return {};
+            }
+            auto format = tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8
+                              ? Element{4}
+                              : textureBlock(tex.pixelFormat);
+            size_t row = footprint.rowPitch, image = p.imagePitch();
+            if (!transferNeed(format, {region.width, region.height, region.depth}, row, image,
+                              length) ||
+                bytes.offset % format.bytes || row % format.bytes) {
+                return {};
+            }
+            if (tex.textureType == MTLTextureType1D || tex.textureType == MTLTextureType1DArray) {
+                return {bytes, 0, 0};
+            }
+            return {bytes, row,
+                    region.depth > 1 || tex.textureType == MTLTextureType3D ? image : 0};
         }
         id<MTLTexture> select(const CopyEndpoint& point, bool preserve, bool writes = false) {
             auto& data = point.resource->data();
@@ -4646,15 +4985,18 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                    size.depth != desc.depth || mipCount(desc) != 1;
         }
         bool upload(const CopyEndpoint& s, const CopyEndpoint& d, MTLSize from, MTLSize size) {
-            auto src = transfer(s, from);
             auto dst = select(d, partialWrite(d, size), true);
-            if (!src.buffer || !dst) {
+            if (!d.fits(dst, size)) {
+                return false;
+            }
+            auto src = transfer(s, from, dst, size);
+            if (!src.buffer) {
                 return false;
             }
             [blit copyFromBuffer:src.buffer
                        sourceOffset:src.offset
-                  sourceBytesPerRow:s.footprint.rowPitch
-                sourceBytesPerImage:size.depth > 1 ? s.imagePitch() : 0
+                  sourceBytesPerRow:src.row
+                sourceBytesPerImage:src.image
                          sourceSize:size
                           toTexture:dst
                    destinationSlice:d.slice
@@ -4666,8 +5008,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         bool readback(const CopyEndpoint& s, const CopyEndpoint& d, MTLSize size, MTLSize to) {
             auto src = select(s, true);
-            auto dst = transfer(d, to);
-            if (!src || !dst.buffer) {
+            if (!s.fits(src, size)) {
+                return false;
+            }
+            auto dst = transfer(d, to, src, size);
+            if (!dst.buffer) {
                 return false;
             }
             [blit copyFromTexture:src
@@ -4677,8 +5022,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                               sourceSize:size
                                 toBuffer:dst.buffer
                        destinationOffset:dst.offset
-                  destinationBytesPerRow:d.footprint.rowPitch
-                destinationBytesPerImage:size.depth > 1 ? d.imagePitch() : 0
+                  destinationBytesPerRow:dst.row
+                destinationBytesPerImage:dst.image
                                  options:depthPlane(src)];
             return true;
         }
@@ -5154,11 +5499,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 if (!readGuest(address, sample) || !readGuest(address + length - 1, sample)) {
                     throw shader::Error("unmapped buffer view");
                 }
-                alias =
-                    [device.metal_ newBufferWithBytesNoCopy:reinterpret_cast<void*>(address - extra)
-                                                     length:bytes
-                                                    options:MTLResourceStorageModeShared
-                                                deallocator:nil];
+                alias = device.backend_.alias(reinterpret_cast<void*>(address - extra), bytes);
                 if (!alias) {
                     throw shader::Error("Metal buffer alias");
                 }
@@ -5248,7 +5589,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // state persists, so a value that is already bound is not recorded
         // again. Objects stay alive here until the encoder has retained them.
         struct BindingList {
-            enum Kind : uint8_t { buffer, offset, bytes, image, sampler };
+            enum Kind : uint8_t { buffer, offset, bytes, image, sampler, structure };
             struct Entry {
                 id object;
                 size_t offset, size;
@@ -5322,6 +5663,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     return [enc setVertexTexture:e.object atIndex:e.index];
                 case sampler:
                     return [enc setVertexSamplerState:e.object atIndex:e.index];
+                case structure:
+                    return;
                 }
             }
             void mesh(id<MTLRenderCommandEncoder> enc, const Entry& e) const {
@@ -5336,6 +5679,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     return [enc setMeshTexture:e.object atIndex:e.index];
                 case sampler:
                     return [enc setMeshSamplerState:e.object atIndex:e.index];
+                case structure:
+                    return;
                 }
             }
             void fragment(id<MTLRenderCommandEncoder> enc, const Entry& e) const {
@@ -5350,6 +5695,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     return [enc setFragmentTexture:e.object atIndex:e.index];
                 case sampler:
                     return [enc setFragmentSamplerState:e.object atIndex:e.index];
+                case structure:
+                    return;
                 }
             }
             void replay(id<MTLRenderCommandEncoder> enc, size_t from, size_t to) const {
@@ -5380,6 +5727,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                         break;
                     case sampler:
                         [enc setSamplerState:e.object atIndex:e.index];
+                        break;
+                    case structure:
+                        [enc setAccelerationStructure:e.object atBufferIndex:e.index];
                         break;
                     }
                 }
@@ -5498,6 +5848,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             BufferSlice input, count, output;
             unsigned records;
             std::array<uint32_t, 4> info;
+            uint32_t tag;
         };
         void encodeFilters(id<MTLComputeCommandEncoder> enc, std::span<const Filter> filters) {
             [enc setComputePipelineState:device.recordFilter()];
@@ -5506,6 +5857,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 [enc setBuffer:f.count.buffer offset:f.count.offset atIndex:1];
                 [enc setBuffer:f.output.buffer offset:f.output.offset atIndex:2];
                 [enc setBytes:f.info.data() length:sizeof(f.info) atIndex:3];
+                device.backend_.encodeGate(enc, f.tag);
                 [enc dispatchThreads:MTLSizeMake(f.records, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             }
@@ -5528,7 +5880,35 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         // Filled by the GPU. Metal tracks whole buffers, so a page serves one
         // submission of pending work; sharing it wider would chain passes.
-        BufferSlice recordPage{};
+        BufferSlice gatePage{};
+        static constexpr unsigned gateStride = 40;
+        BufferSlice gateBuffer(uint32_t count) {
+            auto bytes = (size_t(count) * gateStride + 255) & ~size_t(255);
+            if (!bytes || bytes > device.metal_.maxBufferLength) {
+                throw shader::Error("gate buffer overflow");
+            }
+            if (bytes > gatePage.buffer.length - gatePage.offset) {
+                auto pool = device.gates_;
+                auto page = pool->take(bytes);
+                if (!page) {
+                    auto size = std::bit_ceil(std::max<size_t>(bytes, 65536));
+                    page = [device.metal_
+                        newBufferWithLength:std::min<size_t>(size, device.metal_.maxBufferLength)
+                                    options:MTLResourceStorageModePrivate];
+                }
+                if (!page) {
+                    throw shader::Error("indirect scratch storage");
+                }
+                countScratch(page);
+                // Only a real Metal completion makes the slab reusable. A
+                // watchdog refund does not imply the hardware stopped using it.
+                [command addCompletedHandler:^(id<MTLCommandBuffer>) { pool->put(page); }];
+                gatePage = {page, 0};
+            }
+            auto slice = gatePage;
+            gatePage.offset += bytes;
+            return slice;
+        }
         Batch records(const ShaderWork& work, std::vector<Filter>& filters,
                       unsigned multiplier = 1) {
             const auto& r = work.records;
@@ -5541,18 +5921,24 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 throw shader::Error("indirect argument buffer");
             }
             auto count = r.counter ? device.slice(r.counter->data(), r.countOffset, 4) : input;
-            size_t bytes = uint64_t(r.limit) * r.words * 4;
-            if (!count.buffer || bytes > device.metal_.maxBufferLength) {
+            if (!count.buffer) {
                 throw shader::Error("indirect count buffer");
             }
             device.recordFilter();
-            auto output = pageSpace(recordPage, bytes, MTLResourceStorageModePrivate);
+            auto output = gateBuffer(r.limit);
             unsigned flags =
                 unsigned(bool(r.counter)) | (unsigned(work.kind == ShaderWork::mesh) << 1) |
                 (unsigned(work.kind == ShaderWork::draw && work.bindings.topology == 17) << 2);
-            filters.push_back(
-                {input, count, output, r.limit, {r.stride / 4, r.words, multiplier, flags}});
-            return {output, r.limit, 4 * r.words};
+            if (work.kind == ShaderWork::indexed && work.bindings.topology == 17) {
+                flags |= 8u;
+            }
+            filters.push_back({input,
+                               count,
+                               output,
+                               r.limit,
+                               {r.stride / 4, r.words, multiplier, flags},
+                               uint32_t(uintptr_t(work.pipeline->data().program.get()))});
+            return {output, r.limit, gateStride};
         }
         // One resolved draw. Everything that can refuse it has already run.
         struct Call {
@@ -5628,6 +6014,38 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     .lanes = lanes,
                     .batch = batch};
         }
+        // Three to five indices that name the vertices in order.
+        static bool oneRectangle(const BufferView& index) {
+            unsigned width = index.layout == 57 ? 2 : 4;
+            if ((index.layout != 42 && index.layout != 57) || index.size / width < 3 ||
+                index.size / width > 5) {
+                return false;
+            }
+            std::array<uint8_t, 23> bytes{};
+            if (!TextureProbe::tryRead(index.address, std::span(bytes).first(index.size))) {
+                return false;
+            }
+            for (unsigned i = 0; i < index.size / width; ++i) {
+                uint32_t value = 0;
+                std::memcpy(&value, bytes.data() + i * width, width);
+                if (value != i) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        Call indexedRectangle(const ShaderWork& work, const Batch& batch) {
+            auto [count, instances, first, base, instance] = work.args;
+            bool drawn =
+                batch.count || (count >= 3 && count <= 5 && int64_t(first) + int32_t(base) == 0);
+            if (!drawn || !oneRectangle(work.bindings.index)) {
+                throw shader::Error(batch.count ? "indirect indexed rectangle list"
+                                                : "indexed rectangle list");
+            }
+            uint32_t corner = 0;
+            passWork.bindings.bindBytes(StageSlot::vertex, 29, &corner, sizeof(corner));
+            return {.count = 6, .instances = instances, .base = instance, .batch = batch};
+        }
         // Each rectangle is three guest vertices, drawn as two triangles.
         Call rectangleCall(const ShaderWork& work, const Batch& batch) {
             auto [count, instances, first, base, instance] = work.args;
@@ -5669,7 +6087,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return meshCall(work, batch, lanes);
             }
             if (work.kind == ShaderWork::indexed) {
-                return indexedCall(work, batch);
+                return work.bindings.topology == 17 ? indexedRectangle(work, batch)
+                                                    : indexedCall(work, batch);
             }
             if (work.bindings.topology == 17) {
                 return rectangleCall(work, batch);
@@ -5730,28 +6149,25 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 [command addCompletedHandler:^(id<MTLCommandBuffer>) { (void)retained; }];
             }
         }
-        BufferSlice pageSpace(BufferSlice& page, size_t bytes, MTLResourceOptions options) {
-            auto size = (bytes + 15) & ~size_t(15);
-            if (size > page.buffer.length - page.offset) {
-                auto buffer = [device.metal_ newBufferWithLength:std::max<size_t>(size, 16384)
-                                                         options:options];
-                if (!buffer) {
-                    throw shader::Error("argument table allocation");
-                }
-                countScratch(buffer);
-                page = {buffer, 0};
-            }
-            auto result = page;
-            page.offset += size;
-            return result;
-        }
         BufferSlice tableSpace(uint32_t count, size_t stride = sizeof(MTLResourceID)) {
             static_assert(sizeof(MTLResourceID) == 8);
             auto size = size_t(std::max(count, 1u)) * stride;
             if (size > device.metal_.maxBufferLength) {
                 throw shader::Error("argument table too large");
             }
-            return pageSpace(tablePage, size, MTLResourceStorageModeShared);
+            size = (size + 15) & ~size_t(15);
+            if (size > tablePage.buffer.length - tablePage.offset) {
+                auto buffer = [device.metal_ newBufferWithLength:std::max<size_t>(size, 16384)
+                                                         options:MTLResourceStorageModeShared];
+                if (!buffer) {
+                    throw shader::Error("argument table allocation");
+                }
+                countScratch(buffer);
+                tablePage = {buffer, 0};
+            }
+            auto result = tablePage;
+            tablePage.offset += size;
+            return result;
         }
         MTLResourceID loopResource(const Bindings& b, const shader::MetalProgram& program,
                                    const shader::LoopBinding& loop, uint32_t i,
@@ -5829,9 +6245,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         bool putOff = false;
         CompiledWork compiled(const ShaderWork& work, const RenderVariant& key = {}) {
             auto& data = work.pipeline->data();
-            std::scoped_lock lock(data.lock);
-            auto state =
-                device.compiler_.acquire(data.compilation, data.program, device.frame_.load(), key);
+            std::unique_lock lock(data.lock);
+            auto state = device.compiler_.acquire(data.compilation, data.program,
+                                                  device.frame_.load(), key, &lock);
             if (!state) {
                 putOff = true;
                 device.deferred_.add(work);
@@ -5844,11 +6260,33 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             // alive in the command's completion block, not just this encoder.
             using Resources = std::vector<__unsafe_unretained id<MTLResource>>;
             Resources resources{}, writable{};
+            mutable MetalBackend::Heap residency{};
             NSMutableSet* retained = nil;
+            void addTexture(id<MTLTexture> view) {
+                id<MTLTexture> root = view;
+                while (auto parent = root.parentTexture) {
+                    root = parent;
+                }
+                id<MTLResource> allocation = root.buffer;
+                if (!allocation) {
+                    allocation = root;
+                }
+                add(allocation, (view.usage & MTLTextureUsageShaderWrite) != 0);
+                if (allocation != view) {
+                    [retained addObject:view];
+                }
+            }
             void add(id<MTLResource> resource, bool canWrite = false) {
                 if (![retained containsObject:resource]) {
                     [retained addObject:resource];
                     (canWrite ? writable : resources).push_back(resource);
+                } else if (canWrite) {
+                    auto found = std::find(resources.begin(), resources.end(), resource);
+                    if (found != resources.end()) {
+                        *found = resources.back();
+                        resources.pop_back();
+                        writable.push_back(resource);
+                    }
                 }
             }
         };
@@ -5887,17 +6325,16 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     single[access].push_back(resource);
                 }
             }
-            void declare(const auto& use) const {
-                for (auto& t : tables) {
-                    declareHeap(*t.table, t.slot, t.usage, [&](const auto& views, auto usage) {
-                        use(views, usage, t.stages);
-                    });
-                }
-                for (auto& [access, resources] : single) {
-                    use(resources, access.first, access.second);
-                }
-            }
         };
+        void declare(const Residency& residency, const auto& use) {
+            for (auto& t : residency.tables) {
+                declareHeap(*t.table, t.slot, t.usage,
+                            [&](const auto& views, auto usage) { use(views, usage, t.stages); });
+            }
+            for (auto& [access, resources] : residency.single) {
+                use(resources, access.first, access.second);
+            }
+        }
         static constexpr MTLRenderStages renderStage(StageSlot stage) {
             constexpr MTLRenderStages stages[] = {MTLRenderStageVertex, MTLRenderStageFragment,
                                                   MTLRenderStageMesh, 0};
@@ -5924,11 +6361,15 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         struct Dispatch {
             std::shared_ptr<Object> owner;
             CompiledWork pipeline;
+            id<MTLComputePipelineState> state;
             MTLSize grid{}, group{};
             Batch batch;
             size_t bindings;
-            void encode(id<MTLComputeCommandEncoder> enc) const {
+            void encode(id<MTLComputeCommandEncoder> enc, bool images) const {
                 for (unsigned i = 0; i < batch.count; i++) {
+                    if (i) {
+                        computeBarrier(enc, !images && computePolicy().bufferBarriers);
+                    }
                     [enc dispatchThreadgroupsWithIndirectBuffer:batch.args.buffer
                                            indirectBufferOffset:batch.args.offset +
                                                                 size_t(i) * batch.stride
@@ -5943,6 +6384,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         struct DispatchGroup {
             std::vector<Filter> filters{};
             std::vector<Dispatch> dispatches{};
+            bool images = false;
         };
         struct ComputeWork {
             std::vector<DispatchGroup> groups{};
@@ -5965,10 +6407,23 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 std::fprintf(stderr, "Metal refused pending %s\n", what);
             }
         }
+        // Metal refuses to create encoders only when the device is lost.
+        void finish(auto enc) {
+            if (enc) {
+                order.finish(enc);
+            }
+        }
         id<MTLComputeCommandEncoder> concurrentEncoder() {
-            auto enc = [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            endBlit();
+            order.barrier();
+            auto enc =
+                [command computeCommandEncoderWithDispatchType:computePolicy().concurrent
+                                                                   ? MTLDispatchTypeConcurrent
+                                                                   : MTLDispatchTypeSerial];
             if (!enc) {
                 lost("compute work");
+            } else {
+                order.wait(enc);
             }
             device.planned_.compute.fetch_add(1, std::memory_order_relaxed);
             return enc;
@@ -5977,17 +6432,17 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                          size_t& bound) {
             if (!group.filters.empty()) {
                 encodeFilters(enc, group.filters);
-                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                computeBarrier(enc, true);
             }
-            const ComputePipeline* current = nullptr;
+            id<MTLComputePipelineState> current = nil;
             for (auto& work : group.dispatches) {
-                if (current != work.pipeline.compute.get()) {
-                    current = work.pipeline.compute.get();
-                    [enc setComputePipelineState:current->state];
+                if (current != work.state) {
+                    current = work.state;
+                    [enc setComputePipelineState:current];
                 }
                 computeWork.bindings.replay(enc, bound, work.bindings);
                 bound = work.bindings;
-                work.encode(enc);
+                work.encode(enc, group.images);
             }
         }
         void encodeCompute() {
@@ -5996,18 +6451,20 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!first.dispatches.empty()) {
                 device.labelWork(enc, *first.dispatches.front().owner->data().program);
             }
-            computeWork.residency.declare([&](const auto& views, auto usage, MTLRenderStages) {
+            declare(computeWork.residency, [&](const auto& views, auto usage, MTLRenderStages) {
                 [enc useResources:views.data() count:views.size() usage:usage];
             });
             size_t bound = 0;
+            bool images = false;
             for (auto& group : computeWork.groups) {
                 if (&group != &first) {
                     // The concurrent encoder orders nothing by itself.
-                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    computeBarrier(enc, !images && !group.images);
                 }
+                images = group.images;
                 encodeGroup(enc, group, bound);
             }
-            [enc endEncoding];
+            finish(enc);
             computeWork = {};
         }
         static void bindFixed(id<MTLRenderCommandEncoder> enc, const Draw& draw, const Draw* last) {
@@ -6023,7 +6480,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
         }
         void encodeDraws(id<MTLRenderCommandEncoder> enc) {
-            passWork.residency.declare([&](const auto& views, auto usage, MTLRenderStages stages) {
+            declare(passWork.residency, [&](const auto& views, auto usage, MTLRenderStages stages) {
                 [enc useResources:views.data() count:views.size() usage:usage stages:stages];
             });
             const Draw* last = nullptr;
@@ -6044,18 +6501,21 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!passWork.filters.empty()) {
                 auto enc = concurrentEncoder();
                 encodeFilters(enc, passWork.filters);
-                [enc endEncoding];
+                finish(enc);
             }
+            order.barrier();
             auto enc = [command renderCommandEncoderWithDescriptor:passWork.pass.descriptor()];
             if (!enc) {
                 lost("draws");
+            } else {
+                order.wait(enc);
             }
             device.planned_.passes.fetch_add(1, std::memory_order_relaxed);
             if (!passWork.draws.empty()) {
                 device.labelWork(enc, *passWork.draws.front().owner->data().program);
             }
             encodeDraws(enc);
-            [enc endEncoding];
+            finish(enc);
             passWork = {};
         }
         // Encodes pending dispatches and draws. Clears of other textures wait
@@ -6071,7 +6531,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (passWork.open) {
                 encodePass();
             }
-            recordPage = {};
+            gatePage = {};
             planner.submitted();
         }
         void encodeClears(std::span<const unsigned> ids) {
@@ -6079,7 +6539,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 auto clear = waitingClears.extract(id);
                 endBlit();
                 device.planned_.passes.fetch_add(1, std::memory_order_relaxed);
-                if (!clear.mapped().action.encode(command, clear.mapped().view)) {
+                order.barrier();
+                if (!clear.mapped().action.encode(command, clear.mapped().view, order)) {
                     lost("clear");
                 }
             }
@@ -6262,8 +6723,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto pitch = job.pitch;
             auto slice = pitch * addr.height;
             auto depth = tex.textureType == MTLTextureType3D ? addr.depth : 1u;
-            auto region = MTLRegionMake3D(0, 0, 0, std::max(tex.width >> n, 1UL),
-                                          std::max(tex.height >> n, 1UL), depth);
+            auto width = std::max(tex.width >> n, 1UL), height = std::max(tex.height >> n, 1UL);
+            if (!transferNeed(textureBlock(tex.pixelFormat), {width, height, depth}, pitch, slice,
+                              job.bytes / tex.arrayLength)) {
+                throw shader::Error("undersized texture upload");
+            }
+            auto region = MTLRegionMake3D(0, 0, 0, width, height, depth);
             bool line =
                 tex.textureType == MTLTextureType1D || tex.textureType == MTLTextureType1DArray;
             for (unsigned k = 0; k < tex.arrayLength; k++) {
@@ -6289,7 +6754,14 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto start = rows.first * block;
             auto height =
                 std::min<NSUInteger>(std::max(tex.height >> n, 1UL) - start, rows.count * block);
-            auto size = MTLSizeMake(std::max(tex.width >> n, 1UL), height, depth);
+            auto width = std::max(tex.width >> n, 1UL);
+            auto span = job.bytes / tex.arrayLength;
+            if (rows.first >= addr.height || rows.first * pitch >= span ||
+                !transferNeed(textureBlock(tex.pixelFormat), {width, height, depth}, pitch, slice,
+                              span - rows.first * pitch)) {
+                throw shader::Error("undersized texture blit");
+            }
+            auto size = MTLSizeMake(width, height, depth);
             for (unsigned k = 0; k < tex.arrayLength; k++) {
                 [blit copyFromBuffer:buf
                            sourceOffset:job.start + k * slice + rows.first * pitch
@@ -6367,9 +6839,25 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         // A pool-backed source is one continuous allocation. The retained
         // pointer is an alias of host-owned memory, never a guest address.
-        using PoolSource = std::shared_ptr<uint8_t>;
-        using Detiler = PoolDetiler<PoolSource, id<MTLTexture>>;
-        Detiler detiler{};
+        struct PoolSource {
+            std::shared_ptr<uint8_t> bytes;
+            size_t length, offset;
+        };
+        using PoolEntry = PoolUpload<PoolSource, id<MTLTexture>>;
+        struct DetileArgs {
+            uint64_t start, limit, destination;
+            uint32_t row, bytes, blockW, blockH, shift, blocks, tailX, tailY, baseXor,
+                rotateNibbles;
+            std::array<uint32_t, 12> xBits, yBits;
+        };
+        static_assert(sizeof(DetileArgs) == 160);
+        struct DetileRegion {
+            id<MTLBuffer> source;
+            id<MTLTexture> dest;
+            DetileMip mip;
+            DetileArgs params;
+        };
+        id<MTLBuffer> detileScratch = nil;
         PoolSource detileSource(uint64_t at, size_t size) {
             auto& pool = poolSnapshot();
             auto it = std::ranges::upper_bound(pool, at, {}, &Host::GpuMapping::address);
@@ -6381,18 +6869,135 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (offset >= range.size || size > range.size - offset) {
                 return {};
             }
-            return PoolSource(range.backing, range.backing.get() + offset);
+            return {range.backing, range.size, offset};
+        }
+        id<MTLBuffer> detileBuffer(const PoolEntry& entry, size_t& offset) {
+            auto storage = entry.buffer.bytes;
+            auto base = reinterpret_cast<uintptr_t>(storage.get());
+            auto ptr = reinterpret_cast<uintptr_t>(entry.title);
+            auto page = vm_page_size;
+            if (!base || ptr < base || ptr - base >= entry.buffer.length || (base % page)) {
+                return nil;
+            }
+            offset = (ptr - base) % page;
+            auto start = ptr - base - offset;
+            auto available = (entry.buffer.length - start) / page * page;
+            if (offset > available || entry.plan.tiledSize > available - offset) {
+                return nil;
+            }
+            auto length = (offset + entry.plan.tiledSize + page - 1) / page * page;
+            if (length > device.metal_.maxBufferLength) {
+                return nil;
+            }
+            return [device.metal_ newBufferWithBytesNoCopy:storage.get() + start
+                                                    length:length
+                                                   options:MTLResourceStorageModeShared
+                                               deallocator:^(void*, NSUInteger) { (void)storage; }];
+        }
+        bool detileRegions(const PoolEntry& entry, std::vector<DetileRegion>& regions,
+                           size_t& size) {
+            size_t offset = 0;
+            auto src = detileBuffer(entry, offset);
+            auto tex = entry.texture;
+            const auto& p = entry.plan;
+            auto format = textureBlock(tex.pixelFormat);
+            if (!src || p.elementBytes != format.bytes || !p.blockW || !p.blockH) {
+                return false;
+            }
+            for (const auto& mip : p.mips) {
+                auto row = (size_t(mip.elemW) * p.elementBytes + 255) & ~size_t(255);
+                auto bytes = row * mip.elemH;
+                if (mip.hostMip >= tex.mipmapLevelCount || mip.hostSlice >= tex.arrayLength ||
+                    row > UINT32_MAX || bytes > device.metal_.maxBufferLength - size ||
+                    !transferNeed(format, {mip.texW, mip.texH, 1}, row, 0, bytes)) {
+                    return false;
+                }
+                DetileArgs args{offset + mip.srcOffset,
+                                offset + p.tiledSize,
+                                size,
+                                uint32_t(row),
+                                p.elementBytes,
+                                p.blockW,
+                                p.blockH,
+                                p.blockLog2,
+                                mip.pitchBlocks,
+                                mip.tailX,
+                                mip.tailY,
+                                mip.baseXor,
+                                p.rotateB4G4R4A4,
+                                p.xBits,
+                                p.yBits};
+                regions.push_back({src, tex, mip, args});
+                size += bytes;
+            }
+            return true;
+        }
+        bool detileBatch(std::span<const PoolEntry> uploads) {
+            std::vector<DetileRegion> regions;
+            size_t size = 0;
+            for (const auto& entry : uploads) {
+                if (!detileRegions(entry, regions, size)) {
+                    return false;
+                }
+            }
+            if (!size) {
+                return true;
+            }
+            auto state = device.detileState();
+            if (!state) {
+                return false;
+            }
+            if (detileScratch.length < size) {
+                detileScratch = allocateBuffer(device.metal_, device.events_, Owner::upload, size);
+            }
+            if (!detileScratch) {
+                return false;
+            }
+            // Ahead of the pending work, like the uploads it replaces.
+            endBlit();
+            order.barrier();
+            auto enc = [command computeCommandEncoder];
+            if (!enc) {
+                return false;
+            }
+            order.wait(enc);
+            enc.label = @"Texture detile";
+            [enc setComputePipelineState:state];
+            [enc setBuffer:detileScratch offset:0 atIndex:1];
+            for (const auto& region : regions) {
+                [enc setBuffer:region.source offset:0 atIndex:0];
+                [enc setBytes:&region.params length:sizeof(DetileArgs) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(region.mip.elemW, region.mip.elemH, 1)
+                    threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            }
+            order.finish(enc);
+            if (!openBlit()) {
+                return false;
+            }
+            for (const auto& region : regions) {
+                const auto& mip = region.mip;
+                [blit copyFromBuffer:detileScratch
+                           sourceOffset:region.params.destination
+                      sourceBytesPerRow:region.params.row
+                    sourceBytesPerImage:0
+                             sourceSize:MTLSizeMake(mip.texW, mip.texH, 1)
+                              toTexture:region.dest
+                       destinationSlice:mip.hostSlice
+                       destinationLevel:mip.hostMip
+                      destinationOrigin:MTLOriginMake(0, 0, 0)];
+            }
+            return true;
         }
         bool tryPoolDetile(Payload& data, id<MTLTexture> tex, const TextureLayout& layout,
                            std::span<const uint8_t> snapshot) {
             const auto& desc = data.resource;
-            if ((!detiler.batch && !detiler.single) || data.probe.sparse ||
+            if (data.probe.sparse || data.probe.first > data.droppedLevels ||
                 layout.size < (16u << 10) || desc.dimension != 3 || desc.samples != 1 ||
                 desc.layout == 1 || depthFormat(tex.pixelFormat)) {
                 return false;
             }
             auto source = detileSource(data.address, layout.size);
-            if (!source) {
+            if (!source.bytes) {
                 return false;
             }
             auto plan = DetilePlan::build(desc, layout, snapshot, data.droppedLevels,
@@ -6404,8 +7009,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 data.probe.forceWhole = true;
                 return false;
             }
-            Detiler::Upload entry{source, source.get(), tex, std::move(*plan)};
-            if (!detiler.detileBatch({&entry, 1}) && !detiler.detileFromPool(entry)) {
+            PoolEntry entry{source, source.bytes.get() + source.offset, tex, std::move(*plan)};
+            if (!detileBatch({&entry, 1})) {
                 return false;
             }
             data.probe.rows.last.clear();
@@ -6550,12 +7155,28 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 trace.record(data);
             }
         }
-        void initializeTexture(Payload& data, id<MTLTexture> tex, unsigned firstShown = 0,
-                               bool heapRead = false, bool unordered = false) {
-            std::scoped_lock lock(data.lock);
-            touchTexture(data, heapRead, unordered);
+        struct TextureJob {
+            Payload& data;
+            id<MTLTexture> texture;
+            TextureLayout layout;
+            TextureProbe next;
+            uint64_t writes;
+            bool direct;
+            std::vector<uint8_t> snapshot{};
+            bool changed = false;
+            bool error = false;
+            void prepare(uint64_t submission) {
+                // No Metal or mutable device state on the readers. The watch
+                // sees a new baseline only after the parent is revalidated.
+                next.watch.reset();
+                changed =
+                    next.readChanged(data.resource, layout, data.address, snapshot, submission);
+            }
+        };
+        std::optional<TextureJob> textureJob(Payload& data, id<MTLTexture> tex,
+                                             unsigned firstShown) {
             if (!checkMemory(data, firstShown)) {
-                return;
+                return {};
             }
             auto& probe = data.probe;
             TextureLayout layout{};
@@ -6574,14 +7195,25 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 device.textureScanner_.follow(probe, data.address, layout.size,
                                               data.resource.flags & 1);
             }
-            std::vector<uint8_t> snapshot;
-            if (!probe.changed(data.resource, layout, data.address, snapshot, probes,
-                               dirtyWatch(probe))) {
+            if (!probe.needsRead(data.resource, layout, data.address, probes, dirtyWatch(probe))) {
+                return {};
+            }
+            return TextureJob{data, tex, layout, probe, data.writeSerial, direct};
+        }
+        void applyTexture(TextureJob& job) {
+            auto& data = job.data;
+            auto& probe = data.probe;
+            job.next.watch = probe.watch;
+            probe = std::move(job.next);
+            if (probe.watch) {
+                probe.watch->saw(probe.full, probe.sparse);
+            }
+            if (!job.changed) {
                 return;
             }
             Interval timer(device.events_.get(), Stage::upload, device.frame_.load());
             probe.loaded = false;
-            uploadChanged(data, tex, layout, snapshot, direct);
+            uploadChanged(data, job.texture, job.layout, job.snapshot, job.direct);
             noteUpload(data);
             ++probe.uploads;
             probe.targetBaseline = false;
@@ -6589,6 +7221,156 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (data.twin) {
                 data.twin->newer = data.twin->primary;
             }
+        }
+        void initializeTexture(Payload& data, id<MTLTexture> tex, unsigned firstShown = 0,
+                               bool heapRead = false, bool unordered = false) {
+            std::scoped_lock lock(data.lock);
+            touchTexture(data, heapRead, unordered);
+            if (auto job = textureJob(data, tex, firstShown)) {
+                job->prepare(serial);
+                applyTexture(*job);
+            }
+        }
+        struct NamedTexture {
+            std::shared_ptr<Object> owner;
+            unsigned first;
+            bool unordered;
+        };
+        static bool namedView(const DescriptorViews::View& v) {
+            if (!v.placed() && v.kind != DescriptorViews::shader &&
+                v.kind != DescriptorViews::unordered) {
+                return false;
+            }
+            return v.imageRange().has_value() && !nullImage(v) &&
+                   (!v.placed() || (v.words[0] >= 2 && v.words[0] <= 4 && v.placementAddress()));
+        }
+        std::vector<NamedTexture> namedTextures(std::span<const DescriptorViews::View> views) {
+            std::vector<NamedTexture> result;
+            std::unordered_map<Object*, size_t> owners;
+            for (const auto& v : views) {
+                if (!namedView(v)) {
+                    continue;
+                }
+                auto range = v.imageRange();
+                auto obj = device.imageObject(v, v.isUav());
+                if (!obj || obj->methods != device.resources_.data() ||
+                    obj->data().resource.dimension < 2) {
+                    continue;
+                }
+                auto owner = textureOwner(obj);
+                auto [it, inserted] = owners.try_emplace(owner.get(), result.size());
+                auto first = owner->data().sampledPlacement && !v.isUav() ? range->first : 0;
+                if (inserted) {
+                    result.push_back({owner, first, v.isUav()});
+                } else {
+                    auto& named = result[it->second];
+                    named.first = std::min(named.first, first);
+                    named.unordered |= v.isUav();
+                }
+            }
+            return result;
+        }
+        struct TextureBatch {
+            std::span<TextureJob> jobs;
+            uint64_t serial;
+            std::atomic_size_t next = 0;
+            static void prepare(void* ctx, size_t) {
+                auto& batch = *static_cast<TextureBatch*>(ctx);
+                for (size_t n = batch.next++; n < batch.jobs.size(); n = batch.next++) {
+                    auto& job = batch.jobs[n];
+                    try {
+                        job.prepare(batch.serial);
+                    } catch (...) {
+                        job.error = true;
+                    }
+                }
+            }
+        };
+        void syncApply(TextureJob& job) {
+            auto& data = job.data;
+            std::scoped_lock lock(data.lock);
+            auto& probe = data.probe;
+            if (job.error || data.gpuOwned || data.texture != job.texture ||
+                job.writes != data.writeSerial || probe.uploads != job.next.uploads ||
+                probe.first != job.next.first || probe.forceWhole ||
+                textureWrittenSince(job.next.cursor, data.address, job.layout.size)) {
+                checked.erase(&data);
+                probe.forceWhole = true;
+                return;
+            }
+            applyTexture(job);
+        }
+        void syncBatch(std::vector<TextureJob>& jobs) {
+            if (jobs.empty()) {
+                return;
+            }
+            TextureBatch batch{jobs, serial};
+            if (jobs.size() > 1) {
+                dispatch_apply_f(std::min<size_t>(6, jobs.size()),
+                                 dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &batch,
+                                 TextureBatch::prepare);
+            } else {
+                TextureBatch::prepare(&batch, 0);
+            }
+            for (auto& job : jobs) {
+                try {
+                    syncApply(job);
+                } catch (const shader::Error&) {
+                    // A speculative slot may never be used by this list. Its
+                    // first actual binding reports any persistent refusal.
+                    retryTexture(job.data);
+                }
+            }
+            jobs.clear();
+        }
+        void retryTexture(Payload& data) {
+            checked.erase(&data);
+            std::scoped_lock lock(data.lock);
+            data.probe.forceWhole = true;
+        }
+        std::optional<TextureJob> namedJob(const NamedTexture& name) {
+            try {
+                return prepareOwner(name);
+            } catch (const shader::Error&) {
+                retryTexture(name.owner->data());
+                return {};
+            }
+        }
+        std::optional<TextureJob> prepareOwner(const NamedTexture& name) {
+            auto& data = name.owner->data();
+            if (name.first >= mipCount(data.resource) || !data.address ||
+                data.resource.samples > 1) {
+                return {};
+            }
+            auto tex = device.texture(data, targetStorageFormat(data.resource),
+                                      droppedMips(data, name.first));
+            std::scoped_lock lock(data.lock);
+            if (data.texture != tex || !data.blockSource.expired()) {
+                return {};
+            }
+            touchTexture(data, false, name.unordered);
+            return textureJob(data, tex, name.first);
+        }
+        // native/textures.rs::batches, prepare_with, sync_apply. Owners pin
+        // named resources through the entire pass, including the last batch.
+        void prepareNamedTextures(std::span<const DescriptorViews::View> views) {
+            auto names = namedTextures(views);
+            std::vector<TextureJob> jobs;
+            constexpr uint64_t limit = 256ull << 20;
+            uint64_t bytes = 0;
+            for (auto& name : names) {
+                auto job = namedJob(name);
+                if (!job) {
+                    continue;
+                }
+                if (bytes && (bytes >= limit || job->layout.size > limit - bytes)) {
+                    syncBatch(jobs);
+                    bytes = 0;
+                }
+                bytes += job->layout.size;
+                jobs.push_back(std::move(*job));
+            }
+            syncBatch(jobs);
         }
         id<MTLTexture> imageTexture(uint64_t address, const shader::ImageBinding& ref) {
             auto v = descriptor(address, ref.origin);
@@ -6678,8 +7460,19 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return {address, false};
         }
-        std::map<std::weak_ptr<Object>, std::shared_ptr<Object>, std::owner_less<>>
-            textureAliases{};
+        struct TextureAlias {
+            std::shared_ptr<Object> owner;
+            uint64_t bytes, guestCursor = 0, ownerCursor = 0;
+            bool modified(uint64_t guest) {
+                auto source = owner->data().address;
+                bool changed = textureWrittenSince(guestCursor, guest, bytes);
+                if (source != guest) {
+                    changed |= textureWrittenSince(ownerCursor, source, bytes);
+                }
+                return changed;
+            }
+        };
+        std::map<std::weak_ptr<Object>, TextureAlias, std::owner_less<>> textureAliases{};
         std::shared_ptr<Object> canonicalTexture(const std::shared_ptr<Object>& obj,
                                                  TextureOrigin origin, uint64_t bytes) {
             auto& index = device.textureOwners_;
@@ -6725,16 +7518,24 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             auto existing = textureAliases.find(obj);
             if (existing != textureAliases.end()) {
-                return existing->second;
+                auto& alias = existing->second;
+                if (!alias.modified(data.address)) {
+                    return alias.owner;
+                }
+                textureAliases.erase(existing);
+                textureMappings.reset();
             }
             TextureLayout layout{};
             if (!textureLayout(data.resource, layout) || !layout.size) {
                 return obj;
             }
+            TextureAlias alias{obj, layout.size};
+            alias.modified(data.address);
+            alias.ownerCursor = alias.guestCursor;
             auto origin = poolOrigin(poolSnapshot(), data.address, layout.size);
-            auto owner = canonicalTexture(obj, origin, layout.size);
-            textureAliases.emplace(obj, owner);
-            return owner;
+            alias.owner = canonicalTexture(obj, origin, layout.size);
+            textureAliases.emplace(obj, alias);
+            return alias.owner;
         }
         unsigned droppedMips(Payload& data, unsigned first) {
             std::scoped_lock lock(data.lock);
@@ -7009,8 +7810,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return type == MTLTextureType1DArray;
             }
             if (dimension == 6 || dimension == 7) {
-                return type == (dimension == 6 ? MTLTextureType2DMultisample
-                                               : MTLTextureType2DMultisampleArray);
+                return type == MTLTextureType2DMultisample ||
+                       type == MTLTextureType2DMultisampleArray;
             }
             if (dimension == shader::ImageBinding::cube ||
                 dimension == shader::ImageBinding::cubeArray) {
@@ -7031,7 +7832,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 throw shader::Error("invalid cube face range");
             }
             auto available = tex.arrayLength - range.slice;
-            auto faces = std::min<size_t>(array ? range.count : 6u, available);
+            auto faces =
+                std::min<size_t>(range.count, array ? available : std::min<size_t>(6, available));
             faces -= faces % 6;
             if (!faces) {
                 throw shader::Error("invalid cube array size");
@@ -7044,6 +7846,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return MTLTextureTypeCube;
             case shader::ImageBinding::cubeArray:
                 return MTLTextureTypeCubeArray;
+            case 6:
+                return MTLTextureType2DMultisample;
+            case 7:
+                return MTLTextureType2DMultisampleArray;
             case 5:
                 return MTLTextureType2DArray;
             case 1:
@@ -7058,17 +7864,22 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 ref.dimension == shader::ImageBinding::cubeArray) {
                 return cubeSlices(tex, range, ref.dimension == shader::ImageBinding::cubeArray);
             }
+            if (tex.textureType == MTLTextureType3D) {
+                // The shader applies FirstWSlice/WSize within the volume.
+                return NSMakeRange(0, 1);
+            }
             if (range.slice >= tex.arrayLength) {
                 throw shader::Error("array slice offset");
             }
             auto available = tex.arrayLength - range.slice;
-            auto count =
-                hostDimension(ref.dimension) == 1 ? 1UL : std::min<size_t>(range.count, available);
+            auto count = hostDimension(ref.dimension) == 1 || ref.dimension == 6
+                             ? 1UL
+                             : std::min<size_t>(range.count, available);
             return NSMakeRange(range.slice, count);
         }
         static NSRange mipRange(id<MTLTexture> tex, ImageRange range, unsigned dropped) {
             size_t levels = tex.mipmapLevelCount;
-            if (!levels || (!dropped && range.first >= levels)) {
+            if (!levels || size_t(range.first) >= levels + dropped) {
                 throw shader::Error("compute view mip");
             }
             auto end = size_t(range.first) + (range.mips ? range.mips : UINT32_MAX);
@@ -7117,19 +7928,21 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return tex;
             }
             std::scoped_lock lock(data.lock);
-            auto& view = data.imageViews[{format, type, mips.location, mips.length, slices.location,
-                                          slices.length, mapping}];
-            if (!view) {
-                view = [tex newTextureViewWithPixelFormat:format
+            ImageViews::Key key{reinterpret_cast<NSUInteger>((__bridge void*)tex),
+                                format,
+                                type,
+                                mips.location,
+                                mips.length,
+                                slices.location,
+                                slices.length,
+                                mapping};
+            return data.imageViews.get(key, [&] {
+                return [tex newTextureViewWithPixelFormat:format
                                               textureType:type
                                                    levels:mips
                                                    slices:slices
                                                   swizzle:channels(mapping)];
-            }
-            if (!view) {
-                throw shader::Error("compute image view");
-            }
-            return view;
+            });
         }
         static uint32_t typedBufferFormat(const ResolvedBuffer& view) {
             // A 32-bit signed channel transfers its bits unchanged as UINT.
@@ -7259,14 +8072,20 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 auto width = std::max(1UL, tex.width >> level);
                 auto height = std::max(1UL, tex.height >> level);
                 auto depth = std::max(1UL, tex.depth >> level);
+                if (!transferNeed(textureBlock(tex.pixelFormat), {width, height, depth}, row,
+                                  slicePitch, linear.size())) {
+                    return false;
+                }
+                bool line =
+                    tex.textureType == MTLTextureType1D || tex.textureType == MTLTextureType1DArray;
                 auto region = MTLRegionMake3D(0, 0, 0, width, height, depth);
                 // A failed getBytes can leave the destination untouched. Try
                 // both sentinels, so solid 0xa5 is a valid result too.
                 for (uint8_t pattern : {0xa5, 0x5a}) {
                     std::ranges::fill(linear, pattern);
                     [tex getBytes:linear.data()
-                          bytesPerRow:row
-                        bytesPerImage:slicePitch
+                          bytesPerRow:line ? 0 : row
+                        bytesPerImage:line ? 0 : slicePitch
                            fromRegion:region
                           mipmapLevel:level
                                 slice:slice];
@@ -7400,7 +8219,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         static_assert(sizeof(GuestSpan) == 24);
         HeapTable globalTable{};
         static constexpr uint64_t guestPage = 65536;
-        using PoolBuffers = std::map<uint64_t, id<MTLBuffer>>;
+        using PoolBuffers = std::map<uint64_t, MetalBackend::Buffer>;
         void wrapPool(PoolBuffers& buffers, std::shared_ptr<uint8_t> backing, uint64_t size) {
             auto chunk =
                 std::min<uint64_t>(1ull << 31, device.metal_.maxBufferLength) & ~(guestPage - 1);
@@ -7410,16 +8229,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             for (uint64_t offset = 0; offset < size; offset += chunk) {
                 auto* ptr = backing.get() + offset;
                 auto length = std::min(chunk, size - offset);
-                auto buffer = [device.metal_
-                    newBufferWithBytesNoCopy:ptr
-                                      length:length
-                                     options:MTLResourceStorageModeShared
-                                 deallocator:^(void*, NSUInteger) { (void)backing; }];
+                auto buffer = device.backend_.wrap(ptr, length, backing);
                 if (!buffer) {
                     throw shader::Error("Metal guest pool allocation");
                 }
                 buffers.emplace(reinterpret_cast<uint64_t>(ptr), buffer);
-                globalTable.add(buffer);
+                globalTable.add(buffer->buffer);
             }
         }
         // Multiple guest aliases can show the same page. Union contiguous
@@ -7467,12 +8282,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
                 --it;
                 auto offset = ptr - it->first;
-                auto buffer = it->second;
+                auto& buffer = *it->second;
                 if (offset >= buffer.length) {
                     throw shader::Error("invalid guest pool offset");
                 }
                 auto size = std::min<uint64_t>(buffer.length - offset, stop - address);
-                spans.push_back({address, address + size, buffer.gpuAddress + offset});
+                spans.push_back({address, address + size, buffer.address(ptr)});
                 address += size;
                 ptr += size;
             }
@@ -7481,6 +8296,15 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto mappings = device.host_.gpuMappings();
             retainTable(globalTable);
             auto buffers = poolBuffers(mappings);
+            std::vector<MetalBackend::Buffer> allocations;
+            allocations.reserve(buffers.size());
+            for (auto& [base, memory] : buffers) {
+                allocations.push_back(memory);
+            }
+            if (!device.backend_.makeResident(command.commandQueue, allocations)) {
+                throw shader::Error("Metal pool residency");
+            }
+            [command addCompletedHandler:^(id<MTLCommandBuffer>) { (void)allocations; }];
             std::vector<GuestSpan> spans(1);
             spans.reserve(mappings.size() + 1);
             for (auto& range : mappings) {
@@ -7635,6 +8459,112 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 mirror.untyped.try_emplace(index, d[0]);
             }
         }
+        struct TypedWindow {
+            size_t start, skip, width;
+            static std::optional<TypedWindow> shared(size_t offset, size_t elements, size_t bytes,
+                                                     size_t alignment, size_t length) {
+                auto span = 256 * bytes / alignment * alignment;
+                if (!span) {
+                    return {};
+                }
+                auto start = offset / span * span;
+                auto delta = offset - start;
+                if (delta % bytes || start >= length) {
+                    return {};
+                }
+                auto skip = delta / bytes;
+                auto need = skip + elements;
+                auto width = std::min<size_t>({std::max(std::bit_ceil(need), span / bytes),
+                                               (length - start) / bytes, 1u << 26});
+                if (skip > 255 || width < need) {
+                    return {};
+                }
+                return TypedWindow{start, skip, width};
+            }
+            static std::optional<TypedWindow> fit(size_t offset, size_t size, size_t bytes,
+                                                  size_t alignment, size_t length, bool writable) {
+                if (!bytes || size < bytes || offset >= length || !alignment) {
+                    return {};
+                }
+                auto elements = size / bytes;
+                auto delta = offset % alignment;
+                if (delta % bytes || delta / bytes > 255) {
+                    return {};
+                }
+                static const bool windows = [] {
+                    auto flag = std::getenv("BAREMETAL_TEXBUF_WINDOW");
+                    return flag && std::string_view(flag) == "1";
+                }();
+                if (windows && !writable) {
+                    if (auto entry = shared(offset, elements, bytes, alignment, length)) {
+                        return entry;
+                    }
+                }
+                auto skip = delta / bytes;
+                auto start = offset - delta;
+                auto width =
+                    std::min<size_t>({elements + skip, (length - start) / bytes, 1u << 26});
+                if (width <= skip) {
+                    return {};
+                }
+                return TypedWindow{start, skip, width};
+            }
+        };
+        struct TypedViews {
+            using Key = std::array<NSUInteger, 4>;
+            std::map<Key, id<MTLTexture>> hot, cold;
+            id<MTLTexture> view(const Key& key, const auto& create) {
+                if (auto found = hot.find(key); found != hot.end()) {
+                    return found->second;
+                }
+                auto previous = cold.extract(key);
+                id<MTLTexture> texture = previous.empty() ? create() : previous.mapped();
+                if (!texture) {
+                    return nil;
+                }
+                if (hot.size() >= 4096) {
+                    cold.clear();
+                    cold.swap(hot);
+                }
+                hot.emplace(key, texture);
+                return texture;
+            }
+        };
+        std::map<uintptr_t, TypedViews> typedViews{};
+        uint64_t typedTexture(HeapTable& table, BufferSlice slice, const ResolvedBuffer& view,
+                              bool writable) {
+            auto format = pixelFormat(typedBufferFormat(view));
+            auto element = textureBlock(format);
+            if (!view.size || !format || !element.bytes || element.block != 1 ||
+                depthFormat(format) || format == MTLPixelFormatX32_Stencil8) {
+                return 0;
+            }
+            auto alignment = device.backend_.alignment(format, element.bytes);
+            auto window = TypedWindow::fit(slice.offset, view.size, element.bytes, alignment,
+                                           slice.buffer.length, writable);
+            if (!window) {
+                return 0;
+            }
+            auto [start, skip, width] = *window;
+            auto& views = typedViews[reinterpret_cast<uintptr_t>((__bridge void*)slice.buffer)];
+            auto texture = views.view({start, width, format, writable}, [&] {
+                auto d = [MTLTextureDescriptor new];
+                d.textureType = MTLTextureTypeTextureBuffer;
+                d.pixelFormat = format;
+                d.width = width;
+                d.storageMode = MTLStorageModeShared;
+                d.usage = writable ? (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite)
+                                   : MTLTextureUsageShaderRead;
+                return [slice.buffer newTextureWithDescriptor:d
+                                                       offset:start
+                                                  bytesPerRow:width * element.bytes];
+            });
+            if (!texture) {
+                return 0;
+            }
+            [table.retained addObject:texture];
+            return std::bit_cast<uint64_t>(texture.gpuResourceID);
+        }
         void mapEntry(HeapMirror& mirror, BufferEntry* entries, unsigned index,
                       const DescriptorViews::View& v) {
             auto& entry = entries[index];
@@ -7650,7 +8580,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 auto words = bufferRange(view, slice);
                 words[3] = fetchFormat(view);
                 noteUntyped(mirror, index, v, words[3]);
-                entry = {slice.buffer.gpuAddress, 0, words};
+                auto texture = view.format && words[3]
+                                   ? typedTexture(mirror.buffers, slice, view, v.isUav())
+                                   : 0;
+                entry = {slice.buffer.gpuAddress, texture, words};
                 mirror.buffers.add(slice.buffer);
                 if (v.isUav()) {
                     mirror.writes.push_back(view);
@@ -7847,6 +8780,81 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 slots.add(preferred & 0x07ffffff);
                 slots.add(readIndex(records, uint64_t(c) + list.firstField) & 0x07ffffff);
                 slots.add(readIndex(records, uint64_t(c) + list.secondField) & 0x07ffffff);
+            }
+        }
+        void collectLoopTextures(TextureSlots& slots, const Bindings& bindings,
+                                 const shader::MetalProgram& program,
+                                 const shader::LoopBinding& loop) {
+            if (loop.sampler) {
+                return;
+            }
+            auto first = descriptorValue(bindings, false, program, loop.first);
+            auto stop = descriptorValue(bindings, false, program, loop.end);
+            if (first >= stop || stop - first > slots.count) {
+                return;
+            }
+            if (loop.nextLimit) {
+                auto limit = descriptorValue(bindings, false, program, *loop.nextLimit);
+                stop = std::min(stop, limit ? limit - 1 : 0);
+            }
+            for (auto i = first; i < stop; ++i) {
+                Prefetch prefetch{i, loop.buffer};
+                auto offset =
+                    descriptorOffset(bindings, false, program, loop.image.origin, &prefetch);
+                if (!prefetch.outside && !(offset % 32)) {
+                    slots.add(offset / 32);
+                }
+            }
+        }
+        // Preflight only indices recoverable from the work. Neither a runtime
+        // table nor an unresolved GPU register authorizes walking every slot.
+        void collectIndexedTextures(const ShaderWork& work, const shader::MetalProgram& program,
+                                    std::vector<DescriptorViews::View>& out) {
+            const auto& b = work.bindings;
+            if (!b.heaps[0]) {
+                return;
+            }
+            const auto& heap = b.heaps[0]->data();
+            bool compute = work.kind == ShaderWork::dispatch;
+            TextureSlots slots{heap.descriptors.count, work.args[0]};
+            for (const auto& image : program.images) {
+                if (image.origin.heap) {
+                    auto offset = descriptorOffset(b, compute, program, image.origin);
+                    if (!(offset % 32)) {
+                        slots.add(offset / 32);
+                    }
+                }
+            }
+            for (const auto& loop : program.loopBindings) {
+                collectLoopTextures(slots, b, program, loop);
+            }
+            if (program.textureReach) {
+                countedTextures(slots, b, program, compute);
+            }
+            if (program.textureList && compute && !work.records.args && !(work.args[3] & 0x20)) {
+                listTextures(slots, b, program, true);
+            }
+            collectSlots(heap, slots, out);
+        }
+        void collectSlots(const Payload& heap, const TextureSlots& slots,
+                          std::vector<DescriptorViews::View>& out) {
+            for (auto slot : slots.indices) {
+                auto offset = uint64_t(slot) * 32;
+                if (offset > UINT64_MAX - heap.address) {
+                    continue;
+                }
+                auto at = heap.address + offset;
+                std::array<uint8_t, 32> bytes{};
+                if (!heap.buffer) {
+                    if (!TextureProbe::tryRead(at, bytes)) {
+                        continue;
+                    }
+                    at = reinterpret_cast<uint64_t>(bytes.data());
+                }
+                auto view = device.views_.lookup(at);
+                if (view && namedView(*view)) {
+                    out.push_back(*view);
+                }
             }
         }
         void referencedTextures(TextureSlots& slots, const HeapMirror& mirror,
@@ -8046,7 +9054,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 if (auto tex = indexedTexture(it->second, refs)) {
                     entries[slot] = tex.gpuResourceID;
                     mirror.shown.insert(allocation(tex));
-                    table.add(tex, (tex.usage & MTLTextureUsageShaderWrite) != 0);
+                    table.addTexture(tex);
                     // A UAV or depth slot may transition between consecutive
                     // uses. Do not treat publication as a permanent read.
                     if (!it->second.isUav() && !depthFormat(tex.pixelFormat)) {
@@ -8122,8 +9130,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                      std::ranges::any_of(program.heapTextures, &shader::ImageBinding::writable));
             }
         }
-        static void declareHeap(const HeapTable& table, unsigned slot, MTLResourceUsage usage,
-                                const auto& declare) {
+        void declareHeap(const HeapTable& table, unsigned slot, MTLResourceUsage usage,
+                         const auto& declare) {
+            if (device.backend_.useHeap(command, table.residency, table.data, table.resources,
+                                        table.writable)) {
+                return;
+            }
             // gfx.rs::use_heaps_encoder splits texture residency by the
             // physical view's writability. Never request write access for a
             // depth SRV or a read-only compressed texture in the same heap.
@@ -8239,6 +9251,65 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return images;
         }
+        static const ComputePipeline& selectCompute(const ComputePipeline& primary,
+                                                    const ShaderRef& stage) {
+            if (primary.second && stage && secondFormSelected(stage->hash, true)) {
+                return *primary.second;
+            }
+            return primary;
+        }
+        uint64_t queryTitle(const Bindings& bindings, const shader::MetalProgram& program,
+                            const shader::BufferBinding& source) {
+            if (!source.direct) {
+                auto location = bindingAddress(bindings, true, program, source);
+                auto v = device.views_.lookup(location);
+                if (v && v->structureLocation()) {
+                    return v->structureLocation();
+                }
+            }
+            return resolveBuffer(bindings, true, program, source).address;
+        }
+        void bindStructures(const Bindings& bindings, const shader::MetalProgram& program) {
+            if (program.querySources.empty()) {
+                return;
+            }
+            if (program.querySources.size() > 4 || !device.metal_.supportsRaytracing) {
+                throw shader::Error("unsupported acceleration structure query");
+            }
+            unsigned slot = 0;
+            for (const auto& source : program.querySources) {
+                auto title = queryTitle(bindings, program, source);
+                auto top = device.backend_.topLevel(title);
+                if (!top) {
+                    throw shader::Error("missing top-level acceleration structure");
+                }
+                auto& list = computeWork.bindings;
+                list.bindObject(BindingList::structure, StageSlot::compute, 18 + slot,
+                                top->structure);
+                list.bindBuffer(StageSlot::compute, 14 + slot, top->places, top->offset);
+                for (auto child : top->children) {
+                    computeWork.residency.add(child, MTLResourceUsageRead, 0);
+                }
+                ++slot;
+            }
+        }
+        void bindCounts(const ShaderRef& stage) {
+            if (!stage || !stage->rayCounterBase()) {
+                return;
+            }
+            auto counters = device.rayCounters();
+            computeWork.bindings.bindBuffer(StageSlot::compute, 22, counters);
+            noteRayCounts({static_cast<const uint32_t*>(counters.contents), 65536});
+        }
+        void computeSamplers(const ShaderWork& work, const ComputePipeline& pipeline) {
+            auto bind = [&](id<MTLSamplerState> state, unsigned i) {
+                computeWork.bindings.bindObject(BindingList::sampler, StageSlot::compute, i, state);
+            };
+            for (unsigned i = 0; i < pipeline.samplers.size(); ++i) {
+                bind(pipeline.samplers[i], i);
+            }
+            samplerHeap(work.bindings, pipeline.translated, true, bind);
+        }
         void dispatchWork(const ShaderWork& work) {
             RenderVariant key;
             key.threadCounts = !work.records.args && (work.args[3] & 0x20);
@@ -8246,7 +9317,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!prepared) {
                 return;
             }
-            auto& pipeline = *prepared.compute;
+            auto stage = work.pipeline->data().program->computeShader();
+            auto& pipeline = selectCompute(*prepared.compute, stage);
             twinTables(work.bindings, pipeline.translated, nullptr);
             auto images = sampledImages(work.bindings, true, pipeline.translated);
             auto groups = work.records.args ? UINT32_MAX : work.args[0];
@@ -8261,18 +9333,20 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto& group = step.begin || computeWork.groups.empty() ? computeWork.start()
                                                                    : computeWork.groups.back();
             auto waves = pipeline.translated.groupsPerDispatch;
-            Dispatch dispatch{
-                work.pipeline, prepared, {}, {}, records(work, group.filters, waves), 0};
+            Dispatch dispatch{work.pipeline,
+                              prepared,
+                              pipeline.state,
+                              {},
+                              {},
+                              records(work, group.filters, waves),
+                              0};
+            group.images |= !images.empty() || !pipeline.translated.heapTextures.empty();
             dispatch.group = waves > 1 ? MTLSizeMake(64, 1, 1) : pipeline.group;
             auto& list = computeWork.bindings;
-            auto sampler = [&](id<MTLSamplerState> state, unsigned i) {
-                list.bindObject(BindingList::sampler, StageSlot::compute, i, state);
-            };
-            for (unsigned i = 0; i < pipeline.samplers.size(); ++i) {
-                sampler(pipeline.samplers[i], i);
-            }
-            samplerHeap(work.bindings, pipeline.translated, true, sampler);
+            computeSamplers(work, pipeline);
             computeResources(work, pipeline.translated);
+            bindCounts(stage);
+            bindStructures(work.bindings, pipeline.translated);
             bindHeap(computeWork, heap, pipeline.translated, StageSlot::compute);
             bindGlobalMemory(computeWork, pipeline.translated, StageSlot::compute);
             for (unsigned i = 0; i < images.size(); ++i) {
@@ -8284,6 +9358,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             dispatch.bindings = list.entries.size();
             group.dispatches.push_back(std::move(dispatch));
             publishTwins();
+            if (stage && MetalBackend::barrierAfter(stage->hash)) {
+                planner.barrier();
+            }
+            if (!computePolicy().batchGates && work.records.args) {
+                submit();
+            }
         }
         void launchGroups(Dispatch& dispatch, const ComputePipeline& pipeline,
                           const ShaderWork& work) {
@@ -8503,9 +9583,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // uav_clear_regions.rs: the write-only destination need not be renderable.
         void clearRegion(id<MTLTexture> scratch, id<MTLTexture> dest, uint32_t slice,
                          TargetRect rect) {
-            int x = std::max(rect.left, 0), y = std::max(rect.top, 0);
-            int w = std::min(rect.right, int(dest.width)) - x,
-                h = std::min(rect.bottom, int(dest.height)) - y;
+            int x = std::clamp(rect.left, 0, int(dest.width)),
+                y = std::clamp(rect.top, 0, int(dest.height));
+            int w = std::clamp(rect.right, 0, int(dest.width)) - x,
+                h = std::clamp(rect.bottom, 0, int(dest.height)) - y;
             if (w <= 0 || h <= 0) {
                 return;
             }
@@ -8519,25 +9600,40 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                  destinationLevel:0
                 destinationOrigin:MTLOriginMake(x, y, 0)];
         }
+        static std::array<size_t, 2> clearExtent(std::span<const TargetRect> rects,
+                                                 id<MTLTexture> dest) {
+            if (rects.empty()) {
+                return {dest.width, dest.height};
+            }
+            size_t w = 0, h = 0;
+            for (const auto& rect : rects) {
+                auto width = std::clamp(rect.right, 0, int(dest.width)) -
+                             std::clamp(rect.left, 0, int(dest.width));
+                auto height = std::clamp(rect.bottom, 0, int(dest.height)) -
+                              std::clamp(rect.top, 0, int(dest.height));
+                if (width > 0 && height > 0) {
+                    w = std::max(w, size_t(width));
+                    h = std::max(h, size_t(height));
+                }
+            }
+            return {w, h};
+        }
         bool stagedClear(const ClearTarget& action, id<MTLTexture> dest) {
             if ((!(dest.usage & MTLTextureUsageRenderTarget) && !scratchFormat(dest.pixelFormat)) ||
                 action.flags || dest.sampleCount != 1 || dest.textureType == MTLTextureType3D) {
                 return false;
             }
-            auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:dest.pixelFormat
-                                                                        width:dest.width
-                                                                       height:dest.height
-                                                                    mipmapped:NO];
-            d.storageMode = MTLStorageModePrivate;
-            d.usage = MTLTextureUsageRenderTarget;
-            auto scratch = [device.metal_ newTextureWithDescriptor:d];
+            auto [w, h] = clearExtent(action.rects, dest);
+            if (!w || !h) {
+                return true;
+            }
+            auto scratch = device.clearScratch(command, dest.pixelFormat, w, h);
             if (!scratch) {
                 return false;
             }
-            countScratch(scratch, Owner::target);
             ClearTarget clear;
             clear.color = action.color;
-            if (!clear.encode(command, scratch)) {
+            if (!clear.encode(command, scratch, order)) {
                 return false;
             }
             if (!openBlit()) {
@@ -8613,6 +9709,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         bool encode(const Barrier& barrier) {
             // Copies of aliased memory rely on the encoder boundary.
             endBlit();
+            order.barrier();
             planner.barrier();
             if (barrier.discard && barrierOwnership()) {
                 gpuWritten(barrier.discard->data(), true);
@@ -8658,10 +9755,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         dispatch_group_enter(group);
         auto resources = encoder.pendingResources();
         MTLCommandBufferHandler complete = ^(id<MTLCommandBuffer> work) {
-            if (resources) {
+            if (work && resources) {
                 resources(work);
             }
-            if (work.status != MTLCommandBufferStatusCompleted || dependencies_.failed()) {
+            if (work &&
+                (work.status != MTLCommandBufferStatusCompleted || dependencies_.failed())) {
                 commandFailed(work);
             }
             retireFlight();
@@ -8669,7 +9767,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         };
         dependencies_.submit(command, waitAfter, [this, command, complete] {
             ++flights_;
-            [command addCompletedHandler:complete];
+            MetalQueue::onRetire(command, complete);
         });
         encoder.reportSubmission();
         keepToBudget(frame, encoder.serial);
@@ -8692,24 +9790,774 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         return waits;
     }
+    // Named images are immediate table operands. Scanning a whole GPU-indexed heap here
+    // would page in the world before the GPU had even picked a texture.
+    // Pass windows count world presents, never loading-screen frames. The submitter
+    // owns the window; only the key press crosses from the AppKit thread.
+    struct PassWindow {
+        std::string directory;
+        uint64_t skip = 100, world = 0, seen = 0, num = 0;
+        int64_t duration = 4, left = -1;
+        std::optional<uint64_t> opened, every;
+        const char* trigger = std::getenv("BAREMETAL_TRACE_PASSES_WHEN");
+        bool key = ProbeRound::enabled("BAREMETAL_TRACE_PASSES_KEY");
+        std::chrono::steady_clock::time_point start{};
+        std::map<Object*, std::weak_ptr<Object>> targets;
+        static std::optional<uint64_t> number(std::string_view text) {
+            auto at = text.find_first_not_of(" \t\n");
+            if (at == text.npos) {
+                return {};
+            }
+            text = text.substr(at, text.find_last_not_of(" \t\n") - at + 1);
+            uint64_t n = 0;
+            auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), n);
+            if (error == std::errc{} && end == text.data() + text.size()) {
+                return n;
+            }
+            return {};
+        }
+        explicit PassWindow(std::string_view text) {
+            auto first = text.find(',');
+            directory = text.substr(0, first);
+            if (directory.empty()) {
+                directory = ".";
+            }
+            if (auto value = std::getenv("BAREMETAL_TRACE_PASSES_EVERY")) {
+                every = number(value);
+            }
+            if (first == text.npos) {
+                return;
+            }
+            text.remove_prefix(first + 1);
+            auto second = text.find(',');
+            skip = number(text.substr(0, second)).value_or(skip);
+            if (second != text.npos) {
+                duration = std::min<uint64_t>(INT64_MAX,
+                                              number(text.substr(second + 1)).value_or(duration));
+            }
+        }
+        bool due(uint64_t elapsed, bool pressed) const {
+            if (pressed && key) {
+                return true;
+            }
+            if (world < skip) {
+                return false;
+            }
+            if (!trigger && !every) {
+                return !key && !opened;
+            }
+            return (trigger && access(trigger, F_OK) == 0) ||
+                   (every && (!opened || elapsed - *opened >= *every));
+        }
+    };
+    std::unique_ptr<PassWindow> tracePasses_ = []() -> std::unique_ptr<PassWindow> {
+        auto text = std::getenv("BAREMETAL_TRACE_PASSES");
+        return text ? std::make_unique<PassWindow>(text) : nullptr;
+    }();
+    static float unsignedFloat(uint32_t value, unsigned mantissa) {
+        uint16_t half = uint16_t(value << (10 - mantissa));
+        return float(std::bit_cast<_Float16>(half));
+    }
+    using PassRGB = std::array<float, 3>;
+    static PassRGB packedRGB(uint32_t format, uint32_t v) {
+        if (format == 26) {
+            return {unsignedFloat(v & 2047, 6), unsignedFloat((v >> 11) & 2047, 6),
+                    unsignedFloat(v >> 22, 5)};
+        }
+        if (format == 67) {
+            auto scale = std::ldexp(1.f, int(v >> 27) - 24);
+            return {float(v & 511) * scale, float(v >> 9 & 511) * scale,
+                    float(v >> 18 & 511) * scale};
+        }
+        return {float(v & 1023) / 1023, float(v >> 10 & 1023) / 1023, float(v >> 20 & 1023) / 1023};
+    }
+    template <typename T> static T passValue(const uint8_t* p) {
+        T v{};
+        std::memcpy(&v, p, sizeof(T));
+        return v;
+    }
+    static PassRGB passPixel(uint32_t format, const uint8_t* p) {
+        switch (format) {
+        case 2:
+            return passValue<PassRGB>(p);
+        case 10:
+        case 34:
+        case 54: {
+            auto n = format == 10 ? 3u : (format == 34 ? 2u : 1u);
+            PassRGB result{};
+            for (unsigned i = 0; i < n; ++i) {
+                result[i] = float(passValue<_Float16>(p + 2 * i));
+            }
+            return result;
+        }
+        case 11:
+            return {float(passValue<uint16_t>(p)) / 65535,
+                    float(passValue<uint16_t>(p + 2)) / 65535,
+                    float(passValue<uint16_t>(p + 4)) / 65535};
+        case 16:
+            return {passValue<float>(p), passValue<float>(p + 4), 0};
+        case 24:
+        case 26:
+        case 67:
+            return packedRGB(format, passValue<uint32_t>(p));
+        case 41:
+            return {passValue<float>(p), 0, 0};
+        case 42:
+            return {float(passValue<uint32_t>(p)), 0, 0};
+        case 49:
+            return {p[0] / 255.f, p[1] / 255.f, 0};
+        case 56:
+        case 57:
+            return {passValue<uint16_t>(p) / 65535.f, 0, 0};
+        case 61:
+        case 62:
+        case 65:
+            return {p[0] / 255.f, p[0] / 255.f, p[0] / 255.f};
+        case 87:
+        case 91:
+            return {p[2] / 255.f, p[1] / 255.f, p[0] / 255.f};
+        default:
+            return {p[0] / 255.f, p[1] / 255.f, p[2] / 255.f};
+        }
+    }
+    struct PassDump {
+        std::string file;
+        size_t pitch, width, height, layers, bytes;
+        uint32_t format;
+        uint64_t key, frame;
+        void write(id<MTLBuffer> data) const {
+            auto stream = std::fopen(file.c_str(), "wb");
+            if (!stream) {
+                return;
+            }
+            std::fprintf(stream, "P6\n%zu %zu\n255\n", width, height * layers);
+            auto base = static_cast<const uint8_t*>(data.contents);
+            std::vector<uint8_t> rgb(3 * width);
+            size_t lit = 0, nonFinite = 0;
+            for (size_t row = 0; row < height * layers; ++row) {
+                for (size_t x = 0; x < width; ++x) {
+                    auto pixel = passPixel(format, base + row * pitch + x * bytes);
+                    lit += pixel != PassRGB{};
+                    for (size_t c = 0; c < 3; ++c) {
+                        float v = pixel[c];
+                        nonFinite += !std::isfinite(v);
+                        rgb[3 * x + c] =
+                            std::isfinite(v) ? uint8_t(std::clamp(v, 0.f, 1.f) * 255.f + 0.5f) : 0;
+                    }
+                }
+                if (std::fwrite(rgb.data(), 1, rgb.size(), stream) != rgb.size()) {
+                    break;
+                }
+            }
+            std::fclose(stream);
+            std::fprintf(
+                stderr,
+                "PASSTEX present=%llu key=%#llx fmt=%u %zux%zu layers=%zu lit=%zu nonFinite=%zu\n",
+                frame, key, format, width, height, layers, lit, nonFinite);
+        }
+        void capture(id<MTLTexture> tex, id<MTLCommandBuffer> command) const {
+            auto volume = tex.textureType == MTLTextureType3D;
+            auto count = volume ? 1 : layers;
+            auto size = MTLSizeMake(width, height, volume ? layers : 1);
+            auto total = pitch * height * layers;
+            if (total > command.device.maxBufferLength) {
+                return;
+            }
+            auto dst = [command.device newBufferWithLength:total
+                                                   options:MTLResourceStorageModeShared];
+            if (!dst) {
+                return;
+            }
+            auto blit = [command blitCommandEncoder];
+            if (!blit) {
+                return;
+            }
+            for (size_t i = 0; i < count; ++i) {
+                [blit copyFromTexture:tex
+                                 sourceSlice:i
+                                 sourceLevel:0
+                                sourceOrigin:MTLOriginMake(0, 0, 0)
+                                  sourceSize:size
+                                    toBuffer:dst
+                           destinationOffset:i * pitch * height
+                      destinationBytesPerRow:pitch
+                    destinationBytesPerImage:pitch * height];
+            }
+            [blit endEncoding];
+            auto dump = *this;
+            [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                if (completed.status == MTLCommandBufferStatusCompleted) {
+                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                                   ^{ dump.write(dst); });
+                }
+            }];
+        }
+    };
+    void captureTarget(Object& object, id<MTLCommandBuffer> command, uint64_t number,
+                       const std::string& directory) {
+        auto& payload = object.data();
+        std::scoped_lock lock(payload.lock);
+        auto tex = payload.texture;
+        if (!tex || tex.framebufferOnly || tex.sampleCount != 1 ||
+            tex.storageMode == MTLStorageModeMemoryless) {
+            return;
+        }
+        auto fmt = payload.resource.format;
+        static constexpr unsigned accepted[] = {2,  10, 11, 16, 24, 26, 28, 29, 34, 41, 42,
+                                                49, 54, 56, 57, 61, 62, 65, 67, 87, 91};
+        if (!std::ranges::contains(accepted, fmt) || pixelFormat(fmt) != tex.pixelFormat) {
+            return;
+        }
+        auto element = textureBlock(tex.pixelFormat);
+        if (element.block != 1 || !element.bytes) {
+            return;
+        }
+        auto key = reinterpret_cast<uint64_t>(&object);
+        auto file = std::format("{}/p{}_{:x}_f{}_{}x{}.ppm", directory, number, key, fmt, tex.width,
+                                tex.height);
+        auto pitch = (tex.width * element.bytes + 255) & ~size_t(255);
+        auto slices = tex.depth * tex.arrayLength;
+        if (tex.textureType == MTLTextureTypeCube || tex.textureType == MTLTextureTypeCubeArray) {
+            slices *= 6;
+        }
+        PassDump{file, pitch, tex.width, tex.height, slices, element.bytes, fmt, key, number}
+            .capture(tex, command);
+    }
+    static void consumePassTrigger(const char* trigger) {
+        struct stat marker{};
+        if (trigger && !lstat(trigger, &marker) && S_ISREG(marker.st_mode) && !marker.st_size) {
+            unlink(trigger);
+        }
+    }
+    void presentPasses(id<MTLCommandBuffer> command, const std::shared_ptr<Object>& first) {
+        if (!tracePasses_) {
+            return;
+        }
+        auto& window = *tracePasses_;
+        auto n = window.num++;
+        auto clock = std::chrono::steady_clock::now();
+        if (!n) {
+            window.start = clock;
+        }
+        auto seconds =
+            std::chrono::duration_cast<std::chrono::seconds>(clock - window.start).count();
+        auto recorded = recorded_.draws.load(std::memory_order_relaxed);
+        window.world += recorded - std::exchange(window.seen, recorded) >= 500;
+        bool pressed = presenter_->passKey.exchange(false);
+        if (window.left < 0) {
+            if (!window.due(seconds, pressed)) {
+                return;
+            }
+            window.opened = seconds;
+            consumePassTrigger(window.trigger);
+            window.targets.clear();
+            window.left = window.duration;
+            std::fprintf(stderr, "PASSWINDOW start present=%llu t=%lld\n", n,
+                         static_cast<long long>(seconds));
+            return;
+        }
+        std::fprintf(stderr, "PASSPRESENT present=%llu left=%lld resource=%p\n", n, window.left,
+                     static_cast<void*>(first.get()));
+        window.targets[first.get()] = first;
+        if (window.left-- && !std::getenv("BAREMETAL_TRACE_PASSES_DUMP_EACH")) {
+            return;
+        }
+        for (const auto& [_, weak] : window.targets) {
+            if (auto obj = weak.lock()) {
+                captureTarget(*obj, command, n, window.directory);
+            }
+        }
+    }
+    struct TargetTrace {
+        struct Stats {
+            std::weak_ptr<Object> target;
+            uint64_t draws = 0, clears = 0, drops = 0;
+        };
+        std::map<Object*, Stats> entries;
+        uint64_t refused = 0, dispatches = 0;
+        void record(const std::shared_ptr<Object>& obj, bool clear, bool ok) {
+            if (!obj) {
+                return;
+            }
+            auto& current = entries[obj.get()];
+            current.target = obj;
+            current.draws += !clear && ok;
+            current.clears += clear && ok;
+            current.drops += !ok;
+        }
+        void note(const Operation& op, bool ok) {
+            refused += !ok;
+            if (auto work = std::get_if<ShaderWork>(&op)) {
+                dispatches += work->kind == ShaderWork::dispatch;
+                for (const auto& item : work->bindings.colors) {
+                    record(item.resource, false, ok);
+                }
+                record(work->bindings.depth.resource, false, ok);
+            }
+            if (auto clear = std::get_if<ClearTarget>(&op)) {
+                record(clear->view.resource, true, ok);
+            }
+        }
+        void show(uint64_t frame, Object* first) const {
+            std::fprintf(stderr, "TARGETS frame=%llu refused=%llu dispatches=%llu\n", frame,
+                         refused, dispatches);
+            for (const auto& [key, entry] : entries) {
+                auto obj = entry.target.lock();
+                if (!obj) {
+                    continue;
+                }
+                auto& d = obj->data();
+                auto msg = std::format("{} fmt {} {}x{} at {:#x} draws {} clears {} dropped {}{}",
+                                       static_cast<void*>(key), d.resource.format, d.resource.width,
+                                       d.resource.height, d.address, entry.draws, entry.clears,
+                                       entry.drops, key == first ? " PRESENTED" : "");
+                std::fprintf(stderr, "%s\n", msg.c_str());
+            }
+        }
+    };
+    struct DumpSchedule {
+        std::string dir;
+        std::vector<uint64_t> times;
+        std::optional<uint64_t> repeat;
+        explicit DumpSchedule(const char* key, bool periodic) {
+            auto input = std::getenv(key);
+            if (!input) {
+                return;
+            }
+            auto text = std::string_view(input);
+            auto comma = text.find(',');
+            dir = text.substr(0, comma);
+            if (dir.empty()) {
+                dir = ".";
+            }
+            if (comma != text.npos) {
+                for (auto field : text.substr(comma + 1) | std::views::split(',')) {
+                    if (auto t = PassWindow::number({field.begin(), field.end()})) {
+                        times.push_back(*t);
+                    }
+                }
+            }
+            if (!periodic) {
+                return;
+            }
+            if (times.empty()) {
+                times.push_back(25);
+            }
+            if (times.size() > 1) {
+                repeat = times[1];
+                times.resize(1);
+            }
+        }
+        std::optional<uint64_t> tick(uint64_t t) {
+            auto at = std::ranges::find_if(times, [&](auto v) { return t >= v; });
+            if (at == times.end()) {
+                return {};
+            }
+            auto fire = *at;
+            if (repeat) {
+                *at = t + *repeat;
+            } else {
+                std::erase(times, fire);
+            }
+            return fire;
+        }
+    };
+    struct TargetCapture {
+        TargetTrace trace;
+        DumpSchedule title{"BAREMETAL_DUMP_TITLE", false}, gpu{"BAREMETAL_DUMP_TARGETS", true};
+        std::optional<std::chrono::steady_clock::time_point> start;
+        bool verbose =
+            std::getenv("BAREMETAL_TRACE_TARGETS") || std::getenv("BAREMETAL_TRACE_PRESENT");
+    };
+    std::unique_ptr<TargetCapture> targets_ = []() -> std::unique_ptr<TargetCapture> {
+        if (std::getenv("BAREMETAL_TRACE_TARGETS") || std::getenv("BAREMETAL_TRACE_PRESENT") ||
+            std::getenv("BAREMETAL_DUMP_TARGETS") || std::getenv("BAREMETAL_DUMP_TITLE")) {
+            return std::make_unique<TargetCapture>();
+        }
+        return {};
+    }();
+    void captureTitle(Object& object, const std::string& path) {
+        auto& payload = object.data();
+        const auto& d = payload.resource;
+        if (d.format != 28 && d.format != 29 && d.format != 87 && d.format != 91) {
+            return;
+        }
+        TextureLayout layout{};
+        if (!payload.address || !textureLayout(d, layout) || !layout.size) {
+            return;
+        }
+        auto seriesX = host_.runtime().console() == GameRuntime::Console::seriesX;
+        auto mip = textureAddressForConsole(d, layout, 0, 0, seriesX);
+        if (!mip.width || !mip.height || !mip.depth || mip.bytes != 4) {
+            return;
+        }
+        auto row = size_t(mip.width) * 4;
+        auto size = row * mip.height * mip.depth;
+        if (size > layout.size || layout.size > metal_.maxBufferLength) {
+            return;
+        }
+        auto data = [metal_ newBufferWithLength:size options:MTLResourceStorageModeShared];
+        if (!data) {
+            return;
+        }
+        std::vector<uint8_t> source(layout.size);
+        TextureProbe::read(payload.address, source);
+        if (!detileTexture(mip, source.data(), source.size(), static_cast<uint8_t*>(data.contents),
+                           row)) {
+            return;
+        }
+        PassDump{path,
+                 row,
+                 mip.width,
+                 mip.height,
+                 mip.depth,
+                 4,
+                 d.format,
+                 reinterpret_cast<uint64_t>(&object),
+                 presents_.load()}
+            .write(data);
+    }
+    void dumpTargets(id<MTLCommandBuffer> command, const std::shared_ptr<Object>& first,
+                     uint64_t frame) {
+        if (!targets_) {
+            return;
+        }
+        auto& state = *targets_;
+        if (state.verbose) {
+            state.trace.show(frame, first.get());
+        }
+        auto clock = std::chrono::steady_clock::now();
+        if (!state.start) {
+            state.start = clock;
+        }
+        auto elapsed =
+            std::chrono::duration_cast<std::chrono::seconds>(clock - *state.start).count();
+        auto host = state.title.tick(elapsed), gpu = state.gpu.tick(elapsed);
+        unsigned n = 0;
+        for (const auto& [_, stats] : state.trace.entries) {
+            auto obj = stats.target.lock();
+            if (!obj) {
+                continue;
+            }
+            if (host) {
+                captureTitle(*obj, std::format("{}/m{}_{}.ppm", state.title.dir, *host, n));
+            }
+            if (gpu) {
+                captureTarget(*obj, command, frame, state.gpu.dir);
+            }
+            ++n;
+        }
+        state.trace = {};
+    }
+    struct NamedImages {
+        std::vector<DescriptorViews::View> views;
+        std::set<uint64_t> seen;
+        void collect(Encoder& encoder, const ShaderWork& work,
+                     const shader::MetalProgram& program) {
+            encoder.collectIndexedTextures(work, program, views);
+            auto& bindings = work.bindings;
+            auto& args = bindings.stages[work.kind == ShaderWork::dispatch].args;
+            for (const auto& image : program.images) {
+                auto& b = image.origin;
+                if (b.heap || b.direct || b.index.user < 128 || b.slot >= args.size()) {
+                    continue;
+                }
+                auto& arg = args[b.slot];
+                if (!arg.table || !arg.address || arg.address > UINT64_MAX - b.offset) {
+                    continue;
+                }
+                auto at = arg.address + b.offset;
+                if (seen.emplace(at).second) {
+                    read(encoder.device, bindings, at);
+                }
+            }
+        }
+        void read(GraphicsDevice& device, const Bindings& bindings, uint64_t at) {
+            auto heap = bindings.heaps[0];
+            if (heap && heap->data().buffer) {
+                auto& h = heap->data();
+                auto offset = at - h.address;
+                if (offset % 32 == 0 && offset / 32 < h.descriptors.count) {
+                    if (auto view = device.views_.lookup(at)) {
+                        views.push_back(*view);
+                    }
+                    return;
+                }
+            }
+            std::array<uint8_t, 32> slot{};
+            TextureProbe::read(at, slot);
+            if (auto view = device.views_.lookup(reinterpret_cast<uint64_t>(slot.data()))) {
+                views.push_back(*view);
+            }
+        }
+        void scan(Encoder& encoder, const ShaderWork& work) {
+            if (!work.pipeline || !work.pipeline->data().program) {
+                return;
+            }
+            auto& parts = work.pipeline->data().program->shaders;
+            const PipelineShader* raster = nullptr;
+            const PipelineShader* pixel = nullptr;
+            for (const auto& part : parts) {
+                if (part->stage == ShaderStage::mesh || part->stage == ShaderStage::vertex) {
+                    raster = part.get();
+                }
+                if (part->stage == ShaderStage::pixel) {
+                    pixel = part.get();
+                }
+                resident(encoder, work, *part);
+            }
+            if (raster && raster->linkedReady(pixel, true)) {
+                auto linked = raster->nativeLinked(pixel);
+                for (auto& pass : linked.passes) {
+                    collect(encoder, work, *pass);
+                }
+                if (linked.pixel) {
+                    collect(encoder, work, *linked.pixel);
+                }
+            }
+        }
+        void resident(Encoder& encoder, const ShaderWork& work, const PipelineShader& part) {
+            if (part.nativeInMemory()) {
+                collect(encoder, work, *part.native());
+            }
+            if (part.rectReady()) {
+                collect(encoder, work, *part.nativeRect());
+            }
+            if (part.threadsReady()) {
+                collect(encoder, work, *part.nativeThreads());
+            }
+        }
+        void prepare(Encoder& encoder, std::span<const ClosedList> lists) {
+            for (auto& list : lists) {
+                if (!list) {
+                    continue;
+                }
+                for (auto& op : *list) {
+                    auto work = std::get_if<ShaderWork>(&op);
+                    if (!work) {
+                        continue;
+                    }
+                    try {
+                        scan(encoder, *work);
+                    } catch (const shader::Error&) { /* final bind reports a refusal */
+                    }
+                }
+            }
+            if (!views.empty()) {
+                try {
+                    encoder.prepareNamedTextures(views);
+                } catch (const shader::Error&) { /* a transient mapping is resolved again on bind */
+                }
+            }
+        }
+    };
+    static bool namedStage(const ShaderWork& work, std::string_view names) {
+        if (names.empty() || !work.pipeline || !work.pipeline->data().program) {
+            return false;
+        }
+        for (auto& stage : work.pipeline->data().program->shaders) {
+            for (auto name : names | std::views::split(',')) {
+                auto hash = std::string_view(name.begin(), name.end());
+                if (!hash.empty() && stage->hash.ends_with(hash)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    using MappingList = std::span<const Host::GpuMapping>;
+    static uint64_t traceLength(MappingList mappings, uint64_t address) {
+        for (auto& item : mappings) {
+            if (address - item.address < item.size) {
+                return item.size - (address - item.address);
+            }
+        }
+        return 0;
+    }
+    static std::string traceSpan(MappingList mappings, uint64_t at) {
+        uint64_t mapped = std::min<uint64_t>(16 << 20, traceLength(mappings, at));
+        auto base = at & ~65535ull;
+        unsigned missing = 0;
+        std::string first;
+        for (unsigned offset = 0; offset < (16 << 20); offset += 65536) {
+            if (!traceLength(mappings, base + offset) && ++missing <= 8) {
+                std::format_to(std::back_inserter(first), " +{:#x}", offset);
+            }
+        }
+        return std::format("mapped={} unmapped={} first={}", mapped, missing, first);
+    }
+    static std::string traceWords(uint64_t at, unsigned maxBytes) {
+        std::array<uint32_t, 96> words{};
+        auto bytes = std::span(reinterpret_cast<uint8_t*>(words.data()), sizeof(words));
+        for (auto n = std::min<size_t>(maxBytes, bytes.size()); n >= 32; n /= 2) {
+            if (!TextureProbe::tryRead(at, bytes.first(n))) {
+                continue;
+            }
+            std::string text;
+            for (auto v : std::span(words).first(n / 4)) {
+                std::format_to(std::back_inserter(text), " {:08x}", v);
+            }
+            return text;
+        }
+        return "unreadable";
+    }
+    static std::string describeArgument(const Argument& arg, MappingList mappings, bool compute,
+                                        unsigned bytes) {
+        std::string out;
+        if (!arg.values.empty()) {
+            for (auto w : arg.values) {
+                std::format_to(std::back_inserter(out), " {:08x}", w);
+            }
+            return out;
+        }
+        if (arg.table) {
+            return std::format("table={:#x}", arg.address);
+        }
+        if (!arg.address) {
+            return {};
+        }
+        if (!compute) {
+            return traceSpan(mappings, arg.address);
+        }
+        return std::format("mapped={} head={}", traceLength(mappings, arg.address),
+                           traceWords(arg.address, bytes));
+    }
+    void traceRootMemory(const ShaderWork& work) {
+        static const auto names = [] {
+            auto value = std::getenv("BAREMETAL_TRACE_ROOT_MEMORY");
+            return std::string(value ? value : "");
+        }();
+        if (!namedStage(work, names)) {
+            return;
+        }
+        bool compute = work.kind == ShaderWork::dispatch;
+        static std::atomic_uint seen[2]{};
+        auto n = seen[compute].fetch_add(1, std::memory_order_relaxed);
+        if (n >= 400) {
+            return;
+        }
+        auto maps = host_.gpuMappings();
+        auto& root = work.bindings.stages[compute];
+        std::string log = std::format("ROOT present={} kind={} index={}", presents_.load(),
+                                      unsigned(work.kind), n);
+        for (auto arg : work.args) {
+            std::format_to(std::back_inserter(log), " {}", arg);
+        }
+        for (size_t i = 0; i < root.args.size(); ++i) {
+            const auto& arg = root.args[i];
+            auto word = describeArgument(arg, maps, compute, 256);
+            if (!word.empty()) {
+                std::format_to(std::back_inserter(log), "\n slot={} address={:#x} {}", i,
+                               arg.address, word);
+            }
+        }
+        std::fprintf(stderr, "%s\n", log.c_str());
+    }
+    void passResource(std::string& note, const char* label, const std::shared_ptr<Object>& obj) {
+        if (!obj) {
+            return;
+        }
+        auto& payload = obj->data();
+        auto& r = payload.resource;
+        tracePasses_->targets[obj.get()] = obj;
+        std::format_to(std::back_inserter(note), " {}={}:f{}:{}x{}@{:#x}", label,
+                       static_cast<void*>(obj.get()), r.format, r.width, r.height, payload.address);
+    }
+    void passShader(std::string& note, Encoder& encoder, const ShaderWork& work) {
+        static constexpr std::array names = {"draw", "indexed", "dispatch", "mesh"};
+        std::format_to(std::back_inserter(note), " kind={} n={} topo={}", names[work.kind],
+                       work.args[0], work.bindings.topology);
+        if (work.pipeline && work.pipeline->data().program) {
+            for (const auto& part : work.pipeline->data().program->shaders) {
+                std::format_to(std::back_inserter(note), " sh={}", part->hash);
+            }
+        }
+        for (const auto& color : work.bindings.colors) {
+            passResource(note, "tg", color.resource);
+        }
+        passResource(note, "depth", work.bindings.depth.resource);
+        passViews(note, encoder, work);
+    }
+    void passViews(std::string& note, Encoder& encoder, const ShaderWork& work) {
+        NamedImages named;
+        try {
+            named.scan(encoder, work);
+        } catch (const shader::Error&) {
+            note += " unresolved";
+        }
+        for (const auto& view : named.views) {
+            if (view.placed()) {
+                std::format_to(std::back_inserter(note), " {}={:#x}", view.isUav() ? "wr" : "rd",
+                               view.placementAddress());
+            } else {
+                passResource(note, view.isUav() ? "wr" : "rd",
+                             keep(reinterpret_cast<Object*>(view.resource)));
+            }
+        }
+    }
+    void notePass(Encoder& encoder, const Operation& op, size_t index, bool ok) {
+        if (!tracePasses_ || tracePasses_->left < 0) {
+            return;
+        }
+        std::string note = std::format("PASS present={} at={} out={} op={}", tracePasses_->num,
+                                       index, ok ? "ran" : "refused", op.index());
+        if (auto work = std::get_if<ShaderWork>(&op)) {
+            passShader(note, encoder, *work);
+        }
+        if (auto clear = std::get_if<ClearTarget>(&op)) {
+            passResource(note, "clear", clear->view.resource);
+        }
+        if (auto copy = std::get_if<TextureCopy>(&op)) {
+            passResource(note, "src", copy->source.resource);
+            passResource(note, "dst", copy->dest.resource);
+        }
+        std::fprintf(stderr, "%s\n", note.c_str());
+    }
+    bool tracePass(Encoder& encoder, const Recording& list, size_t i) {
+        auto& op = list[i];
+        auto ok = encoder.encodeOperation(op);
+        if (targets_) {
+            targets_->trace.note(op, ok);
+        }
+        notePass(encoder, op, i, ok);
+        if (!ok) {
+            captureRefusal(encoder, list);
+        }
+        return ok || std::holds_alternative<ShaderWork>(op);
+    }
+    bool nextPiece(std::optional<Encoder>& encoder, uint64_t frame,
+                   std::span<const MemoryPoint> waits = {}) {
+        encoder->end();
+        auto queue = encoder->command.commandQueue;
+        submitSegment(*encoder, frame, waits);
+        encoder.emplace(Encoder{*this, guestCommand(queue)});
+        return encoder->command != nil;
+    }
+    static bool isPass(const Operation& op) {
+        return std::holds_alternative<ShaderWork>(op) || std::holds_alternative<ClearTarget>(op);
+    }
     bool encodeList(const Recording& list, std::optional<Encoder>& encoder, uint64_t frame) {
+        auto limit = backend_.passesPerBuffer(std::ranges::count_if(list, isPass));
+        size_t used = 0;
         for (size_t i = 0; i < list.size(); ++i) {
             auto& op = list[i];
             auto point = std::get_if<MemoryPoint>(&op);
             if (point && point->op == MemoryPoint::compare) {
-                encoder->end();
-                auto queue = encoder->command.commandQueue;
-                auto waits = waitGroup(list, i);
-                submitSegment(*encoder, frame, waits);
-                encoder.emplace(Encoder{*this, guestCommand(queue)});
-                if (!encoder->command) {
+                if (!nextPiece(encoder, frame, waitGroup(list, i))) {
                     return false;
                 }
-            } else if (!encoder->encodeOperation(op)) {
-                captureRefusal(*encoder, list);
-                if (!std::holds_alternative<ShaderWork>(op)) {
+                used = 0;
+                continue;
+            }
+            if (limit && used == limit && isPass(op)) {
+                if (!nextPiece(encoder, frame)) {
                     return false;
                 }
+                used = 0;
+            }
+            used += isPass(op);
+            if (!tracePass(*encoder, list, i)) {
+                return false;
             }
         }
         // Separate lists may be recorded without a barrier between them.
@@ -8735,7 +10583,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         if (flights_ >= 42) {
             paceFlights(38, std::chrono::milliseconds(500));
         }
-        std::scoped_lock lock(queue->data().lock);
         drainViews();
         Interval encode(events_.get(), Stage::encoding, frame);
         auto command = guestCommand(queue->data().queue);
@@ -8747,6 +10594,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return;
         }
         std::optional<Encoder> encoder(Encoder{*this, command});
+        NamedImages{}.prepare(*encoder, lists);
+        std::scoped_lock lock(queue->data().lock);
         for (const auto& list : lists) {
             if (!list || !encodeList(*list, encoder, frame)) {
                 encoder->end();
@@ -9012,7 +10861,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         inspectPlanes(command, planes, frame);
         auto seq = ++command_;
         if (events_) {
-            trackCompletion(events_, command, drawable, frame, callbacks_, seq);
+            trackCompletion(events_, command, drawable, frame, traceCallbacks_, seq);
             events_->push({Event::submitted, frame, now(), 0, 0, uploads, Stage::submission, true,
                            seq, draws, uint32_t(planes.front().width),
                            uint32_t(planes.front().height)});
@@ -9024,8 +10873,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         dispatch_group_enter(group);
         ++flights_;
 
-        [command addCompletedHandler:^(id<MTLCommandBuffer> work) {
-            if (work.status != MTLCommandBufferStatusCompleted) {
+        MetalQueue::onRetire(command, ^(id<MTLCommandBuffer> work) {
+            if (work && work.status != MTLCommandBufferStatusCompleted) {
                 commandFailed(work);
             }
             if (first) {
@@ -9033,8 +10882,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             retireFlight();
             dispatch_group_leave(group);
-        }];
-        [command commit];
+        });
+        MetalQueue::commit(command);
         return true;
     }
     uint32_t presentPlanes(Object* queue, uint32_t count, const Plane* plane) {
@@ -9042,6 +10891,20 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             host_.requestExit(0);
             return removed;
         }
+        static const uint64_t delay = []() -> uint64_t {
+            auto text = std::getenv("BAREMETAL_PRESENT_DELAY_MS");
+            if (!text) {
+                return 0;
+            }
+            uint64_t value = 0;
+            auto end = text + std::strlen(text);
+            auto [p, ec] = std::from_chars(text, end, value);
+            return p == end && ec == std::errc{} ? value : 0;
+        }();
+        if (delay) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        }
+        presenter_->requested(now());
         auto number = presents_.fetch_add(1, std::memory_order_relaxed) + 1;
         inspectWork(number);
         auto [planes, frame] = presentSources(count, plane);
@@ -9087,6 +10950,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         auto draws = draws_.exchange(0, std::memory_order_relaxed);
         host_.observeStreamingFrame(draws);
+        presentPasses(command, keys.front());
+        dumpTargets(command, keys.front(), frame);
         Picture picture{command, std::move(planes), frame, draws,
                         events_ ? events_->takeUploads() : 0};
         dependencies_.ordered(metal,
@@ -9333,8 +11198,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         interrupt();
         jobs_.finish();
         dependencies_.finish();
+        MetalQueue::wakeAndDrain();
         compiler_.finish();
         dispatch_group_wait(callbacks_, DISPATCH_TIME_FOREVER);
+        dispatch_group_wait(traceCallbacks_, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
         diagnosticReadback();
     }
 };

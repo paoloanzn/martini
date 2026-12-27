@@ -470,14 +470,42 @@ struct GuestLaunch {
         });
         auto game = run.get_future();
         xbox::TranslatedWorker worker([&run] { run(); });
+        id passKey = nil;
+        if (std::getenv("BAREMETAL_TRACE_PASSES_KEY")) {
+            passKey = [NSEvent
+                addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                             handler:^NSEvent*(NSEvent* event) {
+                                                 if (event.window == window &&
+                                                     event.keyCode == 101 && !event.isARepeat) {
+                                                     display->passKey.store(
+                                                         true, std::memory_order_relaxed);
+                                                 }
+                                                 return event;
+                                             }];
+        }
+        auto refreshed = now();
+        uint64_t previous = 0;
         while (game.wait_for(std::chrono::milliseconds(2)) != std::future_status::ready) {
             @autoreleasepool {
                 display->hide(window.miniaturized ||
                               !(window.occlusionState & NSWindowOcclusionStateVisible));
+                auto stamp = now();
+                if (stamp - refreshed >= 1'000'000'000) {
+                    auto [requested, worst] = display->frameStats();
+                    auto rate = (requested - previous) * 1.0e9 / double(stamp - refreshed);
+                    window.title = [NSString
+                        stringWithFormat:@"Martini — %.1f guest presents/s · %.1f ms longest", rate,
+                                         worst];
+                    previous = requested;
+                    refreshed = stamp;
+                }
                 if (!pump_window(window)) {
                     display->close();
                 }
             }
+        }
+        if (passKey) {
+            [NSEvent removeMonitor:passKey];
         }
         [window close];
         return game.get();

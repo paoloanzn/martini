@@ -142,6 +142,12 @@ void testOrderedPacing() {
 }
 void testHiddenWindow(id<MTLDevice> device, id<MTLTexture> source) {
     PresentPlanes display;
+    display.requested(23'000'000);
+    display.requested(37'500'000);
+    display.requested(40'000'000);
+    expect(display.frameStats() == std::pair<uint64_t, double>{3, 14.5} &&
+               display.frameStats() == std::pair<uint64_t, double>{3, 0} && !display.frames(),
+           "guest stats preserve requests and consume only the longest gap");
     auto layer = [CAMetalLayer layer];
     layer.device = device;
     layer.drawableSize = CGSizeMake(4, 4);

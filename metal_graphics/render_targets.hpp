@@ -25,6 +25,29 @@ struct SamplerDesc {
     std::optional<uint32_t> compare;
     float lodMin = 0, lodMax = std::numeric_limits<float>::max();
 };
+// gfx.rs::transfer_need. A partial final block counts as a full storage
+// element, but the last row and the final slice need no trailing padding.
+constexpr std::optional<size_t> transferNeed(Element format, std::array<size_t, 3> dims,
+                                             size_t rowPitch, size_t slicePitch, size_t length) {
+    auto [width, height, depth] = dims;
+    if (!format.bytes || !format.block || !width || !height || !depth) {
+        return {};
+    }
+    auto blocks = 1 + (width - 1) / format.block;
+    if (blocks > rowPitch / format.bytes) {
+        return {};
+    }
+    auto row = blocks * format.bytes;
+    auto image = __uint128_t((height - 1) / format.block) * rowPitch + row;
+    if (image > length || (depth > 1 && image > slicePitch)) {
+        return {};
+    }
+    auto total = __uint128_t(depth - 1) * slicePitch + image;
+    if (total > length) {
+        return {};
+    }
+    return size_t(total);
+}
 struct PackedTexture {
     std::vector<std::vector<uint8_t>> pieces;
     size_t bytes = 0;
@@ -54,6 +77,9 @@ struct CopyEndpoint {
     bool describe(const CopyLocation& location, const ResourceDesc& desc);
     bool contains(const std::array<uint32_t, 3>& area) const;
     Element element() const;
+#ifdef __OBJC__
+    bool fits(id<MTLTexture> tex, MTLSize size) const;
+#endif
     uint64_t imagePitch() const;
     uint64_t offset() const;
 };
@@ -125,6 +151,39 @@ using ClearWords = std::array<uint32_t, 4>;
 using ClearColor = std::array<double, 4>;
 std::optional<uint8_t> clearByte(unsigned typedFormat, const ClearWords& words, bool fp);
 std::optional<ClearColor> clearColorBits(unsigned format, const ClearWords& words, bool fp);
+#ifdef __OBJC__
+// A residency set does not expose indirect accesses to Metal's implicit
+// hazard tracking. Chain encoders, or join the preceding barrier wave.
+class EncoderOrder {
+    id<MTLDevice> device_;
+    id<MTLFence> single_ = nil;
+    bool started_ = false;
+    std::vector<id<MTLFence>> previous_, current_;
+
+  public:
+    explicit EncoderOrder(id<MTLDevice> device);
+    void barrier();
+    void wait(auto encoder) const {
+        if (started_) {
+            [encoder waitForFence:single_];
+        }
+        for (auto fence : previous_) {
+            [encoder waitForFence:fence];
+        }
+    }
+    void finish(auto encoder) {
+        if (auto fence = next()) {
+            [encoder updateFence:fence];
+        }
+        [encoder endEncoding];
+    }
+    void wait(id<MTLRenderCommandEncoder> encoder) const;
+    void finish(id<MTLRenderCommandEncoder> encoder);
+
+  private:
+    id<MTLFence> next();
+};
+#endif
 struct ClearTarget {
     Attachment view;
     std::array<double, 4> color{};
@@ -137,7 +196,7 @@ struct ClearTarget {
 #ifdef __OBJC__
     // The attachment is renderable and no part of it lies outside the clear.
     bool covers(id<MTLTexture> texture) const;
-    bool encode(id<MTLCommandBuffer> command, id<MTLTexture> texture) const;
+    bool encode(id<MTLCommandBuffer> command, id<MTLTexture> texture, EncoderOrder& order) const;
 #endif
 };
 // The console starts work in order and waits only where the title asks. Giving

@@ -288,6 +288,12 @@ void testLaneLoads() {
     wrong(wave32, 32, 0x897e157e, 0x8a7e7e6a, retry);
     wrong(wave64, 64, 0x89fe167e, 0x897e167e, retry);
     wrong(wave64, 64, 0xbf800000, 0xbeff03c1, selected);
+    // The same selected set after AND with -1, then retry with saved EXEC
+    // AND-NOT selected instead of the compiler's equivalent XOR.
+    auto equivalent = wave32;
+    std::ranges::replace(equivalent, 0xbf800000u, 0x877ec17eu);
+    std::ranges::replace(equivalent, 0x897e157eu, 0x8a7e7e15u);
+    check(waterfall(equivalent, 32).heapTextures.size() == 1);
     auto missing = wave32;
     missing[23] = missing[24] = 0xbf800000u;
     rejects([&] { waterfall(missing, 32); }, selected);
@@ -534,6 +540,28 @@ void testMipFilters() {
         sampler.filter = i;
         check(sampler.hostFilter(false) == (i + unsigned((i & 127) == 0x54)));
     }
+}
+void testGroupDimensions() {
+    Container container{};
+    check(!container.threads());
+    std::array<uint32_t, 13> info{48};
+    info[10] = 8;
+    info[11] = 4;
+    info[12] = 2;
+    Bytes bytes{reinterpret_cast<const uint8_t*>(info.data()), sizeof(info)};
+    container.parts.push_back({"PSV0", bytes});
+    check(container.threads() == std::array{8u, 4u, 2u});
+    info[0] = 40;
+    check(!container.threads());
+    info[0] = 48;
+    for (auto& axis : std::span(info).last(3)) {
+        auto value = axis;
+        axis = 0;
+        check(!container.threads());
+        axis = value;
+    }
+    container.parts[0].data = bytes.first(51);
+    check(!container.threads());
 }
 void testMeshLayout() {
     // The FSPG metadata gives offsets relative to the mesh user-data base.
@@ -1002,6 +1030,7 @@ int main() {
         testStaticSamplers();
         testMipFilters();
         testMeshLayout();
+        testGroupDimensions();
         testGraphicsLayout();
         testDecoder();
         testDescriptorPaths();

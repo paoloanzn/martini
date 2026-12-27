@@ -1,5 +1,6 @@
 #pragma once
 #import <Metal/Metal.h>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -7,7 +8,9 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -86,6 +89,152 @@ class MetalFence {
     uint64_t collect();
     void retire();
     void satisfy(uint64_t value, std::vector<Point>* gpu);
+};
+// A queue's serial advances at actual commit, never while a submission is held.
+class MetalQueue {
+  public:
+    static id<MTLCommandQueue> make(id<MTLDevice> device, bool ordered);
+    static void onRetire(id<MTLCommandBuffer> command, MTLCommandBufferHandler handler);
+    static void owe(id<MTLCommandBuffer> command, id<MTLSharedEvent> event, uint64_t value);
+    static void oweFill(id<MTLCommandBuffer> command, id<MTLBuffer> buffer, size_t offset,
+                        size_t length, uint8_t value);
+    static void trackEvent(id<MTLSharedEvent> event);
+    static size_t recoverLost();
+    static void wakeAndDrain();
+    static void committing(id<MTLCommandBuffer> command);
+    static void commit(id<MTLCommandBuffer> command);
+    static uint64_t made();
+    static uint64_t inFlight(id<MTLCommandQueue> queue);
+    static std::optional<std::pair<uint64_t, uint64_t>> progress(id<MTLCommandQueue> queue);
+    static uint64_t workMark();
+    static bool workDone(uint64_t before);
+    static size_t unfinished(uint64_t begin, uint64_t end);
+    static std::optional<double> lastEnd(uint64_t begin, uint64_t end);
+    static uint64_t globalInFlight();
+};
+struct MetalResidency;
+struct MetalBuffer {
+    explicit MetalBuffer(id<MTLBuffer> buffer, bool pool = false);
+    MetalBuffer(const MetalBuffer&) = delete;
+    ~MetalBuffer();
+    id<MTLBuffer> buffer;
+    const uint64_t base, length;
+    const bool pool;
+    std::shared_ptr<std::atomic_bool> alive = std::make_shared<std::atomic_bool>(true);
+    std::shared_ptr<MetalResidency> resident;
+    std::atomic_bool isResident = false;
+    mutable std::atomic_uint64_t gpu = 0;
+    uint64_t address(uint64_t location) const;
+    static uint64_t evicted();
+    static uint64_t outside();
+};
+// Device-scoped policy and memory adapters, independent of title list lifetime.
+class MetalBackend {
+  public:
+    struct Mode {
+        bool heaps = false, pool = false;
+    };
+    struct Piece {
+        size_t offset;
+        void* source;
+        size_t bytes;
+    };
+    struct Counts {
+        uint64_t entryWrites = 0, setAdds = 0, setRemoves = 0, useResource = 0, heapResources = 0,
+                 heapEntries = 0, heapAllocations = 0, heapSetBytes = 0, added = 0, queues = 0,
+                 requests = 0;
+    };
+    static Mode residencyMode(const char* setting, bool supported, uint64_t bytes);
+    static uint64_t physicalMemory();
+    std::optional<uint32_t> freeMemory(uint64_t plainBytes) const;
+    static std::optional<uint64_t> freeDisk(const char* path);
+    static size_t passLimit(std::optional<size_t> explicitCount, bool overlap, size_t passes);
+    bool open(id<MTLDevice> device);
+    id<MTLCommandQueue> makeQueue() const;
+    uint64_t workingSet() const;
+    bool supportsErrorSafeEventWait() const {
+        return true;
+    }
+    bool readsDispatchRanges() const;
+    static bool barrierAfter(std::string_view hash);
+    bool residencySets() const {
+        return mode_.heaps;
+    }
+    // gfx.rs accepts opaque, already-prepared structure operations. A
+    // software BVH address alone never constitutes a Metal acceleration structure.
+    struct TopLevel {
+        uint64_t title = 0, header = 0;
+        id<MTLAccelerationStructure> structure = nil;
+        id<MTLBuffer> places = nil;
+        size_t offset = 0;
+        std::vector<id<MTLResource>> children;
+    };
+    using Prepared = std::shared_ptr<const TopLevel>;
+    bool prepareStructures(std::span<const Prepared> ops);
+    Prepared topLevel(uint64_t title) const;
+    std::optional<uint64_t> structureHeader(std::optional<uint64_t> title) const;
+    uint32_t topRefits() const;
+    static bool textureWindow(bool requested, bool unalignedTyped) {
+        return requested && unalignedTyped;
+    }
+    void withResidencySets(bool on, bool includePool = true);
+    void withRequestedResidency(bool on);
+    void withTopRefits(uint32_t count);
+    void withPassesPerBuffer(size_t count) {
+        passes_ = count;
+    }
+    size_t passesPerBuffer(size_t passes) const;
+    bool reportsPasses() const;
+    uint64_t commandBuffers() const;
+    size_t alignment(MTLPixelFormat format, size_t element);
+    bool traceFails(uint64_t frame, bool status) const;
+    bool imageAtomics64() const {
+        return [device_ supportsFamily:MTLGPUFamilyApple8];
+    }
+    bool rasterOrderGroups() const {
+        return device_.areRasterOrderGroupsSupported;
+    }
+    uint64_t allocatedBytes() const {
+        return device_.currentAllocatedSize;
+    }
+    using Buffer = std::shared_ptr<MetalBuffer>;
+    Buffer wrap(void* base, size_t bytes, std::shared_ptr<uint8_t> owner = {}) const;
+    id<MTLBuffer> alias(void* base, size_t bytes,
+                        std::shared_ptr<std::atomic_bool> released = {}) const;
+    Buffer stitch(size_t bytes, std::span<const Piece> pieces) const;
+    Buffer host(size_t bytes) const;
+    bool makeResident(id<MTLCommandQueue> queue, std::span<const Buffer> buffers);
+    struct Heap {
+        id<MTLResidencySet> set = nil;
+        size_t reads = 0, writes = 0;
+    };
+    using Resources = std::span<const __unsafe_unretained id<MTLResource>>;
+    bool useHeap(id<MTLCommandBuffer> command, Heap& heap, id<MTLBuffer> data, Resources reads,
+                 Resources writes);
+    Counts counts() const;
+    void namePipeline(uint32_t tag, std::string_view name) const;
+    void noteFill(uint64_t address, std::string name);
+    void encodedFill(id<MTLCommandBuffer> command, uint64_t address);
+    void encodeGate(id<MTLComputeCommandEncoder> encoder, uint32_t tag);
+    uint64_t gateDispatches() const;
+    bool tracesFills() const {
+        return bool(gateStats_);
+    }
+    id<MTLDepthStencilState> defaultDepth() const {
+        return defaultDepth_;
+    }
+
+  private:
+    id<MTLDevice> device_ = nil;
+    id<MTLDepthStencilState> defaultDepth_ = nil;
+    id<MTLBuffer> gateStats_ = nil;
+    Mode mode_;
+    std::shared_ptr<MetalResidency> sets_;
+    std::array<std::atomic_uint16_t, 256> alignments_{};
+    bool overlap_ = false, fails_ = false, status_ = false;
+    uint64_t every_ = 0;
+    std::optional<size_t> passes_;
+    void readOptions();
 };
 struct MemoryPoint {
     enum Operation { compare, write, gpuTime, systemTime } op;
