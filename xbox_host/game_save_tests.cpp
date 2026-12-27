@@ -898,6 +898,113 @@ void testStorageLetters() {
     check(!api.method(5, {ptr(&space)}) && !space[0] && !space[1] && space[2] == 4 && space[3] == 3,
           "saturating storage quota");
 }
+void testSaveMethods() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, nullptr);
+    uint64_t legacy = 0;
+    constexpr uint64_t id[] = {0x4cc2e629704c3f58, 0xe26f991b513097b1};
+    check(!api.host.invoke(0x2500, std::array{ptr(id), ptr(id), ptr(&legacy)}).value().r[0] &&
+              legacy == api.area,
+          "legacy save interface");
+    check(api.method(1, {}) == 1 && api.method(2, {}) == 1, "save object lifetime");
+    for (auto index : {0, 3, 7, 10, 15, 18, 27}) {
+        check(api.method(index, {}) == 0x80004001, "unimplemented save slot");
+    }
+    uint64_t update = 0;
+    check(api.method(16, {api.provider, ptr("bad name"), ptr(&update)}) ==
+              uint32_t(SaveStatus::invalidName),
+          "invalid container name");
+    auto slot = api.open("Player");
+    check(!api.method(23, {slot, 0, ptr(&update)}), "unnamed update");
+    check(api.method(25, {update, ptr(""), 0, 0}) == 0x80070057 &&
+              api.method(26, {update, ptr("")}) == 0x80070057 &&
+              api.method(25, {update, ptr("key"), 0, 1}) == 0x80070057,
+          "invalid save changes");
+    check(api.method(25, {update, ptr("key"), ptr("x"), (16 << 20) + 1}) ==
+              uint32_t(SaveStatus::updateTooBig),
+          "oversize blob rejected before copy");
+    check(!api.method(25, {update, ptr("key"), ptr("x"), 1}) &&
+              !api.method(25, {update, ptr("key"), 0, 0}) &&
+              !api.method(28, {update, ptr(api.block)}) && !api.method(29, {ptr(api.block)}),
+          "zero-length replacement");
+    api.method(24, {update});
+    check(api.method(26, {update, ptr("key")}) == 0x80070057, "closed update");
+    uint64_t left = 0;
+    check(!api.method(8, {api.provider, ptr(api.block)}) &&
+              !api.method(9, {ptr(api.block), ptr(&left)}) && left == 256ULL << 20,
+          "empty blobs do not reduce quota");
+}
+void testSaveQueue() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    const auto saves = api.area;
+    constexpr uint64_t tasks[] = {0x40301fcf073b7dcb, 0x283462ebc9e3be94};
+    check(!api.host.invoke(0x2500, std::array{ptr(tasks), ptr(tasks), ptr(&api.area)}).value().r[0],
+          "save task lookup");
+    const auto queueArea = api.area;
+    uint64_t queue = 0;
+    check(!api.method(12, {0, 0, ptr(&queue)}) && queue, "manual save queue");
+    api.area = saves;
+    auto slot = api.open("Slot_1");
+    uint64_t update = 0;
+    check(!api.method(23, {slot, ptr("Chapter 1"), ptr(&update)}), "create update");
+    check(!api.method(25, {update, ptr("world"), ptr("hello"), 5}) &&
+              !api.method(25, {update, ptr("player.dat"), ptr("xy"), 2}) &&
+              !api.method(25, {update, ptr("gone"), ptr("z"), 1}) &&
+              !api.method(26, {update, ptr("gone")}),
+          "queue save changes");
+    api.method(17, {slot});
+    api.method(6, {api.provider});
+    auto callback = api.host.method("i>v", +[](uint64_t* block) { ++block[1]; });
+    uint64_t block[] = {queue, 0, callback, 0, 0, 0, 0};
+    check(!api.method(28, {update, ptr(block)}) && !block[1], "queued save submit");
+    api.method(24, {update});
+    api.area = queueArea;
+    check(api.method(16, {queue, 1, 0}) && block[1] == 1, "save callback on completion port");
+    api.method(17, {queue});
+    api.area = saves;
+    check(!api.method(29, {ptr(block)}), "submit result");
+    GameSaves reopened(tmp.dir, "");
+    auto saved = reopened.list().at(0);
+    check(saved.name == "Slot_1" && saved.display == "Chapter 1" && saved.blobs.size() == 2 &&
+              saved.size() == 7,
+          "save persisted across providers");
+}
+void testSaveReadResults() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    GameSaves store(tmp.dir, "");
+    check(store.update("Slot", {}, {{"a", Bytes{1}}, {"b", Bytes{2}}}) == SaveStatus::ok,
+          "snapshot initial data");
+    auto slot = api.open("Slot");
+    const char* names[] = {"b", "a", "b"};
+    auto block = ptr(api.block);
+    uint32_t count = 99;
+    check(!api.method(21, {slot, ptr(names), 0, block}) &&
+              !api.method(22, {block, 0, 0, ptr(&count)}) && !count,
+          "empty async result count");
+    check(!api.method(21, {slot, ptr(names), 3, block}), "ordered read");
+    check(api.method(9, {block, 0}) == 0x80070057, "wrong result identity");
+    check(store.erase("Slot") == SaveStatus::ok, "erase after snapshot");
+    Bytes layout(82, 0xaa);
+    auto* out = layout.data() + 1;
+    check(api.method(22, {block, 80, ptr(out), ptr(&count)}) == uint32_t(SaveStatus::bufferSmall) &&
+              !count && *out == 0xaa,
+          "short snapshot retry");
+    check(!api.method(22, {block, 81, ptr(out), ptr(&count)}) && count == 3, "unaligned result");
+    for (size_t i = 0; i < count; ++i) {
+        Record record;
+        std::memcpy(&record, out + i * sizeof(Record), sizeof(record));
+        check(record.name == reinterpret_cast<char*>(out + 72 + 3 * i) &&
+                  std::string_view(record.name) == names[i] && record.size == 1 &&
+                  record.data == out + 74 + 3 * i && *record.data == (i == 1 ? 1 : 2),
+              "request order, duplicate names and immutable data");
+    }
+    check(api.method(22, {block, 81, ptr(out), ptr(&count)}) == 0x8000000e, "snapshot consumed");
+    check(!api.method(21, {slot, 0, 0, block}) &&
+              api.method(22, {block, 0, 0, 0}) == uint32_t(SaveStatus::missing),
+          "read error precedence");
+}
 void testRecovery(const fs::path& title, GameSaves& store) {
     auto root = title / "saves/0009000000000001/default";
     auto dir = fs::directory_iterator(root)->path();
@@ -974,6 +1081,9 @@ int main(int argc, char** argv) {
     try {
         if (argc == 1) {
             testSynthetic();
+            testSaveMethods();
+            testSaveQueue();
+            testSaveReadResults();
             testIdentity();
             testConsoleIdentity();
             testLaunchRequest();

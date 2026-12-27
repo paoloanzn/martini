@@ -1102,6 +1102,10 @@ void GameRuntime::bindDeletion() {
         });
 }
 void GameRuntime::providerMethods() {
+    // These slots return E_NOTIMPL in both pinned interfaces, not an import trap.
+    for (auto index : {0, 3, 7, 10, 15, 18, 27}) {
+        methods_[index] = host_.method("i>w", +[](Area*) { return 0x80004001u; });
+    }
     methods_[4] = host_.method(
         "iiibi>w", +[](Area* area, uint64_t, const char* config, uint8_t, AsyncBlock* block) {
             auto& self = *area->owner;
@@ -1175,6 +1179,19 @@ void GameRuntime::quotaMethods() {
             area->owner->slots_.erase(handle);
         });
 }
+namespace {
+// A read fails before the count is written. An empty successful result still publishes zero.
+uint32_t reportRead(uint32_t status, uint32_t* count, uint32_t returned) {
+    if (status) {
+        return status;
+    }
+    if (!count) {
+        return invalid;
+    }
+    std::memcpy(count, &returned, sizeof(returned));
+    return 0;
+}
+} // namespace
 void GameRuntime::readMethods() {
     methods_[20] = host_.method(
         "iiiiii>w", +[](Area* area, uint64_t handle, const char* const* names, uint32_t* count,
@@ -1182,16 +1199,20 @@ void GameRuntime::readMethods() {
             auto& self = *area->owner;
             std::lock_guard lock(self.lock_);
             auto it = self.slots_.find(handle);
-            if (!count || it == self.slots_.end()) {
+            if (it == self.slots_.end()) {
                 return invalid;
             }
             auto& slot = it->second;
-            auto status = slot.store->read(slot.name, names, *count, {out, out ? size : 0});
-            if (self.host_.diagnostic()) {
-                std::fprintf(stderr, "XGameSave: read count=%u capacity=%zu status=%08x\n", *count,
-                             size, uint32_t(status));
+            uint32_t returned = 0;
+            if (count) {
+                std::memcpy(&returned, count, sizeof(returned));
             }
-            return uint32_t(status);
+            auto status = slot.store->read(slot.name, names, returned, {out, out ? size : 0});
+            if (self.host_.diagnostic()) {
+                std::fprintf(stderr, "XGameSave: read count=%u capacity=%zu status=%08x\n",
+                             returned, size, uint32_t(status));
+            }
+            return reportRead(uint32_t(status), count, returned);
         });
     methods_[21] = host_.method(
         "iiiwi>w", +[](Area* area, uint64_t handle, const char* const* names, uint32_t count,
@@ -1214,10 +1235,9 @@ void GameRuntime::readMethods() {
         });
     methods_[22] = host_.method(
         "iiiii>w", +[](Area* area, AsyncBlock* block, size_t size, uint8_t* out, uint32_t* count) {
-            if (!count) {
-                return invalid;
-            }
-            return area->owner->finish(block, Operation::read, size, out, count);
+            uint32_t returned = 0;
+            auto status = area->owner->finish(block, Operation::read, size, out, &returned);
+            return reportRead(status, count, returned);
         });
 }
 void GameRuntime::writeMethods() {
@@ -1248,7 +1268,7 @@ void GameRuntime::writeMethods() {
             auto& self = *area->owner;
             std::lock_guard lock(self.lock_);
             auto it = self.updates_.find(handle);
-            if (!name || (!data && size) || it == self.updates_.end()) {
+            if (!name || !*name || (!data && size) || it == self.updates_.end()) {
                 return invalid;
             }
             if (size > 16ULL << 20) {
@@ -1268,7 +1288,7 @@ void GameRuntime::submitMethods() {
             auto& self = *area->owner;
             std::lock_guard lock(self.lock_);
             auto it = self.updates_.find(handle);
-            if (!name || it == self.updates_.end()) {
+            if (!name || !*name || it == self.updates_.end()) {
                 return invalid;
             }
             it->second.changes[name] = std::nullopt;
@@ -1280,9 +1300,6 @@ void GameRuntime::submitMethods() {
             Result result{Operation::submit, SaveStatus::invalidArgument, {}};
             if (!block) {
                 return invalid;
-            }
-            if (block->callback && block->queue) {
-                return unsupported;
             }
             {
                 std::lock_guard lock(self.lock_);
