@@ -50,6 +50,7 @@ class RenderPipeline {
     std::map<RenderVariant, id<MTLRenderPipelineState>> states_;
     std::array<std::shared_ptr<const RasterStage>, 2> stages_;
     id<MTLDepthStencilState> depth_ = nil;
+    std::string stageKey_;
 
   public:
     unsigned meshThreads() const;

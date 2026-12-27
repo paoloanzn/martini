@@ -11,11 +11,14 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
+#include <fcntl.h>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <optional>
+#include <set>
 #include <string_view>
+#include <sys/file.h>
 #include <sys/sysctl.h>
 #include <thread>
 #include <unistd.h>
@@ -23,12 +26,15 @@ namespace martini::xbox {
 namespace {
 namespace fs = std::filesystem;
 // Cache keys are local to the MSL translator; never read DXIL cache entries as MSL.
-std::string stageHash(const PipelineShader& stage) {
+std::string programKey(shader::Bytes bytes) {
     unsigned char hash[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(stage.container.data(), CC_LONG(stage.container.size()), hash);
+    CC_SHA256(bytes.data(), CC_LONG(bytes.size()), hash);
     uint64_t prefix;
     std::memcpy(&prefix, hash, sizeof(prefix));
     return std::format("{:016x}", std::byteswap(prefix));
+}
+std::string stageHash(const PipelineShader& stage) {
+    return programKey(stage.container);
 }
 bool archiveFlag(const char* name) {
     const char* text = std::getenv(name);
@@ -66,6 +72,20 @@ struct CompilerClock {
     }
 };
 CompilerClock compilerClock;
+void removeAbandonedArchive(const fs::directory_entry& entry, const std::string& prefix) {
+    const auto name = entry.path().filename().string();
+    if (!name.starts_with(prefix) || !name.ends_with(".metalarchive.tmp")) {
+        return;
+    }
+    std::error_code ec;
+    if (!fs::is_regular_file(entry.symlink_status(ec))) {
+        return;
+    }
+    auto modified = entry.last_write_time(ec);
+    if (!ec && modified < fs::file_time_type::clock::now() - std::chrono::hours(1)) {
+        fs::remove(entry.path(), ec);
+    }
+}
 struct ArchiveRun {
     std::vector<fs::path> files;
     uint64_t bytes = 0;
@@ -77,6 +97,7 @@ std::vector<ArchiveRun> archiveRuns(const fs::path& directory, const std::string
     std::map<std::string, ArchiveRun> runs;
     std::error_code ec;
     for (fs::directory_iterator it(directory, ec), end; it != end && !ec; it.increment(ec)) {
+        removeAbandonedArchive(*it, prefix);
         auto name = it->path().stem().string();
         if (!name.starts_with(prefix) || it->path().extension() != ".metalarchive" ||
             !fs::is_regular_file(it->symlink_status(ec))) {
@@ -99,6 +120,13 @@ std::vector<ArchiveRun> archiveRuns(const fs::path& directory, const std::string
     }
     std::vector<ArchiveRun> result;
     for (auto& pair : runs) {
+        auto& files = pair.second.files;
+        std::ranges::sort(files, std::greater{}, [](const fs::path& path) {
+            auto stem = path.stem().string();
+            uint64_t number = 0;
+            std::from_chars(stem.data() + stem.rfind('-') + 1, stem.data() + stem.size(), number);
+            return number;
+        });
         result.push_back(std::move(pair.second));
     }
     std::ranges::sort(result, [](const auto& a, const auto& b) {
@@ -126,6 +154,74 @@ NSURL* archiveUrl(const fs::path& path) {
                                           isDirectory:NO
                                         relativeToURL:nil];
 }
+// GPUArchiver can leave larger scratch trees than the actual archive. Only
+// sweep Martini's private bundle cache: the unbundled cache is shared with
+// unrelated clients and appearance during a write does not prove ownership.
+class ArchiveScratch {
+    fs::path directory_;
+    int fd_ = -1;
+    std::set<fs::path> before_;
+    std::set<fs::path> directories() const {
+        std::error_code ec;
+        std::set<fs::path> result;
+        for (fs::directory_iterator it(directory_, ec), end; it != end && !ec; it.increment(ec)) {
+            auto name = it->path().filename().string();
+            if (name.starts_with("gpuarchiver-") && fs::is_directory(it->symlink_status(ec))) {
+                result.insert(it->path());
+            }
+        }
+        return result;
+    }
+
+  public:
+    explicit ArchiveScratch(bool sweep = false) {
+        auto bundle = NSBundle.mainBundle.bundleIdentifier;
+        if (!bundle || ![bundle.lowercaseString hasSuffix:@".martini"] ||
+            [bundle containsString:@"/"]) {
+            return;
+        }
+        char path[PATH_MAX];
+        auto count = confstr(_CS_DARWIN_USER_CACHE_DIR, path, sizeof(path));
+        if (!count || count > sizeof(path)) {
+            return;
+        }
+        directory_ = fs::path(path) / bundle.fileSystemRepresentation / "com.apple.gpuarchiver";
+        fd_ = open(directory_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd_ < 0) {
+            return;
+        }
+        if (flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+            close(fd_);
+            fd_ = -1;
+            return;
+        }
+        before_ = directories();
+        if (sweep) {
+            cleanupOld();
+        }
+    }
+    void cleanupOld() const {
+        for (auto& path : before_) {
+            std::error_code ec;
+            auto modified = fs::last_write_time(path, ec);
+            if (!ec && modified < fs::file_time_type::clock::now() - std::chrono::hours(1)) {
+                fs::remove_all(path, ec);
+            }
+        }
+    }
+    ~ArchiveScratch() {
+        if (fd_ < 0) {
+            return;
+        }
+        for (auto& path : directories()) {
+            std::error_code ec;
+            if (!before_.contains(path)) {
+                fs::remove_all(path, ec);
+            }
+        }
+        close(fd_);
+    }
+};
 bool addFunctions(id<MTLBinaryArchive> archive, id descriptor) {
     if ([descriptor isKindOfClass:MTLComputePipelineDescriptor.class]) {
         return [archive addComputePipelineFunctionsWithDescriptor:descriptor error:nil];
@@ -150,6 +246,7 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
     size_t index = 0;
     unsigned writes = 0;
     bool ending = false;
+    std::atomic_bool finishing = false;
     std::atomic_uint64_t hits = 0, misses = 0;
     uint64_t generation = 0;
     Storage(id<MTLDevice> dev, fs::path path) : device(dev), directory(std::move(path)) {
@@ -161,24 +258,45 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
             input.read(text.data(), text.size());
             history.parse(std::string_view(text.data(), input.gcount()));
         }
+        ArchiveScratch sweep(true);
         load();
     }
+    struct Input {
+        fs::path path;
+        id<MTLBinaryArchive> result = nil;
+    };
     void load() {
         ArchiveCapacity capacity;
-        auto archives = [NSMutableArray new];
-        for (auto& item : archiveRuns(directory, prefix)) {
-            bool keep = capacity.keep(item);
-            for (auto& path : item.files) {
-                auto d = [MTLBinaryArchiveDescriptor new];
-                d.url = archiveUrl(path);
-                id<MTLBinaryArchive> old =
-                    keep ? [device newBinaryArchiveWithDescriptor:d error:nil] : nil;
-                if (old) {
-                    [archives addObject:old];
+        std::vector<Input> inputs;
+        std::error_code ec;
+        for (auto& runFiles : archiveRuns(directory, prefix)) {
+            bool keep = capacity.keep(runFiles);
+            for (auto& path : runFiles.files) {
+                if (keep) {
+                    inputs.push_back({std::move(path)});
                 } else {
-                    std::error_code ec;
                     fs::remove(path, ec);
                 }
+            }
+        }
+        // Opening hashes the whole file. Only a fixed-size slot belongs to a
+        // worker. Preserve lookup priority when the opens finish out of order.
+        auto slots = inputs.data();
+        auto dev = device;
+        dispatch_apply(inputs.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                       ^(size_t n) {
+                           @autoreleasepool {
+                               auto d = [MTLBinaryArchiveDescriptor new];
+                               d.url = archiveUrl(slots[n].path);
+                               slots[n].result = [dev newBinaryArchiveWithDescriptor:d error:nil];
+                           }
+                       });
+        auto archives = [NSMutableArray new];
+        for (auto& entry : inputs) {
+            if (entry.result) {
+                [archives addObject:entry.result];
+            } else {
+                fs::remove(entry.path, ec);
             }
         }
         settled = [archives copy];
@@ -208,6 +326,7 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
         auto temp = path;
         temp += ".tmp";
         NSError* error = nil;
+        ArchiveScratch scratch;
         if (![archive serializeToURL:archiveUrl(temp) error:&error]) {
             std::error_code ec;
             fs::remove(temp, ec);
@@ -345,7 +464,7 @@ void PipelineArchive::open(id<MTLDevice> device) {
 }
 void PipelineArchive::finish() {
     auto store = storage_;
-    if (!store) {
+    if (!store || store->finishing.exchange(true)) {
         return;
     }
     {
@@ -635,8 +754,36 @@ static std::vector<id<MTLSamplerState>> staticSamplers(id<MTLDevice> device,
     }
     return states;
 }
+namespace {
+bool compilerCrashed(std::string_view message);
+NSString* crashMarker(NSString* key) {
+    auto version = NSProcessInfo.processInfo.operatingSystemVersionString;
+    return [NSString stringWithFormat:@"martini-metal-crash.%@.%@", version, key];
+}
+void rememberCrash(NSString* key, std::string_view message) {
+    if (key && compilerCrashed(message)) {
+        [NSUserDefaults.standardUserDefaults setBool:YES forKey:crashMarker(key)];
+    }
+}
+NSString* pipelineKey(const std::string& input, const RenderVariant& variant,
+                      const GraphicsSettings& settings) {
+    auto bytes = input;
+    bytes.append(reinterpret_cast<const char*>(variant.colors.data()), sizeof(variant.colors));
+    bytes.append(reinterpret_cast<const char*>(settings.blend.data()), sizeof(settings.blend));
+    bytes += std::format("-{}-{}-{}-{}", unsigned(variant.depth), unsigned(variant.stencil),
+                         variant.samples, variant.rectangle);
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(bytes.data(), CC_LONG(bytes.size()), digest);
+    uint64_t part = 0;
+    std::memcpy(&part, digest, sizeof(part));
+    return [NSString stringWithFormat:@"graphics-%016llx", (unsigned long long)part];
+}
+} // namespace
 // Cold PSOs run outside both the render thread and archive writer. A timeout
 // abandons this request, not the descriptor or the eventual cache entry.
+// An overdue compile that can still yield a PSO does not own one of the
+// bounded pool slots while it is waiting on the compiler service.
+thread_local std::function<void(bool)> parkCompiler;
 struct ColdCompilation {
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     id result = nil;
@@ -650,7 +797,13 @@ struct ColdCompilation {
                 throw Error("Metal compiler exceeded 60 s; refused for this run");
             }
             ++compilerClock.overdue;
+            if (parkCompiler) {
+                parkCompiler(true);
+            }
             dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+            if (parkCompiler) {
+                parkCompiler(false);
+            }
             --compilerClock.overdue;
         }
         if (!result) {
@@ -671,6 +824,7 @@ template <class Desc, class Make> auto coldPipeline(Desc* d, PipelineArchive arc
                 archive.add(d);
             } else {
                 job->failure = error.localizedDescription.UTF8String ?: "Metal pipeline";
+                rememberCrash(d.label, job->failure);
             }
             dispatch_semaphore_signal(job->done);
         }
@@ -694,6 +848,9 @@ auto cachedPipeline(Desc* d, const PipelineArchive* archive, Make make) {
             }
         }
         archive->looked(false);
+    }
+    if (d.label && [NSUserDefaults.standardUserDefaults boolForKey:crashMarker(d.label)]) {
+        throw Error("known Metal compiler crash on this OS build");
     }
     return coldPipeline(d, archive ? *archive : PipelineArchive{}, make);
 }
@@ -724,6 +881,9 @@ ComputePipeline::ComputePipeline(id<MTLDevice> device, const Pipeline& pipeline,
     }
     auto d = [MTLComputePipelineDescriptor new];
     d.computeFunction = function;
+    d.label =
+        [NSString stringWithFormat:@"compute-%016llx-%s", (unsigned long long)device.registryID,
+                                   programKey(cs.code).c_str()];
     state = cachedPipeline(d, archive,
                            [device, d](MTLPipelineOption options, NSError* __autoreleasing* error) {
                                return [device newComputePipelineStateWithDescriptor:d
@@ -897,6 +1057,12 @@ RenderPipeline::RenderPipeline(id<MTLDevice> device, const Pipeline& pipeline, E
     if (!stages_[0] || (stage(true).attributes & ~stage(false).parameters)) {
         throw Error("unmatched raster stages");
     }
+    stageKey_ = std::format("{:016x}", uint64_t(device.registryID));
+    for (auto& part : pipeline.shaders) {
+        if (part) {
+            stageKey_ += stageHash(*part);
+        }
+    }
     depth_ = depthState(device, pipeline.settings);
     if (!depth_) {
         throw Error("Metal depth state");
@@ -933,6 +1099,7 @@ id<MTLRenderPipelineState> RenderPipeline::variant(id<MTLDevice> device,
         d.meshFunction = [stages_[0]->library newFunctionWithName:@"guest_mesh"];
         d.maxTotalThreadsPerMeshThreadgroup = meshThreads();
         configureRaster(d, fragment ?: stages_[0]->library, settings, variant);
+        d.label = pipelineKey(stageKey_, variant, settings);
         state = cachedPipeline(
             d, archive, [device, d](MTLPipelineOption options, NSError* __autoreleasing* error) {
                 return [device newRenderPipelineStateWithMeshDescriptor:d
@@ -945,6 +1112,7 @@ id<MTLRenderPipelineState> RenderPipeline::variant(id<MTLDevice> device,
         d.vertexFunction = [stages_[0]->library
             newFunctionWithName:variant.rectangle ? @"guest_rectangle" : @"guest_vertex"];
         configureRaster(d, fragment, settings, variant);
+        d.label = pipelineKey(stageKey_, variant, settings);
         state = cachedPipeline(
             d, archive, [device, d](MTLPipelineOption options, NSError* __autoreleasing* error) {
                 return [device newRenderPipelineStateWithDescriptor:d
@@ -1135,6 +1303,15 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
         return task;
     }
     void run() {
+        parkCompiler = [this](bool parked) {
+            std::scoped_lock guard(lock);
+            if (parked) {
+                --active;
+                schedule();
+            } else {
+                ++active;
+            }
+        };
         std::unique_lock guard(lock);
         while (!stopped && pending() && (active <= workers || !demanded.empty())) {
             auto request = next();
@@ -1145,6 +1322,7 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
             guard.lock();
         }
         --active;
+        parkCompiler = {};
     }
     bool promote(const std::shared_ptr<PipelineJob>& job) {
         for (auto* queue : {&previous, &registered}) {
