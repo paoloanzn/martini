@@ -74,6 +74,7 @@ struct TargetRecord {
 static_assert(sizeof(TargetRecord) == 40);
 bool extendedTargetViews();
 uint32_t targetStorageFormat(const ResourceDesc& desc);
+bool compressedPlacement(const ResourceDesc& owner, const ResourceDesc& placed);
 bool sharesPlacedTexture(const ResourceDesc& owner, const ResourceDesc& placed, bool written);
 uint32_t imageViewFormat(const ResourceDesc& desc, uint32_t requested, bool comparison,
                          bool indexed = false);

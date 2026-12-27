@@ -44,6 +44,49 @@ class SubmitJobs {
     bool room(Kind kind) const;
     void serve();
 };
+// A D3D fence can rewind. Each monotonically increasing run has its own
+// Metal event, with an offset for the unlanded zero of a new run.
+class MetalFence {
+  public:
+    struct Point {
+        id<MTLSharedEvent> event = nil;
+        uint64_t raw = 0;
+        bool reached() const {
+            return !event || event.signaledValue >= raw;
+        }
+        bool wait(uint64_t ms) const {
+            return !event || [event waitUntilSignaledValue:raw timeoutMS:ms];
+        }
+    };
+    MetalFence(id<MTLSharedEvent> event, uint64_t initial);
+    uint64_t completed();
+    Point encodeWait(uint64_t value);
+    std::vector<Point> encodeSignal(uint64_t value);
+    bool signal(uint64_t value);
+
+  private:
+    struct Epoch {
+        id<MTLSharedEvent> event;
+        uint64_t offset, first, last;
+        std::vector<uint64_t> waits{};
+        uint64_t raw(uint64_t value) const {
+            return value == UINT64_MAX ? value : value + offset;
+        }
+        void advance(uint64_t value);
+    };
+    struct Carried {
+        Point point;
+        uint64_t target;
+    };
+    id<MTLSharedEvent> original_;
+    std::atomic_bool initial_ = true;
+    std::mutex lock_;
+    std::deque<Epoch> epochs_;
+    std::vector<Carried> carry_;
+    uint64_t collect();
+    void retire();
+    void satisfy(uint64_t value, std::vector<Point>* gpu);
+};
 struct MemoryPoint {
     enum Operation { compare, write, gpuTime, systemTime } op;
     uint32_t bytes;

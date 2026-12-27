@@ -1,7 +1,10 @@
 #pragma once
-#include "shader_translation/dxbc.hpp"
+#include "shader_translation/metal_program.hpp"
 
 #include <array>
+#include <atomic>
+#include <functional>
+#include <map>
 #include <chrono>
 #include <filesystem>
 #include <memory>
@@ -57,21 +60,119 @@ struct RetainedShaders {
     static std::string hash(shader::Bytes bytes);
     static bool valid(std::string_view name);
     static std::vector<uint8_t> read(const Path& file);
-    void keep(shader::Bytes bytes) const;
+    bool keep(shader::Bytes bytes) const;
     std::vector<Path> kept() const;
     void link(const Pair& pair) const;
     std::vector<Pair> pairs() const;
     Path directory;
 };
+// The stream selects the logical stage, even when two subobjects refer to the
+// same multi-program container. Keep it separate from the hardware stage.
+enum class ShaderStage : uint8_t { vertex, pixel, domain, hull, geometry, amplification, mesh, compute };
+struct ShaderCode {
+    ShaderStage stage;
+    Bytecode code;
+};
+enum class AmbientRole { resolve, reflection, radiance, air, sky, alpha };
+std::vector<std::string> parseSkipHashes(std::string_view value);
+std::array<size_t, 4> heldByKind();
+std::array<size_t, 3> readBacks();
+std::vector<std::string_view> unreadStages(std::span<const Bytecode, 16> pieces);
+void dumpDescription(unsigned slot, const void* desc);
 struct RasterStage;
+struct ComputePipeline;
+struct PipelineShader;
+using ShaderRef = std::shared_ptr<const PipelineShader>;
+using ShaderDigest = std::array<uint8_t, 32>;
+using MetalShader = std::shared_ptr<const shader::MetalProgram>;
+struct LinkedShaders {
+    enum Fit { asLinked, reordered, split, tooLarge } fit = asLinked;
+    std::vector<MetalShader> passes;
+    MetalShader pixel;
+};
+unsigned dispatchCountSlot(const shader::MetalProgram& program);
+MetalShader integerOutputs(const MetalShader& input, uint8_t mask);
+struct ShaderForm {
+    bool rectangle = false, threadCounts = false;
+    uint8_t integer = 0;
+    uint32_t step = 0, first = 0, extra = 0;
+    std::array<uint8_t, 32> copy{};
+    std::optional<std::pair<uint32_t, uint64_t>> reads{};
+    std::string settings() const;
+};
+struct TranslationSlot {
+    mutable std::mutex lock;
+    std::atomic_bool populated = false;
+    std::string refusal;
+    LinkedShaders result;
+    const LinkedShaders& get() const;
+};
 struct PipelineShader {
-    std::vector<uint8_t> container;
+    const ShaderStage stage;
+    const ShaderDigest digest;
+    const std::string hash;
+    const size_t size;
+    std::array<uint8_t, 16> dxbc{};
+    bool builder = false, builderCopy = false, hitShading = false;
+    std::optional<AmbientRole> ambient;
     std::vector<shader::Program> stages;
-    // A ShaderCache belongs to one device. Variants share translations but
-    // their attachment formats, depth and blend state are still per pipeline.
+    std::string refusal;
+    mutable std::atomic_uintptr_t at = 0;
+    mutable std::atomic_bool wanted = false;
+    std::string_view name() const;
+    PipelineShader(ShaderStage selected, shader::Bytes bytes, ShaderDigest key, RetainedShaders files);
+    ~PipelineShader();
+    const shader::Program& program() const;
+    using Source = std::shared_ptr<const std::vector<uint8_t>>;
+    Source containerAgain() const;
+    Source forCapture() const;
+    void retain(const RetainedShaders& files) const;
+    bool walksInSoftware() const {
+        return software_.load(std::memory_order_relaxed);
+    }
+    bool nativeReady() const;
+    bool nativeInMemory() const;
+    bool rectReady() const;
+    bool threadsReady() const;
+    bool linkedReady(const PipelineShader* pixel, bool memoryOnly = false) const;
+    MetalShader native() const;
+    MetalShader nativeThreads() const;
+    MetalShader nativeRect() const;
+    MetalShader translate(const ShaderForm& form) const;
+    bool cached(const ShaderForm& form) const;
+    LinkedShaders nativeLinked(const PipelineShader* pixel) const;
+    std::pair<bool, std::optional<LinkedShaders>> linkCached(const PipelineShader* pixel, bool make) const;
+    std::optional<LinkedShaders> linkChanged(const PipelineShader* pixel,
+            const std::function<std::optional<std::vector<uint8_t>>(shader::Bytes)>& change) const;
+    void warm() const;
+    static constexpr bool keepsTranslation(bool priority, bool disk, bool dumping) {
+        return priority || !disk || dumping;
+    }
+    // The device owns this cache. Attachment formats, depth and blend state
+    // remain per pipeline and are never part of standalone stage identity.
     mutable std::once_flag compileRaster;
     mutable std::array<std::shared_ptr<const RasterStage>, 2> raster;
-    explicit PipelineShader(shader::Bytes bytes);
+  private:
+    const RetainedShaders files_;
+    mutable TranslationSlot native_, rect_, threads_;
+    mutable std::atomic_bool ahead_ = false, software_ = false;
+    void noteSoftware(const TranslationSlot& slot) const;
+    mutable std::mutex linksLock_;
+    mutable std::map<std::optional<ShaderDigest>, TranslationSlot> links_;
+    MetalShader standalone(bool warming) const;
+    MetalShader variant(TranslationSlot& slot, const ShaderForm& form) const;
+    void translated(bool refused) const;
+    mutable std::mutex sourceLock_;
+    mutable Source held_;
+    mutable std::filesystem::path kept_;
+    void release() const;
+};
+class ShaderCache {
+    std::mutex lock_;
+    std::map<std::pair<ShaderStage, ShaderDigest>, ShaderRef> cache_;
+  public:
+    RetainedShaders files;
+    ShaderRef load(ShaderCode source, bool inTitle = true);
 };
 struct GraphicsSettings {
     struct Input {
@@ -89,26 +190,44 @@ struct GraphicsSettings {
     void read(unsigned kind, shader::Bytes data);
     void inputLayout(const uint8_t* data, uint32_t count);
 };
+struct GraphicsContainers {
+    std::vector<uint8_t> vertex, pixel;
+    GraphicsSettings settings;
+    GraphicsContainers(std::span<const Bytecode, 16> pieces, shader::Bytes root);
+};
 struct PipelineStream {
     void* root = nullptr;
-    std::array<Bytecode, 7> codes{};
+    std::vector<ShaderCode> codes;
     bool compute = false;
     GraphicsSettings settings;
     explicit PipelineStream(shader::Bytes stream);
+    void note(shader::Bytes stream, const RetainedShaders& files) const;
+    static std::vector<uint8_t> plainState(shader::Bytes stream);
+    static std::vector<uint8_t> compiledState(shader::Bytes stream);
 };
 struct Pipeline {
+    Pipeline() = default;
+    Pipeline(const Pipeline& base)
+        : settings(base.settings), root(base.root), shaders(base.shaders), compute(base.compute),
+          hasGraphics(base.hasGraphics), guessed(base.guessed) {}
     GraphicsSettings settings;
-
     std::vector<uint8_t> root;
-    std::array<std::shared_ptr<const PipelineShader>, 7> shaders;
-    bool compute = false;
-};
-class ShaderCache {
-    std::mutex lock_;
-    std::unordered_multimap<size_t, std::weak_ptr<const PipelineShader>> cache_;
-    std::shared_ptr<const PipelineShader> lookup(size_t hash, shader::Bytes bytes);
-
-  public:
-    std::shared_ptr<const PipelineShader> load(Bytecode code);
+    std::vector<ShaderRef> shaders;
+    bool compute = false, hasGraphics = false, guessed = false;
+    ShaderRef computeShader() const;
+    ShaderRef hitShading() const;
+    bool walksInSoftware() const;
+    bool isBuilder() const;
+    bool isBuilderCopy() const;
+    std::optional<AmbientRole> ambientRole() const;
+    bool hasShader(std::span<const std::string> hashes) const;
+    bool skipped() const;
+    mutable std::atomic_bool firstBind = true;
+    bool bound(const void* object, uint64_t frame) const;
+    struct ColdMeshStages {
+        ShaderRef mesh, pixel;
+        std::vector<ShaderRef> translate;
+    };
+    std::optional<ColdMeshStages> coldMeshStages() const;
 };
 } // namespace martini::xbox

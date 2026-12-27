@@ -10,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 namespace martini::xbox {
@@ -366,6 +367,71 @@ class DescriptorViews {
         }
         return result;
     }
+    // A placed view has two effects. Creating it establishes physical coverage even
+    // if its staging slot is reused. Copying it only exposes the last live heap slot.
+    class Handoff {
+      public:
+        struct Update {
+            uint64_t handle;
+            View view;
+            bool created;
+        };
+        void watch(uint64_t start, uint32_t count) {
+            std::scoped_lock lock(mutex_);
+            heaps_[start] = uint64_t(count) * 32;
+        }
+        void forget(uint64_t start) {
+            std::scoped_lock lock(mutex_);
+            heaps_.erase(start);
+        }
+        void write(uint64_t handle, const View* view, bool created) {
+            if (!handle) {
+                return;
+            }
+            std::scoped_lock lock(mutex_);
+            auto end = heaps_.upper_bound(handle);
+            bool heap =
+                end != heaps_.begin() && handle - std::prev(end)->first < std::prev(end)->second;
+            if (heap && !copied_.empty()) {
+                auto pos = copied_.find(handle);
+                if (pos != copied_.end()) {
+                    changes_[pos->second].handle = 0;
+                    copied_.erase(pos);
+                }
+            }
+            if (!view || !view->placed() || view->words[0] < 2 || view->words[0] > 4) {
+                return;
+            }
+            if (heap && !created) {
+                copied_.emplace(handle, changes_.size());
+            }
+            changes_.push_back({handle, *view, created});
+        }
+        template <class Apply> void drain(Apply apply) {
+            // Serialize swapping and applying batches; producers never wait on Metal work.
+            std::scoped_lock drainGuard(drainOrder_);
+            {
+                std::scoped_lock lock(mutex_);
+                if (changes_.empty()) {
+                    return;
+                }
+                copied_.clear();
+                scratch_.swap(changes_);
+            }
+            for (const auto& item : scratch_) {
+                if (item.handle) {
+                    apply(item);
+                }
+            }
+            scratch_.clear();
+        }
+
+      private:
+        std::mutex mutex_, drainOrder_;
+        std::vector<Update> changes_, scratch_;
+        std::map<uint64_t, uint64_t> heaps_;
+        std::unordered_map<uint64_t, size_t> copied_;
+    };
     struct Ranges {
         uint32_t remaining;
         const uint64_t* starts;
@@ -389,6 +455,10 @@ class DescriptorViews {
         }
     };
     static void copy(Ranges destination, Ranges source, size_t stride) {
+        copy(destination, source, stride, [](uint64_t, uint32_t) {});
+    }
+    template <class Capture>
+    static void copy(Ranges destination, Ranges source, size_t stride, Capture capture) {
         if (!stride || !destination.starts || !source.starts) {
             return;
         }
@@ -397,6 +467,7 @@ class DescriptorViews {
             if (dst && src) {
                 std::memmove(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(src),
                              stride * count);
+                capture(dst, count);
             }
         }
     }

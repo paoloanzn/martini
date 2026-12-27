@@ -34,7 +34,7 @@ std::string programKey(shader::Bytes bytes) {
     return std::format("{:016x}", std::byteswap(prefix));
 }
 std::string stageHash(const PipelineShader& stage) {
-    return RetainedShaders::hash(stage.container);
+    return stage.hash;
 }
 bool archiveFlag(const char* name) {
     const char* text = std::getenv(name);
@@ -247,7 +247,7 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
             return;
         }
         auto files = shaders;
-        dispatch_async(writer, ^{ files.keep(source->container); });
+        dispatch_async(writer, ^{ source->retain(files); });
     }
     dispatch_queue_t writer = dispatch_queue_create(
         "martini.metal.archive",
@@ -528,6 +528,9 @@ void PipelineArchive::add(id descriptor) const {
         }
     });
 }
+RetainedShaders PipelineArchive::files() const {
+    return storage_ ? storage_->shaders : RetainedShaders{};
+}
 void PipelineArchive::bound(const Pipeline& pipeline) {
     if (!storage_ || storage_->shaders.directory.empty()) {
         return;
@@ -541,13 +544,10 @@ void PipelineArchive::bound(const Pipeline& pipeline) {
         auto hash = stageHash(*part);
         storage_->history.add(hash);
         storage_->keep(part, hash);
-        for (auto& stage : part->stages) {
-            if (stage.stage == shader::Program::ms) {
-                pair.first = hash;
-            }
-            if (stage.stage == shader::Program::ps) {
-                pair.second = hash;
-            }
+        if (part->stage == ShaderStage::mesh) {
+            pair.first = hash;
+        } else if (part->stage == ShaderStage::pixel) {
+            pair.second = hash;
         }
     }
     if (!pair.first.empty()) {
@@ -888,14 +888,17 @@ auto cachedPipeline(Desc* d, const PipelineArchive* archive, Make make) {
     return coldPipeline(d, archive ? *archive : PipelineArchive{}, make);
 }
 ComputePipeline::ComputePipeline(id<MTLDevice> device, const Pipeline& pipeline, Events* events,
-                                 uint64_t frame, const PipelineArchive* archive) {
+                                 uint64_t frame, const PipelineArchive* archive, bool threadCounts) {
     id<MTLLibrary> library = nil;
     NSError* failure = nil;
     auto& cs = computeStage(pipeline);
     {
         Interval timer(events, Stage::shader, frame);
-        auto values = shader::buildValues(cs.code, cs.waveSize == 64, cs.vectorRegisters);
-        translated = shader::computeProgram(cs, values);
+        auto stage = pipeline.computeShader();
+        if (!stage) {
+            throw Error("not a compute pipeline");
+        }
+        translated = *(threadCounts ? stage->nativeThreads() : stage->native());
         auto options = [MTLCompileOptions new];
         options.mathMode = MTLMathModeSafe;
         library =
@@ -915,8 +918,8 @@ ComputePipeline::ComputePipeline(id<MTLDevice> device, const Pipeline& pipeline,
     auto d = [MTLComputePipelineDescriptor new];
     d.computeFunction = function;
     d.label =
-        [NSString stringWithFormat:@"compute-%016llx-%s", (unsigned long long)device.registryID,
-                                   programKey(cs.code).c_str()];
+        [NSString stringWithFormat:@"compute-%016llx-%s%s", (unsigned long long)device.registryID,
+                                   programKey(cs.code).c_str(), threadCounts ? "-threads" : ""];
     state = cachedPipeline(d, archive,
                            [device, d](MTLPipelineOption options, NSError* __autoreleasing* error) {
                                return [device newComputePipelineStateWithDescriptor:d
@@ -976,20 +979,11 @@ struct RasterStage {
     unsigned meshThreads = 0;
 
     RasterStage(id<MTLDevice> device, const shader::Program& stage,
-                shader::RasterWidths* link = nullptr, bool dualSource = false) {
+                const MetalShader& translation, bool dualSource = false) : program(*translation) {
         bool mesh = stage.stage == shader::Program::ms;
-        if (!mesh && stage.stage != shader::Program::ps && stage.stage != shader::Program::vs) {
-            throw Error("unsupported raster stage");
-        }
-        auto values = shader::buildValues(stage.code, stage.waveSize == 64, stage.vectorRegisters);
         if (mesh) {
             meshThreads = stage.mesh.threads;
         }
-        program = mesh ? shader::computeProgram(stage, values, link)
-                       : shader::metalProgram(
-                             stage.stage, values, stage.roots, stage.pixelAddress, stage.attributes,
-                             stage.pixelInputs, stage.depthControl, shader::earlyDepthEnabled(),
-                             shader::quadMaskEnabled(), stage.outputs, link, stage.code);
         if (dualSource && stage.stage == shader::Program::ps) {
             dualSourceOutputs(program.source);
         }
@@ -1020,81 +1014,80 @@ const shader::MetalProgram& RenderPipeline::stage(bool fragment) const {
     static const shader::MetalProgram empty{};
     return stages_[fragment] ? stages_[fragment]->program : empty;
 }
-// emit::link: compile the consumer first if the declared mesh signature
-// exceeds Metal's 32 KiB limit. Narrow the producer to the channels actually
-// read, never the packing of the original PARAM or ATTR instructions.
-static bool linkWideMesh(id<MTLDevice> device, const Pipeline& pipeline,
-                         std::array<std::shared_ptr<const RasterStage>, 2>& stages) {
-    const shader::Program* mesh = nullptr;
-    const shader::Program* pixel = nullptr;
-    for (const auto& obj : pipeline.shaders) {
-        if (!obj) {
-            continue;
-        }
-        for (const auto& part : obj->stages) {
-            if (part.stage == shader::Program::ms) {
-                mesh = &part;
-            } else if (part.stage == shader::Program::ps) {
-                pixel = &part;
-            }
+// A linked result, including a refusal, belongs to exactly one pair. The
+// Metal library additionally depends on dual-source blend output remapping.
+static bool linkMesh(id<MTLDevice> device, const Pipeline& pipeline,
+                     std::array<std::shared_ptr<const RasterStage>, 2>& stages,
+                     std::vector<std::shared_ptr<const RasterStage>>& passes,
+                     MetalShader& linkedPixel) {
+    const PipelineShader* mesh = nullptr;
+    const PipelineShader* pixel = nullptr;
+    for (auto& obj : pipeline.shaders) {
+        if (obj->stage == ShaderStage::mesh ||
+            (obj->stage == ShaderStage::vertex && obj->program().stage == shader::Program::ms)) {
+            mesh = obj.get();
+        } else if (obj->stage == ShaderStage::pixel) {
+            pixel = obj.get();
         }
     }
-    if (!mesh || (mesh->outputs.size() + 1) * 16 * mesh->mesh.vertices <= 32768) {
+    if (!mesh) {
         return false;
     }
-    shader::RasterWidths widths{};
+    if (pipeline.shaders.size() != 1 + size_t(pixel != nullptr)) {
+        throw Error("unsupported mesh stage combination");
+    }
+    auto linked = mesh->nativeLinked(pixel);
     if (pixel) {
-        stages[1] = std::make_shared<RasterStage>(device, *pixel, &widths,
+        linkedPixel = linked.pixel;
+        stages[1] = std::make_shared<RasterStage>(device, pixel->program(), linked.pixel,
                                                   needsDualSource(pipeline.settings));
     }
-    stages[0] = std::make_shared<RasterStage>(device, *mesh, &widths);
-    return true;
-}
-static void translateDualSource(id<MTLDevice> device, const PipelineShader& obj,
-                                std::array<std::shared_ptr<const RasterStage>, 2>& stages) {
-    for (const auto& part : obj.stages) {
-        auto slot = part.stage == shader::Program::ps;
-        stages[slot] = std::make_shared<RasterStage>(device, part, nullptr, slot);
+    for (auto& pass : linked.passes) {
+        passes.push_back(std::make_shared<RasterStage>(device, mesh->program(), pass));
     }
+    stages[0] = passes.front();
+    return true;
 }
 static void translateRaster(id<MTLDevice> device, const Pipeline& pipeline,
                             std::array<std::shared_ptr<const RasterStage>, 2>& stages) {
     for (auto& obj : pipeline.shaders) {
-        if (!obj) {
-            continue;
-        }
-        // The normal per-container cache has no blend state in its key.
-        if (needsDualSource(pipeline.settings)) {
-            translateDualSource(device, *obj, stages);
+        auto& program = obj->program();
+        auto slot = program.stage == shader::Program::ps;
+        if (slot && needsDualSource(pipeline.settings)) {
+            stages[slot] = std::make_shared<RasterStage>(device, program, obj->native(), true);
             continue;
         }
         std::call_once(obj->compileRaster, [&] {
-            for (const auto& part : obj->stages) {
-                auto slot = part.stage == shader::Program::ps;
-                obj->raster[slot] = std::make_shared<RasterStage>(device, part);
-            }
+            obj->raster[slot] = std::make_shared<RasterStage>(device, program, obj->native());
         });
-        for (size_t i = 0; i < stages.size(); ++i) {
-            if (obj->raster[i]) {
-                stages[i] = obj->raster[i];
-            }
-        }
+        stages[slot] = obj->raster[slot];
     }
 }
 RenderPipeline::RenderPipeline(id<MTLDevice> device, const Pipeline& pipeline, Events* events,
                                uint64_t frame) {
     Interval timer(events, Stage::shader, frame);
-    if (!linkWideMesh(device, pipeline, stages_)) {
-        translateRaster(device, pipeline, stages_);
-    }
-    if (!stages_[0] || (stage(true).attributes & ~stage(false).parameters)) {
-        throw Error("unmatched raster stages");
+    if (!pipeline.hasGraphics) {
+        throw Error("pipeline has no graphics state");
     }
     stageKey_ = std::format("{:016x}", uint64_t(device.registryID));
     for (auto& part : pipeline.shaders) {
-        if (part) {
-            stageKey_ += stageHash(*part);
+        stageKey_ += stageHash(*part);
+        if (part->stage == ShaderStage::vertex) {
+            vertex_ = part;
+        } else if (part->stage == ShaderStage::pixel) {
+            pixel_ = part;
         }
+    }
+    if (!linkMesh(device, pipeline, stages_, meshPasses_, linkedPixel_)) {
+        translateRaster(device, pipeline, stages_);
+    }
+    auto missing = stage(true).attributes & ~stage(false).parameters;
+    if (missing && pipeline.guessed && vertex_ && vertex_->program().stage == shader::Program::vs) {
+        stages_[0] = std::make_shared<RasterStage>(device, vertex_->program(),
+                                                   vertex_->translate({.extra = missing}));
+    }
+    if (!stages_[0] || (stage(true).attributes & ~stage(false).parameters)) {
+        throw Error("unmatched raster stages");
     }
     depth_ = depthState(device, pipeline.settings);
     if (!depth_) {
@@ -1117,45 +1110,84 @@ void configureRaster(Descriptor* d, id<MTLLibrary> fragment, const GraphicsSetti
         }
     }
 }
+std::shared_ptr<const RasterStage> RenderPipeline::fragment(id<MTLDevice> device,
+                                                            const GraphicsSettings& settings,
+                                                            const RenderVariant& variant) const {
+    uint8_t mask = 0;
+    for (unsigned i = 0; i < variant.colors.size(); ++i) {
+        if (integerFormat(variant.colors[i])) {
+            mask |= 1u << i;
+        }
+    }
+    mask &= stage(true).targets;
+    if (!mask || !pixel_) {
+        return stages_[1];
+    }
+    // The linked pixel program uses the mesh's reduced parameter widths.
+    auto output =
+        linkedPixel_ ? integerOutputs(linkedPixel_, mask) : pixel_->translate({.integer = mask});
+    return std::make_shared<RasterStage>(device, pixel_->program(), output,
+                                         needsDualSource(settings));
+}
+std::span<const id<MTLRenderPipelineState>>
+RenderPipeline::remainingPasses(const RenderVariant& key) const {
+    if (meshPasses_.size() < 2) {
+        return {};
+    }
+    // Published variants are never modified or erased. The job owns the
+    // pipeline while the encoder uses this view, even as new keys arrive.
+    std::shared_lock lock(statesLock_);
+    return std::span(states_.at(key)).subspan(1);
+}
 id<MTLRenderPipelineState> RenderPipeline::variant(id<MTLDevice> device,
                                                    const GraphicsSettings& settings,
                                                    const RenderVariant& variant, Events* events,
                                                    uint64_t frame, const PipelineArchive* archive) {
-    if (auto it = states_.find(variant); it != states_.end()) {
-        return it->second;
+    {
+        std::shared_lock lock(statesLock_);
+        if (auto it = states_.find(variant); it != states_.end()) {
+            return it->second.front();
+        }
     }
     Interval timer(events, Stage::pipeline, frame);
-    id<MTLRenderPipelineState> state;
-    auto fragment = stages_[1] ? stages_[1]->library : nil;
-    if (meshThreads()) {
+    Passes passes;
+    auto pixel = fragment(device, settings, variant);
+    auto library = pixel ? pixel->library : nil;
+    for (auto& pass : meshPasses_) {
         auto d = [MTLMeshRenderPipelineDescriptor new];
-        d.meshFunction = [stages_[0]->library newFunctionWithName:@"guest_mesh"];
+        d.meshFunction = [pass->library newFunctionWithName:@"guest_mesh"];
         d.maxTotalThreadsPerMeshThreadgroup = meshThreads();
-        configureRaster(d, fragment ?: stages_[0]->library, settings, variant);
-        d.label = pipelineKey(stageKey_, variant, settings);
-        state = cachedPipeline(
+        configureRaster(d, library ?: pass->library, settings, variant);
+        d.label = pipelineKey(stageKey_ + std::to_string(passes.size()), variant, settings);
+        passes.push_back(cachedPipeline(
             d, archive, [device, d](MTLPipelineOption options, NSError* __autoreleasing* error) {
                 return [device newRenderPipelineStateWithMeshDescriptor:d
                                                                 options:options
                                                              reflection:nil
                                                                   error:error];
-            });
-    } else {
+            }));
+    }
+    if (passes.empty()) {
+        // Both vertex entry points share one MSL library. Make the rectangle
+        // form resident on first use, including a cached refusal.
+        if (variant.rectangle && vertex_) {
+            vertex_->nativeRect();
+        }
         auto d = [MTLRenderPipelineDescriptor new];
         d.vertexFunction = [stages_[0]->library
             newFunctionWithName:variant.rectangle ? @"guest_rectangle" : @"guest_vertex"];
-        configureRaster(d, fragment, settings, variant);
+        configureRaster(d, library, settings, variant);
         d.label = pipelineKey(stageKey_, variant, settings);
-        state = cachedPipeline(
+        passes.push_back(cachedPipeline(
             d, archive, [device, d](MTLPipelineOption options, NSError* __autoreleasing* error) {
                 return [device newRenderPipelineStateWithDescriptor:d
                                                             options:options
                                                          reflection:nil
                                                               error:error];
-            });
+            }));
     }
-    states_.emplace(variant, state);
-    return state;
+    std::unique_lock lock(statesLock_);
+    return states_.emplace(variant, std::move(passes)).first->second.front();
 }
 void RenderPipeline::bind(id<MTLRenderCommandEncoder> enc, const GraphicsSettings& settings) const {
     auto& p = settings.raster;
@@ -1238,25 +1270,22 @@ bool compilerCrashed(std::string_view message) {
 struct PipelineJob {
     explicit PipelineJob(std::shared_ptr<const Pipeline> source) : program(std::move(source)) {}
     std::shared_ptr<const Pipeline> program;
-    std::shared_ptr<ComputePipeline> compute;
     std::shared_ptr<RenderPipeline> render;
     std::string failure;
     struct Variant {
+        std::shared_ptr<ComputePipeline> compute;
         id<MTLRenderPipelineState> state = nil;
         std::string error;
     };
     std::map<RenderVariant, Variant> variants;
-    bool scheduled = false, bound = false;
+    bool scheduled = false;
     uint64_t serial = 0;
     bool ready(const RenderVariant& key) const {
-        return compute || !failure.empty() || variants.contains(key);
+        return !failure.empty() || variants.contains(key);
     }
     CompiledWork result(const RenderVariant& key) const {
         if (!failure.empty()) {
             throw shader::Error(failure);
-        }
-        if (compute) {
-            return {compute, {}, nil};
         }
         auto it = variants.find(key);
         if (it == variants.end()) {
@@ -1265,7 +1294,7 @@ struct PipelineJob {
         if (!it->second.error.empty()) {
             throw shader::Error(it->second.error);
         }
-        return {{}, render, it->second.state};
+        return {it->second.compute, render, it->second.state};
     }
 };
 struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
@@ -1385,6 +1414,9 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
     void submitRequest(const std::shared_ptr<PipelineJob>& job, const RenderVariant& key,
                        uint64_t frame, bool waiting) {
         if (!job->scheduled || promote(job)) {
+            for (auto& part : job->program->shaders) {
+                part->wanted.store(true, std::memory_order_relaxed);
+            }
             job->scheduled = true;
             auto& queue = waiting ? demanded : deferred;
             queue.push_front({job, key, frame});
@@ -1399,41 +1431,47 @@ void PipelineCompiler::Pool::compile(const Request& request) {
     auto& job = *request.job;
     auto& program = *job.program;
     auto frame = request.frame;
+    // Registration translates each shared shader, not a Metal PSO for every
+    // description. Only work with a concrete draw/dispatch variant makes one.
+    if (!request.variant) {
+        Interval timer(events.get(), Stage::shader, frame);
+        for (auto& part : program.shaders) {
+            part->warm();
+        }
+        std::scoped_lock guard(lock);
+        ++completed;
+        job.scheduled = false;
+        changed.notify_all();
+        return;
+    }
     auto render = job.render;
-    std::shared_ptr<ComputePipeline> compute;
     PipelineJob::Variant variant;
     try {
         if (program.compute) {
-            compute =
-                std::make_shared<ComputePipeline>(device, program, events.get(), frame, &archive);
+            variant.compute = std::make_shared<ComputePipeline>(device, program, events.get(), frame,
+                                                              &archive, request.variant->threadCounts);
         } else {
             if (!render) {
                 render = std::make_shared<RenderPipeline>(device, program, events.get(), frame);
             }
-            if (request.variant) {
-                variant.state = render->variant(device, program.settings, *request.variant,
-                                                events.get(), frame, &archive);
-            }
+            variant.state = render->variant(device, program.settings, *request.variant,
+                                            events.get(), frame, &archive);
         }
     } catch (const std::exception& e) {
         variant.error = e.what();
     }
     std::scoped_lock guard(lock);
-    noteResult(job, variant, frame, bool(render));
+    noteResult(job, variant, frame, bool(render) || program.compute);
     ++completed;
-    job.compute = std::move(compute);
     job.render = std::move(render);
-    if (request.variant && job.render) {
-        job.variants.emplace(*request.variant, std::move(variant));
-    }
+    job.variants.emplace(*request.variant, std::move(variant));
     job.scheduled = false;
     changed.notify_all();
 }
 CompiledWork PipelineCompiler::Pool::acquire(const std::shared_ptr<PipelineJob>& job,
                                              uint64_t frame, const RenderVariant& key) {
     std::unique_lock guard(lock);
-    if (!job->bound) {
-        job->bound = true;
+    if (job->program->firstBind.exchange(false, std::memory_order_relaxed)) {
         archive.bound(*job->program);
     }
     if (job->ready(key)) {
@@ -1465,6 +1503,17 @@ void PipelineCompiler::open(id<MTLDevice> device, const std::shared_ptr<Events>&
     pool->stopped = interrupted_;
     pool_ = std::move(pool);
 }
+RetainedShaders PipelineCompiler::files() {
+    auto pool = current();
+    return pool ? pool->archive.files() : RetainedShaders{};
+}
+void PipelineCompiler::bound(const Pipeline& pipeline, const void* object, uint64_t frame) {
+    if (pipeline.bound(object, frame)) {
+        if (auto pool = current()) {
+            pool->archive.bound(pipeline);
+        }
+    }
+}
 void PipelineCompiler::prewarm(std::shared_ptr<PipelineJob>& job,
                                const std::shared_ptr<const Pipeline>& pipeline, uint64_t frame,
                                bool priority) {
@@ -1477,9 +1526,12 @@ void PipelineCompiler::prewarm(std::shared_ptr<PipelineJob>& job,
         return;
     }
     auto& pool = *handle;
-    if (!priority) {
-        priority = std::ranges::any_of(
-            pipeline->shaders, [&](const auto& part) { return part && pool.archive.known(*part); });
+    bool previous = priority;
+    for (auto& part : pipeline->shaders) {
+        if (priority || pool.archive.known(*part)) {
+            part->wanted.store(true, std::memory_order_relaxed);
+            previous = true;
+        }
     }
     std::scoped_lock guard(pool.lock);
     if (pool.stopped || job) {
@@ -1487,7 +1539,7 @@ void PipelineCompiler::prewarm(std::shared_ptr<PipelineJob>& job,
     }
     job = std::make_shared<PipelineJob>(pipeline);
     job->scheduled = true;
-    (priority ? pool.previous : pool.registered).push_back({job, std::nullopt, frame});
+    (previous ? pool.previous : pool.registered).push_back({job, std::nullopt, frame});
     pool.schedule();
 }
 CompiledWork PipelineCompiler::acquire(std::shared_ptr<PipelineJob>& job,

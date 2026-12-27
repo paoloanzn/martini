@@ -13,7 +13,7 @@ struct RenderVariant {
     std::array<MTLPixelFormat, 8> colors{};
     MTLPixelFormat depth = MTLPixelFormatInvalid, stencil = MTLPixelFormatInvalid;
     uint32_t samples = 1;
-    bool rectangle = false;
+    bool rectangle = false, threadCounts = false;
     auto operator<=>(const RenderVariant&) const = default;
 };
 // A snapshot is immutable once published. The writer never holds the lookup
@@ -34,6 +34,7 @@ class PipelineArchive {
     void looked(bool found) const;
     void bound(const Pipeline& pipeline);
     bool known(const PipelineShader& stage) const;
+    RetainedShaders files() const;
     bool enabled() const {
         return bool(storage_);
     }
@@ -44,11 +45,19 @@ struct ComputePipeline {
     std::vector<id<MTLSamplerState>> samplers;
     MTLSize group{};
     ComputePipeline(id<MTLDevice> device, const Pipeline& pipeline, Events* events, uint64_t frame,
-                    const PipelineArchive* archive = nullptr);
+                    const PipelineArchive* archive = nullptr, bool threadCounts = false);
 };
 class RenderPipeline {
-    std::map<RenderVariant, id<MTLRenderPipelineState>> states_;
+    using Passes = std::vector<id<MTLRenderPipelineState>>;
+    mutable std::shared_mutex statesLock_;
+    std::map<RenderVariant, Passes> states_;
     std::array<std::shared_ptr<const RasterStage>, 2> stages_;
+    std::vector<std::shared_ptr<const RasterStage>> meshPasses_;
+    ShaderRef vertex_, pixel_;
+    MetalShader linkedPixel_;
+    std::shared_ptr<const RasterStage> fragment(id<MTLDevice> device,
+                                                const GraphicsSettings& settings,
+                                                const RenderVariant& variant) const;
     id<MTLDepthStencilState> depth_ = nil;
     std::string stageKey_;
 
@@ -60,8 +69,10 @@ class RenderPipeline {
                                        const RenderVariant& variant, Events* events, uint64_t frame,
                                        const PipelineArchive* archive = nullptr);
     bool ready(const RenderVariant& key) const {
+        std::shared_lock lock(statesLock_);
         return states_.contains(key);
     }
+    std::span<const id<MTLRenderPipelineState>> remainingPasses(const RenderVariant& key) const;
     void bind(id<MTLRenderCommandEncoder> enc, const GraphicsSettings& settings) const;
 };
 struct PipelineJob;
@@ -84,6 +95,8 @@ class PipelineCompiler {
 
   public:
     void open(id<MTLDevice> device, const std::shared_ptr<Events>& events, bool diagnostic);
+    RetainedShaders files();
+    void bound(const Pipeline& pipeline, const void* object, uint64_t frame);
     void prewarm(std::shared_ptr<PipelineJob>& job, const std::shared_ptr<const Pipeline>& pipeline,
                  uint64_t frame, bool priority);
     CompiledWork acquire(std::shared_ptr<PipelineJob>& job,
