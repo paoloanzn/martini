@@ -10,7 +10,7 @@ namespace martini::xbox {
 namespace {
 constexpr uint32_t invalid = 0x80070057, unsupported = 0x80004001;
 constexpr uint64_t tile = 65536;
-// XG copies can change a block outside every sampled page. Keep only the recent
+// XG copies and page updates can miss every sampled block. Keep only the recent
 // guest ranges, not texture data. Readers with older cursors recheck the full hash.
 struct TiledWrite {
     uint64_t base, size;
@@ -22,10 +22,7 @@ std::array<TiledWrite, 256> writes{};
 std::mutex writeLock;
 std::atomic_uint64_t published{0};
 void noteTextureWrite(const uint8_t* tiled, const PlaneLayout& plane) {
-    std::scoped_lock lock(writeLock);
-    auto index = published.load(std::memory_order_relaxed);
-    writes[index % writes.size()] = {reinterpret_cast<uintptr_t>(tiled) + plane.offset, plane.size};
-    published.store(index + 1, std::memory_order_release);
+    martini::xbox::noteTextureWrite(reinterpret_cast<uintptr_t>(tiled) + plane.offset, plane.size);
 }
 // A 256-byte microtile is a grid of contiguous runs. For each run, the row
 // and column contribute disjoint low address bits. Higher bits select the tile.
@@ -132,6 +129,15 @@ template <bool Into> struct Transfer {
     }
 };
 } // namespace
+void noteTextureWrite(uint64_t address, uint64_t size) {
+    if (!size) {
+        return;
+    }
+    std::scoped_lock lock(writeLock);
+    auto index = published.load(std::memory_order_relaxed);
+    writes[index % writes.size()] = {address, size};
+    published.store(index + 1, std::memory_order_release);
+}
 bool textureWrittenSince(uint64_t& cursor, uint64_t address, uint64_t size) {
     if (!size || cursor == published.load(std::memory_order_acquire)) {
         return false;

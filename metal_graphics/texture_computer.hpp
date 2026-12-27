@@ -14,6 +14,8 @@ TextureAddress textureAddressForConsole(const ResourceDesc& desc, const TextureL
 // Copy all slices of one mip. A dropped top mip need not be present in the tiled prefix.
 bool detileTexture(const TextureAddress& address, const uint8_t* src, size_t size, uint8_t* dst,
                    size_t pitch);
+// Publish a completed write for each guest virtual range that can see the new data.
+void noteTextureWrite(uint64_t address, uint64_t size);
 // Advance one placement's cursor. A hit means confirm the snapshot before reusing it.
 bool textureWrittenSince(uint64_t& cursor, uint64_t address, uint64_t size);
 class TextureComputers {
