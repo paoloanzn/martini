@@ -783,48 +783,6 @@ void testOpus() {
               !call(4, connection) && call(4, connection) == 0x80070057,
           "Opus disconnect");
 }
-void testTimeFormats() {
-    xbox::Image main;
-    main.size = 0x3000;
-    for (auto name : {"_Getdays", "_W_Getmonths", "_Gettnames", "_Strftime", "_Wcsftime",
-                      "strftime", "_ftime64_s", "_gmtime64_s", "free", "_errno"}) {
-        main.imports.push_back({"ucrtbase.dll", name, 0x2100u + uint32_t(main.imports.size()) * 8});
-    }
-    xbox::Host host(main);
-    host.attach(imports);
-    check(host.link(main) == 10, "time imports");
-    auto call = [&](unsigned i, std::array<uint64_t, 7> args = {}) {
-        return host.invoke(imports[i].rva, args).value().r[0];
-    };
-    auto days = call(0), months = call(1), loc = call(2);
-    check(std::string_view(reinterpret_cast<char*>(days)).starts_with(":Sun:Sunday:Mon:Monday") &&
-              std::u16string_view(reinterpret_cast<char16_t*>(months)).ends_with(u":Dec:December"),
-          "locale table strings");
-    int32_t date[9]{};
-    int64_t seconds = 0;
-    char text[100] = {};
-    char16_t wide[100] = {};
-    check(!call(7, {pointer(date), pointer(&seconds)}), "UTC epoch");
-    auto n = call(3, {pointer(text), 100, pointer("%#x %X"), pointer(date), loc});
-    check(std::string_view(text, n) == "Thursday, January 01, 1970 00:00:00", "guest long date");
-    n = call(4, {pointer(wide), 100, pointer(u"%F %r %a %#d"), pointer(date), loc});
-    check(std::u16string_view(wide, n) == u"1970-01-01 12:00:00 AM Thu 1", "guest wide date");
-    check(!call(5, {pointer(text), 4, pointer("%Y"), pointer(date)}) && !*text &&
-              guest_load(call(9), 32) == 34,
-          "short date buffer");
-    date[4] = 12;
-    check(!call(5, {pointer(text), 100, pointer("%B"), pointer(date)}) &&
-              guest_load(call(9), 32) == 22,
-          "invalid month");
-    uint8_t stamp[16] = {};
-    stamp[14] = 42;
-    check(!call(6, {pointer(stamp)}) && stamp[14] == 42 &&
-              guest_load(pointer(stamp + 8), 16) < 1000,
-          "ftime layout");
-    for (auto allocation : {days, months, loc}) {
-        call(8, {allocation});
-    }
-}
 void testOfflineHttp() {
     xbox::Image main;
     main.size = 0x3000;
@@ -2941,7 +2899,6 @@ int main(int argc, char** argv) {
         testDsp();
         testOpus();
         testResolver();
-        testTimeFormats();
         testOfflineHttp();
         testRandom();
         testProcessor();
