@@ -447,6 +447,29 @@ void testUserInterfaces() {
               api.method(5, {copy, 0}),
           "device association event");
 }
+void testStoreResults(SaveInterface& api, uint64_t context) {
+    uint64_t block[7]{}, license = 0;
+    auto b = ptr(block);
+    check(!api.method(20, {context, ptr("0000BEEF"), b}) && !api.method(21, {b, ptr(&license)}) &&
+              api.method(22, {license}),
+          "installed package result");
+    api.method(23, {license});
+    check(!api.method(20, {context, ptr("other"), b}) && !api.method(21, {b, ptr(&license)}) &&
+              license && !api.method(22, {license}),
+          "unknown package");
+    auto absent = license;
+    check(!api.method(71, {context, ptr("extra"), b}) && !api.method(72, {b, ptr(&license)}) &&
+              absent == license && !api.method(22, {license}),
+          "no offline durables");
+    std::array<char, 105> data{};
+    data.back() = 99;
+    check(!api.method(28, {context, b}) && api.method(21, {b, ptr(&license)}) == 0x80070057 &&
+              !api.method(29, {b, ptr(data.data())}),
+          "game result shape");
+    check(std::string_view(data.data()) == "installed/0010" && data[18] == 1 && data.back() == 99 &&
+              std::all_of(data.begin() + 19, data.end() - 1, [](char c) { return !c; }),
+          "game result layout");
+}
 void testOfflineCatalog() {
     Workspace tmp;
     SaveInterface api(tmp.dir, "");
@@ -476,10 +499,7 @@ void testOfflineCatalog() {
     check(!api.method(55, {context, ptr(block)}) &&
               api.method(56, {ptr(block), ptr(&sentinel)}) == 0x89245301 && sentinel == 99,
           "offline update check");
-    uint64_t license = 123;
-    check(!api.method(71, {context, ptr(block)}) &&
-              api.method(72, {ptr(block), ptr(&license)}) == 0x89245301 && license == 123,
-          "no offline entitlement");
+    testStoreResults(api, context);
     api.method(19, {query});
     api.method(4, {context});
 }

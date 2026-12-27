@@ -72,6 +72,8 @@ class GameRuntime {
         install,
         mount,
         productQuery,
+        packageLicense,
+        gameLicense,
         offline
     };
     struct Result {
@@ -152,6 +154,7 @@ class GameRuntime {
     void bindPackage();
     void bindStore();
     void bindOfflineStore();
+    void bindStoreLicenses();
     uint32_t storeUnavailable(AsyncBlock* block);
     std::array<uint64_t, 77> storeMethods_{};
     Area storeArea_{storeMethods_.data(), this};

@@ -515,6 +515,53 @@ void GameRuntime::bindInstallation() {
             return area->owner->finish(block, Operation::mount, 8, out);
         });
 }
+namespace {
+// These are opaque, process-local handles; no service or network state is attached.
+uint8_t storeContext, emptyQuery, installedPackage, absentProduct;
+struct GameLicense {
+    char sku[18];
+    uint8_t active, trialOwner, disc, trial;
+    uint32_t remaining;
+    uint8_t trialId[64];
+    int64_t expiration;
+};
+static_assert(sizeof(GameLicense) == 104 && offsetof(GameLicense, expiration) == 96);
+} // namespace
+void GameRuntime::bindStoreLicenses() {
+    auto& m = storeMethods_;
+    m[20] = host_.method(
+        "iiii>w", +[](Area* area, uint64_t, const char* id, AsyncBlock* block) {
+            auto* handle = area->owner->ownsPackage(id) ? &installedPackage : &absentProduct;
+            return area->owner->complete(block, {Operation::packageLicense, SaveStatus::ok,
+                                                 word(reinterpret_cast<uint64_t>(handle))});
+        });
+    m[71] = host_.method(
+        "iiii>w", +[](Area* area, uint64_t, const char*, AsyncBlock* block) {
+            return area->owner->complete(block, {Operation::packageLicense, SaveStatus::ok,
+                                                 word(reinterpret_cast<uint64_t>(&absentProduct))});
+        });
+    m[21] = m[72] = host_.method(
+        "iii>w", +[](Area* area, AsyncBlock* block, uint8_t* out) {
+            return area->owner->finish(block, Operation::packageLicense, 8, out);
+        });
+    m[22] = host_.method(
+        "ii>b", +[](Area*, const uint8_t* handle) { return uint8_t(handle == &installedPackage); });
+    m[28] = host_.method(
+        "iii>w", +[](Area* area, uint64_t, AsyncBlock* block) {
+            // Match the public guest layout, including zeroed alignment padding.
+            std::vector<uint8_t> data(sizeof(GameLicense));
+            auto sku = area->owner->storeId_ + "/0010";
+            std::memcpy(data.data(), sku.data(),
+                        std::min(sku.size(), sizeof(GameLicense::sku) - 1));
+            data[offsetof(GameLicense, active)] = 1;
+            return area->owner->complete(block,
+                                         {Operation::gameLicense, SaveStatus::ok, std::move(data)});
+        });
+    m[29] = host_.method(
+        "iii>w", +[](Area* area, AsyncBlock* block, uint8_t* out) {
+            return area->owner->finish(block, Operation::gameLicense, sizeof(GameLicense), out);
+        });
+}
 void GameRuntime::bindStore() {
     constexpr Guid provider = {0xac, 0x12, 0xd1, 0x0d, 0x24, 0x7c, 0x8c, 0x44,
                                0xb9, 0x2b, 0x39, 0x60, 0xfb, 0x5b, 0xd3, 0x0c};
@@ -526,18 +573,17 @@ void GameRuntime::bindStore() {
     auto& m = storeMethods_;
     m[1] = m[2] = methods_[1];
     m[3] = host_.method(
-        "iii>w", +[](Area* area, uint64_t, Area** context) {
+        "iii>w", +[](Area*, uint64_t, uint8_t** context) {
             if (!context) {
                 return invalid;
             }
-            *context = area;
+            *context = &storeContext;
             return 0u;
         });
     m[4] = m[19] = m[23] = packageMethods_[6];
     m[5] = host_.method(
         "iiwwi>w", +[](Area* area, uint64_t, uint32_t, uint32_t, AsyncBlock* block) {
-            return area->owner->complete(block,
-                                         {Operation::productQuery, SaveStatus(0x89245301), {}});
+            return area->owner->storeUnavailable(block);
         });
     m[6] = m[10] = m[18] = host_.method(
         "iii>w", +[](Area* area, AsyncBlock* block, uint8_t* out) {
@@ -546,14 +592,12 @@ void GameRuntime::bindStore() {
     // The offline catalogue contains no additional products or continuation pages.
     m[9] = host_.method(
         "iiwwi>w", +[](Area* area, uint64_t, uint32_t, uint32_t, AsyncBlock* block) {
-            auto id = reinterpret_cast<uint64_t>(&area->owner->storeMethods_);
-            std::vector<uint8_t> data(8);
-            std::memcpy(data.data(), &id, 8);
+            auto data = word(reinterpret_cast<uint64_t>(&emptyQuery));
             return area->owner->complete(
                 block, {Operation::productQuery, SaveStatus::ok, std::move(data)});
         });
     m[15] = host_.method("iiii>w", +[](Area*, uint64_t, uint64_t, uint64_t) { return 0u; });
-    m[22] = m[16] = host_.method("ii>b", +[](Area*, uint64_t) { return uint8_t(0); });
+    m[16] = host_.method("ii>b", +[](Area*, uint64_t) { return uint8_t(0); });
     m[17] = host_.method(
         "iii>w", +[](Area* area, uint64_t, AsyncBlock* block) {
             return area->owner->complete(block,
@@ -577,6 +621,7 @@ void GameRuntime::bindStore() {
             return 0u;
         });
     m[67] = m[69] = packageMethods_[10];
+    bindStoreLicenses();
     bindOfflineStore();
     host_.requireMethods(m, "XStore");
 }
@@ -585,7 +630,7 @@ uint32_t GameRuntime::storeUnavailable(AsyncBlock* block) {
 }
 void GameRuntime::bindOfflineStore() {
     auto& m = storeMethods_;
-    m[20] = m[33] = m[75] = host_.method(
+    m[33] = m[75] = host_.method(
         "iiii>w", +[](Area* area, uint64_t, uint64_t, AsyncBlock* block) {
             return area->owner->storeUnavailable(block);
         });
@@ -604,11 +649,11 @@ void GameRuntime::bindOfflineStore() {
     m[53] = host_.method(
         "iiiiibi>w", +[](Area* area, uint64_t, uint64_t, uint64_t, size_t, uint8_t,
                          AsyncBlock* block) { return area->owner->storeUnavailable(block); });
-    m[28] = m[71] = m[55] = host_.method(
+    m[55] = host_.method(
         "iii>w", +[](Area* area, uint64_t, AsyncBlock* block) {
             return area->owner->storeUnavailable(block);
         });
-    m[21] = m[29] = m[72] = m[34] = m[36] = m[38] = m[41] = m[56] = m[63] = host_.method(
+    m[34] = m[36] = m[38] = m[41] = m[56] = m[63] = host_.method(
         "iii>w", +[](Area* area, AsyncBlock* block, uint64_t) {
             return area->owner->asyncStatus(block, false);
         });
