@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -104,6 +105,52 @@ int printReport(const xbox::Image& image, const cpu::Coverage& report) {
     }
     return report.failures.empty() ? 0 : 3;
 }
+// baremetal-loader/frame_delta.rs. The existing constant has other users;
+// redirect exactly three RIP-relative loads, never the constant itself.
+struct StepClamp {
+    float seconds;
+    uint32_t target;
+    static constexpr uint32_t original = 0x6159ec0;
+    static std::optional<StepClamp> parse(std::string_view text) {
+        constexpr std::string_view space = " \r\n\t\v\f";
+        auto first = text.find_first_not_of(space);
+        if (first == text.npos) {
+            return {};
+        }
+        text = text.substr(first, text.find_last_not_of(space) - first + 1);
+        if (text.find_first_not_of("0123456789.+-eE") != text.npos) {
+            return {};
+        }
+        std::string number(text);
+        char* end = nullptr;
+        float value = std::strtof(number.c_str(), &end);
+        if (*end) {
+            return {};
+        }
+        constexpr StepClamp choices[] = {{0.0667f, original}, {0.1f, 0x5fc7020},
+                                         {0.125f, 0x615a6b8}, {0.1333f, 0x617a8e0},
+                                         {0.2f, 0x6159f8c},   {0.25f, 0x6159ca4}};
+        for (auto choice : choices) {
+            if (std::abs(value - choice.seconds) < 0.0005f) {
+                return choice;
+            }
+        }
+        return {};
+    }
+    static StepClamp requested() {
+        if (const auto* raw = std::getenv("BAREMETAL_MAX_FRAME_DELTA")) {
+            if (auto step = parse(raw)) {
+                return *step;
+            }
+            std::cerr
+                << "Unsupported BAREMETAL_MAX_FRAME_DELTA; keeping the title's 1/15 s limit\n";
+        }
+        return {0.0667f, original};
+    }
+    uint32_t displacement(uint32_t site) const {
+        return target - (site + 8);
+    }
+};
 // BareMetalVI loader/resolution.rs, Series S with its separate 4K interface plane.
 // Translate only the affected functions, so changing a display setting does not
 // require rebuilding the other ~440,000 entries. The source image is read-only.
@@ -188,25 +235,73 @@ struct Display {
         }
     }
 };
-int emitDisplay(const xbox::Image& image) {
-    struct Site {
-        uint32_t begin, length, checksum;
-    };
-    // Check complete function extents from the supported build, not just the
-    // immediate values. Do not mix display settings across image revisions.
-    constexpr Site sites[]{{0x7e93f0, 75, 0x2a7a7c8e},
-                           {0x22434a0, 765, 0xbe2d67d5},
-                           {0x247ad10, 584, 0x70783661},
-                           {0x28f1e70, 45, 0x599d6573}};
-    const auto display = Display::requested();
-    std::string source = "#include \"cpu_translation/vector_lanes.h\"\n";
-    for (auto [begin, length, checksum] : sites) {
-        auto original = image.bytes(begin, length);
-        if (!image.executable(begin) || crc32(0, original.data(), length) != checksum) {
+struct PresetSite {
+    uint32_t begin, length, checksum;
+    bool matches(const xbox::Image& image) const {
+        auto bytes = image.bytes(begin, length);
+        return image.executable(begin) && bytes.size() == length &&
+               crc32(0, bytes.data(), length) == checksum;
+    }
+};
+// Validate the full functions as a group before changing any timer load.
+struct Preset {
+    const Display display = Display::requested();
+    const StepClamp step = StepClamp::requested();
+    std::vector<PresetSite> sites{{0x7e93f0, 75, 0x2a7a7c8e},
+                                  {0x22434a0, 765, 0xbe2d67d5},
+                                  {0x247ad10, 584, 0x70783661},
+                                  {0x28f1e70, 45, 0x599d6573}};
+    void select(const xbox::Image& image) {
+        auto matches = [&](auto site) { return site.matches(image); };
+        if (!std::ranges::all_of(sites, matches)) {
             throw std::runtime_error("Series S display preset does not match this image");
         }
-        std::vector<uint8_t> code(original.begin(), original.end());
+        constexpr PresetSite watchdog{0x2215a60, 937, 0x37d1219f};
+        const char* off = std::getenv("BAREMETAL_NO_HANG_WATCHDOG");
+        if ((!off || std::string_view(off) != "0") && matches(watchdog)) {
+            sites.push_back(watchdog);
+        }
+        if (step.target == StepClamp::original) {
+            return;
+        }
+        constexpr PresetSite timers[] = {{0x8df00, 320, 0xc415934c},
+                                         {0x2226040, 230, 0x04ce85f4},
+                                         {0x22264d0, 1205, 0x4ee8b625}};
+        if (std::ranges::all_of(timers, matches)) {
+            sites.insert(sites.end(), std::begin(timers), std::end(timers));
+            std::cerr << "Frame delta clamp: " << step.seconds << " s\n";
+        } else {
+            std::cerr << "Frame delta clamp sites differ; keeping the original limit\n";
+        }
+    }
+    void configure(uint32_t begin, std::span<uint8_t> code) const {
+        if (begin == 0x2215a60) {
+            for (uint32_t at : {0x2215bdc, 0x2215c70, 0x2215d84}) {
+                code[at - begin] = 0x66;
+                code[at - begin + 1] = 0x90;
+            }
+            std::cerr << "Title hang watchdog: off\n";
+            return;
+        }
+        for (uint32_t at : {0x2226045, 0x2226833, 0x8df76}) {
+            if (at - begin < code.size()) {
+                auto offset = step.displacement(at);
+                std::memcpy(code.data() + (at - begin + 4), &offset, sizeof offset);
+                return;
+            }
+        }
         display.configure(begin, code);
+    }
+};
+int emitDisplay(const xbox::Image& image) {
+    Preset preset;
+    preset.select(image);
+    const auto& display = preset.display;
+    std::string source = "#include \"cpu_translation/vector_lanes.h\"\n";
+    for (auto [begin, length, checksum] : preset.sites) {
+        auto original = image.bytes(begin, length);
+        std::vector<uint8_t> code(original.begin(), original.end());
+        preset.configure(begin, code);
         if (begin == 0x7e93f0) {
             code.resize(6);
         }
@@ -217,7 +312,7 @@ int emitDisplay(const xbox::Image& image) {
         source += function.source;
     }
     std::cout << source << "const GuestEntry martini_entries[]={\n";
-    for (const auto& site : sites) {
+    for (const auto& site : preset.sites) {
         std::cout << '{' << site.begin << ",fn_" << site.begin << "},\n";
     }
     std::cout << "{0,0}};\n";

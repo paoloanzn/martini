@@ -177,6 +177,19 @@ struct Modules {
         }
         return validateUnit(loaded.back().get(), image);
     }
+    static bool validPreset(const TranslatedUnit& display) {
+        constexpr uint32_t required[]{0x7e93f0, 0x22434a0, 0x247ad10, 0x28f1e70};
+        constexpr uint32_t timers[]{0x8df00, 0x2226040, 0x22264d0};
+        auto entries = std::span(display.entries, display.count);
+        auto has = [&](uint32_t rva) {
+            return std::ranges::count(entries, rva, &GuestEntry::rva) == 1;
+        };
+        auto count = std::size(required) + has(0x2215a60);
+        if (std::ranges::all_of(timers, has)) {
+            count += std::size(timers);
+        }
+        return display.count == count && std::ranges::all_of(required, has);
+    }
     uint32_t attachMain(xbox::Host& host, const xbox::Image& image, const fs::path& path) {
         const auto& unit = open(image, path);
         std::span<const GuestEntry> entries(unit.entries, unit.count);
@@ -184,7 +197,7 @@ struct Modules {
             const auto& display = open(image, preset);
             // Merge at load so dispatch has no per-call preset checks. Reject
             // incomplete overlays and entries not present in the base unit.
-            if (display.count != 4) {
+            if (!validPreset(display)) {
                 throw std::runtime_error("incomplete display preset");
             }
             std::vector<GuestEntry> combined(entries.begin(), entries.end());

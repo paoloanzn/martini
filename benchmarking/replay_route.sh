@@ -251,7 +251,7 @@ if mode=='validate':
 elif mode=='probe':
     candidate('probe',240,True)
 elif mode=='candidate':
-    # The reference lift bakes in its display settings. Rebuild only the four
+    # The reference lift bakes in its display and timer settings. Rebuild the
     # affected routines before timing and reuse them across all three runs.
     display=out/'series-s.dylib'
     subprocess.run([Path('benchmarking/compile_image.sh').resolve(),os.environ['MARTINI_BUILD'],exe,display],
