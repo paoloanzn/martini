@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
+#include <xlocale.h>
 
 namespace martini::xbox {
 extern thread_local int guestErrno;
@@ -80,7 +81,7 @@ struct Drive {
 struct Parent {
     Descriptor folder;
     std::string leaf;
-    bool writable;
+    bool writable, root;
 };
 struct File {
     Descriptor data;
@@ -275,7 +276,7 @@ class TitleDrives {
     }
     // Walk directory descriptors so a link in any path component cannot lead
     // out of the selected root. Mounts are fixed before guest startup.
-    std::optional<Parent> resolve(std::string path, bool writing) {
+    std::optional<Parent> resolve(std::string path, bool writing, bool pattern = false) {
         auto parts = parse(std::move(path));
         if (!parts) {
             error(3);
@@ -300,8 +301,11 @@ class TitleDrives {
                 return {};
             }
         }
-        auto leaf = names.empty() ? "." : caseMatch(here.fd, names.back());
-        return Parent{std::move(here), std::move(leaf), root.writable};
+        auto leaf = names.empty() ? "." : names.back();
+        if (!pattern) {
+            leaf = caseMatch(here.fd, leaf);
+        }
+        return Parent{std::move(here), std::move(leaf), root.writable, names.size() <= 1};
     }
     static int flags(uint32_t access, unsigned mode) {
         bool reading = access & 0x90000001, writing = access & 0x50000006;
@@ -711,79 +715,157 @@ class TitleDrives {
         char16_t name[260]{}, shortName[14]{};
     };
     static_assert(sizeof(Match) == 592);
+    struct Mask {
+        std::u32string tokens;
+        bool exact;
+        explicit Mask(const std::string& spec, bool sensitive)
+            : tokens(Path(spec).u32string()), exact(sensitive) {
+            bool noExtension = tokens.ends_with('.');
+            tokens.erase(tokens.find_last_not_of(U". ") + 1);
+            for (size_t i = 0; i < tokens.size(); ++i) {
+                auto& c = tokens[i];
+                if (c == '.' && (tokens[i + 1] == '*' || tokens[i + 1] == '?')) {
+                    c = '"';
+                } else if (c == '?') {
+                    c = '>';
+                } else {
+                    c = fold(c);
+                }
+            }
+            if (noExtension && tokens.ends_with('*')) {
+                tokens.back() = '<';
+            }
+        }
+        char32_t fold(char32_t c) const {
+            if (exact) {
+                return c;
+            }
+            if (c < 128) {
+                return c >= 'A' && c <= 'Z' ? c + 32 : c;
+            }
+            static locale_t utf = newlocale(LC_CTYPE_MASK, "en_US.UTF-8", nullptr);
+            return utf ? towlower_l(c, utf) : c;
+        }
+        // Evaluate suffixes from right to left so repeated stars cannot trigger
+        // exponential backtracking. DOS_STAR ('<') stops just after the last dot.
+        static void star(std::u32string_view name, bool dos, std::vector<uint8_t>& suffix) {
+            auto dot = dos ? name.rfind('.') : name.npos;
+            bool afterDot = dot != name.npos && suffix[dot + 1];
+            for (size_t i = name.size(); i-- > 0;) {
+                suffix[i] |= i == dot ? afterDot : suffix[i + 1];
+            }
+        }
+        static bool single(char32_t token, char32_t c, bool last, bool here, bool next) {
+            if (token == '>') {
+                // DOS_QM skips a dot until the end of a trailing run of '?'.
+                return c == '.' && !last ? here : next;
+            }
+            return (token == '"' ? c == '.' : token == c) && next;
+        }
+        bool matches(std::u32string name) const {
+            if (tokens == U"*" || tokens == U"*\"*") {
+                return true;
+            }
+            if (name == U"..") {
+                name.resize(1);
+            }
+            for (auto& c : name) {
+                c = fold(c);
+            }
+            std::vector<uint8_t> suffix(name.size() + 1);
+            suffix.back() = 1;
+            for (size_t i = tokens.size(); i-- > 0;) {
+                auto token = tokens[i];
+                if (token == '*' || token == '<') {
+                    star(name, token == '<', suffix);
+                    continue;
+                }
+                for (size_t j = 0; j < name.size(); ++j) {
+                    suffix[j] =
+                        single(token, name[j], i + 1 == tokens.size(), suffix[j], suffix[j + 1]);
+                }
+                suffix.back() &= token == '>' || token == '"';
+            }
+            return suffix.front();
+        }
+    };
+    struct Entry {
+        std::string name;
+        AttributeData data;
+    };
     struct Search {
-        std::unique_ptr<DIR, decltype(&closedir)> folder;
-        std::string pattern;
-        bool writable, dirs, caseSensitive;
-        static bool matches(std::string_view pattern, std::string_view name) {
-            // Win32 treats '*.*' as all names and does not give '[' a special meaning.
-            size_t p = 0, q = 0, star = std::string_view::npos, restore = 0;
-            while (q < name.size()) {
-                if (p < pattern.size() && pattern[p] == '*') {
-                    star = ++p;
-                    restore = q;
-                    continue;
+        std::vector<Entry> entries;
+        size_t next = 1;
+        void candidate(int fd, const Parent& parent, const Mask& mask, const char* name,
+                       bool dirs) {
+            try {
+                if (!mask.matches(Path(name).u32string())) {
+                    return;
                 }
-                if (p < pattern.size() && (pattern[p] == '?' || pattern[p] == name[q])) {
-                    ++p;
-                    ++q;
-                    continue;
-                }
-                if (star == std::string_view::npos) {
-                    return false;
-                }
-                p = star;
-                q = ++restore;
-            }
-            while (p < pattern.size() && pattern[p] == '*') {
-                ++p;
-            }
-            return p == pattern.size() || pattern.substr(p) == ".*";
-        }
-        static std::string lower(std::string s) {
-            for (auto& c : s) {
-                c = std::tolower(uint8_t(c));
-            }
-            return s;
-        }
-        bool candidate(const char* name, Match* out) const {
-            if (!strcmp(name, ".") || !strcmp(name, "..")) {
-                return false;
-            }
-            if (!matches(pattern, caseSensitive ? std::string(name) : lower(name))) {
-                return false;
+            } catch (const std::exception&) {
+                return;
             }
             struct stat st{};
-            auto fd = dirfd(folder.get());
-            if (fd < 0 || fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW)) {
-                return false;
+            // Never disclose a parent outside the drive through the '..' record.
+            auto leaf = parent.root && !strcmp(name, "..") ? "." : name;
+            if (fstatat(fd, leaf, &st, AT_SYMLINK_NOFOLLOW)) {
+                return;
             }
             if (!S_ISDIR(st.st_mode) && (dirs || !S_ISREG(st.st_mode))) {
-                return false;
+                return;
             }
-            std::u16string wide;
-            try {
-                wide = Path(name).u16string();
-            } catch (const std::exception&) {
-                return false;
-            }
-            if (wide.size() >= std::size(out->name)) {
-                return false;
-            }
-            *out = {describe(st, !writable)};
-            std::ranges::copy(wide, out->name);
-            return true;
+            entries.push_back({name, describe(st, !parent.writable)});
         }
-        bool advance(Match* out) const {
-            while (auto* item = readdir(folder.get())) {
-                if (candidate(item->d_name, out)) {
-                    return true;
+        void collect(const Parent& parent, DIR* folder, bool dirs, bool exact) {
+            Mask mask(parent.leaf, exact);
+            auto fd = dirfd(folder);
+            if (fd < 0) {
+                return;
+            }
+            if (!dirs) {
+                candidate(fd, parent, mask, ".", false);
+                candidate(fd, parent, mask, "..", false);
+            }
+            while (auto* item = readdir(folder)) {
+                auto* name = item->d_name;
+                if (strcmp(name, ".") && strcmp(name, "..")) {
+                    candidate(fd, parent, mask, name, dirs);
                 }
             }
-            return false;
         }
     };
     std::map<uint64_t, Search> scans_;
+    std::optional<Search> scan(std::string spec, bool dirs, bool exact) {
+        auto path = resolve(std::move(spec), false, true);
+        if (!path) {
+            return {};
+        }
+        std::unique_ptr<DIR, decltype(&closedir)> folder(fdopendir(path->folder.fd), closedir);
+        if (!folder) {
+            failure();
+            return {};
+        }
+        path->folder.fd = -1;
+        Search lookup;
+        try {
+            lookup.collect(*path, folder.get(), dirs, exact);
+        } catch (const std::exception&) {
+            error(87);
+            return {};
+        }
+        if (lookup.entries.empty()) {
+            error(2);
+            return {};
+        }
+        return lookup;
+    }
+    static void fillMatch(const Entry& entry, Match* out) {
+        Match record{entry.data};
+        auto name = units<char16_t>(entry.name);
+        auto count = std::min(name.size(), std::size(record.name) - 1);
+        std::copy_n(name.data(), count, record.name);
+        std::memcpy(out, &record, sizeof(record));
+    }
     static uint64_t findEx(const char16_t* name, uint32_t level, Match* out, uint32_t mode,
                            uint64_t filter, uint32_t flags) {
         if (!out || !name || level > 1 || mode > 1 || filter || (flags & ~7u)) {
@@ -791,29 +873,14 @@ class TitleDrives {
             return invalid;
         }
         auto& self = current();
-        auto path = self.resolve(utf8(name), false);
-        if (!path) {
+        auto lookup = self.scan(utf8(name), mode == 1, flags & 1);
+        if (!lookup) {
             return invalid;
         }
-        auto* raw = fdopendir(path->folder.fd);
-        if (!raw) {
-            failure();
-            return invalid;
-        }
-        path->folder.fd = -1;
-        bool exact = flags & 1;
-        Search lookup{{raw, closedir},
-                      exact ? path->leaf : Search::lower(path->leaf),
-                      path->writable,
-                      mode == 1,
-                      exact};
-        if (!lookup.advance(out)) {
-            error(2);
-            return invalid;
-        }
+        fillMatch(lookup->entries.front(), out);
         std::scoped_lock lock(self.lock_);
         auto id = self.next_++;
-        self.scans_.emplace(id, std::move(lookup));
+        self.scans_.emplace(id, std::move(*lookup));
         return id;
     }
     static uint32_t findNext(uint64_t id, Match* out) {
@@ -826,7 +893,12 @@ class TitleDrives {
         if (!out) {
             return error(87);
         }
-        return it->second.advance(out) ? 1 : error(18);
+        auto& search = it->second;
+        if (search.next == search.entries.size()) {
+            return error(18);
+        }
+        fillMatch(search.entries[search.next++], out);
+        return 1;
     }
     static void bindSearch(Host& host) {
         host.bind(
@@ -856,7 +928,10 @@ class TitleDrives {
     }
     static uint16_t modeBits(const struct stat& st, const std::string& path) {
         bool folder = S_ISDIR(st.st_mode);
-        auto extension = Search::lower(Path(path).extension().string());
+        auto extension = Path(path).extension().string();
+        for (auto& c : extension) {
+            c = std::tolower(uint8_t(c));
+        }
         bool executable = folder || extension == ".exe" || extension == ".cmd" ||
                           extension == ".bat" || extension == ".com";
         return (folder ? 0x4000 : 0x8000) | 0400 | (st.st_mode & 0200) | (executable ? 0100 : 0);
