@@ -75,11 +75,11 @@ def restore(data):
         check=Path(os.environ['MARTINI_BUILD'])/'game-save-tests'
         subprocess.run([check,root,unquote(configs.pop())],check=True)
 
-def hybrid_lift():
+def hybrid_lift(stage):
     # Use the reference main translation, host and GPU with Martini DLLs.
     # Never modify the reference lift or put this result in reference.jsonl.
     modules=Path(os.environ['MARTINI_DLLS']).resolve(strict=True)
-    stage=out/'hybrid-lift';stage.mkdir()
+    stage.mkdir()
     for item in lift.iterdir():
         name=item.name
         if name in ('.inputs','.settings','rt','input',exe.stem.lower()):
@@ -116,7 +116,8 @@ def launch(label,start):
         elif mode=='collect':
             corpus=out/'shader-corpus';corpus.mkdir(exist_ok=True)
             env.update(BAREMETAL_DUMP_ALL_SHADERS='1',BAREMETAL_DUMP_REFUSED=str(corpus))
-        cmd=protect+['/bin/bash','-c',source,script,'--hardware-rays','--console','series-s','--headless','--lifted',lift,'--seconds',str(when+9 if mode=='diagnose' else start+210),exe]
+        duration=when+9 if mode=='diagnose' else start+(132 if mode=='hybrid' else 210)
+        cmd=protect+['/bin/bash','-c',source,script,'--hardware-rays','--console','series-s','--headless','--lifted',lift,'--seconds',str(duration),exe]
         # A stuck launcher must not hold either timing lock indefinitely. Give
         # it a private process group and preserve the log even on failed runs.
         with subprocess.Popen(cmd,cwd=ref,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True) as res:
@@ -309,18 +310,26 @@ elif mode=='candidate':
 elif mode=='hybrid-play':
     # Interactive play is opt-in. Keep the copied profile, with any progress,
     # out of the scratch directory used by the timed route.
-    lift=hybrid_lift()
-    data=out/'play-profile';data.mkdir()
-    restore(data)
+    data=out/'play-profile'
+    if data.is_symlink(): raise SystemExit('The play profile must be an isolated copy')
+    if not data.exists():
+        with TemporaryDirectory(dir=out,prefix='restore-') as tmp:
+            fresh=Path(tmp)/'profile'
+            restore(fresh)
+            fresh.rename(data)
+    elif not (data/'7952987A'/'saves').is_dir() or any(p.is_symlink() for p in data.rglob('*')):
+        raise SystemExit('Existing play profile is incomplete or linked; refusing to overwrite it')
     env=dict(os.environ,BAREMETAL_DATA_DIR=str(data))
     env.pop('BAREMETAL_KEYS',None)
     env.pop('BAREMETAL_TRACE_FRAME_TIME',None)
     print('Hybrid: reference executable, host and GPU; Martini translated DLLs',flush=True)
     print('Playing from copied save:',data,flush=True)
-    cmd=protect+['/bin/bash',script,'--hardware-rays','--console','series-s','--lifted',lift,exe]
-    raise SystemExit(subprocess.run(cmd,cwd=ref,env=env).returncode)
+    with TemporaryDirectory(dir=out,prefix='session-') as tmp:
+        stage=hybrid_lift(Path(tmp)/'lift')
+        cmd=protect+['/bin/bash',script,'--hardware-rays','--console','series-s','--lifted',stage,exe]
+        raise SystemExit(subprocess.run(cmd,cwd=ref,env=env).returncode)
 elif mode=='hybrid':
-    lift=hybrid_lift()
+    lift=hybrid_lift(out/'hybrid-lift')
     print('Hybrid: reference executable, host and GPU; Martini translated DLLs',flush=True)
     log=launch('hybrid',240)
     loaded=re.findall(r'^Martini DLL: (\S+) entries=',log.read_text(errors='replace'),re.M)
