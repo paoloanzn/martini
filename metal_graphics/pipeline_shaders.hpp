@@ -83,11 +83,13 @@ struct GraphicsSettings;
 struct ShaderStats {
     struct Counts {
         uint64_t pipelines = 0, cached = 0, putOff = 0, meshOverLimit = 0, refusedPastCap = 0,
-                 meshSplit = 0, formsLate = 0, shaderHits = 0, shaderMisses = 0;
+                 meshSplit = 0, formsLate = 0, shaderHits = 0, shaderMisses = 0, solidAhead = 0,
+                 solidLate = 0;
         std::vector<std::pair<std::string, uint64_t>> refused;
         uint64_t refusals() const;
     };
     void made(bool split = false);
+    void countSolid(const GraphicsSettings& settings, unsigned colors, bool integer, bool ready);
     void hit();
     void deferred();
     void translated(bool cached, bool form);
@@ -126,6 +128,7 @@ bool secondFits(std::string_view hash, const shader::MetalProgram& program,
                 const std::function<std::optional<FixedView>(const shader::FixedRead&)>& lookup);
 uint64_t secondShortCount();
 void shaderPresent(bool shown);
+uint32_t shaderFrameStep();
 ComputeDispatch computeDispatch(std::string_view hash, const shader::MetalProgram& primary,
                                 const shader::MetalProgram* second, bool structuresReady);
 ComputeDispatch computeDispatch(std::string_view hash, const shader::MetalProgram& primary,

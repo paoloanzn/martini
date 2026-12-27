@@ -282,6 +282,9 @@ class QueueDependencies {
     };
     Pumped counters() const;
     std::vector<Hold> holds() const;
+    std::vector<std::string> stuck(uint64_t limitNs) const;
+    bool timerNeeded() const;
+    bool timerPollNeeded() const;
     bool holdsWork(id<MTLCommandQueue> queue) const;
     bool empty() const;
     std::vector<id<MTLCommandBuffer>> segments() const;
@@ -327,6 +330,8 @@ class QueueDependencies {
     id<MTLCommandQueue> resolve(const Ticket& ticket, bool force);
     bool checkHead(Step& step);
     bool runnable(Step& step, size_t depth);
+    std::string describe(const Step& step) const;
+    void traceHold(const Step& step, size_t depth, uint64_t elapsed, bool ok, bool broken) const;
     bool armSignal(Step& step);
     bool tryLower(Held& queue);
     void enqueue(id<MTLCommandQueue> queue, Step step);
@@ -344,6 +349,7 @@ class QueueDependencies {
     bool closed_ = false;
     std::atomic_bool failed_ = false;
     void run();
+    void pumpTimer();
     bool ready(Pending& item);
 
   public:

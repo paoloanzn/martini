@@ -157,8 +157,10 @@ struct MetalProgram {
     bool atomicLocks = false;
     std::optional<std::vector<FixedRead>> fixedReads;
     bool typedUnchecked = false;
+    // The frame interval is an inline word, not a write into the guest CBV.
+    bool frameSeconds = false;
     bool needsRoots() const {
-        return !constants.empty() || !memoryInputs.empty();
+        return frameSeconds || !constants.empty() || !memoryInputs.empty();
     }
 };
 constexpr uint32_t quadMask(uint64_t samples) {
@@ -196,5 +198,6 @@ MetalProgram metalProgram(Program::Stage stage, const RegisterValues& values,
                           std::span<const PixelInput> pixels = {}, uint32_t depthControl = 0,
                           bool enableEarlyDepth = false, bool quadMask = quadMaskEnabled(),
                           std::span<const ParameterOutput> outputs = {},
-                          RasterWidths* link = nullptr, Bytes code = {});
+                          RasterWidths* link = nullptr, Bytes code = {},
+                          std::optional<uint32_t> frameSecondsAt = {});
 } // namespace martini::shader

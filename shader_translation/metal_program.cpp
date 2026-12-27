@@ -4,6 +4,7 @@
 #include <atomic>
 #include <bit>
 #include <charconv>
+#include <cstdio>
 #include <cstdlib>
 #include <format>
 #include <map>
@@ -49,14 +50,20 @@ Name trimmed(Name input) {
     }
     return input.substr(first, input.find_last_not_of(space) - first + 1);
 }
-bool numericSwitch(Name input) {
-    auto text = trimmed(input);
+bool numericSwitch(const char* key) {
+    auto text = trimmed(option(key));
+    if (text.empty()) {
+        return false;
+    }
     if (text.starts_with('+') || text.starts_with('-')) {
         text.remove_prefix(1);
     }
     // The title switches test digits for nonzero, not integer range.
-    return text.find_first_not_of("0123456789") == text.npos &&
-           text.find_first_not_of('0') != text.npos;
+    if (text.empty() || text.find_first_not_of("0123456789") != text.npos) {
+        std::fprintf(stderr, "%s is not a numeric switch; keeping it off\n", key);
+        return false;
+    }
+    return text.find_first_not_of('0') != text.npos;
 }
 // native/shaders.rs: use the same normalized switch values for compilation
 // and retention. In particular, "true" is not a request to build a BVH.
@@ -73,6 +80,10 @@ struct NativeOptions {
         if (value == "lds") {
             return lds;
         }
+        if (!value.empty()) {
+            std::fprintf(stderr, "BAREMETAL_BARRIER_FENCE: expected combined, lds or split; "
+                                 "keeping the translator's barriers\n");
+        }
         return automatic;
     }
     static uint32_t readBits() {
@@ -87,21 +98,21 @@ struct NativeOptions {
         return ec == std::errc{} && ptr == end ? bits : 0;
     }
     uint32_t shaderBits = readBits();
-    bool builder = numericSwitch(option("BAREMETAL_BVH_BUILDER"));
+    bool builder = numericSwitch("BAREMETAL_BVH_BUILDER");
     bool paired = trimmed(option("BAREMETAL_PAIRED_WAVES")) != "0";
     bool graphicsMemory = option("BAREMETAL_GFX_PAGE_TABLE") != "0";
-    bool half = numericSwitch(option("BAREMETAL_NATIVE_F16"));
+    bool half = numericSwitch("BAREMETAL_NATIVE_F16");
     bool volume = option("BAREMETAL_VOLUME_UAV_RANGE") == "1";
-    bool typedUnchecked = numericSwitch(option("BAREMETAL_TYPED_WRITES_UNCHECKED"));
-    bool localWaves = numericSwitch(option("BAREMETAL_SHADER_PARTICLE_LOCAL_WAVES"));
-    bool ifConvert = !numericSwitch(option("BAREMETAL_NO_IF_CONVERT"));
-    bool syncLoops = !numericSwitch(option("BAREMETAL_NO_SYNC_LOOPS"));
-    bool commWaves = !numericSwitch(option("BAREMETAL_NO_COMM_WAVES"));
+    bool typedUnchecked = numericSwitch("BAREMETAL_TYPED_WRITES_UNCHECKED");
+    bool localWaves = numericSwitch("BAREMETAL_SHADER_PARTICLE_LOCAL_WAVES");
+    bool ifConvert = !numericSwitch("BAREMETAL_NO_IF_CONVERT");
+    bool syncLoops = !numericSwitch("BAREMETAL_NO_SYNC_LOOPS");
+    bool commWaves = !numericSwitch("BAREMETAL_NO_COMM_WAVES");
     bool wideExits = option("BAREMETAL_SHADER_WIDE_LOOP_EXITS") != "0";
     bool waterLighting = option("BAREMETAL_SHADER_WATER_TILE_LIGHTING") != "0";
-    bool shadow = numericSwitch(option("BAREMETAL_SHADER_SHADOW_OCCLUSION"));
+    bool shadow = numericSwitch("BAREMETAL_SHADER_SHADOW_OCCLUSION");
     bool init = option("BAREMETAL_LDS_FIRST_INIT") != "0";
-    bool bounds = numericSwitch(option("BAREMETAL_LDS_BOUNDS"));
+    bool bounds = numericSwitch("BAREMETAL_LDS_BOUNDS");
     Fence fence = barrierFence(option("BAREMETAL_BARRIER_FENCE"));
     unsigned branch() const {
         auto mode = trimmed(option("BAREMETAL_BVH_BRANCH"));
@@ -3302,6 +3313,7 @@ struct Emitter : DescriptorIndices {
     const RegisterValues& values;
     MetalProgram result{};
     Bytes stageCode{};
+    std::optional<uint32_t> frameSecondsAt;
     string lines, declarations;
     uint8_t position = 0;
     uint32_t flat = 0;
@@ -5045,7 +5057,12 @@ struct Emitter : DescriptorIndices {
         auto base = fixed ? "0u" : read(op, f.soffset);
         for (unsigned i = 0; i < f.data.words; ++i) {
             auto delta = unsigned(f.offset) + 4 * i;
-            lane(op, f.data, i, load(at, format("({}+{}u)", base, delta)));
+            if (fixed && frameSecondsAt == delta) {
+                result.frameSeconds = true;
+                lane(op, f.data, i, "roots[127]");
+            } else {
+                lane(op, f.data, i, load(at, format("({}+{}u)", base, delta)));
+            }
         }
     }
     void codeRead(const Operation& op, Operand dst, uint32_t base, const string& address) {
@@ -9619,7 +9636,7 @@ uint64_t nativeOptionKey() {
     return nativeOptions().key() | (uint64_t(useAtomicLocks()) << 18);
 }
 bool quadMaskEnabled() {
-    static const bool enabled = numericSwitch(option("BAREMETAL_SAMPLE_MASK"));
+    static const bool enabled = numericSwitch("BAREMETAL_SAMPLE_MASK");
     return enabled;
 }
 bool earlyDepthEnabled() {
@@ -9641,8 +9658,8 @@ MetalProgram metalProgram(Program::Stage stage, const RegisterValues& values,
                           std::span<const VertexAttribute> attributes,
                           std::span<const PixelInput> pixels, uint32_t depthControl,
                           bool enableEarlyDepth, bool quadMask,
-                          std::span<const ParameterOutput> outputs, RasterWidths* link,
-                          Bytes code) {
+                          std::span<const ParameterOutput> outputs, RasterWidths* link, Bytes code,
+                          std::optional<uint32_t> frameSecondsAt) {
     if (stage != Program::vs && stage != Program::ps) {
         throw Error("unsupported Metal stage");
     }
@@ -9653,6 +9670,7 @@ MetalProgram metalProgram(Program::Stage stage, const RegisterValues& values,
     emit.link = link;
     emit.outputLayout = outputs;
     if (stage == Program::ps) {
+        emit.frameSecondsAt = frameSecondsAt;
         emit.pixelInputs(pixelAddress);
         // DB_SHADER_CONTROL: early tests can change coverage or conflict
         // with MRTZ exports and pixel-ordering operations (POPS).

@@ -37,6 +37,17 @@ void ShaderStats::made(bool split) {
     ++counts_.pipelines;
     counts_.meshSplit += split;
 }
+// Count only at the title's first use of a completed variant. Warm-up itself
+// does not acquire a draw and must not appear as an ahead/late observation.
+void ShaderStats::countSolid(const GraphicsSettings& settings, unsigned colors, bool integer,
+                             bool ready) {
+    bool writesDepth = settings.depth[0] && settings.depth[1];
+    if (!(writesDepth && colors == 6) && !integer && settings.topology != 19) {
+        return;
+    }
+    std::scoped_lock guard(lock_);
+    ++(ready ? counts_.solidAhead : counts_.solidLate);
+}
 void ShaderStats::hit() {
     std::scoped_lock guard(lock_);
     ++counts_.cached;
@@ -672,9 +683,45 @@ bool secondFits(std::string_view hash, const shader::MetalProgram& program,
     }
     return true;
 }
+namespace {
+// native/shaders.rs configures only this pixel program for the measured step.
+bool realTimeExposure() {
+    static const bool enabled = option("BAREMETAL_EXPOSURE_REALTIME") == "1";
+    return enabled;
+}
+std::optional<uint32_t> frameSecondsAt(const PipelineShader& owner) {
+    if (realTimeExposure() && owner.stage == ShaderStage::pixel &&
+        owner.hash == "00fae01469d3945d") {
+        return 0x3a4u;
+    }
+    return {};
+}
+std::atomic_uint32_t frameStep{std::bit_cast<uint32_t>(1.0f / 15.0f)};
+void noteInterval() {
+    using Clock = std::chrono::steady_clock;
+    static std::mutex lock;
+    static std::optional<Clock::time_point> last;
+    std::scoped_lock guard(lock);
+    auto now = Clock::now();
+    if (last) {
+        auto seconds = std::chrono::duration<float>(now - *last).count();
+        frameStep.store(std::bit_cast<uint32_t>(std::clamp(seconds, 1.0f / 60.0f, 1.0f)), relaxed);
+    }
+    last = now;
+}
+} // namespace
+uint32_t shaderFrameStep() {
+    return frameStep.load(relaxed);
+}
 void shaderPresent(bool shown) {
+    if (!shown) {
+        return;
+    }
+    if (realTimeExposure()) {
+        noteInterval();
+    }
     static const bool scheduled = !trimOption(option("BAREMETAL_AB_SCHEDULE")).empty();
-    if (shown && scheduled) {
+    if (scheduled) {
         shaderPhases().present(ShaderPhases::Clock::now());
     }
 }
@@ -1175,7 +1222,7 @@ class ProgramRecord {
                p->bufferTable, p->heapBuffers, p->heapBufferWrites, p->globalMemory,
                p->globalWrites, p->heapSamplers, p->imageWords, p->samplerWords, p->heapTextures,
                p->textureReach, p->textureList, p->memoryInputs, p->querySources, p->atomicLocks,
-               p->fixedReads, p->typedUnchecked);
+               p->fixedReads, p->typedUnchecked, p->frameSeconds);
         if (p->querySources.size() > (p->atomicLocks ? 3u : 4u)) {
             throw shader::Error("invalid cached ray structure count");
         }
@@ -1210,12 +1257,15 @@ fs::path cacheFile(const RetainedShaders& files, const PipelineShader& stage,
         return {};
     }
     auto settings = std::format(
-        "martini-msl-8:{}:{}:{}:{}:{}:{}:{}", stage.name(), form, shader::nativeOptionKey(),
+        "martini-msl-9:{}:{}:{}:{}:{}:{}:{}", stage.name(), form, shader::nativeOptionKey(),
         shader::earlyDepthEnabled(), shader::quadMaskEnabled(),
         shader::MetalProgram::packedBufferFormats, shader::MetalProgram::heightOneTextures);
     std::format_to(std::back_inserter(settings), ":{}:{}:{}",
                    stage.rayCounterBase().value_or(UINT32_MAX), option("BAREMETAL_SHADER_OPT"),
                    option("BAREMETAL_SHADER_OPT_B"));
+    if (frameSecondsAt(pixel ? *pixel : stage)) {
+        settings += ":frame-seconds";
+    }
     const auto& rays = rayPrograms();
     if (stage.stage == ShaderStage::compute && rays.selects(stage.digest)) {
         std::format_to(std::back_inserter(settings), ":queries:{}:{}:{}", rays.reach, rays.seated,
@@ -1301,8 +1351,9 @@ const LinkedShaders& TranslationSlot::get() const {
     return result;
 }
 namespace {
-shader::MetalProgram emitStage(const shader::Program& stage, shader::RasterWidths* link = nullptr,
+shader::MetalProgram emitStage(const PipelineShader& owner, shader::RasterWidths* link = nullptr,
                                shader::ComputeOptions options = {}) {
+    const auto& stage = owner.program();
     auto values = shader::buildValues(stage.code, stage.waveSize == 64, stage.vectorRegisters);
     if (stage.stage == shader::Program::cs || stage.stage == shader::Program::ms) {
         return shader::computeProgram(stage, values, link, options);
@@ -1313,7 +1364,7 @@ shader::MetalProgram emitStage(const shader::Program& stage, shader::RasterWidth
     return shader::metalProgram(stage.stage, values, stage.roots, stage.pixelAddress,
                                 stage.attributes, stage.pixelInputs, stage.depthControl,
                                 shader::earlyDepthEnabled(), shader::quadMaskEnabled(),
-                                stage.outputs, link, stage.code);
+                                stage.outputs, link, stage.code, frameSecondsAt(owner));
 }
 } // namespace
 bool PipelineShader::nativeReady() const {
@@ -1402,7 +1453,7 @@ MetalShader PipelineShader::standalone(bool warming) const {
         disk = loadTranslation(native_, file, [&] {
             LinkedShaders result;
             result.passes.push_back(std::make_shared<shader::MetalProgram>(
-                emitStage(program(), nullptr, {0, rayCounterBase(), builder})));
+                emitStage(*this, nullptr, {0, rayCounterBase(), builder})));
             return result;
         });
         noteSoftware(native_);
@@ -1573,7 +1624,7 @@ void threadForm(shader::MetalProgram& result, const shader::Program& stage) {
 LinkedShaders makeForm(const PipelineShader& owner, const ShaderForm& form) {
     auto& program = owner.program();
     auto result = std::make_shared<shader::MetalProgram>(
-        emitStage(program, nullptr, {0, owner.rayCounterBase(), owner.builder}));
+        emitStage(owner, nullptr, {0, owner.rayCounterBase(), owner.builder}));
     if (form.integer) {
         integerTargets(*result, form.integer);
     }
@@ -1692,9 +1743,8 @@ MetalShader PipelineShader::nativeSecond(const MetalShader& first, bool threadCo
     auto form =
         own ? std::format("own:{}", threadCounts) : std::format("second:{}:{}", bits, threadCounts);
     loadTranslation(slot, cacheFile(files_, *this, form), [&] {
-        auto translated = std::make_shared<shader::MetalProgram>(
-            emitStage(program(), nullptr,
-                      {additional, rayCounterBase(), builder, !own && (bits & 0x80000000u)}));
+        auto translated = std::make_shared<shader::MetalProgram>(emitStage(
+            *this, nullptr, {additional, rayCounterBase(), builder, !own && (bits & 0x80000000u)}));
         if (threadCounts) {
             threadForm(*translated, program());
         }
@@ -1859,9 +1909,9 @@ LinkedShaders linkFitted(const PipelineShader& owner, const PipelineShader* pixe
         if (pixel->program().stage != shader::Program::ps) {
             throw shader::Error("mesh consumer is not a pixel shader");
         }
-        linked.pixel = std::make_shared<shader::MetalProgram>(emitStage(pixel->program(), &widths));
+        linked.pixel = std::make_shared<shader::MetalProgram>(emitStage(*pixel, &widths));
     }
-    auto stage = std::make_shared<shader::MetalProgram>(emitStage(mesh, &widths));
+    auto stage = std::make_shared<shader::MetalProgram>(emitStage(owner, &widths));
     if (linked.pixel && (linked.pixel->attributes & ~stage->parameters)) {
         throw shader::Error("unmatched mesh parameters");
     }

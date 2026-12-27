@@ -877,7 +877,7 @@ struct Payload {
         twin.reset();
     }
     uint64_t used = 0, heapRead = 0, backRevision = 0;
-    bool everUnordered = false;
+    bool everUnordered = false, evicted = false;
     std::atomic_bool gpuOwned = false;
     bool barrierOwned = false, barrierMapped = false;
     uint64_t writeSerial = 0, copiedWrite = 0, aliasDue = 0, aliasSync = 0;
@@ -1817,7 +1817,21 @@ class GraphicsDevice {
     static ListRecord& recording(Object* list) {
         return *static_cast<ListRecord*>(list);
     }
+    static void tracePoint(Object* list, const MemoryPoint& point) {
+        if (point.op == MemoryPoint::write) {
+            auto owner = list->data().device->host_.gpuBacking(point.address, point.bytes);
+            std::fprintf(stderr, "list write %#llx (%u bytes) at %#llx pool=%d list=%p\n",
+                         point.value, point.bytes, point.address, bool(owner), (void*)list);
+        } else if (point.op == MemoryPoint::compare) {
+            std::fprintf(stderr, "list wait at %#llx cmp=%u ref=%#llx list=%p\n", point.address,
+                         point.comparison, point.value, (void*)list);
+        }
+    }
     static void append(Object* list, Operation op) {
+        static const bool trace = std::getenv("BAREMETAL_TRACE_WRITES") != nullptr;
+        if (trace && std::holds_alternative<MemoryPoint>(op)) {
+            tracePoint(list, std::get<MemoryPoint>(op));
+        }
         auto& p = recording(list);
         std::scoped_lock lock(p.lock);
         if (p.closed) {
@@ -1852,11 +1866,15 @@ class GraphicsDevice {
                            uint64_t length) {
         auto& self = *list->data().device;
         auto d = self.keep(dest), s = self.keep(src);
-        if (!d || !s || !validRange(d->data(), to, length) ||
-            !validRange(s->data(), from, length)) {
-            auto& p = list->data();
-            std::scoped_lock lock(p.lock);
-            p.invalidCommands = true;
+        if (!d || !s) {
+            return;
+        }
+        if (!validRange(d->data(), to, length) || !validRange(s->data(), from, length)) {
+            // native/glue.rs::copy_buffer drops just this transfer. Later work on
+            // the same list (including its completion writes) must still execute.
+            if (self.host_.diagnostic()) {
+                std::fprintf(stderr, "copy outside its buffer: %llu bytes\n", length);
+            }
             return;
         }
         if (length) {
@@ -2294,6 +2312,51 @@ class GraphicsDevice {
             }
         }
     }
+    struct MeshCounts {
+        std::atomic_uint64_t recorded{}, empty{}, past{}, unread{}, total{};
+        void count(std::array<uint32_t, 3> groups, uint64_t address, unsigned index,
+                   std::optional<unsigned> limit) {
+            auto n = ++recorded;
+            bool readable = !address || readGuest(address, groups);
+            if (!readable) {
+                ++unread;
+            } else if (std::ranges::contains(groups, 0u)) {
+                ++empty;
+            } else {
+                total += uint64_t(groups[0]) * groups[1] * groups[2];
+            }
+            if (limit && index >= *limit) {
+                ++past;
+            }
+            if (n <= 24) {
+                std::fprintf(stderr, "mesh dispatch %llu groups=%ux%ux%u readable=%d record=%#llx "
+                                     "index=%u count=%lld\n",
+                             n, groups[0], groups[1], groups[2], readable, address, index,
+                             limit ? int64_t(*limit) : -1ll);
+            }
+            if (n % 20000 == 0) {
+                std::fprintf(stderr, "mesh dispatches=%llu no_groups=%llu past_count=%llu "
+                                     "unread=%llu groups=%llu\n",
+                             n, empty.load(), past.load(), unread.load(), total.load());
+            }
+        }
+        void trace(const ShaderWork& work) {
+            auto& args = work.args;
+            auto& r = work.records;
+            if (!r.args) {
+                return count({args[0], args[1], args[2]}, 0, 0, std::nullopt);
+            }
+            std::optional<unsigned> limit;
+            uint32_t value = 0;
+            if (r.counter && readGuest(r.counter->data().address + r.countOffset, value)) {
+                limit = value;
+            }
+            auto at = r.args->data().address + r.offset;
+            for (unsigned i = 0; i < r.limit; ++i, at += r.stride) {
+                count({}, at, i, limit);
+            }
+        }
+    };
     static void issue(Object* list, ShaderWork::Kind kind, std::array<uint32_t, 5> args,
                       IndirectRecords records = {}) {
         auto& p = recording(list);
@@ -2316,6 +2379,11 @@ class GraphicsDevice {
         ShaderWork work{kind, args, p.pipeline, p.bindings, {}, std::move(records)};
         auto* base = program.compute ? p.commands.compute : p.commands.graphics;
         std::copy_n(base, work.inlineRoot.size(), work.inlineRoot.begin());
+        static const bool counts = std::getenv("BAREMETAL_TRACE_MESH_COUNTS") != nullptr;
+        if (counts && kind == ShaderWork::mesh) {
+            static MeshCounts tally;
+            tally.trace(work);
+        }
         p.device->traceRootMemory(work);
         p.device->recorded_.add(work);
         p.operations.emplace_back(std::move(work));
@@ -2585,20 +2653,45 @@ class GraphicsDevice {
         Object* heap;
         std::vector<uint8_t> slots, chunks;
         GuestDescriptorMarks marks;
+        std::mutex lock;
+        std::vector<uint64_t> revisions;
+        uint64_t revision = 1;
+        // Marks are consumable, but each encoder must see the write. Keep
+        // a version per 4 KiB descriptor page, not one dirty bit per queue.
+        std::vector<uint32_t> changes(uint64_t& since) {
+            std::scoped_lock guard(lock);
+            std::vector<uint32_t> result;
+            for (size_t i = 0; i < chunks.size(); ++i) {
+                if (__atomic_load_n(&chunks[i], __ATOMIC_ACQUIRE) &&
+                    __atomic_exchange_n(&chunks[i], 0, __ATOMIC_ACQ_REL)) {
+                    revisions[i] = ++revision;
+                }
+                if (since && revisions[i] > since) {
+                    result.push_back(uint32_t(i * 128));
+                }
+            }
+            since = revision;
+            return result;
+        }
         explicit DescriptorMarks(Object* object)
             : heap(object), slots(object->data().descriptors.count),
               chunks((slots.size() + 127) / 128),
-              marks{object->data().address, slots.size() * 32, slots.data(), chunks.data()} {}
+              marks{object->data().address, slots.size() * 32, slots.data(), chunks.data()},
+              revisions(chunks.size()) {}
     };
     std::vector<std::unique_ptr<DescriptorMarks>> descriptorOwners_;
     std::atomic<const GuestDescriptorMarks*> activeMarks_{};
+    std::atomic<DescriptorMarks*> activeWatch_{};
     void publishMarks() {
         const GuestDescriptorMarks* active = nullptr;
+        DescriptorMarks* watch = nullptr;
         for (auto& owner : descriptorOwners_) {
             if (owner->heap && (!active || active->length <= owner->marks.length)) {
                 active = &owner->marks;
+                watch = owner.get();
             }
         }
+        activeWatch_.store(watch, std::memory_order_release);
         activeMarks_.store(active, std::memory_order_release);
         host_.setDescriptorMarks(active);
     }
@@ -2617,6 +2710,11 @@ class GraphicsDevice {
     void forgetDescriptors(Object* heap) {
         if (heap->methods != descriptors_.data()) {
             return;
+        }
+        auto& data = heap->data();
+        if (!data.descriptors.kind && !shownSlots_.empty()) {
+            auto end = data.address + uint64_t(data.descriptors.count) * 32;
+            shownSlots_.erase(shownSlots_.lower_bound(data.address), shownSlots_.lower_bound(end));
         }
         for (auto& owner : descriptorOwners_) {
             if (owner->heap == heap) {
@@ -3212,6 +3310,79 @@ kernel void untile(device const uchar* src [[buffer(0)]], device uchar* dst [[bu
         key.desc[13] = 0;
         return key;
     }
+    // A read-only slot may keep the previous compatible image for the
+    // retry. Never carry it over a write, a null, or a freed allocation.
+    static bool keepPlacedSrv() {
+        static const bool enabled = ProbeRound::enabled("BAREMETAL_TEXTURE_KEEP_PLACED_SRV");
+        return enabled;
+    }
+    using SlotView = DescriptorViews::View;
+    std::map<uint64_t, SlotView> shownSlots_;
+    std::map<TexturePlacement, SlotView> wantedViews_;
+    std::vector<SlotView> takeWantedViews() {
+        std::vector<SlotView> wanted;
+        std::scoped_lock guard(lock_);
+        for (auto& [key, view] : wantedViews_) {
+            if (placed_.contains(key) && !covered_.contains(key.address)) {
+                wanted.push_back(view);
+            }
+        }
+        wantedViews_.clear();
+        return wanted;
+    }
+    static bool compatiblePlaced(const SlotView& old, const SlotView& next) {
+        return old.kind == DescriptorViews::placedShader && next.kind == old.kind &&
+               next.words[0] > 1 && next.words[0] == old.words[0] &&
+               std::equal(next.words.begin() + 2, next.words.begin() + 13, old.words.begin() + 2) &&
+               std::equal(next.descriptor(), next.descriptor() + 10, old.descriptor());
+    }
+    bool deferPlacedSrv(const SlotView& old, const SlotView& next) {
+        if (!compatiblePlaced(old, next) || covered_.contains(next.placementAddress())) {
+            return false;
+        }
+        auto previous = placed_.find(placementKey(old)),
+             replacement = placed_.find(placementKey(next));
+        if (previous == placed_.end() || replacement == placed_.end() || previous == replacement) {
+            return false;
+        }
+        auto& current = previous->second;
+        auto& requested = replacement->second;
+        std::scoped_lock lock(current->lock, requested->lock);
+        return current->texture && requested->evicted && !requested->texture;
+    }
+    void mirrorPlaced(uint64_t at, SlotView& view) {
+        if (view.kind != DescriptorViews::placedShader || view.words[0] < 2 ||
+            !view.placementAddress()) {
+            shownSlots_.erase(at);
+            return;
+        }
+        auto [it, inserted] = shownSlots_.try_emplace(at, view);
+        if (!inserted && it->second != view) {
+            if (deferPlacedSrv(it->second, view)) {
+                wantedViews_.try_emplace(placementKey(view), view);
+                view = it->second;
+            } else {
+                it->second = view;
+            }
+        }
+    }
+    DescriptorViews::Snapshot mirrorHeap(const Payload& heap) {
+        auto records = snapshotHeap(heap);
+        if (!keepPlacedSrv()) {
+            return records;
+        }
+        std::scoped_lock guard(lock_);
+        auto cursor = heap.address;
+        for (auto& [slot, v] : records) {
+            auto at = heap.address + uint64_t(slot) * 32;
+            shownSlots_.erase(shownSlots_.lower_bound(cursor), shownSlots_.lower_bound(at));
+            mirrorPlaced(at, v);
+            cursor = at + 32;
+        }
+        auto end = heap.address + uint64_t(heap.descriptors.count) * 32;
+        shownSlots_.erase(shownSlots_.lower_bound(cursor), shownSlots_.lower_bound(end));
+        return records;
+    }
     unsigned trimmedLevels(const DescriptorViews::View& v) {
         if (!v.placed() || !v.minLod()) {
             return 0;
@@ -3353,6 +3524,7 @@ kernel void untile(device const uchar* src [[buffer(0)]], device uchar* dst [[bu
             ++twinGeneration_;
         }
         data.texture = nil;
+        data.evicted = true;
         data.textureBytes.reset();
         data.droppedLevels = 0;
         data.probe = {};
@@ -4351,8 +4523,8 @@ kernel void untile(device const uchar* src [[buffer(0)]], device uchar* dst [[bu
     };
     // A placed table can straddle unmapped guest pages. Only buffers we
     // own and keep alive for this read are suitable for a direct CPU load.
-    using ViewRecord=std::array<uint32_t,3>;
-    std::optional<DescriptorViews::View> viewAt(uint64_t at,ViewRecord* recordOut=nullptr) {
+    using ViewRecord = std::array<uint32_t, 3>;
+    std::optional<DescriptorViews::View> viewAt(uint64_t at, ViewRecord* recordOut = nullptr) {
         ViewRecord record{};
         if (!at) {
             return {};
@@ -4364,7 +4536,9 @@ kernel void untile(device const uchar* src [[buffer(0)]], device uchar* dst [[bu
         } else if (!readGuest(at, record)) {
             return {};
         }
-        if(recordOut){*recordOut=record;}
+        if (recordOut) {
+            *recordOut = record;
+        }
         return views_.lookup(reinterpret_cast<uint64_t>(record.data()));
     }
     // textures/shown.rs: retain guest offsets for deswizzling, but leave
@@ -4462,6 +4636,7 @@ kernel void untile(device const uchar* src [[buffer(0)]], device uchar* dst [[bu
             ++twinGeneration_;
         }
         data.texture = texture;
+        data.evicted = false;
         if (data.textureBytes) {
             data.textureBytes->defer();
         }
@@ -4653,13 +4828,19 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     }
     // native/host.rs::mapping_list. Capture the epoch before walking the
     // guest table. A concurrent remap invalidates this snapshot on next use.
-    static std::string submitTimingLine(size_t lists,size_t commands,uint64_t prepNs,uint64_t submitNs){
-        return std::format("submit timing: lists={} cmds={} prep={:.1f}ms encode_commit={:.1f}ms total={:.1f}ms",
-                        lists,commands,prepNs/1e6,submitNs/1e6,(prepNs+submitNs)/1e6);
+    static std::string submitTimingLine(size_t lists, size_t commands, uint64_t prepNs,
+                                        uint64_t submitNs) {
+        return std::format(
+            "submit timing: lists={} cmds={} prep={:.1f}ms encode_commit={:.1f}ms total={:.1f}ms",
+            lists, commands, prepNs / 1e6, submitNs / 1e6, (prepNs + submitNs) / 1e6);
     }
-    static void reportSubmitTiming(size_t lists,size_t commands,uint64_t prepNs,uint64_t submitNs){
-        static const bool enabled=ProbeRound::enabled("BAREMETAL_SUBMIT_TIMING");
-        if(enabled){std::fprintf(stderr,"%s\n",submitTimingLine(lists,commands,prepNs,submitNs).c_str());}
+    static void reportSubmitTiming(size_t lists, size_t commands, uint64_t prepNs,
+                                   uint64_t submitNs) {
+        static const bool enabled = ProbeRound::enabled("BAREMETAL_SUBMIT_TIMING");
+        if (enabled) {
+            std::fprintf(stderr, "%s\n",
+                         submitTimingLine(lists, commands, prepNs, submitNs).c_str());
+        }
     }
     using MappingList = std::vector<Host::GpuMapping>;
     struct MappingSnapshot {
@@ -5399,12 +5580,22 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return arg.address + binding.offset;
         }
-        std::map<uint64_t,ViewRecord> mirroredRecords{};
-        std::optional<DescriptorViews::View> entryView(uint64_t at){
-            if(!device.tracePasses_&&!device.flow_){return device.viewAt(at);}
+        std::map<uint64_t, ViewRecord> mirroredRecords{};
+        std::optional<DescriptorViews::View> entryView(uint64_t at) {
+            bool trace = device.tracePasses_ || device.flow_;
             ViewRecord record{};
-            auto view=device.viewAt(at,&record);
-            if(view){mirroredRecords[at]=record;}
+            auto view = device.viewAt(at, trace ? &record : nullptr);
+            if (keepPlacedSrv()) {
+                std::scoped_lock guard(device.lock_);
+                if (view) {
+                    device.mirrorPlaced(at, *view);
+                } else {
+                    device.shownSlots_.erase(at);
+                }
+            }
+            if (trace && view) {
+                mirroredRecords[at] = record;
+            }
             return view;
         }
         using PoolRange = Host::GpuMapping;
@@ -5711,6 +5902,31 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return {data.buffer, data.bufferOffset + offset};
         }
+        // A vertex or index view can declare a longer span than the part
+        // mapped by this draw. Stop at the first hole, even if a later tile
+        // is live. Ordinary SRVs retain the zero-filled sparse span behavior.
+        uint32_t mappedPrefix(const BufferView& view) {
+            if (!view.address || !view.size || view.address > UINT64_MAX - view.size) {
+                return 0;
+            }
+            auto* mapping = mappingAt(view.address);
+            if (!mapping) {
+                return uint32_t(std::min<uint64_t>(view.size, rootExtent(view.address)));
+            }
+            uint64_t covered = mapping->size - (view.address - mapping->address);
+            while (covered < view.size) {
+                auto* next = mappingAt(view.address + covered);
+                if (!next) {
+                    break;
+                }
+                covered += next->size;
+            }
+            return uint32_t(std::min<uint64_t>(covered, view.size));
+        }
+        BufferSlice indexSpan(BufferView view) {
+            view.size = mappedPrefix(view);
+            return mapped(view);
+        }
         BufferSlice shaderSlice(ResolvedBuffer& view) {
             auto slice = resolveView(view);
             if (slice.buffer) {
@@ -5844,6 +6060,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return;
             }
             auto values = inlineValues(work.bindings, false, program, &work.inlineRoot);
+            if (program.frameSeconds) {
+                values[127] = shaderFrameStep();
+            }
             stageBytes(enc, slot, values.data(), sizeof(values), 28);
         }
         static std::array<uint32_t, 8> bufferRange(const ResolvedBuffer& view,
@@ -5911,6 +6130,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto& b = work.bindings;
             auto view = ref.attribute ? attributeBuffer(b, attribute(work, ref.slot))
                                       : resolve(b, program, ref);
+            if (ref.vertex || ref.attribute) {
+                view.size = mappedPrefix(view);
+            }
             auto src = shaderSlice(view);
             range = shaderRange(program, i, view, src);
             if (ref.attribute) {
@@ -6059,7 +6281,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto type = indirectTopology(enc, work);
             BufferSlice index;
             if (kind == ShaderWork::indexed) {
-                index = mapped(b.index);
+                index = indexSpan(b.index);
                 if (b.index.layout != 57 && b.index.layout != 42) {
                     throw shader::Error("indirect index format");
                 }
@@ -6159,12 +6381,14 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                        baseInstance:base];
                 return;
             }
-            auto index = mapped(b.index);
             auto size = b.index.layout == 57 ? 2u : 4u;
+            auto indices = b.index;
+            indices.size = mappedPrefix(indices);
             if ((size == 4 && b.index.layout != 42) ||
-                uint64_t(first) + count > b.index.size / size) {
+                uint64_t(first) + count > indices.size / size) {
                 throw shader::Error("invalid index range");
             }
+            auto index = mapped(indices);
             [enc drawIndexedPrimitives:type
                             indexCount:count
                              indexType:size == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32
@@ -7133,6 +7357,16 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // named resources through the entire pass, including the last batch.
         void prepareNamedTextures(std::span<const DescriptorViews::View> views) {
             auto names = namedTextures(views);
+            if (keepPlacedSrv()) {
+                auto retry = device.takeWantedViews();
+                auto wanted = namedTextures(retry);
+                for (auto& entry : wanted) {
+                    if (std::ranges::find(names, entry.owner, &NamedTexture::owner) ==
+                        names.end()) {
+                        names.push_back(std::move(entry));
+                    }
+                }
+            }
             std::vector<TextureJob> jobs;
             constexpr uint64_t limit = 256ull << 20;
             uint64_t bytes = 0;
@@ -8292,6 +8526,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return table.data;
         }
         struct HeapMirror {
+            const DescriptorMarks* watch = nullptr;
+            uint64_t revision = 0;
+            size_t checkedPass = 0;
             DescriptorViews::Snapshot slots;
             HeapTable buffers, textures;
             std::set<uint32_t> visited;
@@ -8938,6 +9175,45 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return &empty;
         }
+        bool changedPage(const HeapMirror& mirror, const Payload& heap, uint32_t first) {
+            auto old = slotAt(mirror, first);
+            for (const auto& [slot, v] : device.snapshotHeap(heap, first, 128)) {
+                if (old == mirror.slots.end() || old->first != first + slot || old->second != v) {
+                    return true;
+                }
+                ++old;
+            }
+            return old != mirror.slots.end() && old->first - first < 128;
+        }
+        HeapMirror& currentMirror(Object* heap) {
+            auto [it, first] = mirrors.try_emplace(heap);
+            auto& mirror = it->second;
+            if (!first && mirror.checkedPass == passCount) {
+                return mirror;
+            }
+            auto* watch = device.activeWatch_.load(std::memory_order_acquire);
+            auto& data = heap->data();
+            if (watch && watch->marks.start != data.address) {
+                watch = nullptr;
+            }
+            auto revision = mirror.watch == watch ? mirror.revision : 0;
+            bool refresh = first || mirror.watch != watch;
+            if (watch) {
+                auto pages = watch->changes(revision);
+                refresh |= std::ranges::any_of(
+                    pages, [&](auto base) { return changedPage(mirror, data, base); });
+            }
+            if (refresh) {
+                // An earlier pass can still consume the old argument buffer.
+                // Publish a fresh one only if the marked records changed.
+                mirror = HeapMirror{};
+                mirror.slots = device.mirrorHeap(data);
+            }
+            mirror.watch = watch;
+            mirror.revision = revision;
+            mirror.checkedPass = passCount;
+            return mirror;
+        }
         HeapMirror* prepareHeap(const Bindings& bindings, const shader::MetalProgram& program,
                                 bool compute, bool fragment = false, unsigned groups = UINT32_MAX) {
             if (!program.heapBuffers && program.heapTextures.empty()) {
@@ -8947,12 +9223,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!heap) {
                 return nullHeap(program);
             }
-            auto [it, first] = mirrors.try_emplace(heap);
-            auto& mirror = it->second;
+            auto& mirror = currentMirror(heap);
             auto count = heap->data().descriptors.count;
-            if (first) {
-                mirror.slots = device.snapshotHeap(heap->data());
-            }
             TextureSlots slots{count, groups};
             if (!program.heapTextures.empty()) {
                 referencedTextures(slots, mirror, bindings, program, compute, fragment);
@@ -10493,41 +10765,136 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         passViews(note, encoder, work);
     }
     struct PassTables {
-        std::map<unsigned,unsigned> entries;
-        static constexpr unsigned passTableCap=4096,passReadsListed=24;
-        void declare(const shader::BufferBinding& binding){
-            if(binding.heap||binding.direct||binding.vertex||binding.attribute){return;}
-            auto& count=entries[binding.slot];
-            count=std::max(count,std::min(passTableCap,binding.offset/32+1));
+        std::map<unsigned, unsigned> entries;
+        static constexpr unsigned passTableCap = 4096, passReadsListed = 24;
+        void declare(const shader::BufferBinding& binding) {
+            if (binding.heap || binding.direct || binding.vertex || binding.attribute) {
+                return;
+            }
+            auto& count = entries[binding.slot];
+            count = std::max(count, std::min(passTableCap, binding.offset / 32 + 1));
         }
-        void collect(const shader::MetalProgram& program){
-            for(const auto& b:program.buffers){declare(b);}
-            for(const auto& b:program.querySources){declare(b);}
-            for(const auto& image:program.images){declare(image.origin);}
+        void collect(const shader::MetalProgram& program) {
+            for (const auto& b : program.buffers) {
+                declare(b);
+            }
+            for (const auto& b : program.querySources) {
+                declare(b);
+            }
+            for (const auto& image : program.images) {
+                declare(image.origin);
+            }
         }
         unsigned listed(unsigned slot) const {
-            auto it=entries.find(slot);
-            if(it!=entries.end()){return it->second;}
-            return entries.empty()?passReadsListed:0;
+            auto it = entries.find(slot);
+            if (it != entries.end()) {
+                return it->second;
+            }
+            return entries.empty() ? passReadsListed : 0;
         }
-        static bool listedRead(unsigned entry,bool compute){return !compute || entry<passReadsListed;}
-        bool mirrorNoted(unsigned slot,unsigned entry) const {
-            auto it=entries.find(slot);
-            return entry<std::max(16u,it==entries.end()?0u:it->second);
+        static bool listedRead(unsigned entry, bool compute) {
+            return !compute || entry < passReadsListed;
+        }
+        bool mirrorNoted(unsigned slot, unsigned entry) const {
+            auto it = entries.find(slot);
+            return entry < std::max(16u, it == entries.end() ? 0u : it->second);
         }
     };
-    static std::string untexturedSrv(uint64_t resource,bool buffer,const uint32_t* desc){
-        if(resource){return std::format("{:#x}:{}",resource,buffer?"buf":"untracked");}
-        return desc?std::format("null:f{}:dim{}",desc[0],desc[1]):"null";
+    static std::string untexturedSrv(uint64_t resource, bool buffer, const uint32_t* desc) {
+        if (resource) {
+            return std::format("{:#x}:{}", resource, buffer ? "buf" : "untracked");
+        }
+        return desc ? std::format("null:f{}:dim{}", desc[0], desc[1]) : "null";
     }
-    static std::string_view mirrorNote(const ViewRecord* mirrored,const ViewRecord* current){
-        if(!current){return {};}
-        if(!mirrored){return ":mir=none";}
-        return *mirrored!=*current?":mir=stale":"";
+    static std::string_view mirrorNote(const ViewRecord* mirrored, const ViewRecord* current) {
+        if (!current) {
+            return {};
+        }
+        if (!mirrored) {
+            return ":mir=none";
+        }
+        return *mirrored != *current ? ":mir=stale" : "";
+    }
+    std::string passEntry(const DescriptorViews::View& view) {
+        if (view.kind == DescriptorViews::constant) {
+            auto cb = view.bufferView(0, 0, 0);
+            return std::format("cbv:{:#x}+{}", cb.address, cb.size);
+        }
+        if (view.placed()) {
+            auto r = std::bit_cast<ResourceDesc>(placementKey(view).desc);
+            return std::format("placed:{:#x}:f{}:{}x{}", view.placementAddress(), r.format, r.width,
+                               r.height);
+        }
+        auto obj = keep(reinterpret_cast<Object*>(view.resource));
+        if (!obj || obj->data().resource.dimension <= 1) {
+            return untexturedSrv(view.resource, bool(obj),
+                                 view.described ? view.descriptor() : nullptr);
+        }
+        auto& payload = obj->data();
+        auto& r = payload.resource;
+        return std::format("{:#x}:f{}:{}x{}@{:#x}", view.resource, r.format, r.width, r.height,
+                           payload.address);
+    }
+    struct PassRange {
+        unsigned slot, first, count;
+        bool compute;
+    };
+    static std::string_view entryMirrorNote(const Encoder& encoder, uint64_t address) {
+        ViewRecord current{};
+        auto it = encoder.mirroredRecords.find(address);
+        return mirrorNote(it == encoder.mirroredRecords.end() ? nullptr : &it->second,
+                          readGuest(address, current) ? &current : nullptr);
+    }
+    void listEntries(std::string& note, Encoder& encoder, const Payload& heap,
+                     const PassTables& limits, PassRange range) {
+        auto [slot, first, count, compute] = range;
+        if (count > heap.descriptors.count - first) {
+            auto past = count - (heap.descriptors.count - first);
+            std::format_to(std::back_inserter(note), " {}.past-heap={}@{}/{}", slot, past, first,
+                           heap.descriptors.count);
+        }
+        for (auto& [entry, v] : snapshotHeap(heap, first, count)) {
+            if (!v.isUav() && !PassTables::listedRead(entry, compute)) {
+                continue;
+            }
+            auto text = passEntry(v);
+            if (limits.mirrorNoted(slot, entry) && !text.starts_with("null")) {
+                auto at = heap.address + uint64_t(first + entry) * 32;
+                text += entryMirrorNote(encoder, at);
+            }
+            std::format_to(std::back_inserter(note), " {}=\"{}.{}={}\"", v.isUav() ? "wr" : "rd",
+                           slot, entry, text);
+        }
+    }
+    void listPassTables(std::string& note, Encoder& encoder, const ShaderWork& work) {
+        auto& b = work.bindings;
+        if (!b.heaps[0]) {
+            return;
+        }
+        PassTables limits;
+        if (work.pipeline && work.pipeline->data().program) {
+            for (const auto& part : work.pipeline->data().program->shaders) {
+                if (part->nativeInMemory()) {
+                    limits.collect(*part->native());
+                }
+            }
+        }
+        auto& heap = b.heaps[0]->data();
+        bool compute = work.kind == ShaderWork::dispatch;
+        auto& args = b.stages[compute].args;
+        for (unsigned slot = 0; slot < args.size(); ++slot) {
+            auto delta = args[slot].address - heap.address;
+            if (!args[slot].table || delta % 32 || delta / 32 >= heap.descriptors.count) {
+                continue;
+            }
+            listEntries(note, encoder, heap, limits,
+                        {slot, uint32_t(delta / 32), limits.listed(slot), compute});
+        }
     }
     void passViews(std::string& note, Encoder& encoder, const ShaderWork& work) {
         NamedImages named;
         try {
+            listPassTables(note, encoder, work);
             named.scan(encoder, work);
         } catch (const shader::Error&) {
             note += " unresolved";
@@ -10542,6 +10909,142 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
         }
     }
+    struct RecordWriters {
+        struct Counts {
+            uint64_t all = 0, zero = 0;
+            void add(Counts other) {
+                all += other.all;
+                zero += other.zero;
+            }
+        };
+        struct Dispatch {
+            std::set<std::pair<uint64_t, uint64_t>> buffers;
+            std::set<uint64_t> reads, writes;
+            bool covers(uint64_t at) const {
+                return std::ranges::any_of(buffers, [at](auto range) {
+                    return at >= range.first && at - range.first < range.second;
+                });
+            }
+        };
+        std::map<std::string, Dispatch> dispatches;
+        std::map<uint64_t, Counts> executions;
+        std::string hashes;
+        explicit RecordWriters(std::string_view selected) {
+            if (selected.size() >= 16) {
+                hashes = selected;
+            }
+        }
+        void records(const ShaderWork& work) {
+            auto& r = work.records;
+            bool mesh = work.kind == ShaderWork::mesh;
+            if (!r.args || mesh != hashes.empty() || (!mesh && !namedStage(work, hashes))) {
+                return;
+            }
+            auto base = r.args->data().address + r.offset;
+            auto at = base;
+            for (unsigned i = 0; i < r.limit; ++i, at += r.stride) {
+                uint32_t first = 0;
+                auto& n = executions[mesh ? base : at];
+                ++n.all;
+                n.zero += !readGuest(at, first) || first == 0;
+            }
+        }
+        Counts held(const Dispatch* holder) const {
+            Counts count;
+            for (auto [base, n] : executions) {
+                if (!holder || holder->covers(base)) {
+                    count.add(n);
+                }
+            }
+            return count;
+        }
+        static void noteView(Dispatch& out, Encoder& encoder, const DescriptorViews::View& view) {
+            if (view.isUav() && view.isBuffer()) {
+                auto buf = encoder.heapBuffer(view);
+                if (buf.address && buf.size) {
+                    out.buffers.emplace(buf.address, buf.size);
+                    return;
+                }
+            }
+            auto key = view.placed() ? view.placementAddress() : view.resource;
+            if (key && view.kind != DescriptorViews::constant) {
+                (view.isUav() ? out.writes : out.reads).insert(key);
+            }
+        }
+        void dispatch(Encoder& encoder, const ShaderWork& work, bool ran) {
+            const auto& b = work.bindings;
+            auto part = work.pipeline->data().program->computeShader();
+            if (!b.heaps[0] || !part) {
+                return;
+            }
+            auto& out = dispatches[part->hash + (ran ? " ran" : " refused")];
+            auto& heap = b.heaps[0]->data();
+            auto& args = b.stages[1].args;
+            PassTables limits;
+            if (part->nativeInMemory()) {
+                limits.collect(*part->native());
+            }
+            for (unsigned slot = 0; slot < args.size(); ++slot) {
+                auto offset = args[slot].address - heap.address;
+                if (!args[slot].table || offset % 32 || offset / 32 >= heap.descriptors.count) {
+                    continue;
+                }
+                auto views = encoder.device.snapshotHeap(heap, uint32_t(offset / 32),
+                                                         limits.listed(slot));
+                for (auto& [entry, v] : views) {
+                    noteView(out, encoder, v);
+                }
+            }
+        }
+        void report() const {
+            auto total = held(nullptr);
+            if (!total.all) {
+                return;
+            }
+            std::fprintf(stderr, "mesh records=%llu zero=%llu\n", total.all, total.zero);
+            std::set<uint64_t> inputs;
+            for (auto& [name, holder] : dispatches) {
+                auto count = held(&holder);
+                if (count.all) {
+                    inputs.insert(holder.reads.begin(), holder.reads.end());
+                    std::fprintf(stderr, "holder=%s records=%llu zero=%llu reads=%zu\n",
+                                 name.c_str(), count.all, count.zero, holder.reads.size());
+                }
+            }
+            for (auto key : inputs) {
+                for (auto& [name, holder] : dispatches) {
+                    if (holder.writes.contains(key)) {
+                        std::fprintf(stderr, "record input=%#llx writer=%s\n", key, name.c_str());
+                    }
+                }
+            }
+        }
+        void finish() {
+            report();
+            executions.clear();
+            dispatches.clear();
+        }
+    };
+    std::unique_ptr<RecordWriters> writers_ = []() {
+        auto value = std::getenv("BAREMETAL_TRACE_RECORD_WRITERS");
+        return value ? std::make_unique<RecordWriters>(value) : nullptr;
+    }();
+    void recordWriters(Encoder& encoder, const Operation& op, bool ok) {
+        auto work = std::get_if<ShaderWork>(&op);
+        if (!writers_ || !work) {
+            return;
+        }
+        if (work->kind == ShaderWork::mesh || work->kind == ShaderWork::dispatch) {
+            writers_->records(*work);
+        }
+        if (work->kind == ShaderWork::dispatch) {
+            try {
+                writers_->dispatch(encoder, *work, ok && !encoder.putOff);
+            } catch (const shader::Error& e) {
+                std::fprintf(stderr, "record table unreadable: %s\n", e.what());
+            }
+        }
+    }
     struct FlowCapture {
         uint64_t delay = 0, frames = 2, remaining = 0, late = 0, sequence = 0;
         bool started = false, collect = false;
@@ -10551,6 +11054,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         bool draws = std::getenv("BAREMETAL_TRACE_FLOW_DRAWS");
         std::map<Object*, std::weak_ptr<Object>> textures;
         std::map<std::string, size_t> drawCounts;
+        std::set<std::string> computeSeen;
         std::vector<std::pair<uint64_t, uint64_t>> records;
         std::vector<uint64_t> snapAt;
         static std::string option(const char* name) {
@@ -10569,7 +11073,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto at = option("BAREMETAL_TRACE_FLOW_SNAP_AT");
             for (auto field : at | std::views::split(',')) {
                 if (auto n = PassWindow::number({field.begin(), field.end()})) {
-                    snapAt.push_back(*n);
+                    if (*n > 0 && snapAt.size() < 16) {
+                        snapAt.push_back(*n);
+                    }
                 }
             }
             if (snapAt.empty()) {
@@ -10659,6 +11165,72 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             ++slot;
         }
     }
+    using Snapshots = std::vector<std::shared_ptr<Object>>;
+    Snapshots computeViews(Encoder& encoder, const ShaderWork& work) {
+        Snapshots targets;
+        NamedImages named;
+        try {
+            named.scan(encoder, work);
+        } catch (const shader::Error&) {
+            return targets;
+        }
+        for (auto& view : named.views) {
+            if (!view.isUav() || !view.resource) {
+                continue;
+            }
+            auto object = keep(reinterpret_cast<Object*>(view.resource));
+            if (!object || std::ranges::contains(targets, object)) {
+                continue;
+            }
+            const auto& desc = object->data().resource;
+            if (desc.dimension <= 1 || !desc.width || !desc.height || !desc.depth ||
+                desc.width > (1u << 22) / desc.height / desc.depth) {
+                continue;
+            }
+            targets.push_back(std::move(object));
+            if (targets.size() == 4) {
+                break;
+            }
+        }
+        return targets;
+    }
+    void captureCompute(Encoder& encoder, const Snapshots& targets, bool after) {
+        if (targets.empty()) {
+            return;
+        }
+        auto& flow = *flow_;
+        encoder.end();
+        auto id = (flow.sequence + 1) * 2 + unsigned(after);
+        std::fprintf(stderr, "flow: seq=%llu %s compute snapshot=%llu textures=%zu\n",
+                     flow.sequence + 1, after ? "after" : "before", id, targets.size());
+        for (auto& obj : targets) {
+            captureTarget(*obj, encoder.command, id, flow.images ? flow.images : "");
+        }
+    }
+    bool flowPass(Encoder& encoder, const Operation& op) {
+        auto* work = std::get_if<ShaderWork>(&op);
+        if (!work || work->kind != ShaderWork::dispatch || !namedStage(*work, flow_->snap)) {
+            return encoder.encodePass(op);
+        }
+        auto& key = work->pipeline->data().program->shaders.front()->hash;
+        if (!flow_->computeSeen.insert(key).second) {
+            return encoder.encodePass(op);
+        }
+        auto& args = work->args;
+        if (!work->records.args && !(args[0] && args[1] && args[2])) {
+            std::fprintf(stderr, "flow: snapshot dispatch %s zero groups\n", key.c_str());
+            return encoder.encodePass(op);
+        }
+        auto targets = computeViews(encoder, *work);
+        captureCompute(encoder, targets, false);
+        auto ok = encoder.encodePass(op);
+        if (ok && !encoder.putOff) {
+            captureCompute(encoder, targets, true);
+        } else {
+            std::fprintf(stderr, "flow: snapshot dispatch %s refused or deferred\n", key.c_str());
+        }
+        return ok;
+    }
     void snapFlow(Encoder& encoder, const ShaderWork& work) {
         auto& flow = *flow_;
         if (!namedStage(work, flow.snap)) {
@@ -10715,15 +11287,14 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     }
     bool tracePass(Encoder& encoder, const Recording& list, size_t i) {
         auto& op = list[i];
-        auto ok = encoder.encodePass(op);
+        auto ok = flow_ && flow_->remaining ? flowPass(encoder, op) : encoder.encodePass(op);
         if (targets_) {
             targets_->trace.note(op, ok);
         }
-        if (flow_ && flow_->remaining) {
-            if (auto work = std::get_if<ShaderWork>(&op)) {
-                noteFlow(encoder, *work, ok);
-            }
+        if (auto work = std::get_if<ShaderWork>(&op); work && flow_ && flow_->remaining) {
+            noteFlow(encoder, *work, ok && !encoder.putOff);
         }
+        recordWriters(encoder, op, ok);
         notePass(encoder, op, i, ok);
         if (!ok) {
             captureRefusal(encoder, list);
@@ -11181,6 +11752,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         presentPasses(command, keys.front());
         dumpTargets(command, keys.front(), frame);
         presentFlow(command, frame);
+        if (writers_) {
+            writers_->finish();
+        }
         Picture picture{command, std::move(planes), frame, draws,
                         events_ ? events_->takeUploads() : 0};
         dependencies_.ordered(metal,

@@ -1418,6 +1418,34 @@ class QueueDependencies::Unmade {
 };
 struct QueueDependencies::Lowering {
     std::vector<Ticket> unmade;
+    struct Requested {
+        std::weak_ptr<Fence> fence;
+        uint64_t target, since;
+    };
+    std::unordered_map<const Fence*, Requested> requested;
+    void request(const Timeline& timeline, uint64_t value) {
+        auto& pending = requested[timeline.get()];
+        if (pending.fence.expired() || value > pending.target) {
+            pending = {timeline, value, now()};
+        }
+        if (requested.size() > 256) {
+            forgetReached();
+        }
+    }
+    void forgetReached() {
+        std::erase_if(requested, [](const auto& entry) {
+            auto timeline = entry.second.fence.lock();
+            return !timeline || timeline->completed() >= entry.second.target;
+        });
+    }
+    std::atomic_uint approaching = 0;
+    bool handedOff = false;
+    bool shouldPump(bool mayDefer) {
+        if (!mayDefer || !approaching.load(std::memory_order_relaxed)) {
+            return true;
+        }
+        return std::exchange(handedOff, true);
+    }
     struct Plan {
         std::vector<MetalFence::Point> points;
         std::vector<Producer> sentAhead;
@@ -1775,6 +1803,9 @@ void QueueDependencies::queueEvent(id<MTLCommandQueue> queue, Timeline timeline,
     if (closed_) {
         return;
     }
+    if (signal) {
+        lower_->request(timeline, target);
+    }
     Step step{nil, {}, 0, signal ? Kind::signal : Kind::fence,
               reinterpret_cast<uintptr_t>(timeline.get()), target};
     step.fence = std::move(timeline);
@@ -1910,6 +1941,71 @@ std::vector<QueueDependencies::Hold> QueueDependencies::holds() const {
     }
     return result;
 }
+bool QueueDependencies::timerNeeded() const {
+    std::scoped_lock guard(lock_);
+    lower_->forgetReached();
+    return !held_.empty() || !lower_->unmade.empty() || !pending_.empty() ||
+           !lower_->requested.empty();
+}
+bool QueueDependencies::timerPollNeeded() const {
+    std::scoped_lock guard(lock_);
+    return fastPoll();
+}
+std::string QueueDependencies::describe(const Step& step) const {
+    std::ostringstream text;
+    if (step.kind == Kind::memory) {
+        text << "value wait";
+        for (auto& w : step.waits) {
+            text << " 0x" << std::hex << w.address << " cmp " << std::dec << w.comparison
+                 << " ref 0x" << std::hex << w.value << " mask 0x" << w.mask << " now ";
+            if (auto actual = readTitle(w.address, w.bytes)) {
+                text << "0x" << *actual;
+            } else {
+                text << "unmapped";
+            }
+        }
+    } else if (step.kind == Kind::fence && step.fence) {
+        text << "fence " << step.fence.get() << " wait for " << step.target << ", GPU at "
+             << completed(step.fence);
+    } else {
+        text << "a signal or present not queued yet";
+    }
+    return text.str();
+}
+std::vector<std::string> QueueDependencies::stuck(uint64_t limitNs) const {
+    std::scoped_lock guard(lock_);
+    auto stamp = now();
+    std::vector<std::string> result;
+    lower_->forgetReached();
+    for (auto& [key, request] : lower_->requested) {
+        if (auto timeline = request.fence.lock(); timeline && stamp - request.since >= limitNs) {
+            std::ostringstream text;
+            text << "fence " << key << ": signal of " << request.target << " requested "
+                 << double(stamp - request.since) / 1e6 << " ms ago, GPU at " << completed(timeline);
+            result.push_back(text.str());
+        }
+    }
+    for (auto& queue : held_) {
+        auto& head = queue.work.front();
+        if (head.since && stamp - head.since >= limitNs) {
+            std::ostringstream text;
+            text << "queue " << (__bridge void*)queue.queue << ": " << queue.work.size()
+                 << " held, head for " << double(stamp - head.since) / 1e6 << " ms, " << describe(head);
+            result.push_back(text.str());
+        }
+    }
+    return result;
+}
+void QueueDependencies::traceHold(const Step& step, size_t depth, uint64_t elapsed,
+                                  bool ok, bool broken) const {
+    bool action = step.kind == Kind::action || step.kind == Kind::signal;
+    if (action && (!ok || elapsed < 1'000'000'000)) {
+        return;
+    }
+    auto disposition = broken ? "broken" : ok ? "released" : "waiting";
+    std::fprintf(stderr, "Metal hold %s depth=%zu ms=%.2f %s\n", disposition, depth,
+                 double(elapsed) / 1e6, describe(step).c_str());
+}
 bool QueueDependencies::Step::matches(const QueueDependencies& dependencies) const {
     auto satisfied = [&](const auto& w) { return dependencies.test(w); };
     if (!std::ranges::all_of(waits, satisfied)) {
@@ -1939,6 +2035,7 @@ bool QueueDependencies::runnable(Step& step, size_t depth) {
     if (first) {
         step.since = stamp;
         ++pumped_.holds;
+        pumped_.waits += step.kind == Kind::memory;
     }
     auto elapsed = stamp - step.since;
     bool broken = !ok && limit && elapsed >= limit &&
@@ -1949,11 +2046,7 @@ bool QueueDependencies::runnable(Step& step, size_t depth) {
         pumped_.waited += elapsed;
     }
     if (broken || (trace && (first || ok))) {
-        auto disposition = std::array{"waiting", "released", "broken"};
-        std::fprintf(stderr, "Metal hold %s kind=%u key=%llx target=%llu depth=%zu ms=%.2f\n",
-                     disposition[unsigned(ok) + 2 * unsigned(broken)], unsigned(step.kind),
-                     (unsigned long long)step.key, (unsigned long long)step.target, depth,
-                     double(elapsed) / 1e6);
+        traceHold(step, depth, elapsed, ok, broken);
     }
     return ok || broken;
 }
@@ -2015,7 +2108,10 @@ void QueueDependencies::ordered(id<MTLCommandQueue> queue, std::function<bool()>
 }
 void QueueDependencies::submit(id<MTLCommandBuffer> command, std::span<const MemoryPoint> waitAfter,
                                std::function<void()> prepare) {
+    lower_->approaching.fetch_add(1, std::memory_order_relaxed);
     std::scoped_lock lock(lock_);
+    lower_->approaching.fetch_sub(1, std::memory_order_relaxed);
+    lower_->handedOff = false;
     Step segment{command, {}};
     segment.prepare = std::move(prepare);
     if (waitAfter.empty()) {
@@ -2121,6 +2217,7 @@ bool QueueDependencies::issueReady(Held& queue) {
     return moved;
 }
 void QueueDependencies::advance() {
+    lower_->handedOff = false;
     std::erase_if(lower_->unmade, [&](const Ticket& ticket) { return resolve(ticket, false) != nil; });
     lower_->dropReached(pumped_);
     bool moved;
@@ -2133,26 +2230,35 @@ void QueueDependencies::advance() {
     } while (moved && !held_.empty());
 }
 bool QueueDependencies::fastPoll() const {
-    return !pending_.empty() || std::ranges::any_of(held_, [](const Held& queue) {
+    return !pending_.empty() || !lower_->unmade.empty() || std::ranges::any_of(held_, [](const Held& queue) {
         return queue.work.front().kind != Kind::fence;
+    });
+}
+void QueueDependencies::pumpTimer() {
+    static const auto limit = holdLimit();
+    if (lower_->shouldPump(!limit && pending_.empty())) {
+        advance();
+    }
+    std::erase_if(pending_, [this](Pending& item) {
+        if (!ready(item)) {
+            return false;
+        }
+        item.event.signaledValue = 2;
+        return true;
     });
 }
 void QueueDependencies::run() {
     std::unique_lock lock(lock_);
+    auto needed = [&] { return !pending_.empty() || !held_.empty() || !lower_->unmade.empty(); };
     while (!closed_) {
-        auto needed = [&] { return !pending_.empty() || !held_.empty() || !lower_->unmade.empty(); };
         changed_.wait(lock, [&] { return closed_ || needed(); });
-        @autoreleasepool {
-            advance();
-            std::erase_if(pending_, [&](Pending& item) {
-                if (!ready(item)) {
-                    return false;
-                }
-                item.event.signaledValue = 2;
-                return true;
-            });
+        if (closed_) {
+            break;
         }
-        if (!closed_ && needed()) {
+        @autoreleasepool {
+            pumpTimer();
+        }
+        if (needed()) {
             changed_.wait_for(lock, std::chrono::microseconds(fastPoll() ? 20 : 500));
         }
     }

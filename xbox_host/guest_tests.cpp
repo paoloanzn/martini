@@ -1303,6 +1303,9 @@ void testCopies(GuestObject root, GuestObject queue, GuestObject fence, unsigned
     uint64_t gate = 0, other = 0, done = 0;
     uint64_t gpuStart = 0, cpuStart = 0, gpuDone = 0, cpuDone = 0;
     check(!queue(17 + n, {pointer(&gpuStart), pointer(&cpuStart)}), "initial calibration");
+    // Two invalid ranges followed by a valid one; neither may poison the list.
+    l(15, {mid.object, UINT64_MAX - 3, src.object, 0, 8});
+    l(15, {mid.object, 0, src.object, 8, UINT64_MAX});
     l(15, {mid.object, 12, src.object, 8, 64});
     l(71 + n, {pointer(&gate), 3, 5, 7, 0});
     l(72 + n, {pointer(&other), 7, 3, 0});
