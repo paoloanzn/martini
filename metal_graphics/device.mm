@@ -1165,7 +1165,23 @@ class GraphicsDevice {
     // Metal commands without enabling plane readbacks on every probe.
     bool inspectWork_ =
         std::getenv("MARTINI_INSPECT_PLANES") || std::getenv("MARTINI_FAILED_BATCH");
+    void reportHeldWrites(uint64_t frame) const {
+        static const bool verify = [] {
+            auto mode = std::getenv("BAREMETAL_VALUE_EVENTS");
+            return mode && std::string_view(mode) == "verify";
+        }();
+        if (!verify || frame % 64) {
+            return;
+        }
+        auto [pieces, slots, changes, named, missed, unjudged] = dependencies_.lateCounts();
+        if (pieces) {
+            std::fprintf(stderr, "held tables: frame=%llu pieces=%llu slots=%llu changes=%llu "
+                                 "named=%llu missed=%llu unjudged=%llu\n",
+                         frame, pieces, slots, changes, named, missed, unjudged);
+        }
+    }
     void inspectWork(uint64_t frame) const {
+        reportHeldWrites(frame);
         static const bool cacheTrace = [] {
             auto value = std::getenv("BAREMETAL_TRACE_SHADER_CACHE");
             return value && *value && std::string_view(value) != "0";
@@ -5335,7 +5351,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                                                               fill.length, fill.byte));
                 device.backend_.encodedFill(command, address);
             }
-            QueueDependencies::noteWrite(command, uintptr_t(dest.buffer.contents) + dest.offset,
+            QueueDependencies::noteWrite(command, ListPiece::address(fill.dest, fill.offset),
                                          fill.length, fill.byte);
             MetalQueue::oweFill(command, dest.buffer, dest.offset, fill.length, fill.byte);
             [blit fillBuffer:dest.buffer
@@ -5346,14 +5362,14 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         bool encode(const BufferCopy& copy) {
             auto src = resourceSlice(copy.source->data(), copy.from, copy.bytes);
             auto dst = resourceSlice(copy.dest->data(), copy.to, copy.bytes);
-            return copyBytes(src, dst, copy.bytes);
+            return copyBytes(src, dst, copy.bytes, ListPiece::address(copy.dest, copy.to));
         }
         bool encode(const MemoryCopy& copy) {
             end();
             try {
                 auto src = mapped({copy.source, copy.bytes, 0});
                 auto dst = mapped({copy.dest, copy.bytes, 0});
-                bool ok = copyBytes(src, dst, copy.bytes);
+                bool ok = copyBytes(src, dst, copy.bytes, copy.dest);
                 end();
                 return ok;
             } catch (const shader::Error& e) {
@@ -5361,7 +5377,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return false;
             }
         }
-        bool copyBytes(BufferSlice src, BufferSlice dst, uint64_t bytes) {
+        bool copyBytes(BufferSlice src, BufferSlice dst, uint64_t bytes, uint64_t address) {
             if (!src.buffer || !dst.buffer) {
                 return false;
             }
@@ -5371,8 +5387,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!blit) {
                 return false;
             }
-            QueueDependencies::noteWrite(command, uintptr_t(dst.buffer.contents) + dst.offset,
-                                         bytes);
+            QueueDependencies::noteWrite(command, address, bytes);
             [blit copyFromBuffer:src.buffer
                      sourceOffset:src.offset
                          toBuffer:dst.buffer
@@ -9183,8 +9198,14 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return;
             }
             const auto& heap = b.heaps[0]->data();
-            bool compute = work.kind == ShaderWork::dispatch;
             TextureSlots slots{heap.descriptors.count, work.args[0]};
+            indexedSlots(slots, work, program);
+            collectSlots(heap, slots, out);
+        }
+        void indexedSlots(TextureSlots& slots, const ShaderWork& work,
+                          const shader::MetalProgram& program) {
+            const auto& b = work.bindings;
+            bool compute = work.kind == ShaderWork::dispatch;
             for (const auto& image : program.images) {
                 if (image.origin.heap) {
                     auto offset = descriptorOffset(b, compute, program, image.origin);
@@ -9202,7 +9223,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (program.textureList && compute && !work.records.args && !(work.args[3] & 0x20)) {
                 listTextures(slots, b, program, true);
             }
-            collectSlots(heap, slots, out);
         }
         void collectSlots(const Payload& heap, const TextureSlots& slots,
                           std::vector<DescriptorViews::View>& out) {
@@ -10258,8 +10278,24 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return device.dependencies_.encode(command, point);
         }
     };
-    void submitSegment(Encoder& encoder, uint64_t frame,
-                       std::span<const MemoryPoint> waitAfter = {}) {
+    using Encoded = QueueDependencies::Encoded;
+    using Segment = QueueDependencies::Segment;
+    using WaitPoints = std::span<const MetalFence::Point>;
+    struct ListSlice {
+        ClosedList list;
+        size_t first, end;
+        std::span<const Operation> operations() const {
+            return std::span(*list).subspan(first, end - first);
+        }
+    };
+    static void waitBefore(id<MTLCommandBuffer> command, WaitPoints waits) {
+        for (auto& point : waits) {
+            if (!point.reached()) {
+                [command encodeWaitForEvent:point.event value:point.raw];
+            }
+        }
+    }
+    Encoded submitSegment(Encoder& encoder, uint64_t frame) {
         auto command = encoder.command;
         Interval submit(events_.get(), Stage::submission, frame);
         if (encoder.drawCount) {
@@ -10273,18 +10309,19 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (work && resources) {
                 resources(work);
             }
-            if (work && (work.status != MTLCommandBufferStatusCompleted || dependencies_.failed())) {
+            if (work &&
+                (work.status != MTLCommandBufferStatusCompleted || dependencies_.failed())) {
                 commandFailed(work);
             }
             retireFlight();
             dispatch_group_leave(group);
         };
-        dependencies_.submit(command, waitAfter, [this, command, complete] {
-            ++flights_;
-            MetalQueue::onRetire(command, complete);
-        });
+        ++flights_;
+        MetalQueue::onRetire(command, complete);
         encoder.reportSubmission();
         keepToBudget(frame, encoder.serial);
+        // QueueDependencies owns the FIFO head until it commits this command.
+        return {.command = command};
     }
     void captureRefusal(Encoder& encoder, const Recording& list) {
         if (host_.diagnostic() && !capturedBatch_.test_and_set()) {
@@ -10795,11 +10832,112 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         state.trace = {};
     }
+    // BAREMETAL_VALUE_EVENTS=verify. Keep the table ranges actually declared by
+    // a program separate from the wider constant-buffer scan. A word that looks
+    // like a slot number need not be an index the program reads.
+    struct LateSlots {
+        using RecordBytes = std::array<uint8_t, 32>;
+        std::map<uint64_t, RecordBytes> slots;
+        std::set<uint64_t> names, images;
+        void remember(uint64_t at) {
+            auto [entry, first] = slots.try_emplace(at);
+            if (first) {
+                TextureProbe::read(at, entry->second);
+            }
+        }
+        void constants(Encoder::TextureSlots& found, Encoder& encoder, const Payload& heap,
+                       const Argument& arg, unsigned declared) {
+            for (auto word : arg.values) {
+                found.add(word);
+            }
+            if (!arg.table) {
+                if (arg.constantBuffer) {
+                    found.scan({arg.address, 4096, 0});
+                }
+                return;
+            }
+            auto delta = arg.address - heap.address;
+            if (delta % 32 || delta / 32 >= heap.descriptors.count) {
+                return;
+            }
+            auto first = uint32_t(delta / 32);
+            auto length = std::min(heap.descriptors.count - first, declared);
+            for (uint32_t slot = 0; slot < length; ++slot) {
+                remember(arg.address + 32ull * slot);
+            }
+            auto scan = encoder.device.snapshotHeap(heap, first, std::max(declared, 16u));
+            for (auto& [slot, view] : scan) {
+                if (view.kind == DescriptorViews::constant) {
+                    found.scan(encoder.heapBuffer(view));
+                }
+            }
+        }
+        void collect(Encoder& encoder, const ShaderWork& work,
+                     const shader::MetalProgram& program) {
+            auto& bindings = work.bindings;
+            if (!bindings.heaps[0]) {
+                return;
+            }
+            bool compute = work.kind == ShaderWork::dispatch;
+            auto& heap = bindings.heaps[0]->data();
+            auto& args = bindings.stages[compute].args;
+            Encoder::TextureSlots found{heap.descriptors.count};
+            for (unsigned i = 0; i < args.size(); ++i) {
+                constants(found, encoder, heap, args[i], Encoder::tableDeclared(program, i));
+            }
+            for (auto slot : found.indices) {
+                auto at = heap.address + uint64_t(slot) * 32;
+                names.insert(at);
+                remember(at);
+            }
+            Encoder::TextureSlots used{heap.descriptors.count, work.args[0]};
+            encoder.indexedSlots(used, work, program);
+            for (auto slot : used.indices) {
+                images.insert(heap.address + 32ull * slot);
+            }
+        }
+        bool namedImage(GraphicsDevice& device, uint64_t address) const {
+            if (!images.contains(address)) {
+                return false;
+            }
+            auto it = slots.find(address);
+            if (it == slots.end()) {
+                return false;
+            }
+            auto view = device.views_.lookup(reinterpret_cast<uint64_t>(it->second.data()));
+            return view && Encoder::namedView(*view);
+        }
+        QueueDependencies::LateCounts compare(GraphicsDevice& device, const LateSlots& after,
+                                              bool complete) const {
+            QueueDependencies::LateCounts counts{1, slots.size()};
+            for (auto& [at, before] : slots) {
+                RecordBytes current{};
+                TextureProbe::read(at, current);
+                counts[2] += current != before;
+            }
+            for (auto at : after.names) {
+                if (!names.contains(at)) {
+                    ++counts[3];
+                    counts[4] += after.namedImage(device, at);
+                }
+            }
+            if (complete) {
+                counts[5] = counts[2] || counts[4];
+                counts[2] = counts[3] = counts[4] = 0;
+            }
+            return counts;
+        }
+    };
     struct NamedImages {
+        LateSlots* verify = nullptr;
         std::vector<DescriptorViews::View> views;
         std::set<uint64_t> seen;
         void collect(Encoder& encoder, const ShaderWork& work,
                      const shader::MetalProgram& program) {
+            if (verify) {
+                verify->collect(encoder, work, program);
+                return;
+            }
             encoder.collectIndexedTextures(work, program, views);
             auto& bindings = work.bindings;
             auto& args = bindings.stages[work.kind == ShaderWork::dispatch].args;
@@ -10873,12 +11011,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 collect(encoder, work, *part.nativeThreads());
             }
         }
-        void prepare(Encoder& encoder, std::span<const ClosedList> lists) {
+        void prepare(Encoder& encoder, std::span<const ListSlice> lists) {
             for (auto& list : lists) {
-                if (!list) {
-                    continue;
-                }
-                for (auto& op : *list) {
+                for (auto& op : list.operations()) {
                     auto work = std::get_if<ShaderWork>(&op);
                     if (!work) {
                         continue;
@@ -11582,42 +11717,200 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         return ok || std::holds_alternative<ShaderWork>(op);
     }
-    bool nextPiece(std::optional<Encoder>& encoder, uint64_t frame,
-                   std::span<const MemoryPoint> waits = {}) {
-        encoder->end();
-        auto queue = encoder->command.commandQueue;
-        submitSegment(*encoder, frame, waits);
-        encoder.emplace(Encoder{*this, guestCommand(queue)});
-        return encoder->command != nil;
+    // title.rs::prepare_held_segments. Preparation can retain pool wraps, but
+    // must not publish a descriptor mirror or consume a queue serial. A table
+    // or a mapping can still change before the head of the queue is released.
+    struct HeldPreparation {
+        uint64_t generation, resources;
+        decltype(Encoder::poolLookups) lookups;
+        decltype(Encoder::poolWraps) wraps;
+        bool current(GraphicsDevice& device) const {
+            return device.host_.gpuMappingGeneration() == generation &&
+                   device.twinGeneration_.load() == resources;
+        }
+        void take(Encoder& encoder) {
+            if (current(encoder.device)) {
+                encoder.mappingGeneration = generation;
+                encoder.poolLookups = std::move(lookups);
+                encoder.poolWraps = std::move(wraps);
+            }
+        }
+        struct Scan {
+            Encoder& encoder;
+            std::set<uint64_t> pages{}, tables{};
+            bool locks = false;
+            void address(uint64_t at) {
+                if (!at || !pages.insert(at >> 12).second) {
+                    return;
+                }
+                if (auto* mapping = encoder.mappingAt(at)) {
+                    encoder.linearPool(*mapping, at, 1);
+                }
+            }
+            void table(const Payload& heap, uint64_t at) {
+                auto delta = at - heap.address;
+                if (delta % 32 || delta / 32 >= heap.descriptors.count ||
+                    !tables.insert(at).second) {
+                    return;
+                }
+                for (auto& [slot, view] :
+                     encoder.device.snapshotHeap(heap, uint32_t(delta / 32), 16)) {
+                    if (view.kind == DescriptorViews::constant) {
+                        address(view.bufferView(0, 0, 0).address);
+                    }
+                }
+            }
+            void shader(const ShaderWork& work) {
+                auto& bindings = work.bindings;
+                auto& heap = bindings.heaps[0];
+                auto& stage = bindings.stages[work.kind == ShaderWork::dispatch];
+                for (auto& arg : stage.args) {
+                    if (arg.table && heap) {
+                        table(heap->data(), arg.address);
+                    } else if (!arg.table) {
+                        address(arg.address);
+                    }
+                }
+                for (auto& vertex : bindings.vertex) {
+                    address(vertex.address);
+                }
+                address(bindings.index.address);
+                if (work.pipeline && work.pipeline->data().program) {
+                    lookupLocks(*work.pipeline->data().program);
+                }
+            }
+            void lookupLocks(const Pipeline& pipeline) {
+                for (auto& stage : pipeline.shaders) {
+                    if (!locks && stage && stage->nativeInMemory()) {
+                        locks = stage->native()->atomicLocks;
+                    }
+                }
+            }
+        };
+    };
+    struct ListPiece {
+        std::vector<ListSlice> lists;
+        std::vector<MemoryPoint> waits;
+        std::vector<QueueDependencies::WriteRange> writes;
+        static uint64_t address(const std::shared_ptr<Object>& obj, uint64_t offset) {
+            if (!obj) {
+                return offset;
+            }
+            auto& data = obj->data();
+            return (data.address ?: uintptr_t(data.buffer.contents) + data.bufferOffset) + offset;
+        }
+        std::optional<HeldPreparation> prepared;
+        void warmOp(HeldPreparation::Scan& scan, const Operation& op) const {
+            if (auto* work = std::get_if<ShaderWork>(&op)) {
+                scan.shader(*work);
+                auto& records = work->records;
+                if (records.args) {
+                    scan.address(address(records.args, records.offset));
+                }
+                if (records.counter) {
+                    scan.address(address(records.counter, records.countOffset));
+                }
+            } else if (auto* fill = std::get_if<BufferFill>(&op)) {
+                scan.address(address(fill->dest, fill->offset));
+            } else if (auto* copy = std::get_if<BufferCopy>(&op)) {
+                scan.address(address(copy->source, copy->from));
+                scan.address(address(copy->dest, copy->to));
+            } else if (auto* raw = std::get_if<MemoryCopy>(&op)) {
+                scan.address(raw->source);
+                scan.address(raw->dest);
+            } else if (auto* transfer = std::get_if<TextureCopy>(&op)) {
+                auto& buffer = transfer->source.buffer ? transfer->source : transfer->dest;
+                if (buffer.buffer) {
+                    scan.address(address(buffer.resource, buffer.footprint.offset));
+                }
+            }
+        }
+        bool warm(GraphicsDevice& device) {
+            if (prepared && prepared->current(device)) {
+                return false;
+            }
+            auto& cache = prepared.emplace();
+            cache.generation = device.host_.gpuMappingGeneration();
+            cache.resources = device.twinGeneration_.load();
+            Encoder scratch{
+                .device = device, .command = nil, .order = EncoderOrder(nil), .serial = 0};
+            HeldPreparation::Scan scan{scratch};
+            try {
+                for (auto& list : lists) {
+                    for (auto& op : list.operations()) {
+                        warmOp(scan, op);
+                    }
+                }
+                if (scan.locks) {
+                    device.atomicLocks();
+                }
+            } catch (const shader::Error&) {
+                // A failed warm-up never refuses a draw. Recheck at first use.
+            }
+            cache.lookups = std::move(scratch.poolLookups);
+            cache.wraps = std::move(scratch.poolWraps);
+            return true;
+        }
+        void note(const Operation& op) {
+            if (auto* value = std::get_if<MemoryPoint>(&op)) {
+                auto written =
+                    value->op == MemoryPoint::write ? std::optional(value->value) : std::nullopt;
+                writes.push_back({value->address, value->bytes, {}, written});
+            } else if (auto* fill = std::get_if<BufferFill>(&op)) {
+                writes.push_back({address(fill->dest, fill->offset), fill->length, fill->byte});
+            } else if (auto* copy = std::get_if<BufferCopy>(&op)) {
+                writes.push_back({address(copy->dest, copy->to), copy->bytes});
+            } else if (auto* raw = std::get_if<MemoryCopy>(&op)) {
+                writes.push_back({raw->dest, raw->bytes});
+            }
+        }
+        void append(const ClosedList& list, size_t first, size_t end) {
+            if (end > first) {
+                lists.push_back({list, first, end});
+            }
+        }
+    };
+    static void nextPiece(std::vector<ListPiece>& pieces, const ClosedList& list, size_t first,
+                          size_t end) {
+        auto& current = pieces.back();
+        current.append(list, first, end);
+        if (!current.lists.empty()) {
+            pieces.emplace_back();
+        }
     }
     static bool isPass(const Operation& op) {
         return std::holds_alternative<ShaderWork>(op) || std::holds_alternative<ClearTarget>(op);
     }
-    bool encodeList(const Recording& list, std::optional<Encoder>& encoder, uint64_t frame) {
-        auto limit = backend_.passesPerBuffer(std::ranges::count_if(list, isPass));
-        size_t used = 0;
-        for (size_t i = 0; i < list.size(); ++i) {
-            auto& op = list[i];
+    void splitList(std::vector<ListPiece>& pieces, const ClosedList& list) {
+        auto limit = backend_.passesPerBuffer(std::ranges::count_if(*list, isPass));
+        size_t first = 0, used = 0;
+        for (size_t i = 0; i < list->size(); ++i) {
+            auto& op = (*list)[i];
             auto point = std::get_if<MemoryPoint>(&op);
             if (point && point->op == MemoryPoint::compare) {
-                if (!nextPiece(encoder, frame, waitGroup(list, i))) {
-                    return false;
-                }
+                nextPiece(pieces, list, first, i);
+                pieces.back().waits.append_range(waitGroup(*list, i));
+                first = i + 1;
                 used = 0;
                 continue;
             }
             if (limit && used == limit && isPass(op)) {
-                if (!nextPiece(encoder, frame)) {
-                    return false;
-                }
+                nextPiece(pieces, list, first, i);
+                first = i;
                 used = 0;
             }
             used += isPass(op);
-            if (!tracePass(*encoder, list, i)) {
+            pieces.back().note(op);
+        }
+        pieces.back().append(list, first, list->size());
+    }
+    bool encodeList(const ListSlice& slice, Encoder& encoder) {
+        for (size_t i = slice.first; i < slice.end; ++i) {
+            if (!tracePass(encoder, *slice.list, i)) {
                 return false;
             }
         }
-        encoder->end();
+        encoder.end();
         return true;
     }
     ClosedList takeList(Object* obj) {
@@ -11642,53 +11935,147 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return enabled ? Clock::now() : Clock::time_point{};
         }
         Clock::time_point start = stamp(), ready{};
-        void finish(std::span<const ClosedList> lists) const {
+        void finish(std::span<const ListSlice> lists) const {
             if (start == Clock::time_point{}) {
                 return;
             }
             auto end = Clock::now();
             size_t commands = 0;
             for (auto& list : lists) {
-                commands += list->size();
+                commands += list.end - list.first;
             }
             using std::chrono::nanoseconds;
             reportSubmitTiming(lists.size(), commands, nanoseconds(ready - start).count(),
                                nanoseconds(end - ready).count());
         }
     };
-    void runLists(Object* queue, std::span<const ClosedList> lists, uint64_t frame) {
+    void recoverFill(const BufferFill& fill) {
+        size_t length = fill.length;
+        auto byte = fill.byte;
+        if (fill.dest) {
+            auto& data = fill.dest->data();
+            auto bytes = data.buffer.length;
+            if (data.bufferOffset <= bytes && fill.offset <= bytes - data.bufferOffset &&
+                length <= bytes - data.bufferOffset - fill.offset && data.buffer.contents) {
+                auto* base = static_cast<uint8_t*>(data.buffer.contents);
+                std::memset(base + data.bufferOffset + fill.offset, byte, length);
+                return;
+            }
+        }
+        auto at = ListPiece::address(fill.dest, fill.offset);
+        if (auto pool = host_.gpuBacking(at, length)) {
+            std::memset(pool.get(), byte, length);
+            return;
+        }
+        std::array<uint8_t, 4096> block;
+        block.fill(byte);
+        while (length) {
+            auto n = std::min(length, block.size());
+            if (mach_vm_write(mach_task_self(), at, reinterpret_cast<vm_offset_t>(block.data()),
+                              n) != KERN_SUCCESS) {
+                return;
+            }
+            length -= n;
+            at += n;
+        }
+    }
+    void recoverWrites(const ListPiece& piece) {
+        for (auto& list : piece.lists) {
+            for (auto& op : list.operations()) {
+                if (auto* fill = std::get_if<BufferFill>(&op)) {
+                    recoverFill(*fill);
+                } else if (auto* value = std::get_if<MemoryPoint>(&op);
+                           value && value->op == MemoryPoint::write) {
+                    dependencies_.writeTitle(value->address, value->bytes, value->value);
+                }
+            }
+        }
+    }
+    Encoded refusedPiece(std::shared_ptr<ListPiece> piece, const char* reason) {
+        if (host_.diagnostic()) {
+            SubmitFailure::uncommitted(reason).report();
+        }
+        return {.recover = [this, piece = std::move(piece)] { recoverWrites(*piece); }};
+    }
+    QueueDependencies::Inspect inspectHeld(const std::vector<ListSlice>& lists) {
+        auto snapshot = [this, lists] {
+            LateSlots slots;
+            Encoder scratch{
+                .device = *this, .command = nil, .order = EncoderOrder(nil), .serial = 0};
+            NamedImages audit;
+            audit.verify = &slots;
+            audit.prepare(scratch, lists);
+            return slots;
+        };
+        auto before = snapshot();
+        return [this, snapshot = std::move(snapshot), before = std::move(before)](bool complete) {
+            return before.compare(*this, snapshot(), complete);
+        };
+    }
+    Encoded encodePiece(id<MTLCommandQueue> queue, const std::shared_ptr<ListPiece>& piece,
+                        uint64_t frame, WaitPoints waits) {
         if (flights_ >= 42) {
             paceFlights(38, std::chrono::milliseconds(500));
         }
         SubmissionTimes timing;
         drainViews();
         Interval encode(events_.get(), Stage::encoding, frame);
-        auto command = guestCommand(ensureQueue(queue));
+        auto command = guestCommand(queue);
         if (!command) {
-            if (host_.diagnostic()) {
-                SubmitFailure::uncommitted("Metal command buffer allocation").report();
-            }
-            removed_ = true;
-            return;
+            return refusedPiece(piece, "Metal command buffer allocation");
         }
-        std::optional<Encoder> encoder(Encoder{*this, command});
-        NamedImages{}.prepare(*encoder, lists);
-        timing.ready = SubmissionTimes::stamp();
-        std::scoped_lock lock(queue->data().lock);
-        for (const auto& list : lists) {
-            if (!list || !encodeList(*list, encoder, frame)) {
-                encoder->end();
-                removed_ = true;
-                if (host_.diagnostic()) {
-                    SubmitFailure::uncommitted("Metal guest list encoding failed").report();
-                    host_.requestExit(removed);
+        waitBefore(command, waits);
+        Encoder encoder{*this, command};
+        if (piece->prepared) {
+            piece->prepared->take(encoder);
+        }
+        try {
+            // Look up live table records only after all CPU waits have passed.
+            // No operation after the next predicate can enter this scan.
+            NamedImages{}.prepare(encoder, piece->lists);
+            timing.ready = SubmissionTimes::stamp();
+            for (auto& list : piece->lists) {
+                if (!encodeList(list, encoder)) {
+                    throw shader::Error("Metal guest list encoding failed");
                 }
-                return;
             }
+        } catch (const shader::Error& e) {
+            encoder.end();
+            dependencies_.abandon(command);
+            return refusedPiece(piece, e.what());
         }
         encode.end();
-        submitSegment(*encoder, frame);
-        timing.finish(lists);
+        auto result = submitSegment(encoder, frame);
+        if (dependencies_.verifyHeld(queue, waits)) {
+            result.verify = inspectHeld(piece->lists);
+        }
+        timing.finish(piece->lists);
+        return result;
+    }
+    void runLists(const std::shared_ptr<Object>& owner, std::span<const ClosedList> lists,
+                  uint64_t frame) {
+        std::vector<ListPiece> pieces(1);
+        for (auto& list : lists) {
+            if (!list) {
+                removed_ = true;
+                return;
+            }
+            splitList(pieces, list);
+        }
+        auto queue = ensureQueue(owner.get());
+        std::vector<Segment> segments;
+        segments.reserve(pieces.size());
+        for (auto& piece : pieces) {
+            auto& segment = segments.emplace_back();
+            segment.waits = std::move(piece.waits);
+            segment.writes = std::move(piece.writes);
+            auto retained = std::make_shared<ListPiece>(std::move(piece));
+            segment.warm = [this, retained] { return retained->warm(*this); };
+            segment.encode = [this, owner, retained, frame](WaitPoints points) {
+                return encodePiece(ensureQueue(owner.get()), retained, frame, points);
+            };
+        }
+        dependencies_.schedule(jobs_, queue, std::move(segments), owner->data().unmadeQueue);
     }
     static void executeX(Object* queue, uint32_t count, Object* const* lists, uint64_t token,
                          uint32_t) {
@@ -11711,7 +12098,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto frame = token ? token : self.frame_.load();
             self.jobs_.send(SubmitJobs::Kind::work,
                             [&self, owner = std::move(owner), recordings = std::move(captured),
-                             frame] { self.runLists(owner.get(), recordings, frame); });
+                             frame] { self.runLists(owner, recordings, frame); });
         }
     }
     struct Plane {
@@ -11998,13 +12385,22 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         auto queued =
             jobs_.send(SubmitJobs::Kind::present, [this, owner = std::move(owner),
                                                    sources = std::move(planes), frame]() mutable {
-                submitPresent(owner.get(), sources, frame);
+                submitPresent(owner, sources, frame);
                 static const auto target = frameTarget();
                 paceFlights(target, std::chrono::milliseconds(2000));
             });
         return !queued || removed_ ? removed : 0;
     }
-    void submitPresent(Object* queue, const PlaneKeys& keys, uint64_t frame) {
+    void submitPresent(const std::shared_ptr<Object>& owner, const PlaneKeys& keys,
+                       uint64_t frame) {
+        std::vector<Segment> pieces(1);
+        pieces.front().encode = [this, owner, keys, frame](WaitPoints waits) {
+            return preparePresent(owner.get(), keys, frame, waits);
+        };
+        dependencies_.schedule(jobs_, ensureQueue(owner.get()), std::move(pieces),
+                               owner->data().unmadeQueue);
+    }
+    Encoded preparePresent(Object* queue, const PlaneKeys& keys, uint64_t frame, WaitPoints waits) {
         drainViews();
         // Presentation names resources, not the texture they contained when the guest called.
         // A preceding draw on the submit worker can create or replace the backing.
@@ -12019,15 +12415,16 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             planes.push_back(current);
         }
         if (planes.empty()) {
-            return;
+            return {};
         }
         std::scoped_lock lock(queue->data().lock);
         auto metal = ensureQueue(queue);
         auto command = [metal commandBuffer];
         if (!command) {
             removed_ = true;
-            return;
+            return {};
         }
+        waitBefore(command, waits);
         auto draws = draws_.exchange(0, std::memory_order_relaxed);
         host_.observeStreamingFrame(draws);
         presentPasses(command, keys.front());
@@ -12038,8 +12435,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         Picture picture{command, std::move(planes), frame, draws,
                         events_ ? events_->takeUploads() : 0};
-        dependencies_.ordered(metal,
-                              [this, work = std::move(picture)] { return tryPresent(work); });
+        return {.present = [this, work = std::move(picture)] { return tryPresent(work); }};
     }
     static uint32_t present(Object* queue, uint32_t count, const Plane* plane, uint64_t) {
         @autoreleasepool {

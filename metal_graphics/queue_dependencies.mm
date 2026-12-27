@@ -48,11 +48,7 @@ struct MartiniOwedFill {
 // native/title.rs: shadow just the writes that can overlap a memory wait.
 // Associate them with the command so an abandoned encoding drops them too.
 namespace {
-struct WriteRange {
-    uint64_t address, bytes;
-    std::optional<uint8_t> fill;
-    std::optional<uint64_t> value;
-};
+using WriteRange = martini::xbox::QueueDependencies::WriteRange;
 } // namespace
 @interface MartiniTitleWrites : NSObject {
   @public
@@ -1121,6 +1117,23 @@ bool SubmitJobs::send(Kind kind, std::function<void()> run) {
     changed_.notify_all();
     return true;
 }
+// A timer wake must not park behind a full queue: the work at its head
+// can itself depend on a memory write serviced by the same timer.
+bool SubmitJobs::tryResume(std::function<void()> run) {
+    std::unique_lock lock(lock_, std::try_to_lock);
+    if (!lock || closing_ || !room(Kind::work)) {
+        return false;
+    }
+    start();
+    if (!options_.threaded) {
+        run();
+    } else {
+        jobs_.push_back({Kind::work, std::move(run)});
+        ++work_;
+        changed_.notify_all();
+    }
+    return true;
+}
 void SubmitJobs::serve() {
     pthread_setname_np("martini submit");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -1300,6 +1313,7 @@ class QueueDependencies::Fence {
         made_ = std::make_unique<MetalFence>(event, initial_);
         return made_.get();
     }
+
   private:
     mutable std::mutex lock_;
     id<MTLDevice> device_;
@@ -1364,7 +1378,7 @@ void appendValue(Writes& out, WrittenValue entry) {
 Writes trailingFills(std::span<const WriteRange> ranges) {
     auto byte = [](const auto& range) { return range.fill && range.bytes == 1; };
     size_t i = ranges.size();
-    while (i && byte(ranges[i-1])) {
+    while (i && byte(ranges[i - 1])) {
         --i;
     }
     Writes result;
@@ -1396,9 +1410,8 @@ Writes trailingWrites(std::span<const WriteRange> ranges) {
         return trailingFills(ranges);
     }
     for (auto& write : result) {
-        write.ambiguous |= std::ranges::any_of(ranges, [&](const auto& range) {
-            return !range.value && write.intersects(range);
-        });
+        write.ambiguous |= std::ranges::any_of(
+            ranges, [&](const auto& range) { return !range.value && write.intersects(range); });
     }
     return result;
 }
@@ -1418,6 +1431,78 @@ class QueueDependencies::Unmade {
 };
 struct QueueDependencies::Lowering {
     std::vector<Ticket> unmade;
+    void forgetUnmade() {
+        // Retained lists own their queue, which can still own this ticket.
+        for (auto& ticket : unmade) {
+            ticket->work.clear();
+        }
+        unmade.clear();
+    }
+    // Sleeping for a completion must never require reacquiring the title lock.
+    std::mutex alarmLock;
+    bool alarm = false;
+    std::atomic_bool refreshDue = false;
+    unsigned defers = 0;
+    static bool timerFlag(const char* name) {
+        const char* text = std::getenv(name);
+        return !text || std::string_view(text) != "0";
+    }
+    const bool idle = timerFlag("BAREMETAL_TIMER_IDLE");
+    const bool nonblock = timerFlag("BAREMETAL_TIMER_NONBLOCK");
+    SubmitJobs* jobs = nullptr;
+    bool taking = false, wanted = false;
+    std::atomic_bool posted = false;
+    std::shared_ptr<Segment> selected;
+    bool selectNow() {
+        if (selected) {
+            return false;
+        }
+        if (!taking) {
+            wanted = true;
+        }
+        return taking;
+    }
+    struct Check {
+        Producer consumer;
+        Points waits;
+        Inspect compare;
+        bool ready() const {
+            return std::ranges::all_of(waits, &MetalFence::Point::reached);
+        }
+    };
+    std::vector<Check> checks;
+    LateCounts late{};
+    Points valueWaits(id<MTLCommandQueue> queue, std::span<const MetalFence::Point> points) const {
+        Points waits;
+        for (auto& point : points) {
+            if (std::ranges::any_of(sequences, [&](const auto& pair) {
+                    return pair.second.last.event == point.event;
+                })) {
+                waits.push_back(point);
+            }
+        }
+        if (waits.empty()) {
+            auto last = std::find_if(checks.rbegin(), checks.rend(), [&](auto& check) {
+                return check.consumer.queue == queue && !check.ready();
+            });
+            if (last != checks.rend()) {
+                waits = last->waits;
+            }
+        }
+        return waits;
+    }
+    void verify(const Segment& part, id<MTLCommandQueue> queue, Inspect compare) {
+        if (!compare) {
+            return;
+        }
+        auto waits = valueWaits(queue, part.points);
+        if (waits.empty()) {
+            return;
+        }
+        Producer consumer;
+        consumer.submitted(queue);
+        checks.push_back({consumer, std::move(waits), std::move(compare)});
+    }
     struct Requested {
         std::weak_ptr<Fence> fence;
         uint64_t target, since;
@@ -1473,8 +1558,28 @@ struct QueueDependencies::Lowering {
             if (!f->producer || f->value < step.target || !f->producer->bounded()) {
                 return false;
             }
-            add(f->point);
+            auto* made = f->ensure();
+            if (!made) {
+                return false;
+            }
+            auto point = made->encodeWait(step.target);
+            if (point.event && (point.event != f->point.event || point.raw > f->point.raw)) {
+                return false;
+            }
+            add(point);
             ++fences;
+            return true;
+        }
+        bool deliver(Lowering& lower, Step& next, id<MTLCommandQueue> queue) {
+            if (!next.segment) {
+                return submit(queue);
+            }
+            // CPU rewinds must be able to revoke the entire prefix until a
+            // submit-thread turn can consume it with the following segment.
+            if (!lower.selectNow()) {
+                return false;
+            }
+            next.segment->points = std::move(points);
             return true;
         }
         bool submit(id<MTLCommandQueue> queue) const {
@@ -1510,7 +1615,7 @@ struct QueueDependencies::Lowering {
                     return false;
                 }
                 if (!producers.empty() && (!producers.front()->chain || !w.chain ||
-                    producers.front()->producer.queue != w.producer.queue)) {
+                                           producers.front()->producer.queue != w.producer.queue)) {
                     return false;
                 }
                 producers.push_back(&w);
@@ -1534,11 +1639,13 @@ struct QueueDependencies::Lowering {
         bool conflict(const Held& queue, const WrittenValue& candidate, bool monotonic) const {
             for (auto& step : queue.work) {
                 // The consumer's own post-wait writes cannot race this wait.
-                if (std::ranges::any_of(step.waits, [this](const auto& w){return matches(w);})) {
+                if (std::ranges::any_of(step.waits, [this](const auto& w) { return matches(w); })) {
                     break;
                 }
-                if (step.command && conflictsWith(rangesOf(step.command), candidate,
-                                                  monotonic && queue.queue == candidate.producer.queue)) {
+                auto ranges = step.segment ? std::span<const WriteRange>(step.segment->writes)
+                                           : rangesOf(step.command);
+                if (conflictsWith(ranges, candidate,
+                                  monotonic && queue.queue == candidate.producer.queue)) {
                     return true;
                 }
             }
@@ -1635,9 +1742,8 @@ struct QueueDependencies::Lowering {
         if (!step.ready || !step.ready()) {
             return false;
         }
-        return std::ranges::all_of(step.waits, [&](const auto& w) {
-            return memoryWait(owner, w, plan);
-        });
+        return std::ranges::all_of(step.waits,
+                                   [&](const auto& w) { return memoryWait(owner, w, plan); });
     }
     Writes writes;
     struct Sequence {
@@ -1687,9 +1793,11 @@ struct QueueDependencies::Lowering {
             auto later = [&](const WrittenValue& w) {
                 return !w.ambiguous && w.same(old) && w.value > old.value;
             };
-            bool monotonic = producer.queue == old.producer.queue && std::ranges::any_of(added, later);
+            bool monotonic =
+                producer.queue == old.producer.queue && std::ranges::any_of(added, later);
             for (auto& range : ranges) {
-                if (old.intersects(range) && !(monotonic && (range.bytes == 1 || old.same(range)))) {
+                if (old.intersects(range) &&
+                    !(monotonic && (range.bytes == 1 || old.same(range)))) {
                     old.ambiguous = true;
                 }
             }
@@ -1737,7 +1845,11 @@ struct QueueDependencies::Lowering {
     }
 };
 QueueDependencies::QueueDependencies(std::function<uint64_t()> counter, Pool pool)
-    : lower_(std::make_unique<Lowering>()), pool_(std::move(pool)), counter_(std::move(counter)) {}
+    : lower_(std::make_unique<Lowering>()), pool_(std::move(pool)), counter_(std::move(counter)) {
+    if (!lower_->idle) {
+        wake();
+    }
+}
 std::optional<uint64_t> QueueDependencies::readTitle(uint64_t address, size_t bytes) const {
     auto n = std::min<size_t>(bytes, 8);
     if (!n) {
@@ -1751,7 +1863,8 @@ std::optional<uint64_t> QueueDependencies::readTitle(uint64_t address, size_t by
     uint64_t value = 0;
     mach_vm_size_t size = 0;
     if (mach_vm_read_overwrite(mach_task_self(), address, n,
-                              reinterpret_cast<mach_vm_address_t>(&value), &size) == KERN_SUCCESS &&
+                               reinterpret_cast<mach_vm_address_t>(&value),
+                               &size) == KERN_SUCCESS &&
         size == n) {
         return value;
     }
@@ -1763,12 +1876,33 @@ QueueDependencies::Timeline QueueDependencies::fence(id<MTLDevice> device, uint6
 uint64_t QueueDependencies::completed(const Timeline& timeline) {
     return timeline->completed();
 }
+// Equivalent to a contended TitleGuard drop. Fence publication is independent
+// (completion callbacks); only the queue pump has to be handed off here.
+struct QueueDependencies::TimerGuard {
+    QueueDependencies& owner;
+    std::unique_lock<std::mutex> guard;
+    explicit TimerGuard(QueueDependencies& q) : owner(q), guard(q.lock_) {}
+    ~TimerGuard() {
+        auto& state = *owner.lower_;
+        if (owner.closed_ || !state.refreshDue.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (!state.approaching.load(std::memory_order_relaxed) || state.defers++ >= 4) {
+            state.refreshDue.store(false, std::memory_order_release);
+            state.defers = 0;
+            owner.pumpTimer();
+        }
+        owner.notifyTimer();
+    }
+};
 bool QueueDependencies::signalCpu(const Timeline& timeline, uint64_t value) {
-    std::scoped_lock guard(lock_);
+    TimerGuard guard(*this);
     if (!timeline->signalCpu(value)) {
         return false;
     }
-    changed_.notify_one();
+    // Observe the signal now, even when the title immediately rewinds the fence.
+    advance();
+    notifyTimer();
     return true;
 }
 QueueDependencies::Ticket QueueDependencies::retryQueue(Factory make) {
@@ -1794,37 +1928,31 @@ id<MTLCommandQueue> QueueDependencies::resolve(const Ticket& ticket, bool force)
     return ticket->queue;
 }
 id<MTLCommandQueue> QueueDependencies::ensureQueue(const Ticket& ticket) {
-    std::scoped_lock guard(lock_);
+    TimerGuard guard(*this);
     return ticket ? resolve(ticket, true) : nil;
 }
 void QueueDependencies::queueEvent(id<MTLCommandQueue> queue, Timeline timeline, uint64_t target,
                                    Command signal, const Ticket& unmade) {
-    std::scoped_lock guard(lock_);
+    TimerGuard guard(*this);
     if (closed_) {
         return;
     }
     if (signal) {
         lower_->request(timeline, target);
+        wake();
     }
-    Step step{nil, {}, 0, signal ? Kind::signal : Kind::fence,
-              reinterpret_cast<uintptr_t>(timeline.get()), target};
+    Step step{nil,
+              {},
+              0,
+              signal ? Kind::signal : Kind::fence,
+              reinterpret_cast<uintptr_t>(timeline.get()),
+              target};
     step.fence = std::move(timeline);
     step.create = std::move(signal);
-    if (!queue && unmade) {
-        queue = resolve(unmade, false);
-        if (!queue) {
-            if (unmade->work.empty()) {
-                lower_->unmade.push_back(unmade);
-            }
-            unmade->work.push_back(std::move(step));
-            wake();
-            return;
-        }
-    }
-    enqueue(queue, std::move(step));
+    enqueue(queue, std::move(step), unmade);
 }
 void QueueDependencies::signalInternal(id<MTLCommandQueue> queue, uint64_t value) {
-    std::scoped_lock guard(lock_);
+    TimerGuard guard(*this);
     if (!internal_) {
         internal_ = fence(queue.device, 0);
     }
@@ -1834,7 +1962,7 @@ void QueueDependencies::signalInternal(id<MTLCommandQueue> queue, uint64_t value
     enqueue(queue, std::move(step));
 }
 uint64_t QueueDependencies::pollInternal() {
-    std::scoped_lock guard(lock_);
+    TimerGuard guard(*this);
     advance();
     return internal_ ? completed(internal_) : 0;
 }
@@ -1883,11 +2011,33 @@ bool QueueDependencies::ready(Pending& item) {
     if (p.op == MemoryPoint::gpuTime) {
         value = gpuTicks(value);
     }
-    if (mach_vm_write(mach_task_self(), p.address, reinterpret_cast<vm_offset_t>(&value),
-                      p.bytes) != KERN_SUCCESS) {
-        failed_ = true;
-    }
+    writeTitle(p.address, p.bytes, value);
     return true;
+}
+void QueueDependencies::writeTitle(uint64_t address, size_t bytes, uint64_t value) {
+    if (!bytes || bytes > sizeof(value)) {
+        failed_ = true;
+        return;
+    }
+    auto pool = pool_ ? pool_(address, bytes) : nullptr;
+    if (!pool) {
+        if (mach_vm_write(mach_task_self(), address, reinterpret_cast<vm_offset_t>(&value),
+                          bytes) != KERN_SUCCESS) {
+            failed_ = true;
+        }
+        return;
+    }
+    // Pair with readPoolAtomic, including when a pool is visible at a second VA.
+    auto* data = pool.get();
+    if (bytes == 8 && !(uintptr_t(data) & 7)) {
+        __atomic_store_n(reinterpret_cast<uint64_t*>(data), value, __ATOMIC_RELEASE);
+    } else if (bytes == 4 && !(uintptr_t(data) & 3)) {
+        __atomic_store_n(reinterpret_cast<uint32_t*>(data), uint32_t(value), __ATOMIC_RELEASE);
+    } else {
+        for (size_t i = 0; i < bytes; ++i) {
+            __atomic_store_n(data + i, uint8_t(value >> (8 * i)), __ATOMIC_RELEASE);
+        }
+    }
 }
 bool QueueDependencies::test(const MemoryPoint& point) const {
     if (point.comparison < 1 || point.comparison > 8) {
@@ -1896,11 +2046,16 @@ bool QueueDependencies::test(const MemoryPoint& point) const {
     auto value = readTitle(point.address, point.bytes);
     return value && valueHolds(point, *value);
 }
+void QueueDependencies::notifyTimer() {
+    std::scoped_lock guard(lower_->alarmLock);
+    lower_->alarm = true;
+    changed_.notify_one();
+}
 void QueueDependencies::wake() {
     if (!worker_.joinable()) {
         worker_ = std::jthread([this] { run(); });
     }
-    changed_.notify_one();
+    notifyTimer();
 }
 QueueDependencies::Pumped QueueDependencies::counters() const {
     std::scoped_lock lock(lock_);
@@ -1945,7 +2100,7 @@ bool QueueDependencies::timerNeeded() const {
     std::scoped_lock guard(lock_);
     lower_->forgetReached();
     return !held_.empty() || !lower_->unmade.empty() || !pending_.empty() ||
-           !lower_->requested.empty();
+           !lower_->checks.empty() || !lower_->requested.empty();
 }
 bool QueueDependencies::timerPollNeeded() const {
     std::scoped_lock guard(lock_);
@@ -1981,7 +2136,8 @@ std::vector<std::string> QueueDependencies::stuck(uint64_t limitNs) const {
         if (auto timeline = request.fence.lock(); timeline && stamp - request.since >= limitNs) {
             std::ostringstream text;
             text << "fence " << key << ": signal of " << request.target << " requested "
-                 << double(stamp - request.since) / 1e6 << " ms ago, GPU at " << completed(timeline);
+                 << double(stamp - request.since) / 1e6 << " ms ago, GPU at "
+                 << completed(timeline);
             result.push_back(text.str());
         }
     }
@@ -1990,14 +2146,15 @@ std::vector<std::string> QueueDependencies::stuck(uint64_t limitNs) const {
         if (head.since && stamp - head.since >= limitNs) {
             std::ostringstream text;
             text << "queue " << (__bridge void*)queue.queue << ": " << queue.work.size()
-                 << " held, head for " << double(stamp - head.since) / 1e6 << " ms, " << describe(head);
+                 << " held, head for " << double(stamp - head.since) / 1e6 << " ms, "
+                 << describe(head);
             result.push_back(text.str());
         }
     }
     return result;
 }
-void QueueDependencies::traceHold(const Step& step, size_t depth, uint64_t elapsed,
-                                  bool ok, bool broken) const {
+void QueueDependencies::traceHold(const Step& step, size_t depth, uint64_t elapsed, bool ok,
+                                  bool broken) const {
     bool action = step.kind == Kind::action || step.kind == Kind::signal;
     if (action && (!ok || elapsed < 1'000'000'000)) {
         return;
@@ -2021,6 +2178,7 @@ bool QueueDependencies::checkHead(Step& step) {
     if (step.kind == Kind::signal) {
         return armSignal(step);
     }
+    step.fence->ensure();
     return completed(step.fence) >= step.target;
 }
 bool QueueDependencies::runnable(Step& step, size_t depth) {
@@ -2038,8 +2196,8 @@ bool QueueDependencies::runnable(Step& step, size_t depth) {
         pumped_.waits += step.kind == Kind::memory;
     }
     auto elapsed = stamp - step.since;
-    bool broken = !ok && limit && elapsed >= limit &&
-                  (step.kind == Kind::memory || step.kind == Kind::fence);
+    bool broken =
+        !ok && limit && elapsed >= limit && (step.kind == Kind::memory || step.kind == Kind::fence);
     if (ok || broken) {
         ++pumped_.released;
         pumped_.broken += broken;
@@ -2076,18 +2234,29 @@ void QueueDependencies::issue(const Step& step, bool first) {
         }
     }
 }
-void QueueDependencies::enqueue(id<MTLCommandQueue> queue, Step step) {
+void QueueDependencies::enqueue(id<MTLCommandQueue> queue, Step step, const Ticket& unmade) {
+    if (!queue && unmade) {
+        queue = resolve(unmade, false);
+    }
+    if (!queue && unmade) {
+        if (unmade->work.empty()) {
+            lower_->unmade.push_back(unmade);
+        }
+        unmade->work.push_back(std::move(step));
+        wake();
+        return;
+    }
     if (step.kind == Kind::signal) {
         step.signalQueue = queue;
     }
     for (auto& held : held_) {
         if (held.queue == queue) {
             held.work.push_back(std::move(step));
-            changed_.notify_one();
+            notifyTimer();
             return;
         }
     }
-    if (closed_ || runnable(step, 1)) {
+    if (!step.segment && (closed_ || runnable(step, 1))) {
         if (step.prepare) {
             step.prepare();
         }
@@ -2097,8 +2266,170 @@ void QueueDependencies::enqueue(id<MTLCommandQueue> queue, Step step) {
     held_.push_back({queue, {std::move(step)}});
     wake();
 }
+// Only the submission thread encodes title lists. The timer may find work, but
+// never blocks a CPU signal or a value callback on SubmitJobs back-pressure.
+void QueueDependencies::releaseWork(std::unique_lock<std::mutex>& lock) {
+    if (!lower_->jobs || lower_->posted || lower_->selected) {
+        return;
+    }
+    if (!lower_->wanted && !std::ranges::any_of(lower_->checks, &Lowering::Check::ready)) {
+        return;
+    }
+    lower_->posted = true;
+    auto* jobs = lower_->jobs;
+    lock.unlock();
+    if (!jobs->tryResume([this] { drainSegments(true); })) {
+        lower_->posted = false;
+    }
+}
+void QueueDependencies::schedule(SubmitJobs& jobs, id<MTLCommandQueue> queue,
+                                 std::vector<Segment> pieces, const Ticket& unmade) {
+    lower_->approaching.fetch_add(1, std::memory_order_relaxed);
+    {
+        TimerGuard guard(*this);
+        lower_->approaching.fetch_sub(1, std::memory_order_relaxed);
+        if (closed_) {
+            return;
+        }
+        lower_->jobs = &jobs;
+        for (auto& piece : pieces) {
+            if (!piece.waits.empty()) {
+                auto& w = piece.waits.front();
+                pumped_.unknown += std::ranges::count_if(piece.waits, [](const MemoryPoint& p) {
+                    return p.comparison < 1 || p.comparison > 8;
+                });
+                enqueue(queue,
+                        {nil, [] { return true; }, 0, Kind::memory, w.address, w.value,
+                         std::move(piece.waits)},
+                        unmade);
+            }
+            Step step{nil, {}};
+            step.segment = std::make_shared<Segment>(std::move(piece));
+            enqueue(queue, std::move(step), unmade);
+        }
+    }
+    drainSegments(false);
+}
+void QueueDependencies::warmHeld() {
+    std::vector<std::shared_ptr<Segment>> held;
+    {
+        std::scoped_lock guard(lock_);
+        for (auto& queue : held_) {
+            for (auto& step : queue.work) {
+                if (step.segment && step.segment->warm) {
+                    held.push_back(step.segment);
+                }
+            }
+        }
+    }
+    unsigned prepared = 0;
+    for (auto& segment : held) {
+        if (segment->warm() && ++prepared == 8) {
+            std::scoped_lock guard(lock_);
+            lower_->wanted = true;
+            break;
+        }
+    }
+}
+void QueueDependencies::finishSegment(const std::shared_ptr<Segment>& segment, Encoded result) {
+    auto it = std::ranges::find_if(held_, [&](const Held& queue) {
+        return !queue.work.empty() && queue.work.front().segment == segment;
+    });
+    if (it == held_.end()) {
+        return;
+    }
+    auto& head = it->work.front();
+    head.segment.reset();
+    auto queue = it->queue;
+    if (result.present) {
+        auto count = backlog(queue);
+        head.ready = [count, present = std::move(result.present)] {
+            return *count < 64 && present();
+        };
+    } else if (!result.command && !result.recover && !segment->points.empty()) {
+        // An empty presentation still consumes a position in the FIFO. Without
+        // a Metal command carry its waits forward at the head of the queue.
+        head.ready = [points = segment->points] {
+            return std::ranges::all_of(points, &MetalFence::Point::reached);
+        };
+    } else if (result.recover) {
+        // A refused piece's fills cannot become visible ahead of either its
+        // producers or earlier commands on this queue. Never wait here.
+        head.ready = [queue, points = segment->points, recover = std::move(result.recover)] {
+            if (MetalQueue::inFlight(queue) ||
+                !std::ranges::all_of(points, &MetalFence::Point::reached)) {
+                return false;
+            }
+            recover();
+            return true;
+        };
+    } else {
+        head.command = result.command;
+        issue(head);
+        lower_->verify(*segment, queue, std::move(result.verify));
+        it->work.pop_front();
+        if (it->work.empty()) {
+            held_.erase(it);
+        }
+    }
+}
+bool QueueDependencies::verifyHeld(id<MTLCommandQueue> queue,
+                                   std::span<const MetalFence::Point> points) const {
+    static const bool enabled = trimmed(std::getenv("BAREMETAL_VALUE_EVENTS")) == "verify";
+    if (!enabled) {
+        return false;
+    }
+    std::scoped_lock guard(lock_);
+    return !lower_->valueWaits(queue, points).empty();
+}
+QueueDependencies::LateCounts QueueDependencies::lateCounts() const {
+    std::scoped_lock guard(lock_);
+    return std::exchange(lower_->late, LateCounts{});
+}
+void QueueDependencies::drainSegments(bool posted) {
+    std::unique_lock guard(lock_);
+    if (posted) {
+        lower_->posted = false;
+    }
+    while (!closed_) {
+        lower_->wanted = false;
+        lower_->taking = true;
+        advance();
+        lower_->taking = false;
+        auto segment = lower_->selected;
+        std::vector<Lowering::Check> check;
+        std::erase_if(lower_->checks, [&](Lowering::Check& item) {
+            if (!item.ready()) {
+                return false;
+            }
+            check.push_back(std::move(item));
+            return true;
+        });
+        guard.unlock();
+        for (auto& item : check) {
+            auto counts = item.compare(
+                item.consumer.ahead().value_or(MetalQueue::inFlight(item.consumer.queue)) == 0);
+            std::scoped_lock update(lock_);
+            for (size_t i = 0; i < counts.size(); ++i) {
+                lower_->late[i] += counts[i];
+            }
+        }
+        if (!segment) {
+            warmHeld();
+            return;
+        }
+        check.clear();
+        auto result = segment->encode(segment->points);
+        guard.lock();
+        finishSegment(segment, std::move(result));
+        lower_->selected.reset();
+        guard.unlock();
+        segment.reset(); // Last references to a title list can run resource destructors.
+        guard.lock();
+    }
+}
 void QueueDependencies::ordered(id<MTLCommandQueue> queue, std::function<bool()> action) {
-    std::scoped_lock lock(lock_);
+    TimerGuard lock(*this);
     if (!closed_) {
         advance();
         auto count = backlog(queue);
@@ -2109,7 +2440,7 @@ void QueueDependencies::ordered(id<MTLCommandQueue> queue, std::function<bool()>
 void QueueDependencies::submit(id<MTLCommandBuffer> command, std::span<const MemoryPoint> waitAfter,
                                std::function<void()> prepare) {
     lower_->approaching.fetch_add(1, std::memory_order_relaxed);
-    std::scoped_lock lock(lock_);
+    TimerGuard lock(*this);
     lower_->approaching.fetch_sub(1, std::memory_order_relaxed);
     lower_->handedOff = false;
     Step segment{command, {}};
@@ -2120,7 +2451,7 @@ void QueueDependencies::submit(id<MTLCommandBuffer> command, std::span<const Mem
     auto event = [command.device newSharedEvent];
     if (event) {
         [command encodeSignalEvent:event value:1];
-        MetalQueue::owe(command,event,1);
+        MetalQueue::owe(command, event, 1);
     }
     enqueue(command.commandQueue, std::move(segment));
     // Do not put an unresolved value wait on Metal. Its producer may still
@@ -2174,7 +2505,7 @@ bool QueueDependencies::tryLower(Held& queue) {
     if (next.kind == Kind::signal && !armSignal(next)) {
         return false;
     }
-    if (!plan.submit(queue.queue)) {
+    if (!plan.deliver(*lower_, next, queue.queue)) {
         return false;
     }
     pumped_.loweredFences += plan.fences;
@@ -2199,6 +2530,12 @@ bool QueueDependencies::issueReady(Held& queue) {
     bool first = true;
     while (!queue.work.empty()) {
         auto& step = queue.work.front();
+        if (step.segment) {
+            if (lower_->selectNow()) {
+                lower_->selected = step.segment;
+            }
+            break;
+        }
         if (!runnable(step, queue.work.size())) {
             if (!tryLower(queue)) {
                 break;
@@ -2218,7 +2555,8 @@ bool QueueDependencies::issueReady(Held& queue) {
 }
 void QueueDependencies::advance() {
     lower_->handedOff = false;
-    std::erase_if(lower_->unmade, [&](const Ticket& ticket) { return resolve(ticket, false) != nil; });
+    std::erase_if(lower_->unmade,
+                  [&](const Ticket& ticket) { return resolve(ticket, false) != nil; });
     lower_->dropReached(pumped_);
     bool moved;
     do {
@@ -2230,9 +2568,9 @@ void QueueDependencies::advance() {
     } while (moved && !held_.empty());
 }
 bool QueueDependencies::fastPoll() const {
-    return !pending_.empty() || !lower_->unmade.empty() || std::ranges::any_of(held_, [](const Held& queue) {
-        return queue.work.front().kind != Kind::fence;
-    });
+    return !pending_.empty() || !lower_->unmade.empty() ||
+           std::ranges::any_of(
+               held_, [](const Held& queue) { return queue.work.front().kind != Kind::fence; });
 }
 void QueueDependencies::pumpTimer() {
     static const auto limit = holdLimit();
@@ -2247,19 +2585,46 @@ void QueueDependencies::pumpTimer() {
         return true;
     });
 }
+void QueueDependencies::waitTimer(unsigned micros) {
+    std::unique_lock alarm(lower_->alarmLock);
+    auto ready = [&] { return lower_->alarm; };
+    if (micros) {
+        changed_.wait_for(alarm, std::chrono::microseconds(micros), ready);
+    } else {
+        changed_.wait(alarm, ready);
+    }
+    lower_->alarm = false;
+}
+bool QueueDependencies::tickTimer(unsigned& delay) {
+    std::unique_lock guard(lock_, std::defer_lock);
+    if (!lower_->nonblock) {
+        guard.lock();
+    } else if (!guard.try_lock()) {
+        lower_->refreshDue.store(true, std::memory_order_release);
+        delay = 1000;
+        return true;
+    }
+    if (closed_) {
+        return false;
+    }
+    lower_->refreshDue.store(false, std::memory_order_release);
+    lower_->defers = 0;
+    pumpTimer();
+    lower_->forgetReached();
+    bool pending = !pending_.empty() || !held_.empty() || !lower_->unmade.empty() ||
+                   !lower_->checks.empty() || !lower_->requested.empty();
+    delay = lower_->idle && !pending ? 0u : (fastPoll() ? 20u : 1000u);
+    releaseWork(guard);
+    return true;
+}
 void QueueDependencies::run() {
-    std::unique_lock lock(lock_);
-    auto needed = [&] { return !pending_.empty() || !held_.empty() || !lower_->unmade.empty(); };
-    while (!closed_) {
-        changed_.wait(lock, [&] { return closed_ || needed(); });
-        if (closed_) {
-            break;
-        }
+    unsigned delay = 0;
+    for (;;) {
+        waitTimer(delay);
         @autoreleasepool {
-            pumpTimer();
-        }
-        if (needed()) {
-            changed_.wait_for(lock, std::chrono::microseconds(fastPoll() ? 20 : 500));
+            if (!tickTimer(delay)) {
+                return;
+            }
         }
     }
 }
@@ -2269,19 +2634,23 @@ bool QueueDependencies::encode(id<MTLCommandBuffer> command, const MemoryPoint& 
     if (!event) {
         return false;
     }
-    std::scoped_lock lock(lock_);
+    TimerGuard lock(*this);
     if (closed_) {
         return false;
     }
     [command encodeSignalEvent:event value:1];
     [command encodeWaitForEvent:event value:2];
-    MetalQueue::owe(command,event,1);
+    MetalQueue::owe(command, event, 1);
     if (!action && point.op == MemoryPoint::write) {
         writesFor(command)->ranges.push_back({point.address, point.bytes, {}, point.value});
     }
-    pending_.push_back({event, point, std::move(action)});
+    pending_.push_back({event, command, point, std::move(action)});
     wake();
     return true;
+}
+void QueueDependencies::abandon(id<MTLCommandBuffer> command) {
+    TimerGuard guard(*this);
+    std::erase_if(pending_, [command](const Pending& item) { return item.command == command; });
 }
 void QueueDependencies::finish() {
     {
@@ -2290,7 +2659,7 @@ void QueueDependencies::finish() {
             return;
         }
         closed_ = true;
-        changed_.notify_all();
+        notifyTimer();
         for (auto& p : pending_) {
             p.event.signaledValue = 2;
         }
@@ -2309,6 +2678,8 @@ void QueueDependencies::finish() {
             }
         }
         held_.clear();
+        lower_->forgetUnmade();
+        lower_->checks.clear();
     }
     if (worker_.joinable()) {
         worker_.join();
