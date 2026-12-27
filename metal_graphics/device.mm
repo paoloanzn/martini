@@ -1038,12 +1038,45 @@ class GraphicsDevice {
             trackCompletion(events_, command, nil, frame, callbacks_, ++command_, false);
         }
     }
+    id<MTLCommandBuffer> guestCommand(id<MTLCommandQueue> queue) const {
+        if (!inspectWork_ || !host_.diagnostic()) {
+            return [queue commandBuffer];
+        }
+        auto desc = [MTLCommandBufferDescriptor new];
+        desc.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+        return [queue commandBufferWithDescriptor:desc];
+    }
+    void labelWork(id<MTLCommandEncoder> encoder, const Pipeline& pipeline) const {
+        if (!inspectWork_ || !host_.diagnostic()) {
+            return;
+        }
+        auto label = [NSMutableString stringWithString:pipeline.compute ? @"compute" : @"render"];
+        for (auto& part : pipeline.shaders) {
+            if (part && part->container.size() >= 12) {
+                uint64_t key;
+                std::memcpy(&key, part->container.data() + 4, sizeof(key));
+                [label appendFormat:@" %016llx/%zu", key, part->container.size()];
+            }
+        }
+        encoder.label = label;
+    }
+    static void encoderErrors(NSError* error) {
+        for (id<MTLCommandBufferEncoderInfo> item in error
+                 .userInfo[MTLCommandBufferEncoderInfoErrorKey]) {
+            if (item.errorState == MTLCommandEncoderErrorStateFaulted ||
+                item.errorState == MTLCommandEncoderErrorStateAffected) {
+                std::fprintf(stderr, "Metal encoder state=%ld %s\n", long(item.errorState),
+                             item.label.UTF8String ?: "unlabeled");
+            }
+        }
+    }
     void commandFailed(id<MTLCommandBuffer> work) {
         if (removed_.exchange(true)) {
             return;
         }
         if (host_.diagnostic()) {
             auto error = work.error;
+            encoderErrors(error);
             std::fprintf(stderr, "Metal guest command failed %s status=%lu error=%ld %.240s\n",
                          work.label.UTF8String ?: "unlabeled", (unsigned long)work.status,
                          (long)error.code,
@@ -4090,6 +4123,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     [enc endEncoding];
                 }
             } finish{draw};
+            device.labelWork(draw, *data.program);
             if (!viewport(draw, b, p)) {
                 return;
             }
@@ -5242,6 +5276,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     [enc endEncoding];
                 }
             } finish{enc};
+            device.labelWork(enc, *data.program);
             [enc setComputePipelineState:pipeline.state];
             for (size_t i = 0; i < pipeline.samplers.size(); ++i) {
                 [enc setSamplerState:pipeline.samplers[i] atIndex:i];
@@ -5579,7 +5614,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 encoder->end();
                 auto queue = encoder->command.commandQueue;
                 submitSegment(*encoder, frame, point);
-                encoder.emplace(Encoder{*this, [queue commandBuffer]});
+                encoder.emplace(Encoder{*this, guestCommand(queue)});
                 if (!encoder->command) {
                     return false;
                 }
@@ -5597,7 +5632,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         std::scoped_lock lock(queue->data().lock);
         auto frame = token ? token : frame_.load();
         Interval encode(events_.get(), Stage::encoding, frame);
-        auto command = [queue->data().queue commandBuffer];
+        auto command = guestCommand(queue->data().queue);
         if (!command) {
             removed_ = true;
             return;

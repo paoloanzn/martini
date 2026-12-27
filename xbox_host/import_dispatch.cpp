@@ -676,6 +676,7 @@ struct ImportHistory {
         size_t index = 0;
         uint64_t image = 0;
         uint32_t tid = 0, caller = 0;
+        std::atomic_uint32_t dispatched = 0;
         bool inHost = false, reported = false;
         void enter(const GuestCpu& cpu, uint64_t base, size_t method, Clock::time_point now) {
             auto sp = cpu.r[4];
@@ -686,6 +687,7 @@ struct ImportHistory {
             tid = uint32_t(guest_load(cpu.gs + 0x48, 32));
             image = base;
             caller = address - base <= UINT32_MAX ? uint32_t(address - base) : 0;
+            dispatched.store(0, std::memory_order_relaxed);
             inHost = true;
             reported = false;
         }
@@ -730,9 +732,11 @@ struct ImportHistory {
             auto tid = thread.tid, caller = thread.caller;
             auto index = thread.index;
             bool inside = thread.inHost;
+            auto last = thread.dispatched.load(std::memory_order_relaxed);
             guard.unlock();
-            std::fprintf(stderr, "guest quiet tid=%u %s=%s return_rva=%#x\n", tid,
-                         inside ? "in" : "after", label(index, names, methods).c_str(), caller);
+            std::fprintf(stderr, "guest quiet tid=%u %s=%s return_rva=%#x last_guest=%#x\n", tid,
+                         inside ? "in" : "after", label(index, names, methods).c_str(), caller,
+                         last);
         }
     };
     static Observers& observers() {
@@ -884,7 +888,11 @@ int Host::dispatch(GuestCpu& cpu, uint64_t target) {
     if (exitCode()) {
         return -1;
     }
-    if (auto function = primary_.find(target - reinterpret_cast<uint64_t>(interface_.image))) {
+    auto rva = target - reinterpret_cast<uint64_t>(interface_.image);
+    if (auto function = primary_.find(rva)) {
+        if (diagnose_ && history.transition) {
+            history.transition->dispatched.store(uint32_t(rva), std::memory_order_relaxed);
+        }
         auto code = function(&interface_, &cpu);
         if (code < -1 && diagnose_) {
             reportFault(cpu, target, code);
