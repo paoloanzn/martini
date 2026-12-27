@@ -225,6 +225,29 @@ void testSamplingOperands() {
           !layer.source.contains("/float(tex0.get_height())") &&
           layer.source.contains("toUnsigned(rint(as_type<float>(v[1])))"));
 }
+void testRawBufferOperations() {
+    auto buffer = [](uint32_t operation, uint32_t operand = 0x80020400u) {
+        return translated({0xf4080202, 0xfa000000, operation, operand, 0xbf810000},
+                          {{3, 0, 1, 0, 4, 0}});
+    };
+    auto signedByte = buffer(0xe0240000);
+    check(signedByte.source.contains("as_type<int>(read8(b0,") &&
+          signedByte.source.contains("<<24u)>>24u"));
+    auto signedHalf = buffer(0xe02c0003);
+    check(signedHalf.source.contains("as_type<int>(read16(b0,") &&
+          signedHalf.source.contains("<<16u)>>16u"));
+    auto sub = buffer(0xe0cc4000);
+    check(sub.writableBuffers == 1 && sub.source.contains("v[4]=atomic32(") &&
+          sub.source.contains("(0u-v[4]),0u,0u"));
+    auto compare = buffer(0xe0c44000);
+    check(compare.source.contains(",v[4],v[5],9u)"));
+    // Explicit R8_UINT -> XYZW supplies 0/0/1 when channels do not exist.
+    auto integer = buffer(0xe82b0000, 0x80220400);
+    check(integer.source.contains("v[5]=0u|(1u<<16u)") && integer.source.contains("read8(b0,"));
+    auto normalized = buffer(0xe80b0000, 0x80220400);
+    check(normalized.source.contains("fma(float(((read8(b0,") &&
+          normalized.source.contains("v[5]=0u|(0x3c00u<<16u)"));
+}
 void testMemoryInputs() {
     // s[10:11] are root constants containing a guest pointer; the first load
     // returns the pointer used by the second. Neither address is a heap index.
@@ -807,6 +830,7 @@ int main() {
         testDescriptorData();
         testImageViewControls();
         testSamplingOperands();
+        testRawBufferOperations();
         testDescriptorSelection();
         testDescriptorCarry();
         testInferredHeaps();

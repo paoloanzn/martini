@@ -421,6 +421,19 @@ struct TypedFormat {
         }
         throw Error("unsupported typed buffer format");
     }
+    // lower.rs::norm_parts: keeping 24-width bits in the high factor
+    // makes its product with every representable code exact. A fused final
+    // sum avoids rounding endpoints before a D16 conversion or integer use.
+    static string normalized(const string& code, unsigned width) {
+        double reciprocal = 1.0 / ((1u << width) - 1u);
+        unsigned dropped = 53 - (24 - width);
+        auto hi =
+            std::bit_cast<double>((std::bit_cast<uint64_t>(reciprocal) >> dropped) << dropped);
+        auto high = std::bit_cast<uint32_t>(float(hi));
+        auto low = std::bit_cast<uint32_t>(float(reciprocal - hi));
+        return bits(format("fma(float({0}),as_type<float>({1}u),float({0})*as_type<float>({2}u))",
+                           code, high, low));
+    }
     string convert(string raw, unsigned width) const {
         if (width == 32) {
             return raw;
@@ -429,9 +442,9 @@ struct TypedFormat {
         auto x = format("(as_type<int>({}<<{}u)>>{}u)", raw, shift, shift);
         switch (type) {
         case unorm:
-            return bits(format("(float({})/{}.0f)", raw, (1u << width) - 1));
+            return normalized(raw, width);
         case snorm:
-            return bits(format("max(-1.0f,float({})/{}.0f)", x, (1u << (width - 1)) - 1));
+            return normalized(format("max({},-{})", x, (1u << (width - 1)) - 1), width - 1);
         case uscaled:
             return bits("float(" + raw + ")");
         case sscaled:
@@ -455,7 +468,10 @@ struct TypedFormat {
         }
         unsigned width = widths.at(i);
         if (!width) {
-            throw Error("typed buffer component missing");
+            if (i != 3) {
+                return "0u";
+            }
+            return type == uint_ || type == sint ? "1u" : "0x3f800000u";
         }
         auto raw = format("read{0}(b{1},ranges[2*{1}],{2}+{3}u)", std::min(total, 32u), slot,
                           offset, 4 * (pos / 32));
@@ -463,6 +479,34 @@ struct TypedFormat {
             raw = format("(({}>>{}u)&{}u)", raw, pos % 32, (1u << width) - 1);
         }
         return convert(raw, width);
+    }
+    string halfChannel(unsigned slot, const string& offset, unsigned i) const {
+        if (!widths.at(i)) {
+            if (i != 3) {
+                return "0u";
+            }
+            return type == uint_ || type == sint ? "1u" : "0x3c00u";
+        }
+        auto raw = channel(slot, offset, i);
+        if (type == uint_ || type == sint) {
+            return format("({}&65535u)", raw);
+        }
+        return format("uint(as_type<ushort>(half({})))", real(raw));
+    }
+    void load(Name n, unsigned slot, const string& offset, const auto& write) const {
+        unsigned count = n.size() - n.rfind('_') - 1;
+        bool d16 = n.contains("_d16_");
+        for (unsigned i = 0; i < count; i += d16 ? 2 : 1) {
+            if (!d16) {
+                write(i, channel(slot, offset, i));
+                continue;
+            }
+            auto word = halfChannel(slot, offset, i);
+            if (i + 1 < count) {
+                word += format("|({}<<16u)", halfChannel(slot, offset, i + 1));
+            }
+            write(i / 2, word);
+        }
     }
 };
 bool addOperation(Name op) {
@@ -595,6 +639,52 @@ string bufferOffset(const BufferAccess& f, unsigned at, Read read, bool rootView
         offset += "+" + read(addr);
     }
     return offset + ")";
+}
+std::optional<string> narrowLoad(Name n, unsigned at, const string& offset) {
+    bool half = n == "buffer_load_sshort" || n == "buffer_load_ushort";
+    if (!half && n != "buffer_load_sbyte" && n != "buffer_load_ubyte") {
+        return {};
+    }
+    auto load = format("read{0}(b{1},ranges[2*{1}],{2})", half ? 16 : 8, at, offset);
+    if (n.starts_with("buffer_load_s")) {
+        auto count = half ? 16 : 24;
+        return format("as_type<uint>(as_type<int>({0}<<{1}u)>>{1}u)", load, count);
+    }
+    return load;
+}
+string bufferAtomicCall(Name n, unsigned at, const string& offset, const auto& read) {
+    // lower.rs: subtraction uses negated input, and compare-exchange takes
+    // (replacement, expected). GLC determines whether to retain the old word.
+    constexpr Name operations[] = {
+        "buffer_atomic_add",  "buffer_atomic_and",    "buffer_atomic_or",   "buffer_atomic_xor",
+        "buffer_atomic_smin", "buffer_atomic_smax",   "buffer_atomic_umin", "buffer_atomic_umax",
+        "buffer_atomic_swap", "buffer_atomic_cmpswap"};
+    auto value = read(0);
+    if (n == "buffer_atomic_sub") {
+        value = format("(0u-{})", value);
+        n = "buffer_atomic_add";
+    }
+    auto it = std::ranges::find(operations, n);
+    if (it == std::end(operations)) {
+        throw Error(string(n));
+    }
+    auto expected = n == "buffer_atomic_cmpswap" ? read(1) : "0u";
+    return format("atomic32(b{0},ranges[2*{0}],{1},{2},{3},{4}u)", at, offset, value, expected,
+                  it - operations);
+}
+string rawBufferStore(Name n, unsigned at, const string& offset, unsigned count, const auto& read) {
+    if (n == "buffer_store_short" || n == "buffer_store_byte") {
+        return format("writeSubword(b{0},ranges[2*{0}],{1},{2},{3}u);\n", at, offset, read(0),
+                      n == "buffer_store_short" ? 2 : 1);
+    }
+    if (!n.starts_with("buffer_store_dword")) {
+        throw Error(string(n));
+    }
+    string body = format("{{ulong base={};\n", offset);
+    for (unsigned k = 0; k < count; k++) {
+        body += format("write32(b{0},ranges[2*{0}],base+{1}u,{2});\n", at, 4 * k, read(k));
+    }
+    return body + "}\n";
 }
 constexpr auto byteLoads = R"(
 float4 cubeParts(float x,float y,float z){
@@ -761,7 +851,9 @@ uint atomic32(device uchar* p, uint4 range, ulong offset, uint word, uint compar
     auto dst=reinterpret_cast<device atomic_uint*>(p+range.x+offset);
     switch(op){
         case 0u:return atomic_fetch_add_explicit(dst,word,memory_order_relaxed);
+        case 1u:return atomic_fetch_and_explicit(dst,word,memory_order_relaxed);
         case 2u:return atomic_fetch_or_explicit(dst,word,memory_order_relaxed);
+        case 3u:return atomic_fetch_xor_explicit(dst,word,memory_order_relaxed);
         case 4u:return as_type<uint>(atomic_fetch_min_explicit(
             reinterpret_cast<device atomic_int*>(dst),as_type<int>(word),memory_order_relaxed));
         case 5u:return as_type<uint>(atomic_fetch_max_explicit(
@@ -5691,27 +5783,27 @@ struct Emitter : DescriptorIndices {
         }
         // Whole-quad execution includes helper lanes, but only covered pixels may update a UAV.
         result.writableBuffers |= uint64_t{1} << at;
-        lines += format("if(({})&&!simd_is_helper_thread())", *exec);
+        auto guard = format("(({})&&!simd_is_helper_thread())", *exec);
+        auto data = [&](unsigned i) {
+            auto src = f.data;
+            src.value += i;
+            return read(op, src);
+        };
+        if (n.starts_with("buffer_atomic_")) {
+            auto call = bufferAtomicCall(n, at, offset, data);
+            if (f.cache.glc) {
+                return lane(op, f.data, 0, format("({}?{}:{})", guard, call, data(0)));
+            }
+            lines += format("if({}){};\n", guard, call);
+            return;
+        }
+        lines += "if(" + guard + ")";
         if (n.starts_with("buffer_store_format_")) {
             result.formatted |= uint64_t{1} << at;
             lines += typedStore(n, f, at, offset, [&](Operand src) { return read(op, src); });
-            return;
-        }
-        if (f.cache.glc) {
-            throw Error(string(n));
-        }
-        unsigned code;
-        if (n == "buffer_atomic_or") {
-            code = 2;
-        } else if (n == "buffer_atomic_smin") {
-            code = 4;
-        } else if (n == "buffer_atomic_smax") {
-            code = 5;
         } else {
-            throw Error(string(n));
+            lines += rawBufferStore(n, at, offset, f.data.words, data);
         }
-        lines += format("atomic32(b{0},ranges[2*{0}],{1},{2},0u,{3}u);\n", at, offset,
-                        read(op, f.data), code);
     }
     void emit(const Operation& op, const BufferAccess& access) {
         if (op.machine.name().ends_with("_inv")) {
@@ -5731,8 +5823,11 @@ struct Emitter : DescriptorIndices {
     void rasterBuffer(const Operation& op, const BufferAccess& f, unsigned at) {
         auto offset = bufferOffset(f, at, [&](Operand src) { return read(op, src); });
         auto n = op.machine.name();
-        if (n.starts_with("buffer_atomic_") || n.starts_with("buffer_store_format_")) {
+        if (n.starts_with("buffer_atomic_") || n.starts_with("buffer_store_")) {
             return rasterBufferWrite(op, f, at, offset);
+        }
+        if (auto word = narrowLoad(n, at, offset)) {
+            return lane(op, f.data, 0, *word);
         }
         if (op.machine.name().starts_with("buffer_load_dword")) {
             for (unsigned i = 0; i < f.data.words; ++i) {
@@ -5750,10 +5845,8 @@ struct Emitter : DescriptorIndices {
         if (!op.machine.name().starts_with("tbuffer_load_format_")) {
             throw Error("typed store in raster stage");
         }
-        auto layout = TypedFormat::decode(f.format);
-        for (unsigned i = 0; i < f.data.words; i++) {
-            lane(op, f.data, i, layout.channel(at, offset, i));
-        }
+        TypedFormat::decode(f.format).load(
+            n, at, offset, [&](unsigned i, const string& word) { lane(op, f.data, i, word); });
     }
     bool moveAddress(const Operation& op, const ScalarAlu& f) {
         // SMEM uses 40-bit addresses. Stripping the tag bits from the high
@@ -9009,53 +9102,21 @@ struct Compute : DescriptorIndices {
         }
         lines += "}\n";
     }
-    void storeWords(const BufferAccess& f, unsigned at, const string& offset) {
-        // lower.rs rawBufferStore.i32: EXEC guards the store, not address
-        // generation on other lanes. Offsets and limits are view-relative.
-        lines += format("if(active){{ulong base={};\n", offset);
-        for (unsigned k = 0; k < f.data.words; ++k) {
-            lines += format("write32(b{0},ranges[2*{0}],base+{1}u,{2});\n", at, 4 * k,
-                            operand(f.data, k));
-        }
-        lines += "}\n";
-    }
-    void atomicBuffer(Name n, const BufferAccess& f, unsigned at, const string& offset) {
-        // lower.rs buffer atomics: the returned VGPR is the old value only
-        // for GLC, and compare-exchange takes (replacement, expected).
-        static const std::unordered_map<Name, unsigned> operations = {
-            {"buffer_atomic_add", 0},  {"buffer_atomic_or", 2},     {"buffer_atomic_smin", 4},
-            {"buffer_atomic_smax", 5}, {"buffer_atomic_umin", 6},   {"buffer_atomic_umax", 7},
-            {"buffer_atomic_swap", 8}, {"buffer_atomic_cmpswap", 9}};
-        auto op = operations.find(n);
-        if (op == operations.end()) {
-            throw Error(string(n));
-        }
-        auto value = operand(f.data);
-        auto expected = n == "buffer_atomic_cmpswap" ? operand(f.data, 1) : "0u";
-        auto assign = f.cache.glc ? value + "=" : "";
-        lines += format("if(active){0}atomic32(b{1},ranges[2*{1}],{2},{3},{4},{5}u);\n", assign, at,
-                        offset, value, expected, op->second);
-    }
     void writeBuffer(Name n, const BufferAccess& f, unsigned at, const string& offset) {
         result.writableBuffers |= uint64_t{1} << at;
         if (options.additional & 8192u) {
             checkedByHost();
         }
-        if (n.starts_with("buffer_store_dword")) {
-            return storeWords(f, at, offset);
+        if (n.starts_with("buffer_store_format_")) {
+            return storeFormatted(n, f, at, offset);
         }
-        if (n == "buffer_store_short" || n == "buffer_store_byte") {
-            lines += format("if(active)writeSubword(b{0},ranges[2*{0}],{1},{2},{3}u);\n", at,
-                            offset, operand(f.data), n == "buffer_store_short" ? 2 : 1);
+        auto data = [&](unsigned k) { return operand(f.data, k); };
+        if (n.starts_with("buffer_atomic_")) {
+            auto assign = f.cache.glc ? data(0) + "=" : "";
+            lines += "if(active)" + assign + bufferAtomicCall(n, at, offset, data) + ";\n";
             return;
         }
-        if (n.starts_with("buffer_atomic_")) {
-            return atomicBuffer(n, f, at, offset);
-        }
-        if (!n.starts_with("buffer_store_format_")) {
-            throw Error(string(n));
-        }
-        storeFormatted(n, f, at, offset);
+        lines += "if(active)" + rawBufferStore(n, at, offset, f.data.words, data);
     }
     void storeFormatted(Name n, const BufferAccess& f, unsigned at, const string& offset) {
         result.formatted |= uint64_t{1} << at;
@@ -9143,11 +9204,8 @@ struct Compute : DescriptorIndices {
     }
     void rawBufferRead(Name n, const BufferAccess& f, unsigned at, const string& offset,
                        bool fixed) {
-        if (n.contains("_d16")) {
-            throw Error("buffer addressing mode");
-        }
-        if (n == "buffer_load_ushort") {
-            return store(f.data, format("read16(b{0},ranges[2*{0}],{1})", at, offset));
+        if (auto word = narrowLoad(n, at, offset)) {
+            return store(f.data, *word);
         }
         if (n.starts_with("buffer_load_dword")) {
             for (unsigned k = 0; k < f.data.words; k++) {
@@ -9159,10 +9217,13 @@ struct Compute : DescriptorIndices {
             return;
         }
         if (n.starts_with("tbuffer_load_format_")) {
-            auto fields = TypedFormat::decode(f.format);
-            for (unsigned k = 0; k < f.data.words; k++) {
-                store(f.data, fields.channel(at, offset, k), k);
-            }
+            // The address and destination may alias. Read it once before
+            // writing either half of a multi-register load.
+            lines += format("{{ulong elementAddress={};\n", offset);
+            TypedFormat::decode(f.format).load(
+                n, at, "elementAddress",
+                [&](unsigned k, const string& word) { store(f.data, word, k); });
+            lines += "}\n";
             return;
         }
         throw Error(string(n));
