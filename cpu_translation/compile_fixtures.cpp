@@ -1,10 +1,93 @@
 #include "cpu_translation/lift_to_c.hpp"
 
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
 
 namespace {
+// A synthetic AMD64 PE with file offsets equal to RVAs. Keep function starts
+// unaligned unless the test specifically exercises the padding pass.
+struct DiscoveryImage {
+    std::vector<uint8_t> bytes = std::vector<uint8_t>(0x3000);
+    void put(size_t at, uint32_t word) {
+        std::memcpy(bytes.data() + at, &word, sizeof word);
+    }
+    void code(size_t at, std::initializer_list<uint8_t> data) {
+        std::ranges::copy(data, bytes.begin() + at);
+    }
+    DiscoveryImage() {
+        put(0, 0x5a4d);
+        put(0x3c, 0x80);
+        put(0x80, 0x4550);
+        put(0x84, 0x28664);
+        put(0x94, 0xf0);
+        put(0x98, 0x20b);
+        put(0xa8, 0x1000);
+        put(0xb0, 0x400000);
+        put(0xb8, 0x1000);
+        put(0xbc, 0x200);
+        put(0xd0, 0x3000);
+        put(0xd4, 0x200);
+        put(0x104, 16);
+        put(0x120, 0x2000);
+        put(0x124, 12);
+        for (size_t section : {0x188, 0x1b0}) {
+            auto base = section == 0x188 ? 0x1000 : 0x2000;
+            put(section + 8, 0x1000);
+            put(section + 12, base);
+            put(section + 16, 0x1000);
+            put(section + 20, base);
+            put(section + 36, section == 0x188 ? 0x60000020 : 0x40000040);
+        }
+        // Call a thunk, then take the address of a leaf callback.
+        code(0x1000, {0xe8, 0x9c, 0, 0, 0, 0x48, 0x8d, 0x05, 0x85, 0, 0, 0, 0xc3});
+        code(0x100d, {0xcc, 0x66, 0x90, 0x31, 0xc0, 0xc3});
+        code(0x10a1, {0xe9, 0x5f, 0xff, 0xff, 0xff}); // Jump back into the parent.
+        for (auto rva : {0x1091, 0x10b1, 0x10c1, 0x10d1, 0x10e1}) {
+            bytes[rva] = 0xc3;
+        }
+        put(0x2000, 0x1000);
+        put(0x2004, 0x100d);
+        put(0x2008, 0x2040);
+        put(0x2040, 9); // EHANDLER, zero unwind codes
+        put(0x2044, 0x10b1);
+        put(0x2048, 0x2050);
+        put(0x2050, 0x19930522); // FH3 with one cleanup action and one catch
+        put(0x2054, 1);
+        put(0x2058, 0x2070);
+        put(0x205c, 1);
+        put(0x2060, 0x2080);
+        put(0x2074, 0x10c1);
+        put(0x208c, 1);
+        put(0x2090, 0x20a0);
+        put(0x20ac, 0x10d1);
+    }
+};
+void verifyDiscovery() {
+    auto image = martini::xbox::Image::parse(DiscoveryImage{}.bytes);
+    auto functions = martini::cpu::discover(image);
+    auto seeds = martini::cpu::discoverSeeds(image);
+    auto edges = martini::cpu::escapingTargets(image, seeds);
+    if (seeds.size() != 6 || !edges.uncovered.empty() ||
+        edges.interior != std::set<uint32_t>{0x1005}) {
+        throw std::runtime_error("unexpected synthetic PE discovery seeds or interior targets");
+    }
+    constexpr std::array<uint32_t, 3> extra{0x10e1, 0x100c, 0x1006};
+    auto extended = martini::cpu::discover(image, extra);
+    auto aliases = martini::cpu::innerEntries(image, extended, extra);
+    if (extended.size() != 8 || extended.back().begin != 0x10e1 ||
+        aliases != martini::cpu::InnerEntries{{0x1000, {0x1005, 0x100c}}}) {
+        throw std::runtime_error("runtime entries must land at instruction boundaries");
+    }
+    std::vector<uint32_t> starts;
+    for (auto& f : functions) {
+        starts.push_back(f.begin);
+    }
+    if (starts != std::vector<uint32_t>{0x1000, 0x1010, 0x1091, 0x10a1, 0x10b1, 0x10c1, 0x10d1}) {
+        throw std::runtime_error("unexpected synthetic PE function starts");
+    }
+}
 void emit(std::ostream& out, uint32_t rva, std::initializer_list<uint8_t> instructions) {
     auto translated = martini::cpu::lift({instructions.begin(), instructions.size()}, rva);
     if (!translated.failure.empty()) {
@@ -86,6 +169,7 @@ void chainedFixture(std::ostream& out) {
 }
 void generate(std::ostream& out) {
     out << "#include \"cpu_translation/vector_lanes.h\"\n";
+    verifyDiscovery();
     orderingFixtures(out);
     integerFixtures(out);
     chainedFixture(out);

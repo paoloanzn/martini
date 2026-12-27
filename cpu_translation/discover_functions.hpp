@@ -14,6 +14,16 @@ struct Instruction {
     bool terminal() const;
 };
 using InnerEntries = std::map<uint32_t, std::set<uint32_t>>;
-InnerEntries innerEntries(const xbox::Image& image, std::span<const xbox::Function> functions);
-std::vector<xbox::Function> discover(const xbox::Image& image);
+InnerEntries innerEntries(const xbox::Image& image, std::span<const xbox::Function> functions,
+                          std::span<const uint32_t> extra = {});
+struct EscapingTargets {
+    std::set<uint32_t> uncovered, interior;
+};
+EscapingTargets escapingTargets(const xbox::Image& image,
+                                std::span<const xbox::Function> functions);
+// Initial .pdata and leaf discovery, before closing over reachable blocks and padding.
+std::vector<xbox::Function> discoverSeeds(const xbox::Image& image,
+                                          std::span<const uint32_t> extra = {});
+std::vector<xbox::Function> discover(const xbox::Image& image,
+                                     std::span<const uint32_t> extra = {});
 } // namespace martini::cpu

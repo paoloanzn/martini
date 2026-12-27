@@ -182,61 +182,28 @@ struct Search {
     std::vector<uint32_t> pending;
     std::set<uint32_t> starts;
     std::vector<Function> found;
+    // Loader and runtime entries are known addresses, not guesses from code or data.
+    void seed(uint32_t target) {
+        if (image.executable(target)) {
+            pending.push_back(target);
+        }
+    }
     void add(uint32_t target) {
         if (plausible(image, target)) {
             pending.push_back(target);
         }
     }
-    void handlers(const Function& f) {
-        if (!f.unwind || f.parent) {
-            return;
-        }
-        auto unwind = f.unwind & ~1u;
-        auto header = image.bytes(unwind, 4);
-        if (header.empty() || !(header[0] & 24)) {
-            return;
-        }
-        const auto at = unwind + 4 + ((header[2] + 1) & ~1) * 2;
-        auto descriptor = image.bytes(at, 8);
-        if (descriptor.empty()) {
-            return;
-        }
-        uint32_t handler, count;
-        std::memcpy(&handler, descriptor.data(), 4);
-        std::memcpy(&count, descriptor.data() + 4, 4);
-        add(handler);
-        scopes(at, count);
-    }
-    void scopes(uint32_t at, uint32_t count) {
-        if (!count || count > 512) {
-            return;
-        }
-        auto scopes = image.bytes(at + 8, count * 16);
-        if (scopes.empty()) {
-            return;
-        }
-        std::vector<uint32_t> filters;
-        for (unsigned i = 0; i < count; ++i) {
-            std::array<uint32_t, 4> scope;
-            std::memcpy(scope.data(), scopes.data() + i * 16, 16);
-            if (scope[0] >= scope[1] || !image.executable(scope[0])) {
-                return;
-            }
-            if (scope[2] > 1) {
-                filters.push_back(scope[2]);
-            }
-        }
-        for (auto filter : filters) {
-            add(filter);
-        }
-    }
-    void seeds() {
-        add(image.entry);
+    void handlers(const Function& f);
+    void seeds(std::span<const uint32_t> extra) {
         for (const auto& item : image.exports) {
-            add(item.rva);
+            seed(item.rva);
+        }
+        seed(image.entry);
+        for (auto pc : extra) {
+            seed(pc);
         }
         for (auto cb : image.callbacks) {
-            add(cb);
+            seed(cb);
         }
         for (auto rva : image.relocations) {
             auto value = image.bytes(rva, 8);
@@ -382,7 +349,13 @@ struct Search {
             }
         } else if (image.executable(target) && !covered(target) && !starts.contains(target) &&
                    boundary(f, pc)) {
-            add(target);
+            // A reachable direct call or jump proves a start, even at 00 00.
+            // An address taken as data is still only a potential callback.
+            if (kind == ZYDIS_MNEMONIC_LEA) {
+                add(target);
+            } else {
+                seed(target);
+            }
         }
     }
     void close() {
@@ -465,28 +438,32 @@ struct HandlerReader {
 struct ExceptionTargets {
     const Image& image;
     const Function& f;
+    std::vector<uint32_t> seeds{};
+    bool pad = false, checkPads = false;
     bool inside(uint32_t pc) const {
         return pc >= f.begin && pc < f.end;
     }
-    bool scopes(HandlerReader cursor, uint32_t count) const {
-        bool pad = false;
+    bool scopes(HandlerReader cursor, uint32_t count) {
         for (unsigned i = 0; i < count; ++i) {
             auto begin = cursor.take();
             auto end = cursor.take();
-            cursor.take();
+            auto filter = cursor.take();
             auto target = cursor.take();
             if (!cursor.valid || begin >= end || !image.executable(begin)) {
                 return false;
             }
+            if (filter > 1) {
+                seeds.push_back(filter);
+            }
             pad |= inside(target);
         }
-        return pad;
+        return true;
     }
     bool funclet(uint32_t pc) const {
         if (inside(pc) || !image.executable(pc)) {
             return false;
         }
-        auto code = image.bytes(pc, 1024);
+        auto code = image.bytes(pc, std::min(1024u, sectionEnd(image, pc) - pc));
         Instruction ins;
         while (!code.empty() && ins.decode(code) && ins.op.mnemonic != ZYDIS_MNEMONIC_INT3) {
             if (ins.op.mnemonic == ZYDIS_MNEMONIC_LEA && inside(ins.target(pc))) {
@@ -508,7 +485,15 @@ struct ExceptionTargets {
             h.packed();
         }
     }
-    bool handlers(HandlerReader h) const {
+    void recordCatch(uint32_t pc) {
+        if (image.executable(pc)) {
+            seeds.push_back(pc);
+            if (checkPads && !pad) {
+                pad = funclet(pc);
+            }
+        }
+    }
+    bool handlers(HandlerReader h) {
         auto n = h.packed();
         if (n > 256) {
             return false;
@@ -516,19 +501,15 @@ struct ExceptionTargets {
         for (unsigned i = 0; i < n; ++i) {
             auto flags = h.take(1);
             fields(h, flags);
-            if (funclet(h.take())) {
-                return true;
-            }
+            recordCatch(h.take());
             for (unsigned k = 0; k < ((flags >> 4) & 3); ++k) {
                 auto pc = (flags & 8) ? f.begin + h.packed() : h.take();
-                if (h.valid && inside(pc)) {
-                    return true;
-                }
+                pad |= inside(pc);
             }
         }
-        return false;
+        return h.valid;
     }
-    bool compressed(HandlerReader info) const {
+    bool compressed(HandlerReader info) {
         auto flags = info.take(1);
         if (!(flags & 16)) {
             return false;
@@ -552,24 +533,34 @@ struct ExceptionTargets {
             if (!map.valid) {
                 return false;
             }
-            if (handlers({image, addr})) {
-                return true;
+            if (!handlers({image, addr})) {
+                return false;
             }
         }
-        return false;
+        return map.valid;
     }
-    bool classic(HandlerReader info) const {
+    void unwindActions(uint32_t actions, uint32_t states) {
+        for (unsigned i = 0; actions && i < states; ++i) {
+            HandlerReader at{image, uint64_t(actions) + i * 8 + 4};
+            auto action = at.take();
+            if (action && image.executable(action)) {
+                seeds.push_back(action);
+            }
+        }
+    }
+    bool classic(HandlerReader info, bool imported) {
         auto magic = info.take() & 0x1fffffff;
-        if (magic < 0x19930520 || magic > 0x19930522) {
+        if (!imported && (magic < 0x19930520 || magic > 0x19930522)) {
             return false;
         }
-        info.take();
-        info.take();
+        auto states = info.take();
+        auto actions = info.take();
         auto count = info.take();
         auto map = info.take();
-        if (count > 1024) {
+        if (!info.valid || states > 4096 || count > 1024) {
             return false;
         }
+        unwindActions(actions, states);
         for (unsigned i = 0; i < count; ++i) {
             HandlerReader tries{image, uint64_t(map) + 20 * i + 12};
             auto n = tries.take();
@@ -579,44 +570,68 @@ struct ExceptionTargets {
             }
             for (unsigned k = 0; k < n; ++k) {
                 HandlerReader at{image, uint64_t(base) + 20 * k + 12};
-                if (funclet(at.take())) {
-                    return true;
-                }
+                recordCatch(at.take());
             }
         }
-        return false;
+        return true;
     }
-    bool hasPad() const {
-        if (f.parent || !f.unwind) {
-            return false;
-        }
-        auto base = f.unwind & ~1u;
-        auto bytes = image.bytes(base, 4);
-        if (bytes.empty() || !(bytes[0] & 24)) {
-            return false;
-        }
-        HandlerReader data{image, uint64_t(base) + 4 + 2 * ((bytes[2] + 1) & ~1)};
-        auto handler = data.take();
-        auto info = data.take();
-        if (!data.valid || !info) {
-            return false;
-        }
+    bool parseMetadata(HandlerReader data, uint32_t handler, uint32_t info) {
         if (info <= 512) {
             return scopes(data, info);
         }
         HandlerReader thunk{image, handler};
         if (thunk.take(2) == 0x25ff) {
             auto slot = handler + 6 + thunk.take();
-            for (auto& imp : image.imports) {
-                if (imp.slot == slot && (imp.name.contains("CxxFrameHandler4") ||
-                                         imp.name.contains("GSHandlerCheck_EH4"))) {
+            for (const auto& imp : image.imports) {
+                if (imp.slot != slot || imp.name.empty()) {
+                    continue;
+                }
+                if (imp.name.contains("CxxFrameHandler4") ||
+                    imp.name.contains("GSHandlerCheck_EH4")) {
                     return compressed({image, info});
                 }
+                return (imp.name.contains("CxxFrameHandler") ||
+                        imp.name.contains("GSHandlerCheck_EH")) &&
+                       classic({image, info}, true);
             }
         }
-        return classic({image, info});
+        return classic({image, info}, false);
+    }
+    void parse() {
+        if (f.parent || !f.unwind) {
+            return;
+        }
+        auto base = f.unwind & ~1u;
+        auto bytes = image.bytes(base, 4);
+        if (bytes.empty() || !(bytes[0] & 24)) {
+            return;
+        }
+        HandlerReader data{image, uint64_t(base) + 4 + 2 * ((bytes[2] + 1) & ~1)};
+        auto handler = data.take();
+        if (!data.valid) {
+            return;
+        }
+        seeds.push_back(handler);
+        auto info = data.take();
+        // Reject the whole map on malformed metadata. The personality thunk is independent.
+        if (!data.valid || !info || !parseMetadata(data, handler, info)) {
+            seeds.resize(1);
+            pad = false;
+        }
+    }
+    bool hasPad() {
+        checkPads = true;
+        parse();
+        return pad;
     }
 };
+void Search::handlers(const Function& f) {
+    ExceptionTargets targets{image, f};
+    targets.parse();
+    for (auto target : targets.seeds) {
+        seed(target);
+    }
+}
 struct InteriorSearch {
     Search search;
     std::span<const Function> functions;
@@ -793,13 +808,23 @@ struct InteriorSearch {
             }
         }
     }
+    void includeRuntime(std::span<const uint32_t> extra) {
+        for (auto pc : extra) {
+            auto dest = containing(pc);
+            if (dest && (dest->parent || pc != dest->begin)) {
+                wanted[root(*dest)].insert(pc);
+                tables.erase(pc);
+            }
+        }
+    }
     bool accepted(uint32_t pc) const {
         auto dest = containing(pc);
         return dest && !tables.contains(pc) && search.boundary(*dest, pc);
     }
 };
 } // namespace
-InnerEntries innerEntries(const Image& image, std::span<const Function> functions) {
+InnerEntries innerEntries(const Image& image, std::span<const Function> functions,
+                          std::span<const uint32_t> extra) {
     InteriorSearch scan{{image, {}, {}, {}}, functions, {}, {}, {}, {}, {}, {}};
     std::map<uint32_t, std::vector<Function>> parts;
     for (auto& f : functions) {
@@ -815,6 +840,7 @@ InnerEntries innerEntries(const Image& image, std::span<const Function> function
         scan.scan(f, it == parts.end() ? std::span<const Function>{}
                                        : std::span<const Function>(it->second));
     }
+    scan.includeRuntime(extra);
     for (auto& [owner, entries] : scan.wanted) {
         auto f = scan.containing(owner);
         if (f && ExceptionTargets{image, *f}.hasPad()) {
@@ -843,9 +869,48 @@ bool Instruction::terminal() const {
     return op.meta.category == ZYDIS_CATEGORY_RET || op.meta.category == ZYDIS_CATEGORY_UNCOND_BR ||
            op.mnemonic == ZYDIS_MNEMONIC_INT3 || op.mnemonic == ZYDIS_MNEMONIC_UD2;
 }
-std::vector<Function> discover(const Image& image) {
+// Include even cases after an indirect jump. This audit is intentionally linear:
+// a bad byte in an extent must not hide a later call to an unregistered leaf.
+static void sweep(const Image& image, const Function& f, auto&& report) {
+    auto bytes = image.bytes(f.begin, f.end - f.begin);
+    Instruction ins;
+    while (!bytes.empty()) {
+        if (!ins.decode(bytes)) {
+            bytes = bytes.subspan(1);
+            continue;
+        }
+        auto target = ins.target(f.end - bytes.size());
+        if (target && (target < f.begin || target >= f.end) && image.executable(target)) {
+            report(target);
+        }
+        bytes = bytes.subspan(ins.op.length);
+    }
+}
+EscapingTargets escapingTargets(const Image& image, std::span<const Function> functions) {
+    std::vector<Function> sorted(functions.begin(), functions.end());
+    std::ranges::sort(sorted, {}, &Function::begin);
+    EscapingTargets result;
+    for (const auto& f : sorted) {
+        sweep(image, f, [&](uint32_t target) {
+            auto it = std::ranges::lower_bound(sorted, target, {}, &Function::begin);
+            if (it != sorted.end() && it->begin == target) {
+                return;
+            }
+            auto within = it != sorted.begin() && target < std::prev(it)->end;
+            (within ? result.interior : result.uncovered).insert(target);
+        });
+    }
+    return result;
+}
+std::vector<Function> discoverSeeds(const Image& image, std::span<const uint32_t> extra) {
     Search search{image, {}, {}, {}};
-    search.seeds();
+    search.seeds(extra);
+    search.follow();
+    return std::move(search.found);
+}
+std::vector<Function> discover(const Image& image, std::span<const uint32_t> extra) {
+    Search search{image, {}, {}, {}};
+    search.seeds(extra);
     search.close();
     search.padding();
     if (!search.pending.empty()) {
