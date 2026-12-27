@@ -279,11 +279,13 @@ class TitleDrives {
     std::optional<Parent> resolve(std::string path, bool writing, bool pattern = false) {
         auto parts = parse(std::move(path));
         if (!parts) {
+            errno = ENOENT;
             error(3);
             return {};
         }
         auto& root = mounts_.at(parts->letter);
         if (writing && (!root.writable || parts->components.empty())) {
+            errno = EACCES;
             error(5);
             return {};
         }
@@ -695,14 +697,41 @@ class TitleDrives {
         }
         return unlinkat(fd, leaf, op == 2 ? AT_REMOVEDIR : 0) ? failure() : 1;
     }
-    template <class C> static int move(const C* existing, const C* dest, uint32_t options) {
+    static int renameExclusive(const Parent& src, const Parent& dst, bool allowCaseChange) {
+        auto from = src.leaf.c_str();
+        auto to = dst.leaf.c_str();
+        if (!renameatx_np(src.folder.fd, from, dst.folder.fd, to, RENAME_EXCL)) {
+            return 0;
+        }
+        auto reason = errno;
+        if (reason != ENOTSUP && !(allowCaseChange && reason == EEXIST)) {
+            return -1;
+        }
+        // Some volumes lack RENAME_EXCL. A dangling destination symlink still
+        // counts as a collision, and only Win32 allows case-only renames.
+        struct stat target{}, source{};
+        if (!fstatat(dst.folder.fd, to, &target, AT_SYMLINK_NOFOLLOW)) {
+            if (!allowCaseChange || target.st_nlink != 1 ||
+                fstatat(src.folder.fd, from, &source, AT_SYMLINK_NOFOLLOW) ||
+                source.st_dev != target.st_dev || source.st_ino != target.st_ino) {
+                errno = EEXIST;
+                return -1;
+            }
+        } else if (errno != ENOENT) {
+            return -1;
+        }
+        return renameat(src.folder.fd, from, dst.folder.fd, to);
+    }
+    template <class C, bool win32 = true>
+    static int move(const C* existing, const C* dest, uint32_t options) {
         auto src = current().resolve(utf8(existing), true);
         auto dst = current().resolve(utf8(dest), true);
         if (!src || !dst) {
             return 0;
         }
-        int result = renameatx_np(src->folder.fd, src->leaf.c_str(), dst->folder.fd,
-                                  dst->leaf.c_str(), (options & 1) ? 0 : RENAME_EXCL);
+        int result = (options & 1) ? renameat(src->folder.fd, src->leaf.c_str(), dst->folder.fd,
+                                              dst->leaf.c_str())
+                                   : renameExclusive(*src, *dst, win32);
         if (result && errno == EEXIST) {
             return error(183);
         }
@@ -1092,7 +1121,162 @@ class TitleDrives {
     }
     template <class C> static int renamePath(const C* from, const C* to) {
         errno = 0;
-        return crtResult(move(from, to, 0));
+        return crtResult(move<C, false>(from, to, 0));
+    }
+    template <class C> static int setDirectory(const C* name) {
+        auto& self = current();
+        auto parsed = self.parse(utf8(name));
+        if (!parsed) {
+            return crtError(ENOENT);
+        }
+        auto where = self.resolve(windowsPath(*parsed), false);
+        if (!where) {
+            return crtError(ENOENT);
+        }
+        Descriptor folder(openat(where->folder.fd, where->leaf.c_str(), directory));
+        if (folder.fd < 0) {
+            return crtError(errno);
+        }
+        // Guest chdir must not redirect the launcher's relative paths.
+        std::scoped_lock guard(self.lock_);
+        self.working_ = std::move(*parsed);
+        return 0;
+    }
+    static std::string workingPath() {
+        auto& self = current();
+        std::scoped_lock guard(self.lock_);
+        return windowsPath(self.working_);
+    }
+    template <class C>
+    static C* pathBuffer(C* out, size_t capacity, const std::basic_string<C>& value) {
+        if (!out) {
+            auto size = std::max(capacity, value.size() + 1);
+            out = static_cast<C*>(std::malloc(size * sizeof(C)));
+            if (!out) {
+                guestErrno = ENOMEM;
+                return nullptr;
+            }
+        } else if (capacity <= value.size()) {
+            if (capacity) {
+                *out = 0;
+            }
+            guestErrno = ERANGE;
+            return nullptr;
+        }
+        std::copy_n(value.c_str(), value.size() + 1, out);
+        return out;
+    }
+    template <class C> static C* getDirectory(C* out, int size) {
+        if (out && size <= 0) {
+            guestErrno = EINVAL;
+            return nullptr;
+        }
+        return pathBuffer(out, std::max(size, 0), units<C>(workingPath()));
+    }
+    static char* crtFullPath(char* out, const char* name, size_t size) {
+        if (!name) {
+            guestErrno = EINVAL;
+            return nullptr;
+        }
+        std::string path(name);
+        if (!path.starts_with('/') && !path.starts_with('\\') &&
+            !(path.size() > 1 && path[1] == ':')) {
+            std::ranges::replace(path, '\\', '/');
+            path = workingPath() + '/' + path;
+        }
+        return pathBuffer(out, out ? size : 0, path);
+    }
+    template <class C> using Part = std::pair<C*, size_t>;
+    template <class C> static auto pathParts(std::basic_string_view<C> path) {
+        size_t drive = path.size() > 1 && path[1] == ':' ? 2 : 0;
+        const C separators[]{'/', '\\', 0};
+        auto name = std::max(drive, path.find_last_of(separators) + 1);
+        auto extension = path.rfind('.');
+        if (extension == path.npos || extension < name) {
+            extension = path.size();
+        }
+        return std::array{path.substr(0, drive), path.substr(drive, name - drive),
+                          path.substr(name, extension - name), path.substr(extension)};
+    }
+    template <class C>
+    static int splitPath(const C* path, C* drive, size_t drives, C* dir, size_t dirs, C* file,
+                         size_t files, C* ext, size_t exts) {
+        std::array<Part<C>, 4> outputs{{{drive, drives}, {dir, dirs}, {file, files}, {ext, exts}}};
+        auto fail = [&](int code) {
+            for (auto [dst, size] : outputs) {
+                if (dst && size) {
+                    *dst = 0;
+                }
+            }
+            return guestErrno = code;
+        };
+        auto invalidPair = [](Part<C> part) { return bool(part.first) != bool(part.second); };
+        if (!path || std::ranges::any_of(outputs, invalidPair)) {
+            return fail(EINVAL);
+        }
+        auto parts = pathParts<C>(path);
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            auto [dst, size] = outputs[i];
+            if (!dst) {
+                continue;
+            }
+            if (parts[i].size() >= size) {
+                return fail(ERANGE);
+            }
+            *std::ranges::copy(parts[i], dst).out = 0;
+        }
+        return 0;
+    }
+    template <class C> static void splitLegacy(const C* path, C* drive, C* dir, C* file, C* ext) {
+        splitPath(path, drive, drive ? SIZE_MAX : 0, dir, dir ? SIZE_MAX : 0, file,
+                  file ? SIZE_MAX : 0, ext, ext ? SIZE_MAX : 0);
+    }
+    template <class C>
+    static int makePath(C* out, size_t size, const C* drive, const C* dir, const C* file,
+                        const C* ext) {
+        if (!out || !size) {
+            return guestErrno = EINVAL;
+        }
+        std::basic_string<C> value;
+        if (drive && *drive) {
+            value += *drive;
+            value += ':';
+        }
+        if (dir && *dir) {
+            value += dir;
+            if (value.back() != '/' && value.back() != '\\') {
+                value += '\\';
+            }
+        }
+        if (file) {
+            value += file;
+        }
+        if (ext && *ext) {
+            if (*ext != '.') {
+                value += '.';
+            }
+            value += ext;
+        }
+        return pathBuffer(out, size, value) ? 0 : guestErrno;
+    }
+    template <class C>
+    static void makeLegacy(C* out, const C* drive, const C* dir, const C* file, const C* ext) {
+        makePath(out, SIZE_MAX, drive, dir, file, ext);
+    }
+    static void bindPaths(Host& host) {
+        host.bind("_chdir", "i>w", setDirectory<char>);
+        host.bind("_wchdir", "i>w", setDirectory<char16_t>);
+        host.bind("_getcwd", "iw>i", getDirectory<char>);
+        host.bind("_wgetcwd", "iw>i", getDirectory<char16_t>);
+        host.bind("_fullpath", "iii>i", crtFullPath);
+        host.bind("_splitpath", "iiiii>v", splitLegacy<char>);
+        host.bind("_wsplitpath", "iiiii>v", splitLegacy<char16_t>);
+        host.bind("_splitpath_s", "iiiiiiiii>w", splitPath<char>);
+        host.bind("_wsplitpath_s", "iiiiiiiii>w", splitPath<char16_t>);
+        host.bind("_makepath", "iiiii>v", makeLegacy<char>);
+        host.bind("_wmakepath", "iiiii>v", makeLegacy<char16_t>);
+        host.bind("_makepath_s", "iiiiii>w", makePath<char>);
+        host.bind("_wmakepath_s", "iiiiii>w", makePath<char16_t>);
     }
     static uint32_t tempPath(uint32_t capacity, char16_t* path) {
         if (capacity < 4) {
@@ -1235,6 +1419,7 @@ class TitleDrives {
         bindFileInfo(host);
         bindSearch(host);
         bindCrtSearch(host);
+        bindPaths(host);
         host.bind("CreateFileW", "iwwiwwi>i", wide);
         host.bind("CreateFileA", "iwwiwwi>i", ascii);
         host.bind("ReadFile", "iiwii>w", transfer<false>);
