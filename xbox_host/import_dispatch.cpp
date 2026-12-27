@@ -681,7 +681,41 @@ struct ImportHistory {
         uint32_t calls = 0;
         std::atomic_uint64_t dispatched = 0;
         Clock::time_point nextReport{};
-        void dispatch(uint32_t rva) {
+        // A final job decrement tail-calls the SetEvent thunk. Its stack return
+        // address names the caller's caller, so retain the previous dispatch.
+        static constexpr size_t eventSlots = 4096;
+        static inline std::array<std::atomic_uint64_t, eventSlots> producers{};
+        uint32_t waiting = 0;
+        // A worker can iterate for seconds without any import. Capture one
+        // short sequence of calls, never the guest data or stack contents.
+        uint32_t uninterrupted = 0;
+        std::array<uint32_t, 40> sample{};
+        void sampleDispatch(uint32_t rva) {
+            constexpr uint32_t period = 1u << 28;
+            auto offset = uninterrupted % period;
+            if (uninterrupted < period || offset >= sample.size()) {
+                return;
+            }
+            sample[offset] = rva;
+            if (offset + 1 == sample.size()) {
+                std::string sequence;
+                for (auto target : sample) {
+                    sequence += std::format(" {:x}", target);
+                }
+                std::fprintf(stderr, "guest loop tid=%u calls=%u sequence:%s\n", tid, uninterrupted,
+                             sequence.c_str());
+            }
+        }
+        void dispatch(uint32_t rva, const GuestCpu& cpu) {
+            if ((++uninterrupted & 0x0fffffffu) < sample.size()) {
+                sampleDispatch(rva);
+            }
+            if (rva == 0x5930) {
+                auto id = uint32_t(cpu.r[1]);
+                auto previous = uint32_t(dispatched.load(std::memory_order_relaxed));
+                producers[(id >> 2) % eventSlots].store((uint64_t(id) << 32) | previous,
+                                                        std::memory_order_relaxed);
+            }
             dispatched.store((uint64_t(++calls) << 32) | rva, std::memory_order_relaxed);
         }
         bool inHost = false, reported = false;
@@ -694,6 +728,8 @@ struct ImportHistory {
             tid = uint32_t(guest_load(cpu.gs + 0x48, 32));
             image = base;
             caller = address - base <= UINT32_MAX ? uint32_t(address - base) : 0;
+            uninterrupted = 0;
+            waiting = uint32_t(cpu.r[1]);
             dispatched.store(0, std::memory_order_relaxed);
             inHost = true;
             reported = false;
@@ -742,7 +778,14 @@ struct ImportHistory {
             auto index = thread.index;
             bool inside = thread.inHost;
             auto last = thread.dispatched.load(std::memory_order_relaxed);
+            auto waiting = thread.waiting;
+            auto producer = Transition::producers[(waiting >> 2) % Transition::eventSlots].load(
+                std::memory_order_relaxed);
             guard.unlock();
+            if (inside && waiting && uint32_t(producer >> 32) == waiting) {
+                std::fprintf(stderr, "guest event tid=%u caller=%#x handle=%#x producer=%#x\n", tid,
+                             caller, waiting, uint32_t(producer));
+            }
             std::fprintf(stderr,
                          "guest quiet tid=%u %s=%s return_rva=%#x last_guest=%#x calls=%u\n", tid,
                          inside ? "in" : "after", label(index, names, methods).c_str(), caller,
@@ -901,7 +944,7 @@ int Host::dispatch(GuestCpu& cpu, uint64_t target) {
     auto rva = target - reinterpret_cast<uint64_t>(interface_.image);
     if (auto function = primary_.find(rva)) {
         if (diagnose_ && history.transition) {
-            history.transition->dispatch(uint32_t(rva));
+            history.transition->dispatch(uint32_t(rva), cpu);
         }
         auto code = function(&interface_, &cpu);
         if (code < -1 && diagnose_) {

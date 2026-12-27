@@ -681,11 +681,28 @@ class VirtualMemory {
                 resize(host, 0, std::min(maximum, pages + step));
             }
         }
+        void reportIdlePool(Host& host, const Watch& seen) {
+            if (!host.diagnostic() || Clock::now() < report ||
+                calls.load(std::memory_order_relaxed) != seen.calls) {
+                return;
+            }
+            report = Clock::now() + std::chrono::seconds(5);
+            auto base = host.address(0);
+            std::fprintf(
+                stderr,
+                "stream idle: used_mib=%llu free_pages=%u budget_mib=%llu refused=%u "
+                "wait=%u forced=%u scatters=%llu\n",
+                guest_load(base + used, 64) >> 20, unsigned(guest_load(base + freeList + 8, 32)),
+                guest_load(base + budget, 64) >> 20, unsigned(guest_load(base + refused, 8)),
+                unsigned(guest_load(base + waits, 8)), unsigned(guest_load(base + forced, 8)),
+                seen.calls);
+        }
         bool inspect(Host& host, Watch& seen) {
             std::scoped_lock lock(growth);
             if (!pages) {
                 return true;
             }
+            reportIdlePool(host, seen);
             bool full = guest_load(host.address(refused), 8) &&
                         guest_load(host.address(used), 64) / granule + 2 * step > pages;
             if (seen.starved(Clock::now(), calls.load(std::memory_order_relaxed),
