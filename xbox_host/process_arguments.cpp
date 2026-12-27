@@ -4,10 +4,13 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <set>
 
 namespace martini::xbox {
+extern thread_local int guestErrno;
+int invalidProcessParameter(int error);
 namespace {
 template <class Char> using Text = std::basic_string<Char>;
 template <class Char> Text<Char> convert(const std::string& value) {
@@ -17,8 +20,28 @@ template <class Char> Text<Char> convert(const std::string& value) {
         return std::filesystem::path(value).u16string();
     }
 }
+// CRT quoting is distinct from Win32's always-quoted executable filename.
+std::string quoteArgument(std::string_view value) {
+    if (!value.empty() && value.find_first_of(" \t\"") == std::string_view::npos) {
+        return std::string(value);
+    }
+    std::string result(1, '"');
+    size_t slashes = 0;
+    for (char ch : value) {
+        if (ch == '\\') {
+            ++slashes;
+            continue;
+        }
+        result.append(ch == '"' ? 2 * slashes + 1 : slashes, '\\');
+        result.push_back(ch);
+        slashes = 0;
+    }
+    result.append(2 * slashes, '\\');
+    result.push_back('"');
+    return result;
+}
 template <class Char> struct Parameters {
-    Text<Char> executable, command, empty;
+    Text<Char> executable, command, crtCommand, empty;
     std::array<Char*, 2> args;
     Char** argv = args.data();
     Char* program;
@@ -28,12 +51,11 @@ template <class Char> struct Parameters {
     Char** env = nullptr;
     std::set<Text<Char>> cache;
     explicit Parameters(const std::string& name)
-        : executable(convert<Char>(name)), command(convert<Char>("\"" + name + "\"")),
-          args{executable.data(), nullptr}, program(executable.data()), cmd(command.data()) {}
+        : executable(convert<Char>(name)),
+          command(convert<Char>("\"" + name.substr(name.find_last_of("/\\") + 1) + "\"")),
+          crtCommand(convert<Char>(quoteArgument(name))), args{executable.data(), nullptr},
+          program(executable.data()), cmd(crtCommand.data()) {}
     void initialize(const std::map<std::string, std::string>& values) {
-        if (env) {
-            return;
-        }
         for (auto& [key, value] : values) {
             strings.push_back(convert<Char>(key + "=" + value));
         }
@@ -74,11 +96,7 @@ class ProcessArguments {
                                     [&](const auto& pair) { return sameName(pair.first, name); });
     }
     template <class Char> static Char*** environment() {
-        auto& self = current();
-        std::scoped_lock lock(self.lock_);
-        auto& params = parameters<Char>();
-        params.initialize(self.values_);
-        return &params.env;
+        return &parameters<Char>().env;
     }
     template <class Char> static const Char* get(const Char* name) {
         if (!name || !*name) {
@@ -98,6 +116,10 @@ class ProcessArguments {
         }
     }
     template <class Char> static uint32_t query(const Char* name, Char* out, uint32_t count) {
+        if (!name) {
+            ThreadEnvironment::setError(87);
+            return 0;
+        }
         const Char* value = get(name);
         if (!value) {
             ThreadEnvironment::setError(203);
@@ -108,7 +130,6 @@ class ProcessArguments {
             return n + 1;
         }
         std::copy_n(value, n + 1, out);
-        ThreadEnvironment::setError(0);
         return n;
     }
     template <class Char> static uint32_t set(const Char* name, const Char* value) {
@@ -139,6 +160,59 @@ class ProcessArguments {
             return 0;
         }
     }
+    static int readVariable(size_t* length, char* out, size_t capacity, const char* name) {
+        if (!length || !name || ((out == nullptr) != (capacity == 0))) {
+            return invalidProcessParameter(22);
+        }
+        auto value = get(name);
+        *length = value ? std::strlen(value) + 1 : 0;
+        if (!out) {
+            return 0;
+        }
+        if (!value || *length > capacity) {
+            *out = 0;
+            return value ? invalidProcessParameter(34) : 0;
+        }
+        std::memcpy(out, value, *length);
+        return 0;
+    }
+    static int copyVariable(char** out, size_t* length, const char* name) {
+        if (!out || !name) {
+            return invalidProcessParameter(22);
+        }
+        auto value = get(name);
+        auto size = value ? std::strlen(value) + 1 : 0;
+        *out = nullptr;
+        if (value) {
+            *out = static_cast<char*>(std::malloc(size));
+            if (!*out) {
+                return guestErrno = 12;
+            }
+            std::memcpy(*out, value, size);
+        }
+        if (length) {
+            *length = size;
+        }
+        return 0;
+    }
+    template <class Char> static int put(const Char* key, const Char* value) {
+        if (!value || !set<Char>(key, *value ? value : nullptr)) {
+            return invalidProcessParameter(22);
+        }
+        return 0;
+    }
+    template <class Char> static int assignment(const Char* entry) {
+        if (entry) {
+            std::basic_string_view<Char> text(entry);
+            auto split = text.find('=');
+            if (split != text.npos) {
+                Text<Char> name(text.substr(0, split));
+                return put(name.c_str(), entry + split + 1) ? -1 : 0;
+            }
+        }
+        invalidProcessParameter(22);
+        return -1;
+    }
     template <class Char> static void bindText(Host& host) {
         constexpr bool wide = std::is_same_v<Char, char16_t>;
         host.bind(
@@ -150,16 +224,18 @@ class ProcessArguments {
             wide ? "__p__wpgmptr" : "__p__pgmptr", ">i",
             +[]() { return &parameters<Char>().program; });
         host.bind(
-            wide ? "__p__wcmdln" : "__p__acmdln", ">i", +[]() { return &parameters<Char>().cmd; });
-        host.bind(
-            wide ? "_configure_wide_argv" : "_configure_narrow_argv", "w>w", +[](uint32_t mode) {
-                auto& args = parameters<Char>();
-                if (mode > 2) {
-                    return 22;
+            wide ? "_get_wpgmptr" : "_get_pgmptr", "i>w", +[](Char** out) {
+                if (!out) {
+                    return invalidProcessParameter(22);
                 }
-                args.argv = args.args.data();
+                *out = parameters<Char>().executable.data();
                 return 0;
             });
+        host.bind(
+            wide ? "__p__wcmdln" : "__p__acmdln", ">i", +[]() { return &parameters<Char>().cmd; });
+        host.bind(
+            wide ? "_configure_wide_argv" : "_configure_narrow_argv", "w>w",
+            +[](uint32_t) { return 0; });
         host.bind(
             wide ? "_get_wide_winmain_command_line" : "_get_narrow_winmain_command_line", ">i",
             +[]() { return parameters<Char>().empty.data(); });
@@ -168,28 +244,17 @@ class ProcessArguments {
     template <class Char> static void bindEnvironment(Host& host) {
         constexpr bool wide = std::is_same_v<Char, char16_t>;
         host.bind(
-            wide ? "_initialize_wide_environment" : "_initialize_narrow_environment", ">w", +[]() {
-                try {
-                    environment<Char>();
-                    return 0;
-                } catch (...) {
-                    return 12;
-                }
-            });
+            wide ? "_initialize_wide_environment" : "_initialize_narrow_environment", ">w",
+            +[]() { return 0; });
         host.bind(wide ? "__p__wenviron" : "__p__environ", ">i", environment<Char>);
         host.bind(
             wide ? "_get_initial_wide_environment" : "_get_initial_narrow_environment", ">i",
-            +[]() { return *environment<Char>(); });
+            +[]() { return parameters<Char>().entries.data(); });
         host.bind(wide ? "_wgetenv" : "getenv", "i>i", get<Char>);
         host.bind(wide ? "GetEnvironmentVariableW" : "GetEnvironmentVariableA", "iiw>w",
                   query<Char>);
-        host.bind(
-            wide ? "_wputenv_s" : "_putenv_s", "ii>w", +[](const Char* key, const Char* value) {
-                if (!value || !set<Char>(key, *value ? value : nullptr)) {
-                    return 22;
-                }
-                return 0;
-            });
+        host.bind(wide ? "_wputenv_s" : "_putenv_s", "ii>w", put<Char>);
+        host.bind(wide ? "_wputenv" : "_putenv", "i>w", assignment<Char>);
         host.bind(wide ? "SetEnvironmentVariableW" : "SetEnvironmentVariableA", "ii>w", set<Char>);
     }
 
@@ -201,12 +266,25 @@ class ProcessArguments {
                 values_[name] = value;
             }
         }
+        // The initial environment arrays are snapshots, independent of subsequent guest writes.
+        narrow_.initialize(values_);
+        wide_.initialize(values_);
         bindText<char>(host);
         bindText<char16_t>(host);
+        host.bind("getenv_s", "iiii>w", readVariable);
+        host.bind("_dupenv_s", "iii>w", copyVariable);
         host.bind("__p___argc", ">i", +[]() { return &current().argc_; });
         host.bind("_set_app_type", "w>v", +[](int type) { current().appType_ = type; });
         host.bind("_query_app_type", ">w", +[]() { return current().appType_; });
         host.bind("__p__fmode", ">i", +[]() { return &current().fileMode_; });
+        host.bind(
+            "_get_fmode", "i>w", +[](int* out) {
+                if (!out) {
+                    return invalidProcessParameter(22);
+                }
+                *out = current().fileMode_;
+                return 0;
+            });
         host.bind("__p__commode", ">i", +[]() { return &current().commitMode_; });
         host.bind(
             "_set_fmode", "w>w", +[](int mode) {

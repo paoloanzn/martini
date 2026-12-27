@@ -405,6 +405,7 @@ void bindClock(Host& host) {
     host.bind("GetCurrentThread", ">i", +[]() { return UINT64_MAX - 1; });
 }
 } // namespace
+extern thread_local int guestErrno;
 void captureExceptionContext(void* out);
 class FunctionTables;
 std::shared_ptr<FunctionTables> makeFunctionTables();
@@ -533,14 +534,7 @@ class ProcessStartup {
         stop(3);
     }
     static void invalid() {
-        auto callback = current().invalid_.load();
-        if (!callback) {
-            stop(0xc0000417);
-            return;
-        }
-        if (!ThreadEnvironment::currentHost().invokeAddress(callback, std::array<uint64_t, 5>{})) {
-            stop(0xc0000417);
-        }
+        badParameter(22);
     }
     std::set<uint64_t> randomHandles_;
     uint64_t nextRandom_ = 0x60000000;
@@ -666,6 +660,13 @@ class ProcessStartup {
     }
 
   public:
+    static int badParameter(int error) {
+        guestErrno = error;
+        if (auto callback = current().invalid_.load()) {
+            ThreadEnvironment::currentHost().invokeAddress(callback, std::array<uint64_t, 5>{});
+        }
+        return error;
+    }
     static FunctionTables& tables() {
         return *current().functionTables_;
     }
@@ -709,6 +710,9 @@ class ProcessStartup {
         std::free(quick_.first);
     }
 };
+int invalidProcessParameter(int error) {
+    return ProcessStartup::badParameter(error);
+}
 FunctionTables& currentFunctionTables() {
     return ProcessStartup::tables();
 }
