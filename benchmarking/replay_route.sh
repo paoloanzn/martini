@@ -1,5 +1,5 @@
 #!/bin/bash
-# A launch always gets a fresh copy. Only a separate, untimed launch may dump the corpus.
+# Benchmarks get fresh save copies. Interactive play resumes its own copy.
 set -euo pipefail
 umask 077
 if (( $# < 5 )); then
@@ -326,7 +326,9 @@ elif mode=='hybrid-play':
     print('Playing from copied save:',data,flush=True)
     with TemporaryDirectory(dir=out,prefix='session-') as tmp:
         stage=hybrid_lift(Path(tmp)/'lift')
-        cmd=protect+['/bin/bash',script,'--hardware-rays','--console','series-s','--lifted',stage,exe]
+        # The 16 GB preset otherwise enables memory dumps and frame logging.
+        play_source=source.replace('BAREMETAL_TRACE_FRAME_TIME=3','')
+        cmd=protect+['/bin/bash','-c',play_source,script,'--hardware-rays','--console','series-s','--lifted',stage,exe]
         raise SystemExit(subprocess.run(cmd,cwd=ref,env=env).returncode)
 elif mode=='hybrid':
     lift=hybrid_lift(out/'hybrid-lift')
