@@ -38,7 +38,16 @@ std::shared_ptr<ProcessStartup> bindStartup(Host& host);
 std::shared_ptr<WaitHandles> bindWaits(Host& host);
 namespace {
 constexpr uint64_t trapBase = 0xfffe000000000000ULL;
-constexpr uint64_t thunkBase = 0xffff000000000000ULL;
+// rt_host.c's imp_area: guest code treats imported functions as aligned,
+// readable addresses. Every address within a slot names the same binding.
+constexpr size_t importStride = 16;
+alignas(importStride) std::array<std::array<uint8_t, importStride>, 16384> importArea{};
+uint64_t thunk(size_t index) {
+    return reinterpret_cast<uint64_t>(importArea[index].data());
+}
+size_t importIndex(uint64_t target) {
+    return (target - thunk(0)) / importStride;
+}
 constexpr std::array<unsigned, 4> win64 = {1, 2, 8, 9};
 ffi_type* type(char ch) {
     switch (ch) {
@@ -102,7 +111,9 @@ void Binding::invoke(GuestCpu& cpu) {
     ffi_call(&cif_, function_, &result, pointers.data());
     activeCaller = previous;
     const char ret = signature_.back();
-    if (floating(ret)) {
+    if (ret == 'f') {
+        std::memcpy(&cpu.x[0].f[0], &result, sizeof(float));
+    } else if (ret == 'd') {
         cpu.x[0].q[0] = result;
     } else if (ret != 'v') {
         cpu.r[0] = result;
@@ -153,8 +164,11 @@ void Host::finishThread() {
     environment_->finishThread();
 }
 uint64_t Host::registerNative(std::string_view signature, NativeFunction function) {
+    if (bindings_.size() == importArea.size()) {
+        throw std::length_error("too many imports");
+    }
     bindings_.emplace_back(signature, function);
-    return thunkBase + bindings_.size() - 1;
+    return thunk(bindings_.size() - 1);
 }
 void Host::bindNative(std::string name, std::string_view signature, NativeFunction function) {
     if (names_.contains(name)) {
@@ -505,7 +519,7 @@ uint64_t Host::exportTarget(uint64_t base, std::string_view name, uint32_t ordin
         if (reinterpret_cast<uint64_t>(header.data()) == base) {
             name = systemSymbol(key, name, ordinal);
             auto it = names_.find(name);
-            return it == names_.end() ? 0 : thunkBase + it->second;
+            return it == names_.end() ? 0 : thunk(it->second);
         }
     }
     return 0;
@@ -548,7 +562,7 @@ void Host::requireMethods(std::span<uint64_t> slots, std::string_view type) {
     if (std::getenv("MARTINI_INSPECT_METHODS")) {
         std::string populated;
         for (auto target : slots) {
-            populated += target - thunkBase < bindings_.size() ? '1' : '0';
+            populated += importIndex(target) < bindings_.size() ? '1' : '0';
         }
         std::fprintf(stderr, "interface %.*s %s\n", int(type.size()), type.data(),
                      populated.c_str());
@@ -557,8 +571,8 @@ void Host::requireMethods(std::span<uint64_t> slots, std::string_view type) {
         if (!slots[i]) {
             slots[i] = trapBase + traps_.size();
             traps_.push_back({std::string(type), "method " + std::to_string(i), 0});
-        } else if (slots[i] - thunkBase < bindings_.size()) {
-            methodNames_.try_emplace(slots[i] - thunkBase,
+        } else if (importIndex(slots[i]) < bindings_.size()) {
+            methodNames_.try_emplace(importIndex(slots[i]),
                                      std::string(type) + "." + std::to_string(i));
         }
     }
@@ -898,14 +912,14 @@ int Host::dispatchMissing(GuestCpu& cpu, uint64_t target) {
     return 0;
 }
 int Host::dispatchOther(GuestCpu& cpu, uint64_t target) {
-    if (target - thunkBase < bindings_.size()) {
-        auto& binding = bindings_[target - thunkBase];
+    if (auto index = importIndex(target); index < bindings_.size()) {
+        auto& binding = bindings_[index];
         if (!diagnose_) {
             binding.invoke(cpu);
         } else {
-            history.measure(binding, cpu, target - thunkBase, bindings_.size(),
+            history.measure(binding, cpu, index, bindings_.size(),
                             reinterpret_cast<uint64_t>(interface_.image));
-            history.record(target - thunkBase, cpu.r[0], methodNames_);
+            history.record(index, cpu.r[0], methodNames_);
             history.progress(cpu, names_, methodNames_);
         }
         cpu.r[4] += 8;
