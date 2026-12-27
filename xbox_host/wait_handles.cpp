@@ -4,7 +4,10 @@
 
 #include <bit>
 #include <condition_variable>
+#include <format>
 #include <list>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <pthread.h>
 #include <thread>
 #include <utility>
@@ -18,7 +21,30 @@ enum class Kind { automatic, manual, mutex, semaphore, thread };
 uint64_t cpuMask() {
     return UINT64_MAX >> (64 - std::clamp(std::thread::hardware_concurrency(), 1u, 64u));
 }
+// Like host_posix.rs's handle ledger, keep the history on the object, so a
+// long wait can distinguish an absent signal from one another waiter took.
+struct EventHistory {
+    uint64_t sets = 0, coalesced = 0, clears = 0, takes = 0;
+    uint64_t lastSet = 0, lastTake = 0;
+    void change(bool signaled, bool before) {
+        if (signaled) {
+            ++sets;
+            coalesced += before;
+            pthread_threadid_np(nullptr, &lastSet);
+        } else {
+            clears += before;
+        }
+    }
+    void consume() {
+        ++takes;
+        pthread_threadid_np(nullptr, &lastTake);
+    }
+};
 struct Object {
+    std::unique_ptr<EventHistory> history;
+    std::condition_variable_any wake;
+    Object(Kind kind, int32_t count = 0, int32_t limit = 1)
+        : kind(kind), count(count), limit(limit) {}
     Kind kind;
     int32_t count = 0, limit = 1;
     Id owner{};
@@ -39,6 +65,9 @@ struct Object {
             ++count;
         } else if (kind != Kind::manual && kind != Kind::thread) {
             --count;
+            if (history) {
+                history->consume();
+            }
         }
     }
 };
@@ -161,9 +190,21 @@ class WaitHandles {
     friend class Host;
     std::mutex lock_;
     std::condition_variable_any changed_;
+    // Signallers and multi-waiters already share lock_, so a condition variable
+    // under that lock provides the epoch/check-and-sleep ordering of sync.rs.
+    unsigned multiWaiters_ = 0;
+    struct Registration {
+        unsigned& count;
+        bool multiple;
+        Registration(unsigned& n, bool multi) : count(n), multiple(multi) {
+            count += multiple;
+        }
+        ~Registration() {
+            count -= multiple;
+        }
+    };
     uint64_t next_ = 0x20000000;
     std::map<uint64_t, Handle> objects_;
-    std::map<uint64_t, Handle> sections_;
     static WaitHandles& current() {
         return *ThreadEnvironment::currentHost().waits;
     }
@@ -171,12 +212,12 @@ class WaitHandles {
         auto it = objects_.find(id);
         return it == objects_.end() ? Handle{} : it->second;
     }
-    static uint64_t create(Object value) {
+    static uint64_t create(Handle value) {
         auto& self = current();
         std::scoped_lock guard(self.lock_);
         uint64_t id = self.next_;
         self.next_ += 4;
-        self.objects_.emplace(id, std::make_shared<Object>(value));
+        self.objects_.emplace(id, std::move(value));
         return id;
     }
     static uint32_t close(uint64_t id) {
@@ -188,10 +229,26 @@ class WaitHandles {
         return self.objects_.erase(id) ? 1 : error(invalidHandle);
     }
     static uint64_t event(uint64_t, int manual, int initial, uint64_t) {
-        return create({manual ? Kind::manual : Kind::automatic, initial != 0});
+        auto item = std::make_shared<Object>(manual ? Kind::manual : Kind::automatic, initial != 0);
+        if (!manual && current().traceWaits_ && ThreadEnvironment::currentHost().diagnostic()) {
+            item->history = std::make_unique<EventHistory>();
+        }
+        return create(std::move(item));
     }
     static uint32_t change(uint64_t id, bool signaled) {
         return current().setEvent(id, signaled) ? 1 : error(invalidHandle);
+    }
+    // macos/sync.rs: a single wait sleeps on its own object. Multi-waits
+    // must recheck the full set on any signal (host_posix/sync.rs: signalled).
+    void signal(const Handle& item, bool all = false) {
+        if (all) {
+            item->wake.notify_all();
+        } else {
+            item->wake.notify_one();
+        }
+        if (multiWaiters_) {
+            changed_.notify_all();
+        }
     }
     // Metal completions run on a system thread with no guest TEB.
     bool setEvent(uint64_t id, bool signaled) {
@@ -200,9 +257,12 @@ class WaitHandles {
         if (!item || (item->kind != Kind::automatic && item->kind != Kind::manual)) {
             return false;
         }
+        if (item->history) {
+            item->history->change(signaled, item->count != 0);
+        }
         item->count = signaled;
         if (signaled) {
-            changed_.notify_all();
+            signal(item, item->kind == Kind::manual);
         }
         return true;
     }
@@ -210,37 +270,76 @@ class WaitHandles {
         if (initial < 0 || maximum < 1 || initial > maximum) {
             return error(invalidParameter);
         }
-        return create({Kind::semaphore, initial, maximum});
+        return create(std::make_shared<Object>(Kind::semaphore, initial, maximum));
     }
     AsyncPlaces async_;
     steady_clock::time_point retry_{};
+    // Keep diagnostics off the normal semaphore path. Report the first
+    // occurrence of each unmet prerequisite, without logging title pointers.
+    unsigned seenGraph_ = 0;
+    bool inspectGraph_ = std::getenv("MARTINI_INSPECT_PLANES") != nullptr;
+    Handle graphState(unsigned step, const char* name, Handle frame = {}) {
+        if (inspectGraph_ && !(seenGraph_ & (1u << step)) &&
+            ThreadEnvironment::currentHost().diagnostic()) {
+            seenGraph_ |= 1u << step;
+            std::fprintf(stderr, "title async stage=%s\n", name);
+        }
+        return frame;
+    }
     Handle recordedFrame(uint64_t id) {
-        if (!guest_load(async_.byte, 8) || !guest_load(async_.fence, 64) ||
-            !guest_load(async_.context, 64)) {
+        // The title publishes these fields without taking the handles lock.
+        if (!guest_acquire(async_.byte, 8)) {
+            return graphState(0, "single-queue");
+        }
+        if (!guest_acquire(async_.fence, 64)) {
+            return graphState(1, "await-fence");
+        }
+        if (!guest_acquire(async_.context, 64)) {
+            return graphState(2, "await-context");
+        }
+        auto lists = guest_acquire(async_.lists, 64);
+        if (!lists) {
+            return graphState(3, "await-lists");
+        }
+        if (guest_acquire(lists + async_.built, 64) != id) {
+            return graphState(4, "other-semaphore");
+        }
+        auto graph = guest_acquire(async_.graph, 64);
+        if (!graph) {
+            return graphState(5, "await-graph");
+        }
+        if (guest_acquire(graph + async_.first, 16)) {
+            return graphState(6, "building");
+        }
+        if (steady_clock::now() < retry_) {
             return {};
         }
-        auto lists = guest_load(async_.lists, 64);
-        if (!lists || guest_load(lists + async_.built, 64) != id) {
-            return {};
+        auto frame = lookup(guest_acquire(async_.recorded, 64));
+        if (!frame) {
+            return graphState(7, "no-recorded-handle");
         }
-        auto graph = guest_load(async_.graph, 64);
-        if (!graph || guest_load(graph + async_.first, 16) || steady_clock::now() < retry_) {
-            return {};
+        return graphState(8, "frame-end", frame);
+    }
+    void giveBack(const Handle& item) {
+        if (item->kind == Kind::mutex) {
+            unlock(item);
+        } else if (item->kind == Kind::automatic || item->kind == Kind::semaphore) {
+            ++item->count;
+            signal(item);
         }
-        return lookup(guest_load(async_.recorded, 64));
     }
     void finishGraph(std::unique_lock<std::mutex>& lock, uint64_t id) {
         auto frame = recordedFrame(id);
         if (!frame) {
             return;
         }
-        // Observe the count under lock; the title must still consume it on
-        // the next frame, equivalent to BareMetalVI's wait and give_back.
-        bool idle = changed_.wait_for(lock, milliseconds(250),
-                                      [&] { return interrupted_ || frame->available(); });
-        if (idle && !interrupted_) {
-            guest_store(async_.byte, 8, 0);
+        // Wait on the recording thread's semaphore, then return its permit
+        // for the title's own wait. Loading can require the main thread first.
+        bool idle = wait(lock, {&frame, 1}, false, 250) == 0;
+        if (idle) {
+            guest_release(async_.byte, 8, 0);
             retry_ = {};
+            giveBack(frame);
         } else {
             retry_ = steady_clock::now() + seconds(1);
         }
@@ -265,18 +364,18 @@ class WaitHandles {
             *previous = item->count;
         }
         item->count += n;
-        self.changed_.notify_all();
+        self.signal(item, n > 1);
         if (self.async_.byte) {
             self.finishGraph(guard, id);
         }
         return 1;
     }
     static uint64_t mutex(uint64_t, int initial, uint64_t) {
-        Object obj{Kind::mutex};
+        auto obj = std::make_shared<Object>(Kind::mutex);
         if (initial) {
-            obj.take();
+            obj->take();
         }
-        return create(obj);
+        return create(std::move(obj));
     }
     uint32_t unlock(const Handle& item) {
         if (!item || item->kind != Kind::mutex) {
@@ -287,7 +386,7 @@ class WaitHandles {
         }
         if (--item->count == 0) {
             item->owner = {};
-            changed_.notify_all();
+            signal(item);
         }
         return 1;
     }
@@ -317,6 +416,263 @@ class WaitHandles {
         }
         return self.wait(guard, {items.data(), count}, all, ms);
     }
+    const bool traceWaits_ = [] {
+        auto value = std::getenv("MARTINI_TRACE_WAITS");
+        return value && std::string_view(value) == "1";
+    }();
+    // Only the probe reports long waits. Identify synthetic handles and guest
+    // call sites, never the contents of the guest stack or host addresses.
+    static bool snapshot(uint64_t at, auto& value) {
+        mach_vm_size_t size = 0;
+        return mach_vm_read_overwrite(mach_task_self(), at, sizeof(value),
+                                      reinterpret_cast<mach_vm_address_t>(&value),
+                                      &size) == KERN_SUCCESS &&
+               size == sizeof(value);
+    }
+    static uint32_t waitSite(unsigned stackOffset = 0) {
+        uint64_t address = 0;
+        if (!snapshot(Binding::caller().r[4] + stackOffset, address)) {
+            return 0;
+        }
+        auto& host = ThreadEnvironment::currentHost();
+        auto offset = address - host.address(0);
+        return offset < host.mapping().size() ? uint32_t(offset) : 0;
+    }
+    // stream_stop.rs: eight priority rings. The producer reserves the tail
+    // before it publishes a job, so a nonempty ring need not have a ready head.
+    struct RingCursor {
+        uint32_t tail, head;
+    };
+    static std::string pendingJob(Host& host, uint64_t ring, uint32_t head) {
+        auto slot = head & 0x7ffu;
+        auto cell = ring + 8 + 4 * slot;
+        uint32_t sequence = 0;
+        if (!snapshot(cell, sequence)) {
+            return ":fn=unreadable";
+        }
+        if (sequence != head + 1u) {
+            return std::format(":seq={}:fn=unpublished", sequence);
+        }
+        uint64_t job = 0, fn = 0;
+        if (!snapshot(ring + 0x2008 + 8 * slot, job) || !job || !snapshot(job, fn)) {
+            return ":fn=unreadable";
+        }
+        // A consumer may already have taken the job while we read its function.
+        uint32_t current = 0;
+        if (!snapshot(cell, sequence) || sequence != head + 1u || !snapshot(ring + 4, current) ||
+            current != head) {
+            return ":fn=changed";
+        }
+        auto rva = fn - host.address(0);
+        return rva < host.mapping().size() ? std::format(":fn=+{:x}", rva) : ":fn=outside-image";
+    }
+    static std::string jobRings() {
+        auto& host = ThreadEnvironment::currentHost();
+        constexpr uint32_t queues = 0x71bfd08, stride = 0x6008;
+        uint64_t base = 0;
+        if (host.mapping().size() < queues + sizeof(base) ||
+            !snapshot(host.address(queues), base) || !base || base > UINT64_MAX - 8 * stride) {
+            return ":rings=unreadable";
+        }
+        std::string details;
+        for (unsigned i = 0; i < 8; ++i) {
+            auto ring = base + i * stride;
+            RingCursor cursor{};
+            if (!snapshot(ring, cursor)) {
+                details += std::format(" q{}:unreadable", i);
+                continue;
+            }
+            details += std::format(" q{}:head={}:tail={}", i, cursor.head, cursor.tail);
+            if (cursor.tail != cursor.head) {
+                details += pendingJob(host, ring, cursor.head);
+            }
+        }
+        return details;
+    }
+    // Only decode the two wait layouts seen in the title. Validate the handle
+    // before reporting counters; never emit the object, queue or stack addresses.
+    static std::string waitContext(uint32_t site, uint64_t id) {
+        const auto& cpu = Binding::caller();
+        uint64_t handle = 0;
+        if (site == 0x509898d || site == 0x509b6fb || site == 0x1a3ac76) {
+            // LOCK XADD 0x80000000 marks a join. The last job signals the
+            // event when its decrement observes 0x80000001.
+            uint32_t jobs = 0;
+            if (snapshot(cpu.r[6] + 0x50, handle) && handle == id &&
+                snapshot(cpu.r[6] + 0x48, jobs)) {
+                return std::format(":jobs={}:joining={}", jobs & 0x7fffffffu, jobs >> 31);
+            }
+        }
+        return site == 0x221957f ? workerContext(cpu.r[13], id) : std::string{};
+    }
+    static std::string workerContext(uint64_t worker, uint64_t id) {
+        // The helper reserves 0x28 bytes before calling WaitForSingleObject.
+        auto parent = waitSite(0x30);
+        auto details = std::format(":parent=+{:x}", parent);
+        uint64_t handle = 0;
+        if (parent != 0x25933da || !snapshot(worker, handle) || handle != id) {
+            return details;
+        }
+        unsigned pending = 0;
+        for (unsigned offset : {0x278u, 0x2f0u, 0x398u}) {
+            uint64_t head = 0;
+            if (!snapshot(worker + offset, head)) {
+                return details;
+            }
+            pending += head != 0;
+        }
+        return details + std::format(":nonempty_queues={}", pending);
+    }
+    std::string blockedObjects(Set items, unsigned& eventId) const {
+        constexpr const char* names[] = {"auto", "manual", "mutex", "semaphore", "thread"};
+        std::string details;
+        for (auto& obj : items) {
+            auto it = std::ranges::find_if(objects_,
+                                           [&](const auto& entry) { return entry.second == obj; });
+            auto id = it == objects_.end() ? 0u : unsigned(it->first);
+            details += std::format(" {}:{:x}:count={}:tid={}", names[unsigned(obj->kind)], id,
+                                   obj->count, obj->threadId);
+            if (auto* h = obj->history.get()) {
+                details += std::format(
+                    ":sets={}:coalesced={}:clears={}:takes={}:setter={}:taker={}", h->sets,
+                    h->coalesced, h->clears, h->takes, h->lastSet, h->lastTake);
+                if (items.size() == 1) {
+                    eventId = id;
+                }
+            }
+        }
+        return details;
+    }
+    // A blocked join can have ready items left behind after the workers
+    // sleep. Ask the title's own picker to choose eligible jobs. Never
+    // synthesize a completion or change a dependency or reservation.
+    struct ReadyJobs {
+        uint32_t capacity = 256, count = 0;
+        std::array<uint64_t, 256> jobs{};
+    };
+    static void publishReady(Host& host, const ReadyJobs& batch) {
+        std::array<uint64_t, 256> jobs{};
+        std::array<bool, 256> queued{};
+        for (unsigned i = 0; i < batch.count; ++i) {
+            if (queued[i]) {
+                continue;
+            }
+            auto group = guest_load(batch.jobs[i] + 11, 8);
+            unsigned count = 0;
+            for (unsigned j = i; j < batch.count; ++j) {
+                if (guest_load(batch.jobs[j] + 11, 8) == group) {
+                    jobs[count++] = batch.jobs[j];
+                    queued[j] = true;
+                }
+            }
+            host.invoke(0x4da40e0,
+                        std::array<uint64_t, 2>{reinterpret_cast<uint64_t>(jobs.data()), count});
+        }
+    }
+    static void resumeReady(unsigned id) {
+        static const bool enabled = std::getenv("MARTINI_RESUME_READY") != nullptr;
+        uint64_t owner = Binding::caller().r[6], event = 0, scheduler = 0;
+        uint32_t join = 0, lock = 0;
+        if (!enabled || !id || !snapshot(owner + 0x50, event) || event != id ||
+            !snapshot(owner + 0x48, join) || join != 0x80000001 ||
+            !snapshot(owner + 0xb8, scheduler) || !scheduler || (scheduler & 7) ||
+            !snapshot(scheduler + 0x308, lock) || lock) {
+            return;
+        }
+        auto* mutex = reinterpret_cast<uint32_t*>(scheduler + 0x308);
+        if (!__atomic_compare_exchange_n(mutex, &lock, 1, false, __ATOMIC_SEQ_CST,
+                                         __ATOMIC_SEQ_CST)) {
+            return;
+        }
+        auto& host = ThreadEnvironment::currentHost();
+        ReadyJobs batch;
+        pickReady(host, scheduler, batch);
+        __atomic_exchange_n(mutex, 0, __ATOMIC_SEQ_CST);
+        if (batch.count && batch.count <= batch.capacity) {
+            publishReady(host, batch);
+        }
+    }
+    // The title maintains seven bit-sliced reservation counters. Only the
+    // cached OR is derived; never discard a nonzero reservation or alter its
+    // count. The secondary mask is refreshed by the title when dirty.
+    static uint64_t refreshReservations(uint64_t scheduler, unsigned offset, uint64_t bits) {
+        uint64_t occupied = 0;
+        unsigned count = 0;
+        auto first = std::bit_floor(bits);
+        for (unsigned plane = 0; plane < 7; ++plane) {
+            auto word = guest_load(scheduler + 0x310 + plane * 0x220 + offset, 64);
+            occupied |= word;
+            count |= unsigned((word & first) != 0) << plane;
+        }
+        auto cached = guest_load(scheduler + 0x11f0 + offset, 64);
+        if (cached != occupied) {
+            guest_store(scheduler + 0x11f0 + offset, 64, occupied);
+            guest_store(scheduler + 0x1850, 8, 1);
+        }
+        if (bits) {
+            std::fprintf(stderr,
+                         "guest reservation id=%u count=%u cache=%d changed=%d pending_ctx=%u\n",
+                         offset * 8 + unsigned(std::countl_zero(bits)), count,
+                         int((cached & first) != 0), int(cached != occupied),
+                         unsigned(guest_load(scheduler, 32) - guest_load(scheduler + 4, 32)));
+        }
+        return occupied;
+    }
+    static void pickReady(Host& host, uint64_t scheduler, ReadyJobs& batch) {
+        auto pending = guest_load(scheduler + 0x1a94, 16);
+        auto mode = guest_load(scheduler + 0x1851, 8);
+        auto masks = mode == 1 ? 0x1410u : 0x11f0u;
+        unsigned eligible = 0, ready = 0;
+        for (unsigned offset = 0; offset < 0x220; offset += 8) {
+            auto bits = guest_load(scheduler + 0x1870 + offset, 64);
+            ready += std::popcount(bits);
+            auto occupied = refreshReservations(scheduler, offset, bits);
+            auto blocked = mode == 1 ? guest_load(scheduler + masks + offset, 64) : occupied;
+            eligible += std::popcount(bits & ~blocked);
+        }
+        if (pending && pending == ready && pending <= batch.capacity && eligible) {
+            host.invoke(0x4e53ef0, std::array<uint64_t, 5>{
+                                       scheduler, reinterpret_cast<uint64_t>(&batch), 0, 7, 4});
+        }
+        std::fprintf(stderr, "guest scheduler pending=%u ready=%u eligible=%u picked=%u mode=%u\n",
+                     unsigned(pending), ready, eligible, batch.count, unsigned(mode));
+    }
+    std::stop_source stopWaits_;
+    std::condition_variable_any& waitQueue(Set items) {
+        return items.size() == 1 ? items.front()->wake : changed_;
+    }
+    bool tracePending(std::unique_lock<std::mutex>& guard, Set items, bool all, uint32_t ms,
+                      const auto& ready) {
+        auto start = steady_clock::now();
+        auto deadline =
+            ms == UINT32_MAX ? steady_clock::time_point::max() : start + milliseconds(ms);
+        auto report = start + seconds(3);
+        while (!waitQueue(items).wait_until(guard, stopWaits_.get_token(),
+                                            std::min(report, deadline), ready)) {
+            auto now = steady_clock::now();
+            if (now >= deadline) {
+                return false;
+            }
+            unsigned eventId = 0;
+            auto objects = blockedObjects(items, eventId);
+            guard.unlock();
+            auto site = waitSite();
+            if (eventId) {
+                objects += waitContext(site, eventId);
+            }
+            if (site == 0x509898d) {
+                objects += jobRings();
+                resumeReady(eventId);
+            }
+            std::fprintf(
+                stderr, "guest wait tid=%u caller=+%x pending_ms=%lld timeout=%u all=%d:%s\n",
+                currentId(), site, (long long)duration_cast<milliseconds>(now - start).count(), ms,
+                int(all), objects.c_str());
+            guard.lock();
+            report = now + seconds(site == 0x509898d ? 4 : 20);
+        }
+        return true;
+    }
     uint32_t wait(std::unique_lock<std::mutex>& guard, Set items, bool all, uint32_t ms) {
         // Testing and consuming a wait-all set must be indivisible. Hold the same
         // lock for signaling, and retain every object until a waiter has left.
@@ -325,9 +681,20 @@ class WaitHandles {
             index = interrupted_ ? std::optional{failed} : acquire(items, all);
             return index.has_value();
         };
+        if (ready()) {
+            return *index;
+        }
+        if (!ms) {
+            return timedOut;
+        }
+        Registration registration(multiWaiters_, items.size() > 1);
+        if (traceWaits_ && ms > 3000 && ThreadEnvironment::currentHost().diagnostic()) {
+            return tracePending(guard, items, all, ms, ready) ? *index : timedOut;
+        }
         if (ms == UINT32_MAX) {
-            changed_.wait(guard, ready);
-        } else if (!changed_.wait_for(guard, milliseconds(ms), ready)) {
+            waitQueue(items).wait(guard, stopWaits_.get_token(), ready);
+        } else if (!waitQueue(items).wait_for(guard, stopWaits_.get_token(), milliseconds(ms),
+                                              ready)) {
             return timedOut;
         }
         return *index;
@@ -335,101 +702,54 @@ class WaitHandles {
     static uint32_t single(uint64_t id, uint32_t ms) {
         return multiple(1, &id, 0, ms);
     }
-    static void enter(uint64_t address) {
-        auto& self = current();
-        std::unique_lock guard(self.lock_);
-        auto& slot = self.sections_[address];
-        if (!slot) {
-            slot = std::make_shared<Object>(Object{Kind::mutex});
-        }
-        Handle item = slot;
-        self.wait(guard, {&item, 1}, true, UINT32_MAX);
-    }
-    static void leave(uint64_t address) {
-        auto& self = current();
-        std::scoped_lock guard(self.lock_);
-        if (auto it = self.sections_.find(address); it != self.sections_.end()) {
-            self.unlock(it->second);
-        }
-    }
-    static void erase(uint64_t address) {
-        auto& self = current();
-        std::scoped_lock guard(self.lock_);
-        self.sections_.erase(address);
-    }
-
-    static uint32_t tryEnter(uint64_t address) {
-        auto& self = current();
-        std::unique_lock guard(self.lock_);
-        auto& item = self.sections_[address];
-        if (!item) {
-            item = std::make_shared<Object>(Object{Kind::mutex});
-        }
-        return self.wait(guard, {&item, 1}, true, 0) == 0;
-    }
-    // Host kernel locks cannot be abandoned by a guest worker when ExitProcess
-    // interrupts it. Model ownership inside the same wait set as events instead.
-    struct Slim {
-        std::mutex lock;
-        std::condition_variable changed;
-        unsigned shared = 0, writers = 0;
-        bool exclusive = false, closed = false;
-        bool acquire(bool reader, bool attempt) {
-            std::unique_lock guard(lock);
-            auto available = [&] {
-                return closed || (!exclusive && (reader ? !writers : !shared));
-            };
-            if (attempt && !available()) {
-                return false;
-            }
-            if (!reader) {
-                ++writers;
-            }
-            changed.wait(guard, available);
-            if (!reader) {
-                --writers;
-            }
-            if (closed) {
-                return false;
-            }
-            if (reader) {
-                ++shared;
-            } else {
-                exclusive = true;
-            }
-            return true;
-        }
-        void release(bool reader) {
-            std::scoped_lock guard(lock);
-            if (reader) {
-                if (shared) {
-                    --shared;
-                }
-            } else {
-                exclusive = false;
-            }
-            changed.notify_all();
-        }
-        void interrupt() {
-            std::scoped_lock guard(lock);
-            closed = true;
-            changed.notify_all();
-        }
-    };
-    struct Condition {
+    // WakeByAddress has no size. Register against the exact address before
+    // reading its value, so a concurrent wake either sees us or precedes the read.
+    struct AddressQueue {
         struct Waiter {
+            uint64_t address;
             std::condition_variable cv;
             bool notified = false;
-            uint64_t address = 0;
+            explicit Waiter(uint64_t key) : address(key) {}
         };
         std::mutex mutex;
         std::list<Waiter> waiting;
+        std::atomic_uint count{0};
         bool closed = false;
-        void wake(bool all, bool stop = false, uint64_t target = 0) {
+        enum Result { signalled, timeout, stopped };
+        Result wait(uint64_t address, steady_clock::time_point deadline, auto&& changed) {
+            std::unique_lock lock(mutex);
+            if (closed) {
+                return stopped;
+            }
+            count.fetch_add(1);
+            if (changed()) {
+                count.fetch_sub(1, std::memory_order_release);
+                return signalled;
+            }
+            if (deadline <= steady_clock::now()) {
+                count.fetch_sub(1, std::memory_order_release);
+                return timeout;
+            }
+            auto item = waiting.emplace(waiting.end(), address);
+            auto ready = [&] { return item->notified; };
+            if (deadline == steady_clock::time_point::max()) {
+                item->cv.wait(lock, ready);
+            } else {
+                item->cv.wait_until(lock, deadline, ready);
+            }
+            auto result = item->notified ? signalled : timeout;
+            waiting.erase(item);
+            count.fetch_sub(1, std::memory_order_release);
+            return closed ? stopped : result;
+        }
+        void wake(uint64_t address, bool all, bool stop = false) {
+            if (!stop && !count.load()) {
+                return;
+            }
             std::scoped_lock guard(mutex);
             closed |= stop;
             for (auto& waiter : waiting) {
-                if (waiter.notified || (!stop && waiter.address != target)) {
+                if (waiter.notified || (!stop && waiter.address != address)) {
                     continue;
                 }
                 waiter.notified = true;
@@ -440,160 +760,256 @@ class WaitHandles {
             }
         }
     };
-    std::map<uint64_t, Slim> slim_;
-    std::map<uint64_t, Condition> conditions_;
-    static Slim& slim(uint64_t address) {
+    // Internal lock wakes must not consume explicit WakeByAddressSingle calls.
+    std::array<AddressQueue, 32> addresses_, locks_;
+    static AddressQueue& queue(uint64_t address, bool internal) {
         auto& self = current();
-        std::scoped_lock guard(self.lock_);
-        auto& value = self.slim_[address];
-        if (self.interrupted_) {
-            value.interrupt();
-        }
-        return value;
+        auto index = ((address >> 2) ^ (address >> 12)) & 31;
+        return (internal ? self.locks_ : self.addresses_)[index];
     }
-    static Condition& condition(uint64_t address) {
-        auto& self = current();
-        std::scoped_lock guard(self.lock_);
-        auto& value = self.conditions_[address];
-        if (self.interrupted_) {
-            value.wake(true, true);
-        }
-        return value;
+    static steady_clock::time_point deadlineFor(uint32_t ms) {
+        return ms == UINT32_MAX ? steady_clock::time_point::max()
+                                : steady_clock::now() + milliseconds(ms);
     }
-    struct GuestLock {
-        uint64_t address;
-        enum Mode { critical, exclusive, shared } mode;
-        void lock() const {
-            if (mode == critical) {
-                enter(address);
-            } else {
-                slim(address).acquire(mode == shared, false);
-            }
+    static uint64_t readAddress(uint64_t address, uint64_t bytes) {
+        if (address % bytes) {
+            return guest_load(address, unsigned(bytes * 8));
         }
-        void unlock() const {
-            if (mode == critical) {
-                leave(address);
-            } else {
-                slim(address).release(mode == shared);
-            }
+        switch (bytes) {
+        case 1:
+            return __atomic_load_n(reinterpret_cast<const uint8_t*>(address), __ATOMIC_SEQ_CST);
+        case 2:
+            return __atomic_load_n(reinterpret_cast<const uint16_t*>(address), __ATOMIC_SEQ_CST);
+        case 4:
+            return __atomic_load_n(reinterpret_cast<const uint32_t*>(address), __ATOMIC_SEQ_CST);
+        default:
+            return __atomic_load_n(reinterpret_cast<const uint64_t*>(address), __ATOMIC_SEQ_CST);
         }
-    };
-    std::array<Condition, 64> addresses_;
-    static Condition& addressQueue(uint64_t a) {
-        return current().addresses_[(a ^ (a >> 6)) & 63];
     }
     static uint32_t awaitAddress(uint64_t address, uint64_t compare, uint64_t bytes, uint32_t ms) {
         if (!address || !compare || bytes > 8 || !std::has_single_bit(bytes)) {
             return error(invalidParameter);
         }
-        auto& cv = addressQueue(address);
-        std::unique_lock lock(cv.mutex);
-        if (cv.closed) {
-            return error(995);
+        auto result = queue(address, false).wait(address, deadlineFor(ms), [&] {
+            return readAddress(address, bytes) != guest_load(compare, unsigned(bytes * 8));
+        });
+        return result == AddressQueue::signalled
+                   ? 1
+                   : error(result == AddressQueue::timeout ? 1460 : 995);
+    }
+    // Existing callers may supply opaque IDs in the unmappable low page. Real
+    // guest pointers always use the word in the caller's own structure.
+    std::map<uint64_t, std::array<uint64_t, 5>> opaqueLocks_;
+    static uint64_t lockAddress(uint64_t address) {
+        if (address >= 65536) {
+            return address;
         }
-        if (guest_load(address, unsigned(bytes * 8)) != guest_load(compare, unsigned(bytes * 8))) {
+        auto& self = current();
+        std::scoped_lock guard(self.lock_);
+        return reinterpret_cast<uint64_t>(self.opaqueLocks_[address].data());
+    }
+    static std::atomic_ref<uint32_t> word(uint64_t address) {
+        return std::atomic_ref(*reinterpret_cast<uint32_t*>(address));
+    }
+    static bool waitWord(uint64_t address, uint32_t value) {
+        auto changed = [=] { return word(address).load(std::memory_order_acquire) != value; };
+        return queue(address, true).wait(address, steady_clock::time_point::max(), changed) !=
+               AddressQueue::stopped;
+    }
+    struct Critical {
+        uint64_t address;
+        explicit Critical(uint64_t id) : address(lockAddress(id)) {}
+        auto owner() const {
+            return std::atomic_ref(*reinterpret_cast<uint64_t*>(address + 16));
+        }
+        uint32_t& depth() const {
+            return *reinterpret_cast<uint32_t*>(address + 12);
+        }
+        auto spin() const {
+            return word(address + 32);
+        }
+        uint32_t initialize(uint32_t spins) const {
+            std::memset(reinterpret_cast<void*>(address), 0, 40);
+            spin().store(spins, std::memory_order_relaxed);
             return 1;
         }
-        if (!ms) {
-            return error(1460);
+        bool take(bool attempt) const {
+            auto state = word(address + 8);
+            uint32_t expected = 0;
+            if (state.compare_exchange_strong(expected, 1, std::memory_order_acquire)) {
+                return true;
+            }
+            if (attempt) {
+                return false;
+            }
+            auto spins = std::min(spin().load(std::memory_order_relaxed) & 0xffffu, 256u);
+            for (unsigned n = 0; n < spins; ++n) {
+                expected = 0;
+                if (!state.load(std::memory_order_relaxed) &&
+                    state.compare_exchange_weak(expected, 1, std::memory_order_acquire)) {
+                    return true;
+                }
+                __asm__ volatile("yield" ::: "memory");
+            }
+            while (state.exchange(2, std::memory_order_acquire)) {
+                if (!waitWord(address + 8, 2)) {
+                    return false;
+                }
+            }
+            return true;
         }
-        auto waiter = cv.waiting.emplace(cv.waiting.end());
-        waiter->address = address;
-        auto ready = [&] { return waiter->notified; };
-        if (ms == UINT32_MAX) {
-            waiter->cv.wait(lock, ready);
-        } else {
-            waiter->cv.wait_for(lock, milliseconds(ms), ready);
+        bool enter(bool attempt, uint32_t levels = 1) const {
+            auto id = currentId();
+            if (owner().load(std::memory_order_relaxed) == id) {
+                ++depth();
+                return true;
+            }
+            if (!take(attempt)) {
+                return false;
+            }
+            owner().store(id, std::memory_order_relaxed);
+            depth() = levels;
+            return true;
         }
-        bool woke = waiter->notified;
-        cv.waiting.erase(waiter);
-        if (cv.closed) {
-            return error(995);
+        void release() const {
+            owner().store(0, std::memory_order_relaxed);
+            depth() = 0;
+            if (word(address + 8).exchange(0, std::memory_order_release) == 2) {
+                queue(address + 8, true).wake(address + 8, false);
+            }
         }
-        return woke ? 1 : error(1460);
+        void leave() const {
+            if (--depth() == 0) {
+                release();
+            }
+        }
+    };
+    struct Slim {
+        static constexpr uint32_t exclusive = 1u << 31, waiters = 1u << 30, readers = waiters - 1;
+        uint64_t address;
+        explicit Slim(uint64_t id) : address(lockAddress(id)) {}
+        bool acquire(bool shared, bool attempt) const {
+            auto state = word(address);
+            uint32_t conflict = shared ? exclusive : exclusive | readers;
+            for (;;) {
+                auto seen = state.load(std::memory_order_relaxed);
+                if (!(seen & conflict)) {
+                    auto next = shared ? seen + 1 : seen | exclusive;
+                    if (state.compare_exchange_strong(seen, next, std::memory_order_acquire)) {
+                        return true;
+                    }
+                }
+                if (attempt) {
+                    return false;
+                }
+                if (!wait(seen, conflict)) {
+                    return false;
+                }
+            }
+        }
+        bool wait(uint32_t seen, uint32_t conflict) const {
+            // A failed CAS can observe an unlocked word. Nobody will wake a
+            // thread sleeping on that value, so retry without parking.
+            if (!(seen & conflict)) {
+                return true;
+            }
+            auto marked = seen | waiters;
+            if (!(seen & waiters) &&
+                !word(address).compare_exchange_strong(seen, marked, std::memory_order_relaxed)) {
+                return true;
+            }
+            return waitWord(address, marked);
+        }
+        void release(bool shared) const {
+            auto state = word(address);
+            auto before = shared ? state.fetch_sub(1, std::memory_order_release)
+                                 : state.exchange(0, std::memory_order_release);
+            if ((before & waiters) && (!shared || (before & readers) == 1)) {
+                queue(address, true).wake(address, true);
+            }
+        }
+    };
+    static void wakeCondition(uint64_t id, bool all) {
+        auto address = lockAddress(id);
+        word(address).fetch_add(1);
+        if (word(address + 4).load()) {
+            queue(address, true).wake(address, all);
+        }
     }
-    static uint32_t sleepCondition(uint64_t address, GuestLock lock, uint32_t ms) {
-        auto& cv = condition(address);
-        std::unique_lock guard(cv.mutex);
-        if (cv.closed) {
+    static uint32_t sleepCondition(uint64_t id, uint32_t ms, auto release, auto reacquire) {
+        auto address = lockAddress(id);
+        auto waiting = word(address + 4);
+        waiting.fetch_add(1);
+        const auto ticket = word(address).load();
+        release();
+        auto changed = [=] { return word(address).load(std::memory_order_acquire) != ticket; };
+        auto result = ms ? queue(address, true).wait(address, deadlineFor(ms), changed)
+                         : AddressQueue::timeout;
+        bool held = result != AddressQueue::stopped && reacquire();
+        waiting.fetch_sub(1);
+        if (!held) {
             return error(995);
         }
-        auto item = cv.waiting.emplace(cv.waiting.end());
-        // Register while the guest lock is held, but never nest its internal
-        // registry mutex under the condition mutex (exit takes the reverse order).
-        guard.unlock();
-        lock.unlock();
-        guard.lock();
-        auto wake = [&] { return item->notified; };
-        if (ms == UINT32_MAX) {
-            item->cv.wait(guard, wake);
-        } else {
-            item->cv.wait_for(guard, milliseconds(ms), wake);
-        }
-        bool notified = item->notified, closed = cv.closed;
-        cv.waiting.erase(item);
-        guard.unlock();
-        if (closed) {
-            return error(995);
-        }
-        lock.lock();
-        return notified ? 1 : error(1460);
+        return result == AddressQueue::signalled ? 1 : error(1460);
     }
-    static uint32_t sleepSlim(uint64_t address, uint64_t lock, uint32_t ms, uint32_t flags) {
-        if (flags > 1) {
-            return error(invalidParameter);
-        }
-        return sleepCondition(address, {lock, flags ? GuestLock::shared : GuestLock::exclusive},
-                              ms);
+    static uint32_t sleepCritical(uint64_t id, uint64_t cs, uint32_t ms) {
+        const Critical section(cs);
+        const auto depth = section.depth();
+        return sleepCondition(
+            id, ms, [&] { section.release(); }, [&] { return section.enter(false, depth); });
+    }
+    static uint32_t sleepSlim(uint64_t id, uint64_t lock, uint32_t ms, uint32_t flags) {
+        const Slim slim(lock);
+        bool shared = flags & 1;
+        return sleepCondition(
+            id, ms, [&] { slim.release(shared); }, [&] { return slim.acquire(shared, false); });
+    }
+    static void bindCritical(Host& host) {
+        host.bind(
+            "InitializeCriticalSection", "i>v", +[](uint64_t id) { Critical(id).initialize(0); });
+        host.bind(
+            "InitializeCriticalSectionAndSpinCount", "iw>w",
+            +[](uint64_t id, uint32_t spin) { return Critical(id).initialize(spin); });
+        host.bind(
+            "InitializeCriticalSectionEx", "iww>w",
+            +[](uint64_t id, uint32_t spin, uint32_t) { return Critical(id).initialize(spin); });
+        host.bind(
+            "SetCriticalSectionSpinCount", "iw>w", +[](uint64_t id, uint32_t spin) {
+                return Critical(id).spin().exchange(spin, std::memory_order_relaxed);
+            });
+        host.bind("DeleteCriticalSection", "i>v", +[](uint64_t) {});
+        host.bind("EnterCriticalSection", "i>v", +[](uint64_t id) { Critical(id).enter(false); });
+        host.bind(
+            "TryEnterCriticalSection", "i>w",
+            +[](uint64_t id) { return uint32_t(Critical(id).enter(true)); });
+        host.bind("LeaveCriticalSection", "i>v", +[](uint64_t id) { Critical(id).leave(); });
     }
     static void bindLocks(Host& host) {
+        bindCritical(host);
         host.bind("WaitOnAddress", "iiiw>w", awaitAddress);
         host.bind(
-            "WakeByAddressSingle", "i>v",
-            +[](uint64_t a) { addressQueue(a).wake(false, false, a); });
+            "WakeByAddressSingle", "i>v", +[](uint64_t a) { queue(a, false).wake(a, false); });
+        host.bind("WakeByAddressAll", "i>v", +[](uint64_t a) { queue(a, false).wake(a, true); });
         host.bind(
-            "WakeByAddressAll", "i>v", +[](uint64_t a) { addressQueue(a).wake(true, false, a); });
-        host.bind(
-            "AcquireSRWLockExclusive", "i>v", +[](uint64_t id) { slim(id).acquire(false, false); });
-        host.bind("ReleaseSRWLockExclusive", "i>v", +[](uint64_t id) { slim(id).release(false); });
+            "AcquireSRWLockExclusive", "i>v", +[](uint64_t id) { Slim(id).acquire(false, false); });
+        host.bind("ReleaseSRWLockExclusive", "i>v", +[](uint64_t id) { Slim(id).release(false); });
         host.bind(
             "TryAcquireSRWLockExclusive", "i>b",
-            +[](uint64_t id) { return uint8_t(slim(id).acquire(false, true)); });
+            +[](uint64_t id) { return uint8_t(Slim(id).acquire(false, true)); });
         host.bind(
-            "AcquireSRWLockShared", "i>v", +[](uint64_t id) { slim(id).acquire(true, false); });
-        host.bind("ReleaseSRWLockShared", "i>v", +[](uint64_t id) { slim(id).release(true); });
+            "AcquireSRWLockShared", "i>v", +[](uint64_t id) { Slim(id).acquire(true, false); });
+        host.bind("ReleaseSRWLockShared", "i>v", +[](uint64_t id) { Slim(id).release(true); });
         host.bind(
             "TryAcquireSRWLockShared", "i>b",
-            +[](uint64_t id) { return uint8_t(slim(id).acquire(true, true)); });
-        host.bind(
-            "InitializeSRWLock", "i>v", +[](uint64_t* id) {
-                *id = 0;
-                slim(reinterpret_cast<uint64_t>(id));
-            });
-        host.bind(
-            "InitializeConditionVariable", "i>v", +[](uint64_t* id) {
-                *id = 0;
-                condition(reinterpret_cast<uint64_t>(id));
-            });
-        host.bind("WakeConditionVariable", "i>v", +[](uint64_t id) { condition(id).wake(false); });
-        host.bind(
-            "WakeAllConditionVariable", "i>v", +[](uint64_t id) { condition(id).wake(true); });
+            +[](uint64_t id) { return uint8_t(Slim(id).acquire(true, true)); });
+        auto initialize = +[](uint64_t id) { guest_store(lockAddress(id), 64, 0); };
+        host.bind("InitializeSRWLock", "i>v", initialize);
+        host.bind("InitializeConditionVariable", "i>v", initialize);
+        host.bind("WakeConditionVariable", "i>v", +[](uint64_t id) { wakeCondition(id, false); });
+        host.bind("WakeAllConditionVariable", "i>v", +[](uint64_t id) { wakeCondition(id, true); });
         host.bind("SleepConditionVariableSRW", "iiww>w", sleepSlim);
-        host.bind(
-            "SleepConditionVariableCS", "iiw>w", +[](uint64_t id, uint64_t lock, uint32_t ms) {
-                return sleepCondition(id, {lock, GuestLock::critical}, ms);
-            });
-        host.bind(
-            "InitializeCriticalSectionEx", "iww>w", +[](uint64_t id, uint32_t, uint32_t flags) {
-                if (flags & ~0x01000000u) {
-                    return error(invalidParameter);
-                }
-                erase(id);
-                return 1u;
-            });
-        host.bind("TryEnterCriticalSection", "i>w", tryEnter);
+        host.bind("SleepConditionVariableCS", "iiw>w", sleepCritical);
     }
-
     struct Worker {
         Handle state;
         TranslatedWorker thread;
@@ -613,14 +1029,13 @@ class WaitHandles {
             return;
         }
         interrupted_ = true;
-        for (auto& [_, item] : slim_) {
-            item.interrupt();
-        }
+        // Closed handles can still be retained by blocked guests.
+        stopWaits_.request_stop();
         for (auto& q : addresses_) {
-            q.wake(true, true);
+            q.wake(0, true, true);
         }
-        for (auto& [_, cv] : conditions_) {
-            cv.wake(true, true);
+        for (auto& q : locks_) {
+            q.wake(0, true, true);
         }
         changed_.notify_all();
     }
@@ -643,6 +1058,18 @@ class WaitHandles {
         host.finishThread();
         return result ? uint32_t(result->r[0]) : 0xc0000005;
     }
+    static void reportFailure(const Launch& launch, uint64_t id) {
+        if (!launch.host.diagnostic()) {
+            return;
+        }
+        try {
+            throw;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "guest worker tid=%llu exception: %.300s\n", id, e.what());
+        } catch (...) {
+            std::fprintf(stderr, "guest worker tid=%llu non-C++ exception\n", id);
+        }
+    }
     void worker(Handle item, Launch launch) {
         uint64_t id = 0;
         pthread_threadid_np(nullptr, &id);
@@ -656,13 +1083,14 @@ class WaitHandles {
             try {
                 code = run(launch);
             } catch (...) {
+                reportFailure(launch, id);
                 launch.host.requestExit(code);
             }
             guard.lock();
             item->status = code;
         }
         item->count = 1;
-        changed_.notify_all();
+        signal(item, true);
     }
     uint64_t spawn(Launch launch, bool suspended, uint32_t* id) {
         std::unique_lock guard(lock_);
@@ -670,7 +1098,7 @@ class WaitHandles {
             return error(1115);
         }
         workers_.remove_if([](auto& worker) { return worker.state->count > 0; });
-        auto item = std::make_shared<Object>(Object{Kind::thread});
+        auto item = std::make_shared<Object>(Kind::thread);
         item->suspended = suspended;
         uint64_t handle = next_;
         next_ += 4;
@@ -734,7 +1162,7 @@ class WaitHandles {
             }
         }
         if (tid == currentId() && !borrowed_.contains(tid)) {
-            auto item = std::make_shared<Object>(Object{Kind::thread});
+            auto item = std::make_shared<Object>(Kind::thread);
             item->threadId = tid;
             borrowed_.emplace(tid, item);
         }
@@ -905,15 +1333,11 @@ class WaitHandles {
         host.bind("WaitForMultipleObjects", "wiww>w", multiple);
         host.bind("CloseHandle", "i>w", close);
         bindLocks(host);
-        host.bind("InitializeCriticalSection", "i>v", erase);
         host.bind(
-            "InitializeCriticalSectionAndSpinCount", "iw>w", +[](uint64_t address, int) {
-                erase(address);
-                return 1;
+            "SleepEx", "ww>w", +[](uint32_t ms, uint32_t) {
+                sleepGuest(ms);
+                return 0u;
             });
-        host.bind("DeleteCriticalSection", "i>v", erase);
-        host.bind("EnterCriticalSection", "i>v", enter);
-        host.bind("LeaveCriticalSection", "i>v", leave);
     }
 };
 uint32_t Host::waitCallback(uint64_t handle, std::stop_token stop,
@@ -925,6 +1349,7 @@ uint32_t Host::waitCallback(uint64_t handle, std::stop_token stop,
         return failed;
     }
     auto ready = [&] { return set.interrupted_ || item->available(); };
+    WaitHandles::Registration registration(set.multiWaiters_, true);
     auto signaled = set.changed_.wait_until(guard, stop, deadline, ready);
     if (set.interrupted_ || stop.stop_requested()) {
         return failed;

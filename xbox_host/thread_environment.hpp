@@ -37,6 +37,11 @@ class ThreadEnvironment {
 
   public:
     ThreadEnvironment(Host& host, const Image& image);
+    uint64_t counterTicks() const {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now() - start_)
+            .count();
+    }
     void addModule(const Image& image, std::span<uint8_t> memory);
     static void setError(uint32_t code);
     void finishThread();

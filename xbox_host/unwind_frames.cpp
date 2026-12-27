@@ -2,6 +2,7 @@
 #include "xbox_host/thread_environment.hpp"
 
 #include <algorithm>
+#include <csignal>
 #include <cstring>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -89,8 +90,7 @@ template <typename T> T stack(uint64_t at) {
     }
     return result;
 }
-void capture(void* out) {
-    auto& cpu = Binding::caller();
+Context cpuContext(const GuestCpu& cpu, uint64_t ip) {
     Context c{};
     c.flags = Context::full;
     c.mxcsr = 0x1f80;
@@ -100,7 +100,12 @@ void capture(void* out) {
     std::memcpy(c.segments, segments, sizeof segments);
     std::memcpy(c.gpr, cpu.r, sizeof cpu.r);
     std::memcpy(c.xmm, cpu.x, sizeof cpu.x);
-    c.ip = guest_load(cpu.r[Context::rsp], 64);
+    c.ip = ip;
+    return c;
+}
+void capture(void* out) {
+    auto& cpu = Binding::caller();
+    auto c = cpuContext(cpu, guest_load(cpu.r[Context::rsp], 64));
     c.gpr[Context::rsp] += 8;
     std::memcpy(out, &c, sizeof c);
 }
@@ -548,6 +553,49 @@ bool searchFrames(ExceptionPointers& info) {
     }
     return false;
 }
+bool dispatchException(ExceptionRecord& record, Context& context) {
+    ExceptionPointers info{&record, &context};
+    auto ptr = reinterpret_cast<uint64_t>(&info);
+    if (!ExceptionDispatch::dispatchHandlers(ptr) && !searchFrames(info) &&
+        ExceptionDispatch::filter(ptr) != UINT32_MAX) {
+        return false;
+    }
+    if (record.flags & ExceptionRecord::noncontinuable) {
+        current().requestExit(0xc0000025);
+        return false;
+    }
+    return true;
+}
+bool resumeContext(Host& host, const Context& context, uint64_t ret) {
+    GuestCpu restored{};
+    std::memcpy(restored.r, context.gpr, sizeof restored.r);
+    std::memcpy(restored.x, context.xmm, sizeof restored.x);
+    return host.resume(restored, context.ip, ret);
+}
+uint32_t faultCode(const Host::Fault& fault) {
+    switch (fault.signal) {
+    case SIGFPE:
+        return fault.code == FPE_INTOVF ? 0xc0000095 : 0xc0000094;
+    case SIGTRAP:
+        return 0x80000003;
+    case SIGILL:
+        return 0xc000001d;
+    default:
+        return 0xc0000005;
+    }
+}
+void handleFault(Host& host, const Host::Fault& fault) {
+    auto context = cpuContext(*fault.cpu, fault.cpu->rip);
+    ExceptionRecord record{faultCode(fault), 0, 0, context.ip, 0, 0, {}};
+    if (record.code == 0xc0000005) {
+        record.count = 2;
+        record.values[0] = (fault.syndrome >> 6) & 1;
+        record.values[1] = fault.address;
+    }
+    if (dispatchException(record, context) && !resumeContext(host, context, 0)) {
+        host.requestExit(0xc0000028);
+    }
+}
 void raiseException(uint32_t code, uint32_t flags, uint32_t count, const uint64_t* values) {
     Context context;
     capture(&context);
@@ -556,20 +604,15 @@ void raiseException(uint32_t code, uint32_t flags, uint32_t count, const uint64_
     if (values) {
         std::memcpy(record.values, values, record.count * sizeof(uint64_t));
     }
-    ExceptionPointers info{&record, &context};
-    auto ptr = reinterpret_cast<uint64_t>(&info);
-    if (!ExceptionDispatch::dispatchHandlers(ptr) && !searchFrames(info) &&
-        ExceptionDispatch::filter(ptr) != UINT32_MAX) {
+    if (!dispatchException(record, context)) {
         current().requestExit(code);
-        return;
-    }
-    if (record.flags & ExceptionRecord::noncontinuable) {
-        current().requestExit(0xc0000025);
         return;
     }
     auto& cpu = Binding::caller();
     if (context.ip != returnAddress || context.gpr[Context::rsp] != cpu.r[Context::rsp] + 8) {
-        current().requestExit(0xc0000028);
+        if (!resumeContext(current(), context, returnAddress)) {
+            current().requestExit(0xc0000028);
+        }
         return;
     }
     std::memcpy(cpu.r, context.gpr, sizeof cpu.r);
@@ -578,6 +621,7 @@ void raiseException(uint32_t code, uint32_t flags, uint32_t count, const uint64_
 }
 } // namespace
 void bindUnwinding(Host& host) {
+    host.setFaultHook(handleFault);
     host.bind("AddVectoredExceptionHandler", "wi>i", ExceptionDispatch::installHandler);
     host.bind("RemoveVectoredExceptionHandler", "i>w", ExceptionDispatch::removeHandler);
     host.bind("RaiseException", "wwwi>v", raiseException);

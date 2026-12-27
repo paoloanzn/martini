@@ -21,19 +21,30 @@ class PresentPlanes;
 } // namespace martini
 namespace martini::xbox {
 using NativeFunction = void (*)();
+using RawImport = void (*)(GuestCpu&);
 struct Binding {
-    explicit Binding(std::string_view signature, NativeFunction function);
+    explicit Binding(std::string_view signature, NativeFunction function,
+                     std::string_view name = "?");
+    explicit Binding(std::string_view name, RawImport raw);
     Binding(const Binding&) = delete;
     Binding& operator=(const Binding&) = delete;
     void invoke(GuestCpu& cpu);
     static GuestCpu& caller();
+    static const char* currentImport();
+    const char* name() const {
+        return name_.load(std::memory_order_acquire);
+    }
     static bool callbackContext(uint64_t slot, GuestCpu& cpu, uint64_t& rip, uint64_t& rsp);
 
   private:
     ffi_cif cif_{};
     std::array<ffi_type*, 24> arguments_{};
-    NativeFunction function_;
-    std::string signature_;
+    friend class Host;
+    void callNative(GuestCpu& cpu);
+    NativeFunction function_ = nullptr;
+    RawImport raw_ = nullptr;
+    std::string signature_, registeredName_;
+    std::atomic<const char*> name_;
 };
 class ThreadEnvironment;
 class GameRuntime;
@@ -81,12 +92,11 @@ class AlignedTargets {
         if (!(blocks_[rva >> 10].occupied & bit)) {
             return nullptr;
         }
-        return functions_[index(rva)];
+        return __atomic_load_n(&functions_[index(rva)], __ATOMIC_ACQUIRE);
     }
     GuestFunction replace(uint32_t rva, GuestFunction replacement) {
-        if (auto old = find(rva)) {
-            functions_[index(rva)] = replacement;
-            return old;
+        if (find(rva)) {
+            return __atomic_exchange_n(&functions_[index(rva)], replacement, __ATOMIC_ACQ_REL);
         }
         return nullptr;
     }
@@ -113,6 +123,24 @@ class Host {
         return *runtime_;
     }
     void attach(std::span<const GuestEntry> entries);
+    void bindRaw(std::string name, RawImport raw);
+    const char* importName(uint64_t target) const;
+    using Fallback = int (*)(GuestCpu&, uint64_t target, uint64_t caller);
+    void setFallback(Fallback fallback);
+    size_t unresolvedCount() const;
+    // These cells and the two byte arrays must outlive concurrent guest accesses.
+    void setDescriptorMarks(const GuestDescriptorMarks* marks);
+    struct Fault {
+        int signal, code;
+        uint32_t syndrome;
+        uint64_t hostPc, address;
+        GuestCpu* cpu;
+    };
+    using FaultHook = void (*)(Host&, const Fault&);
+    void setFaultHook(FaultHook hook);
+    // A successful request unwinds to the chosen guest frame on return from
+    // the import. The caller must return immediately, without further guest calls.
+    bool resume(const GuestCpu& context, uint64_t rip, uint64_t returnAddress = 0);
     size_t link(const Image& image);
     uint64_t addLibrary(std::string name, const Image& image, std::span<const GuestEntry> entries);
     struct Links {
@@ -124,6 +152,7 @@ class Host {
     void requireMethods(std::span<uint64_t> slots, std::string_view type);
     void setDisplay(std::shared_ptr<PresentPlanes> presenter);
     void setTelemetry(std::shared_ptr<Events> events);
+    std::array<uint64_t, 2> drawn() const;
     void observeStreamingFrame(uint64_t draws);
     void inputBoundary(bool start);
     enum class Unimplemented { trap, zero };
@@ -165,9 +194,7 @@ class Host {
     bool signalFileEvent(uint64_t id);
     bool disableThreadCalls(uint64_t module);
     bool retainModule(uint64_t module, bool retain);
-    size_t libraryCount() const {
-        return libraries_.size();
-    }
+    size_t libraryCount() const;
     std::string modulePath(uint64_t module) const;
     uint64_t containingModule(uint64_t pc) const;
     Bytes moduleBytes(uint64_t base) const;
@@ -181,7 +208,9 @@ class Host {
                                    uint32_t floatMask = 0);
 
   private:
-    uint64_t registerNative(std::string_view signature, NativeFunction function);
+    uint64_t registerNative(std::string_view signature, NativeFunction function,
+                            std::string_view name = "?");
+    uint64_t publishBinding();
     void bindNative(std::string name, std::string_view signature, NativeFunction function);
     std::optional<GuestCpu> enterCallback(uint64_t target, std::span<const uint64_t> arguments,
                                           uint32_t floatMask, uint64_t gs, uint64_t top);
@@ -189,12 +218,14 @@ class Host {
     int dispatchOther(GuestCpu& cpu, uint64_t target);
     int dispatchMissing(GuestCpu& cpu, uint64_t target);
     void reportFault(GuestCpu&, uint64_t target, int code);
-    int missingCall(uint64_t target);
+    int missingCall(GuestCpu& cpu, uint64_t target);
+    int deliverFault(const Fault& fault);
+    static int runFrame(GuestDispatch* d, GuestCpu* cpu, GuestBody body);
     std::atomic<uint64_t> exit_{UINT64_MAX};
     std::vector<Import> traps_;
     std::map<uint64_t, std::atomic_flag> zeroImports_;
     std::map<size_t, std::string> methodNames_;
-    bool diagnose_ = false;
+    std::atomic_bool diagnose_{false};
     std::vector<uint8_t> memory_;
     std::deque<Binding> bindings_;
     std::map<std::string, size_t, std::less<>> names_;
@@ -212,13 +243,16 @@ class Host {
         GuestDispatch* dispatch;
     };
     AlignedTargets primary_;
-    std::unordered_map<uint64_t, Attached> entries_;
+    struct Published;
+    std::unique_ptr<Published> published_;
+    Attached findTarget(uint64_t target) const;
+    int execute(GuestCpu& cpu, uint64_t target, Attached entry);
     std::map<std::string, Loaded, std::less<>> libraries_;
     std::vector<Export> exports_;
     std::vector<Loaded*> initialized_;
     std::map<std::string, std::vector<uint8_t>, std::less<>> systemModules_;
     std::string program_;
-    std::recursive_mutex loader_;
+    mutable std::recursive_mutex loader_;
     void start(Loaded& lib);
     bool notify(const Loaded& lib, uint32_t reason);
     void registerModules(std::span<const Import> imports);

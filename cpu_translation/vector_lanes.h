@@ -120,6 +120,25 @@ enum VecMath { VEC_ADD, VEC_SUB, VEC_MUL, VEC_DIV, VEC_MIN, VEC_MAX, VEC_SQRT };
 GUEST_MATH(float, guest_float, sqrtf)
 GUEST_MATH(double, guest_double, sqrt)
 #undef GUEST_MATH
+// Use integer comparisons: floating-point simplification may treat all NaNs
+// as interchangeable. Only newly invalid operations get the x86 indefinite.
+static inline float vector_nan32(float result, float a, float b) {
+    uint32_t bits = __builtin_bit_cast(uint32_t, result);
+    if ((bits << 1) > 0xff000000u && (__builtin_bit_cast(uint32_t, a) << 1) <= 0xff000000u &&
+        (__builtin_bit_cast(uint32_t, b) << 1) <= 0xff000000u) {
+        bits = 0xffc00000u;
+    }
+    return __builtin_bit_cast(float, bits);
+}
+static inline double vector_nan64(double result, double a, double b) {
+    uint64_t bits = __builtin_bit_cast(uint64_t, result);
+    const uint64_t infinity = 0xffe0000000000000ULL;
+    if ((bits << 1) > infinity && (__builtin_bit_cast(uint64_t, a) << 1) <= infinity &&
+        (__builtin_bit_cast(uint64_t, b) << 1) <= infinity) {
+        bits = 0xfff8000000000000ULL;
+    }
+    return __builtin_bit_cast(double, bits);
+}
 static inline void vector_lane_math(Lane128* a, const Lane128* b, enum VecMath op, unsigned element,
                                     unsigned bytes) {
     if (element == 4) {
@@ -134,17 +153,21 @@ static inline void vector_lane_math(Lane128* a, const Lane128* b, enum VecMath o
 }
 static inline Pair256 vector_math(Pair256 first, Pair256 second, enum VecMath op, unsigned element,
                                   unsigned bytes) {
+    if (bytes == element) {
+        Lane128 a = op == VEC_SQRT ? second.low : first.low;
+        Lane128 b = second.low;
+        if (element == 4) {
+            first.low.f[0] = vector_nan32(guest_float(a.f[0], b.f[0], op), a.f[0], b.f[0]);
+        } else {
+            first.low.d[0] = vector_nan64(guest_double(a.d[0], b.d[0], op), a.d[0], b.d[0]);
+        }
+        return first;
+    }
     vector_lane_math(&first.low, &second.low, op, element, bytes > 16 ? 16 : bytes);
     if (bytes == 32) {
         vector_lane_math(&first.high, &second.high, op, element, 16);
     }
     return first;
-}
-// Newly invalid operations use the x86 indefinite NaN; retain propagated payloads.
-static inline float vector_nan32(float result, float a, float b) {
-    return __builtin_isnan(result) && !__builtin_isnan(a) && !__builtin_isnan(b)
-               ? -__builtin_nanf("")
-               : result;
 }
 static inline Lane128 vector_dot_lane(Lane128 a, Lane128 b, unsigned mask, unsigned width) {
     Lane128 result = {0};

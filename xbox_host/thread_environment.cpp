@@ -152,7 +152,88 @@ static uint32_t guidText(const uint8_t* id, char16_t* out, int32_t n) {
     out[38] = 0;
     return 39;
 }
+// rpcrt4.rs exposes only GUID operations, not a host RPC transport.
+static uint32_t createUuid(uint8_t* out) {
+    if (!out) {
+        return 1705;
+    }
+    uuid_generate_random(out);
+    guidOrder(out);
+    return 0;
+}
+static int hexDigit(uint32_t c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    c |= 32;
+    return c >= 'a' && c <= 'f' ? int(c - 'a' + 10) : -1;
+}
+template <class C> static uint32_t parseUuid(const C* text, uint8_t* out) {
+    if (!text || !out) {
+        return 1705;
+    }
+    bool braced = *text == '{';
+    text += braced;
+    uuid_t bytes{};
+    for (unsigned n = 0; n < 32; n++) {
+        while (*text == '-') {
+            ++text;
+        }
+        int digit = hexDigit(*text++);
+        if (digit < 0) {
+            return 1705;
+        }
+        bytes[n / 2] |= digit << (4 * (1 - n % 2));
+    }
+    if (braced && *text++ != '}') {
+        return 1705;
+    }
+    if (*text) {
+        return 1705;
+    }
+    guidOrder(bytes);
+    std::memcpy(out, bytes, sizeof bytes);
+    return 0;
+}
+template <class C> static uint32_t printUuid(const uint8_t* id, C** out) {
+    if (!id || !out) {
+        return 1705;
+    }
+    uuid_t bytes;
+    std::memcpy(bytes, id, sizeof bytes);
+    guidOrder(bytes);
+    uuid_string_t text;
+    uuid_unparse_lower(bytes, text);
+    constexpr size_t length = std::size(text) * sizeof(C);
+    auto* p = static_cast<uint64_t*>(std::malloc(sizeof(uint64_t) + length));
+    if (!p) {
+        return 14;
+    }
+    *p = length;
+    auto* str = reinterpret_cast<C*>(p + 1);
+    std::copy_n(text, sizeof text, str);
+    *out = str;
+    return 0;
+}
+static uint32_t freeRpcString(void** str) {
+    if (str && *str) {
+        std::free(static_cast<uint64_t*>(*str) - 1);
+        *str = nullptr;
+    }
+    return 0;
+}
+static void bindRpc(Host& host) {
+    host.bind("UuidCreate", "i>w", createUuid);
+    host.bind("UuidCreateSequential", "i>w", createUuid);
+    host.bind("UuidFromStringA", "ii>w", parseUuid<char>);
+    host.bind("UuidFromStringW", "ii>w", parseUuid<char16_t>);
+    host.bind("UuidToStringA", "ii>w", printUuid<char>);
+    host.bind("UuidToStringW", "ii>w", printUuid<char16_t>);
+    host.bind("RpcStringFreeA", "i>w", freeRpcString);
+    host.bind("RpcStringFreeW", "i>w", freeRpcString);
+}
 void ThreadEnvironment::bindApartments() {
+    bindRpc(host_);
     host_.bind("CoInitializeEx", "iw>w", initializeApartment);
     host_.bind("StringFromGUID2", "iiw>w", guidText);
     host_.bind("CoUninitialize", ">v", leaveApartment);
@@ -171,9 +252,7 @@ void ThreadEnvironment::bindApartments() {
             if (!out) {
                 return 0x80070057u;
             }
-            uuid_generate_random(out);
-            guidOrder(out);
-            return 0u;
+            return createUuid(out);
         });
 }
 void ThreadEnvironment::addModule(const Image& image, std::span<uint8_t> memory) {
@@ -241,9 +320,7 @@ ThreadEnvironment::Activation::~Activation() {
     active_ = previous_;
 }
 uint64_t ThreadEnvironment::elapsed() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
-                                                                active_->environment.start_)
-        .count();
+    return active_->environment.counterTicks();
 }
 uint32_t ThreadEnvironment::counter(uint64_t out) {
     if (!out) {

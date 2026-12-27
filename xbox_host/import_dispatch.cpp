@@ -5,11 +5,18 @@
 
 #include <algorithm>
 #include <charconv>
+#include <csetjmp>
+#include <csignal>
 #include <cstring>
+#include <dlfcn.h>
 #include <format>
+#include <mach-o/getsect.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <pthread.h>
+#include <set>
 #include <stdexcept>
+#include <sys/ucontext.h>
 
 namespace martini::xbox {
 void bindCRuntime(Host& host);
@@ -79,8 +86,15 @@ uint64_t argument(const GuestCpu& cpu, size_t index, bool fp) {
     return fp ? cpu.x[index].q[0] : cpu.r[win64[index]];
 }
 } // namespace
-Binding::Binding(std::string_view signature, NativeFunction function)
-    : function_(function), signature_(signature) {
+Binding::Binding(std::string_view name, RawImport raw)
+    : raw_(raw), registeredName_(name), name_(registeredName_.c_str()) {
+    if (!raw) {
+        throw std::invalid_argument("null raw import");
+    }
+}
+Binding::Binding(std::string_view signature, NativeFunction function, std::string_view name)
+    : function_(function), signature_(signature), registeredName_(name),
+      name_(registeredName_.c_str()) {
     const auto count = signature.find('>');
     if (!function || count > arguments_.size() || count + 2 != signature.size() ||
         signature.substr(0, count).find('v') != std::string_view::npos) {
@@ -94,11 +108,50 @@ Binding::Binding(std::string_view signature, NativeFunction function)
         throw std::invalid_argument("invalid native calling convention");
     }
 }
-static thread_local GuestCpu* activeCaller;
+namespace {
+thread_local GuestCpu* activeCaller;
+thread_local const char* activeImport;
+struct ImportScope {
+    GuestCpu* previous = activeCaller;
+    const char* name = activeImport;
+    ImportScope(GuestCpu& cpu, const char* current) {
+        activeCaller = &cpu;
+        activeImport = current;
+    }
+    ~ImportScope() {
+        activeCaller = previous;
+        activeImport = name;
+    }
+};
+} // namespace
+const char* Binding::currentImport() {
+    return activeImport;
+}
 GuestCpu& Binding::caller() {
     return *activeCaller;
 }
 void Binding::invoke(GuestCpu& cpu) {
+    ImportScope scope(cpu, name());
+    static const bool trace = [] {
+        auto value = std::getenv("BAREMETAL_TRACE_IMPORTS");
+        return value && std::strcmp(value, "0");
+    }();
+    if (trace) {
+        uint64_t tid = 0;
+        pthread_threadid_np(nullptr, &tid);
+        std::fprintf(stderr, "imp t%llu %s(%llx,%llx,%llx,%llx)\n", tid, activeImport, cpu.r[1],
+                     cpu.r[2], cpu.r[8], cpu.r[9]);
+    }
+    if (raw_) {
+        raw_(cpu);
+    } else {
+        callNative(cpu);
+    }
+    if (trace) {
+        std::fprintf(stderr, "  = %llx\n", cpu.r[0]);
+    }
+}
+void Binding::callNative(GuestCpu& cpu) {
     std::array<uint64_t, 24> slots;
     std::array<void*, 24> pointers;
     for (size_t i = 0; i < cif_.nargs; ++i) {
@@ -106,10 +159,7 @@ void Binding::invoke(GuestCpu& cpu) {
         pointers[i] = &slots[i];
     }
     uint64_t result = 0;
-    auto* previous = activeCaller;
-    activeCaller = &cpu;
     ffi_call(&cif_, function_, &result, pointers.data());
-    activeCaller = previous;
     const char ret = signature_.back();
     if (ret == 'f') {
         std::memcpy(&cpu.x[0].f[0], &result, sizeof(float));
@@ -119,8 +169,279 @@ void Binding::invoke(GuestCpu& cpu) {
         cpu.r[0] = result;
     }
 }
+// A registration is immutable once published. Readers never inspect the
+// deque's mutable indexing structures, or a hash table being reallocated.
+struct Host::Published {
+    std::recursive_mutex registration;
+    std::array<Binding*, importArea.size()> imports{};
+    std::atomic_size_t importCount{0};
+    GuestServices services{};
+    std::atomic<Fallback> fallback{nullptr};
+    std::atomic<FaultHook> fault{nullptr};
+    std::set<uint64_t> unresolved;
+    struct Table {
+        GuestDispatch* dispatch = nullptr;
+        size_t size = 0;
+        unsigned shift = 0;
+        std::vector<GuestEntry> slots;
+        uintptr_t text = 0;
+        unsigned long textBytes = 0;
+        void locate(GuestFunction function) {
+            Dl_info info{};
+            if (!dladdr(reinterpret_cast<const void*>(function), &info)) {
+                return;
+            }
+            auto* header = static_cast<const mach_header_64*>(info.dli_fbase);
+            if (header->filetype == MH_DYLIB) {
+                text = reinterpret_cast<uintptr_t>(
+                    getsectiondata(header, "__TEXT", "__text", &textBytes));
+            }
+        }
+        size_t index(uint32_t rva) const {
+            return (rva * 0x9e3779b1u) >> shift;
+        }
+        GuestFunction lookup(uint64_t address) const {
+            auto rva = address - reinterpret_cast<uint64_t>(dispatch->image);
+            if (rva >= size || slots.empty()) {
+                return nullptr;
+            }
+            for (auto h = index(rva); slots[h].function; h = (h + 1) & (slots.size() - 1)) {
+                if (slots[h].rva == rva) {
+                    return slots[h].function;
+                }
+            }
+            return nullptr;
+        }
+        void insert(GuestEntry entry) {
+            auto h = index(entry.rva);
+            while (slots[h].function) {
+                if (slots[h].rva == entry.rva) {
+                    throw std::runtime_error("duplicate lifted entry");
+                }
+                h = (h + 1) & (slots.size() - 1);
+            }
+            slots[h] = entry;
+        }
+        void build(std::span<const GuestEntry> entries, bool sparse) {
+            auto selected = [sparse](GuestEntry entry) { return !sparse || (entry.rva & 15); };
+            size_t n = std::ranges::count_if(entries, selected);
+            if (!n) {
+                return;
+            }
+            auto capacity = std::bit_ceil(std::max<size_t>(16, 2 * n));
+            shift = 32 - std::countr_zero(capacity);
+            slots.resize(capacity);
+            for (auto entry : entries) {
+                if (selected(entry)) {
+                    insert(entry);
+                }
+            }
+        }
+    };
+    std::array<Table, 32> tables{};
+    std::atomic_size_t tableCount{0};
+    std::atomic_bool primaryReady{false};
+    static inline std::atomic_uint64_t generation{0};
+    const uint64_t id = generation.fetch_add(1, std::memory_order_relaxed) + 1;
+    bool translated(uint64_t pc) const {
+        auto count = tableCount.load(std::memory_order_acquire);
+        for (size_t i = 0; i < count; ++i) {
+            if (pc - tables[i].text < tables[i].textBytes) {
+                return true;
+            }
+        }
+        return false;
+    }
+    struct Boundary {
+        static thread_local Boundary* active;
+        static thread_local Fault fault;
+        static inline struct sigaction previous[NSIG]{};
+        Boundary* outer = active;
+        Published* units;
+        GuestCpu* cpu;
+        sigjmp_buf destination;
+        Boundary(Published* owner, GuestCpu* run) : units(owner), cpu(run) {}
+        static void signal(int number, siginfo_t* info, void* context) {
+            auto machine = static_cast<ucontext_t*>(context)->uc_mcontext;
+            auto pc = machine->__ss.__pc;
+            if (!active || activeCaller || !active->units->fault.load(std::memory_order_acquire) ||
+                !active->units->translated(pc)) {
+                sigaction(number, &previous[number], nullptr);
+                return;
+            }
+            fault = {number,
+                     info->si_code,
+                     machine->__es.__esr,
+                     pc,
+                     reinterpret_cast<uint64_t>(info->si_addr),
+                     active->cpu};
+            siglongjmp(active->destination, 1);
+        }
+        static void install() {
+            static std::once_flag once;
+            std::call_once(once, [] {
+                struct sigaction action{};
+                action.sa_sigaction = signal;
+                action.sa_flags = SA_SIGINFO;
+                sigemptyset(&action.sa_mask);
+                for (int n : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP}) {
+                    sigaction(n, &action, &previous[n]);
+                }
+            });
+        }
+        // Catch only a fault in an installed translated dylib. No symbol
+        // lookup, allocation, exception dispatch or locks in the signal handler.
+        int protect(Host& host, auto invoke) {
+            if (sigsetjmp(destination, 1)) {
+                active = outer;
+                auto saved = fault;
+                return host.deliverFault(saved);
+            }
+            active = this;
+            int code = invoke();
+            active = outer;
+            return code;
+        }
+    };
+    std::atomic_bool protectedCode{false};
+    Attached lookup(uint64_t address) const {
+        auto count = tableCount.load(std::memory_order_acquire);
+        for (size_t i = 0; i < count; ++i) {
+            if (auto function = tables[i].lookup(address)) {
+                return {function, tables[i].dispatch};
+            }
+        }
+        return {};
+    }
+};
+thread_local Host::Published::Boundary* Host::Published::Boundary::active;
+thread_local Host::Fault Host::Published::Boundary::fault;
+Host::Attached Host::findTarget(uint64_t target) const {
+    struct Cached {
+        uint64_t owner, target;
+        Attached attached;
+    };
+    // Table addresses may be reused by the next Host in the same process.
+    // Tag each hit with its lifetime; never cache misses or replaceable hooks.
+    static thread_local std::array<Cached, 4096> cache{};
+    auto index = ((target >> 4) ^ (target >> 16) ^ ((target & 15) << 8)) & 4095;
+    auto& hit = cache[index];
+    if (hit.owner == published_->id && hit.target == target) {
+        return hit.attached;
+    }
+    auto entry = published_->lookup(target);
+    if (entry.function) {
+        hit = {published_->id, target, entry};
+    }
+    return entry;
+}
+namespace {
+// Return through C++ imports normally. Only generated frames participate in
+// guest continuation, so locks, nested callback stacks and TLS unwind safely.
+struct LiftedFrame {
+    static thread_local LiftedFrame* top;
+    static thread_local LiftedFrame* pending;
+    LiftedFrame* parent = top;
+    Host* owner;
+    uint64_t entrySp;
+    uint64_t pc = 0, ret = 0;
+    static thread_local GuestCpu restored;
+    LiftedFrame(Host* host, uint64_t sp) : owner(host), entrySp(sp) {
+        top = this;
+    }
+    ~LiftedFrame() {
+        top = parent;
+    }
+};
+thread_local GuestCpu LiftedFrame::restored;
+thread_local LiftedFrame* LiftedFrame::top;
+thread_local LiftedFrame* LiftedFrame::pending;
+thread_local uint64_t runningTarget;
+} // namespace
+void Host::setFallback(Fallback fallback) {
+    published_->fallback.store(fallback, std::memory_order_release);
+}
+size_t Host::unresolvedCount() const {
+    std::scoped_lock guard(published_->registration);
+    return published_->unresolved.size();
+}
+bool Host::resume(const GuestCpu& context, uint64_t rip, uint64_t returnAddress) {
+    auto* frame = LiftedFrame::top;
+    while (frame && (frame->owner != this || frame->entrySp <= context.r[4])) {
+        frame = frame->parent;
+    }
+    if (!frame || !rip || LiftedFrame::pending) {
+        return false;
+    }
+    frame->pc = rip;
+    frame->ret = returnAddress;
+    LiftedFrame::restored = context;
+    LiftedFrame::pending = frame;
+    return true;
+}
+int Host::runFrame(GuestDispatch* d, GuestCpu* cpu, GuestBody body) {
+    auto* host = static_cast<Host*>(d->host);
+    LiftedFrame frame(host, cpu->r[4]);
+    auto enter = [&](uint64_t ip) {
+        Published::Boundary boundary(host->published_.get(), cpu);
+        return boundary.protect(*host, [&] { return body(d, cpu, ip); });
+    };
+    int status = enter(0);
+    while (LiftedFrame::pending == &frame) {
+        LiftedFrame::pending = nullptr;
+        std::memcpy(cpu->r, LiftedFrame::restored.r, sizeof cpu->r);
+        std::memcpy(cpu->x, LiftedFrame::restored.x, sizeof cpu->x);
+        status = enter(frame.pc);
+        if (status == GUEST_NOT_CONTINUATION) {
+            // A funclet is a call rather than a local continuation. Returning
+            // normally from a function entered by an unwind is invalid.
+            cpu->r[4] -= 8;
+            guest_store(cpu->r[4], 64, frame.ret);
+            const auto target = frame.pc;
+            status = host->dispatch(*cpu, target);
+            if (LiftedFrame::pending == &frame && frame.pc == target) {
+                LiftedFrame::pending = nullptr;
+                return GUEST_NOT_CONTINUATION;
+            }
+            if (!status) {
+                return GUEST_NOT_CONTINUATION;
+            }
+        }
+    }
+    return status;
+}
+void Host::setFaultHook(FaultHook hook) {
+    published_->fault.store(hook, std::memory_order_release);
+}
+int Host::deliverFault(const Fault& fault) {
+    auto hook = published_->fault.load(std::memory_order_acquire);
+    if (!hook) {
+        return -4;
+    }
+    GuestCpu below = *fault.cpu;
+    below.r[4] -= 0x10000;
+    ImportScope caller(below, nullptr);
+    hook(*this, fault);
+    return LiftedFrame::pending ? -1 : -4;
+}
+int Host::execute(GuestCpu& cpu, uint64_t target, Attached entry) {
+    auto previous = runningTarget;
+    runningTarget = target;
+    auto invoke = [&] { return entry.function(entry.dispatch, &cpu); };
+    auto* active = Published::Boundary::active;
+    int result;
+    if ((!active || active->cpu != &cpu) &&
+        published_->protectedCode.load(std::memory_order_acquire)) {
+        Published::Boundary boundary(published_.get(), &cpu);
+        result = boundary.protect(*this, invoke);
+    } else {
+        result = invoke();
+    }
+    runningTarget = previous;
+    return result;
+}
 Host::Host(const Image& image, const std::filesystem::path& title, const std::string& program)
-    : memory_(image.size) {
+    : memory_(image.size), published_(std::make_unique<Published>()) {
     image.map(memory_, address(0));
     exports_ = image.exports;
     program_ = program;
@@ -150,11 +471,20 @@ Host::Host(const Image& image, const std::filesystem::path& title, const std::st
     waits = bindWaits(*this);
     environment_ = std::make_unique<ThreadEnvironment>(*this, image);
     runtime_ = std::make_unique<GameRuntime>(*this, title);
+    published_->services.frame = runFrame;
+    published_->services.resume = [](GuestDispatch* d, GuestCpu* cpu, uint64_t rip) {
+        return static_cast<Host*>(d->host)->resume(*cpu, rip) ? -1 : -6;
+    };
+    published_->services.divide = [](GuestDispatch* d, GuestCpu* cpu, int overflow) {
+        return static_cast<Host*>(d->host)->deliverFault(
+            {SIGFPE, overflow ? FPE_INTOVF : FPE_INTDIV, 0,
+             reinterpret_cast<uint64_t>(__builtin_return_address(0)), cpu->rip, cpu});
+    };
     interface_ = {memory_.data(),
                   [](GuestDispatch* d, GuestCpu* cpu, uint64_t target) {
                       return static_cast<Host*>(d->host)->dispatch(*cpu, target);
                   },
-                  this};
+                  this, &published_->services};
 }
 Host::~Host() {
     watchStreaming(false);
@@ -163,19 +493,49 @@ Host::~Host() {
 void Host::finishThread() {
     environment_->finishThread();
 }
-uint64_t Host::registerNative(std::string_view signature, NativeFunction function) {
+uint64_t Host::registerNative(std::string_view signature, NativeFunction function,
+                              std::string_view name) {
+    std::scoped_lock guard(published_->registration);
     if (bindings_.size() == importArea.size()) {
         throw std::length_error("too many imports");
     }
-    bindings_.emplace_back(signature, function);
-    return thunk(bindings_.size() - 1);
+    bindings_.emplace_back(signature, function, name);
+    return publishBinding();
+}
+uint64_t Host::publishBinding() {
+    auto index = bindings_.size() - 1;
+    published_->imports[index] = &bindings_.back();
+    published_->importCount.store(index + 1, std::memory_order_release);
+    return thunk(index);
 }
 void Host::bindNative(std::string name, std::string_view signature, NativeFunction function) {
+    std::scoped_lock guard(published_->registration);
     if (names_.contains(name)) {
         throw std::invalid_argument("duplicate import");
     }
-    registerNative(signature, function);
+    registerNative(signature, function, name);
     names_.emplace(std::move(name), bindings_.size() - 1);
+}
+void Host::bindRaw(std::string name, RawImport raw) {
+    std::scoped_lock guard(published_->registration);
+    if (names_.contains(name) || bindings_.size() == importArea.size()) {
+        throw std::invalid_argument("duplicate or excess raw import");
+    }
+    bindings_.emplace_back(name, raw);
+    publishBinding();
+    names_.emplace(std::move(name), bindings_.size() - 1);
+}
+const char* Host::importName(uint64_t target) const {
+    auto index = importIndex(target);
+    return index < published_->importCount.load(std::memory_order_acquire)
+               ? published_->imports[index]->name()
+               : nullptr;
+}
+void Host::setDescriptorMarks(const GuestDescriptorMarks* marks) {
+    if (marks && marks->length && (!marks->slots || !marks->chunks)) {
+        throw std::invalid_argument("descriptor marks need slot and chunk arrays");
+    }
+    __atomic_store_n(&published_->services.descriptors, marks, __ATOMIC_RELEASE);
 }
 void AlignedTargets::build(std::span<const GuestEntry> entries, size_t limit) {
     if (entries.empty()) {
@@ -215,20 +575,37 @@ void AlignedTargets::build(std::span<const GuestEntry> entries, size_t limit) {
     functions_.swap(functions);
 }
 void Host::install(GuestDispatch& dispatch, size_t size, std::span<const GuestEntry> entries) {
-    auto base = reinterpret_cast<uint64_t>(dispatch.image);
-    bool main = &dispatch == &interface_;
-    bool first = main && primary_.empty();
+    if (entries.empty()) {
+        return;
+    }
+    std::scoped_lock guard(published_->registration);
+    auto at = published_->tableCount.load(std::memory_order_relaxed);
+    if (at == published_->tables.size()) {
+        throw std::length_error("too many lifted units");
+    }
+    const auto base = reinterpret_cast<uint64_t>(dispatch.image);
+    const bool main = &dispatch == &interface_;
+    const bool first = main && !published_->primaryReady.load(std::memory_order_relaxed);
+    for (auto [rva, function] : entries) {
+        if (!function || rva >= size || (main && primary_.find(rva)) ||
+            published_->lookup(base + rva).function) {
+            throw std::runtime_error("invalid lifted entry");
+        }
+    }
+    Published::Table table{&dispatch, size, 0, {}};
+    table.build(entries, first);
+    table.locate(entries.front().function);
+    if (table.textBytes) {
+        Published::Boundary::install();
+        published_->protectedCode.store(true, std::memory_order_release);
+    }
     if (first) {
         primary_.build(entries, size);
     }
-    for (auto [rva, function] : entries) {
-        if (first && !(rva & 15)) {
-            continue;
-        }
-        if (!function || rva >= size || (main && primary_.find(rva)) ||
-            !entries_.emplace(base + rva, Attached{function, &dispatch}).second) {
-            throw std::runtime_error("invalid lifted entry");
-        }
+    published_->tables[at] = std::move(table);
+    published_->tableCount.store(at + 1, std::memory_order_release);
+    if (first) {
+        published_->primaryReady.store(true, std::memory_order_release);
     }
 }
 void Host::attach(std::span<const GuestEntry> entries) {
@@ -247,8 +624,13 @@ static std::string dllName(std::string_view input) {
     }
     return name;
 }
+size_t Host::libraryCount() const {
+    std::scoped_lock lock(loader_);
+    return libraries_.size();
+}
 uint64_t Host::addLibrary(std::string name, const Image& image,
                           std::span<const GuestEntry> entries) {
+    std::scoped_lock lock(loader_);
     auto [it, inserted] = libraries_.try_emplace(dllName(name));
     if (!inserted) {
         throw std::runtime_error("duplicate DLL name");
@@ -257,7 +639,7 @@ uint64_t Host::addLibrary(std::string name, const Image& image,
     lib.memory.resize(image.size);
     auto base = reinterpret_cast<uint64_t>(lib.memory.data());
     image.map(lib.memory, base);
-    lib.dispatch = {lib.memory.data(), interface_.call, this};
+    lib.dispatch = {lib.memory.data(), interface_.call, this, interface_.services};
     lib.entry = image.entry;
     lib.staticTls = image.directories[9].rva || image.tls.length || image.tls.zeros;
     lib.callbacks = image.callbacks;
@@ -268,6 +650,7 @@ uint64_t Host::addLibrary(std::string name, const Image& image,
     return base;
 }
 uint64_t Host::module(std::string_view name) const {
+    std::scoped_lock lock(loader_);
     if (name.empty() || dllName(name) == dllName(program_)) {
         return address(0);
     }
@@ -279,6 +662,7 @@ uint64_t Host::module(std::string_view name) const {
     return system == systemModules_.end() ? 0 : reinterpret_cast<uint64_t>(system->second.data());
 }
 void Host::registerModules(std::span<const Import> imports) {
+    std::scoped_lock guard(published_->registration);
     // These are host implementations, never native code loaded from an untrusted guest path.
     auto add = [&](std::string key) {
         if (libraries_.contains(key) || systemModules_.contains(key)) {
@@ -309,6 +693,7 @@ void Host::registerModules(std::span<const Import> imports) {
     }
 }
 std::string Host::modulePath(uint64_t base) const {
+    std::scoped_lock lock(loader_);
     if (!base || base == address(0)) {
         return program_.contains(':') ? program_ : "G:\\" + program_;
     }
@@ -325,6 +710,7 @@ std::string Host::modulePath(uint64_t base) const {
     return {};
 }
 Bytes Host::moduleBytes(uint64_t base) const {
+    std::scoped_lock lock(loader_);
     if (base == address(0)) {
         return memory_;
     }
@@ -336,6 +722,7 @@ Bytes Host::moduleBytes(uint64_t base) const {
     return {};
 }
 uint64_t Host::containingModule(uint64_t pc) const {
+    std::scoped_lock lock(loader_);
     auto contains = [pc](auto& bytes) {
         auto base = reinterpret_cast<uint64_t>(bytes.data());
         return pc - base < bytes.size() ? base : 0;
@@ -419,6 +806,7 @@ void Host::start(Loaded& lib) {
     initialized_.push_back(&lib);
 }
 void Host::startLibraries() {
+    std::scoped_lock lock(loader_);
     try {
         initialized_.reserve(libraries_.size());
         for (auto& [key, lib] : libraries_) {
@@ -431,6 +819,7 @@ void Host::startLibraries() {
     }
 }
 void Host::stopLibraries() {
+    std::scoped_lock lock(loader_);
     watchStreaming(false);
     while (!initialized_.empty()) {
         auto* lib = initialized_.back();
@@ -471,6 +860,7 @@ uint64_t Host::resolve(std::span<const Export> exports, uint64_t base, std::stri
     return exportTarget(next, {}, id, depth + 1);
 }
 uint64_t Host::procedure(uint64_t base, std::string_view name, uint32_t ordinal) const {
+    std::scoped_lock lock(loader_);
     return exportTarget(base, name, ordinal, 0);
 }
 std::string_view socketSymbol(uint32_t ordinal);
@@ -518,6 +908,7 @@ uint64_t Host::exportTarget(uint64_t base, std::string_view name, uint32_t ordin
     for (auto& [key, header] : systemModules_) {
         if (reinterpret_cast<uint64_t>(header.data()) == base) {
             name = systemSymbol(key, name, ordinal);
+            std::scoped_lock guard(published_->registration);
             auto it = names_.find(name);
             return it == names_.end() ? 0 : thunk(it->second);
         }
@@ -537,17 +928,18 @@ size_t Host::patch(std::span<uint8_t> memory, std::span<const Import> imports) {
             throw std::runtime_error("IAT outside image");
         }
         auto target = procedure(module(item.module), item.name, item.ordinal);
-        guest_store(reinterpret_cast<uint64_t>(memory.data() + item.slot), 64, target);
+        guest_release(reinterpret_cast<uint64_t>(memory.data() + item.slot), 64, target);
         count += target != 0;
     }
     return count;
 }
 std::vector<Import> Host::missingImports(const Image& image) const {
+    std::scoped_lock lock(loader_);
     std::vector<Import> result;
     auto collect = [&](Bytes memory, std::span<const Import> items) {
         for (const auto& item : items) {
             if (uint64_t(item.slot) + 8 <= memory.size() &&
-                !guest_load(reinterpret_cast<uint64_t>(memory.data() + item.slot), 64)) {
+                !guest_acquire(reinterpret_cast<uint64_t>(memory.data() + item.slot), 64)) {
                 result.push_back(item);
             }
         }
@@ -559,6 +951,7 @@ std::vector<Import> Host::missingImports(const Image& image) const {
     return result;
 }
 void Host::requireMethods(std::span<uint64_t> slots, std::string_view type) {
+    std::scoped_lock guard(published_->registration);
     if (std::getenv("MARTINI_INSPECT_METHODS")) {
         std::string populated;
         for (auto target : slots) {
@@ -572,12 +965,16 @@ void Host::requireMethods(std::span<uint64_t> slots, std::string_view type) {
             slots[i] = trapBase + traps_.size();
             traps_.push_back({std::string(type), "method " + std::to_string(i), 0});
         } else if (importIndex(slots[i]) < bindings_.size()) {
-            methodNames_.try_emplace(importIndex(slots[i]),
-                                     std::string(type) + "." + std::to_string(i));
+            auto index = importIndex(slots[i]);
+            auto [it, fresh] = methodNames_.try_emplace(index, std::string(type) + "." + std::to_string(i));
+            if (fresh) {
+                bindings_[index].name_.store(it->second.c_str(), std::memory_order_release);
+            }
         }
     }
 }
 void Host::installMissingImports(const Image& image, Unimplemented policy, bool diagnostic) {
+    std::scoped_lock lock(loader_, published_->registration);
     diagnose_ = diagnostic;
     // As in BareMetalVI's bind_imports, the policy applies when called, not when
     // linked. Share a reporting thunk across DLLs importing the same function.
@@ -588,12 +985,12 @@ void Host::installMissingImports(const Image& image, Unimplemented policy, bool 
                 throw std::runtime_error("IAT outside image");
             }
             auto slot = reinterpret_cast<uint64_t>(memory.data() + item.slot);
-            if (guest_load(slot, 64)) {
+            if (guest_acquire(slot, 64)) {
                 continue;
             }
             auto [site, fresh] = sites.try_emplace({dllName(item.module), item.name, item.ordinal},
                                                    trapBase + traps_.size());
-            guest_store(slot, 64, site->second);
+            guest_release(slot, 64, site->second);
             if (fresh) {
                 traps_.push_back(item);
             }
@@ -610,10 +1007,12 @@ void Host::installMissingImports(const Image& image, Unimplemented policy, bool 
     }
 }
 size_t Host::link(const Image& image) {
+    std::scoped_lock lock(loader_);
     registerModules(image.imports);
     return patch(memory_, image.imports);
 }
 Host::Links Host::linkLibraries() {
+    std::scoped_lock lock(loader_);
     Links report;
     for (auto& [key, lib] : libraries_) {
         registerModules(lib.imports);
@@ -624,8 +1023,15 @@ Host::Links Host::linkLibraries() {
     }
     return report;
 }
-int Host::missingCall(uint64_t target) {
-    if (diagnose_) {
+int Host::missingCall(GuestCpu& cpu, uint64_t target) {
+    bool fresh;
+    {
+        std::scoped_lock guard(published_->registration);
+        auto& seen = published_->unresolved;
+        fresh = seen.size() == 2048 ? !seen.contains(target) : seen.insert(target).second;
+    }
+    auto fallback = published_->fallback.load(std::memory_order_acquire);
+    if (diagnose_ && fresh) {
         auto base = containingModule(target);
         if (base == address(0)) {
             std::fprintf(stderr, "missing function: %u\n", uint32_t(target - base));
@@ -634,6 +1040,11 @@ int Host::missingCall(uint64_t target) {
             std::fprintf(stderr, "untranslated call in %s\n",
                          base ? modulePath(base).c_str() : "unmapped region");
         }
+    }
+    if (fallback) {
+        return fallback(cpu, target, runningTarget);
+    }
+    if (diagnose_) {
         requestExit(0xc000001d);
     }
     return -1;
@@ -706,6 +1117,88 @@ struct ImportHistory {
                              sequence.c_str());
             }
         }
+        // A join may still own deferred work after every priority ring drains.
+        // Sample only the stalled join, with bounded reads outside guest locks.
+        uint64_t join = 0;
+        static bool readField(uint64_t at, auto& value) {
+            mach_vm_size_t size = 0;
+            return mach_vm_read_overwrite(mach_task_self(), at, sizeof(value),
+                                          reinterpret_cast<mach_vm_address_t>(&value),
+                                          &size) == KERN_SUCCESS &&
+                   size == sizeof(value);
+        }
+        static void reportJoin(uint64_t object, uint32_t id, uint64_t image) {
+            uint64_t event = 0, items = 0, table = 0;
+            uint32_t count = 0, remaining = 0, targets = 0;
+            if (!readField(object + 0x50, event) || event != id ||
+                !readField(object + 0x3c, count) || !readField(object + 0x40, items) ||
+                !readField(object + 0xb0, remaining) || !readField(object + 0xa8, targets)) {
+                return;
+            }
+            readField(object, table);
+            std::fprintf(stderr,
+                         "guest join handle=%#x class=%#x count=%u remaining=%u targets=%u\n", id,
+                         uint32_t(table - image), count, remaining, targets);
+            if (count && count <= 16384 && items) {
+                reportItems(items, count, object, id, image);
+            }
+        }
+        static int readyBit(uint64_t item, unsigned index) {
+            uint64_t owner = 0, scheduler = 0, word = 0;
+            if (index >= 4096 || !readField(item + 0x80, owner) ||
+                !readField(owner + 0xb8, scheduler) ||
+                !readField(scheduler + 0x1870 + 8 * (index >> 6), word)) {
+                return -1;
+            }
+            return int((word >> (~index & 63)) & 1);
+        }
+        static void reportPending(uint64_t item, unsigned index, unsigned state, unsigned mode,
+                                  uint64_t image) {
+            uint16_t deps = 0, ready = 0;
+            uint8_t edges = 0;
+            uint64_t callback = 0;
+            std::array<uint8_t, 5> counts{};
+            std::array<uint8_t, 4> flags{};
+            readField(item + 0x50, callback);
+            readField(item + 0x70, deps);
+            readField(item + 0x72, edges);
+            readField(item + 0xc9, counts);
+            readField(item + 0xce, ready);
+            readField(item + 0xf4, flags);
+            std::fprintf(stderr,
+                         "guest pending index=%u state=%u mode=%u deps=%u edges=%u "
+                         "counts=%u/%u/%u/%u/%u ready=%u bit=%d flags=%u/%u/%u/%u fn=%#x\n",
+                         index, state, mode, deps, edges, counts[0], counts[1], counts[2],
+                         counts[3], counts[4], ready, readyBit(item, ready), flags[0], flags[1],
+                         flags[2], flags[3],
+                         callback - image < 0x6000000 ? uint32_t(callback - image) : 0);
+        }
+        static void reportItems(uint64_t items, uint32_t count, uint64_t object, uint32_t id,
+                                uint64_t image) {
+            std::array<unsigned, 5> modes{};
+            std::array<unsigned, 5> states{};
+            unsigned own = 0, pending = 0;
+            for (unsigned i = 0; i < count; ++i) {
+                uint64_t item = 0, owner = 0;
+                uint8_t mode = 0;
+                uint32_t state = 0;
+                if (!readField(items + 8 * i, item) || !item || !readField(item + 0x80, owner) ||
+                    !readField(item + 0xe0, mode) || !readField(item + 0xf0, state)) {
+                    continue;
+                }
+                if (state && ++pending <= 12) {
+                    reportPending(item, i, state, mode, image);
+                }
+                own += owner == object;
+                ++modes[std::min<unsigned>(mode, 4)];
+                ++states[std::min<unsigned>(state, 4)];
+            }
+            std::fprintf(
+                stderr,
+                "guest items handle=%#x same_owner=%u modes=%u/%u/%u/%u/%u states=%u/%u/%u/%u/%u\n",
+                id, own, modes[0], modes[1], modes[2], modes[3], modes[4], states[0], states[1],
+                states[2], states[3], states[4]);
+        }
         void dispatch(uint32_t rva, const GuestCpu& cpu) {
             if ((++uninterrupted & 0x0fffffffu) < sample.size()) {
                 sampleDispatch(rva);
@@ -729,6 +1222,7 @@ struct ImportHistory {
             image = base;
             caller = address - base <= UINT32_MAX ? uint32_t(address - base) : 0;
             uninterrupted = 0;
+            join = caller == 0x509898d ? cpu.r[6] : 0;
             waiting = uint32_t(cpu.r[1]);
             dispatched.store(0, std::memory_order_relaxed);
             inHost = true;
@@ -768,7 +1262,7 @@ struct ImportHistory {
                            const auto& names, const auto& methods) {
             std::unique_lock guard(thread.lock, std::try_to_lock);
             if (!guard || thread.image != base ||
-                (thread.reported && (thread.inHost || now < thread.nextReport)) ||
+                (thread.reported && ((thread.inHost && !thread.join) || now < thread.nextReport)) ||
                 now - thread.changed < std::chrono::seconds(3)) {
                 return;
             }
@@ -779,9 +1273,13 @@ struct ImportHistory {
             bool inside = thread.inHost;
             auto last = thread.dispatched.load(std::memory_order_relaxed);
             auto waiting = thread.waiting;
+            auto join = thread.join;
             auto producer = Transition::producers[(waiting >> 2) % Transition::eventSlots].load(
                 std::memory_order_relaxed);
             guard.unlock();
+            if (inside && join) {
+                Transition::reportJoin(join, waiting, base);
+            }
             if (inside && waiting && uint32_t(producer >> 32) == waiting) {
                 std::fprintf(stderr, "guest event tid=%u caller=%#x handle=%#x producer=%#x\n", tid,
                              caller, waiting, uint32_t(producer));
@@ -938,15 +1436,27 @@ struct ImportHistory {
 thread_local ImportHistory history;
 } // namespace
 int Host::dispatch(GuestCpu& cpu, uint64_t target) {
-    if (exitCode()) {
+    if (exitCode() || LiftedFrame::pending) {
         return -1;
     }
     auto rva = target - reinterpret_cast<uint64_t>(interface_.image);
-    if (auto function = primary_.find(rva)) {
+    const bool ready = published_->primaryReady.load(std::memory_order_acquire);
+    if (auto function = ready ? primary_.find(rva) : nullptr) {
         if (diagnose_ && history.transition) {
             history.transition->dispatch(uint32_t(rva), cpu);
         }
-        auto code = function(&interface_, &cpu);
+        // A contended publication copies the completion context into the
+        // scheduler's deferred ring. Keep the title's uncontended path for
+        // this probe, including the original release and dispatch calls.
+        if (rva == 0x560b0 && diagnose_) {
+            static const bool serial = std::getenv("MARTINI_SERIAL_PUBLISH") != nullptr;
+            if (serial) {
+                static std::recursive_mutex publication;
+                std::scoped_lock guard(publication);
+                return execute(cpu, target, {function, &interface_});
+            }
+        }
+        auto code = execute(cpu, target, {function, &interface_});
         if (code < -1 && diagnose_) {
             reportFault(cpu, target, code);
         }
@@ -955,6 +1465,10 @@ int Host::dispatch(GuestCpu& cpu, uint64_t target) {
     return dispatchOther(cpu, target);
 }
 int Host::dispatchMissing(GuestCpu& cpu, uint64_t target) {
+    std::scoped_lock guard(published_->registration);
+    if (target - trapBase >= traps_.size()) {
+        return -1;
+    }
     const auto& item = traps_[target - trapBase];
     auto site = zeroImports_.find(target);
     const bool stop = site == zeroImports_.end();
@@ -973,28 +1487,36 @@ int Host::dispatchMissing(GuestCpu& cpu, uint64_t target) {
     return 0;
 }
 int Host::dispatchOther(GuestCpu& cpu, uint64_t target) {
-    if (auto index = importIndex(target); index < bindings_.size()) {
-        auto& binding = bindings_[index];
+    auto count = published_->importCount.load(std::memory_order_acquire);
+    if (auto index = importIndex(target); index < count) {
+        auto& binding = *published_->imports[index];
         if (!diagnose_) {
             binding.invoke(cpu);
         } else {
-            history.measure(binding, cpu, index, bindings_.size(),
+            history.measure(binding, cpu, index, count,
                             reinterpret_cast<uint64_t>(interface_.image));
+            std::scoped_lock guard(published_->registration);
             history.record(index, cpu.r[0], methodNames_);
             history.progress(cpu, names_, methodNames_);
+        }
+        if (LiftedFrame::pending) {
+            return -1;
         }
         cpu.r[4] += 8;
         return exitCode() ? -1 : 0;
     }
-    if (target - trapBase < traps_.size()) {
+    if (target >= trapBase) {
         return dispatchMissing(cpu, target);
     }
-    auto entry = entries_.find(target);
-    if (entry == entries_.end()) {
-        history.caller(*this, cpu, diagnose_, names_, methodNames_);
-        return missingCall(target);
+    auto entry = findTarget(target);
+    if (!entry.function) {
+        if (diagnose_) {
+            std::scoped_lock guard(loader_, published_->registration);
+            history.caller(*this, cpu, true, names_, methodNames_);
+        }
+        return missingCall(cpu, target);
     }
-    auto code = entry->second.function(entry->second.dispatch, &cpu);
+    auto code = execute(cpu, target, entry);
     if (code < -1 && diagnose_) {
         reportFault(cpu, target, code);
     }
@@ -1002,7 +1524,10 @@ int Host::dispatchOther(GuestCpu& cpu, uint64_t target) {
 }
 void Host::reportFault(GuestCpu&, uint64_t target, int code) {
     requestExit(0x80000003);
-    history.report(names_, methodNames_);
+    {
+        std::scoped_lock guard(published_->registration);
+        history.report(names_, methodNames_);
+    }
     auto base = containingModule(target);
     std::fprintf(stderr, "fault %d in %s\nmodule offset: %u\n", code, modulePath(base).c_str(),
                  uint32_t(target - base));
@@ -1018,13 +1543,16 @@ struct CallbackFrame {
     static thread_local CallbackFrame* current;
     CallbackFrame* previous = current;
     GuestCpu* parent = activeCaller;
+    const char* import = activeImport;
     uint64_t slot;
     explicit CallbackFrame(uint64_t sp) : slot(sp) {
         current = this;
         activeCaller = nullptr;
+        activeImport = nullptr;
     }
     ~CallbackFrame() {
         activeCaller = parent;
+        activeImport = import;
         current = previous;
     }
 };

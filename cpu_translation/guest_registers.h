@@ -20,11 +20,46 @@ typedef struct GuestCpu {
 } GuestCpu;
 typedef struct GuestDispatch GuestDispatch;
 typedef int (*GuestCall)(GuestDispatch*, GuestCpu*, uint64_t);
+// These optional services are shared by all translated modules of one host.
+// A bare dispatcher can still run code that does not resume or track stores.
+typedef int (*GuestBody)(GuestDispatch*, GuestCpu*, uint64_t);
+typedef struct {
+    uint64_t start, length;
+    uint8_t *slots, *chunks;
+} GuestDescriptorMarks;
+typedef struct {
+    int (*frame)(GuestDispatch*, GuestCpu*, GuestBody);
+    GuestCall resume;
+    int (*divide)(GuestDispatch*, GuestCpu*, int);
+    const GuestDescriptorMarks* descriptors;
+} GuestServices;
 struct GuestDispatch {
     uint8_t* image;
     GuestCall call;
     void* host;
+#ifdef __cplusplus
+    GuestServices* services = nullptr;
+#else
+    GuestServices* services;
+#endif
 };
+enum { GUEST_NOT_CONTINUATION = -6 };
+static inline int guest_divide_fault(GuestDispatch* d, GuestCpu* c, uint64_t ip, int overflow) {
+    c->rip = ip;
+    return d->services && d->services->divide ? d->services->divide(d, c, overflow) : -4;
+}
+static inline void guest_mark_descriptor(GuestDispatch* d, uint64_t address) {
+    if (!d->services) {
+        return;
+    }
+    const GuestDescriptorMarks* marks =
+        __atomic_load_n(&d->services->descriptors, __ATOMIC_ACQUIRE);
+    if (marks && address - marks->start < marks->length) {
+        uint64_t offset = address - marks->start;
+        __atomic_store_n(marks->slots + (offset >> 5), 1, __ATOMIC_RELEASE);
+        __atomic_store_n(marks->chunks + (offset >> 12), 1, __ATOMIC_RELEASE);
+    }
+}
 typedef int (*GuestFunction)(GuestDispatch*, GuestCpu*);
 typedef struct {
     uint32_t rva;
@@ -91,19 +126,19 @@ static inline uint64_t guest_extend(uint64_t a, unsigned bits) {
     const uint64_t sign = UINT64_C(1) << (bits - 1);
     return ((a & guest_mask(bits)) ^ sign) - sign;
 }
-static inline uint64_t guest_load(uint64_t p, unsigned bits) {
+static inline uint64_t guest_plain_load(uint64_t p, unsigned bits) {
     uint64_t value = 0;
     memcpy(&value, (const void*)(uintptr_t)p, bits / 8);
     return value;
 }
-static inline void guest_store(uint64_t p, unsigned bits, uint64_t value) {
+static inline void guest_plain_store(uint64_t p, unsigned bits, uint64_t value) {
     memcpy((void*)(uintptr_t)p, &value, bits / 8);
 }
 // x86 orders scalar accesses to shared memory. Arm acquire/release instructions
 // require natural alignment; use a fence on the unaligned memcpy path instead.
 static inline uint64_t guest_acquire(uint64_t p, unsigned bits) {
     if (__builtin_expect((p & (bits / 8 - 1)) != 0, 0)) {
-        uint64_t result = guest_load(p, bits);
+        uint64_t result = guest_plain_load(p, bits);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         return result;
     }
@@ -123,7 +158,7 @@ static inline uint64_t guest_acquire(uint64_t p, unsigned bits) {
 static inline void guest_release(uint64_t p, unsigned bits, uint64_t value) {
     if (__builtin_expect((p & (bits / 8 - 1)) != 0, 0)) {
         __atomic_thread_fence(__ATOMIC_RELEASE);
-        guest_store(p, bits, value);
+        guest_plain_store(p, bits, value);
         return;
     }
     switch (bits) {
@@ -142,6 +177,43 @@ static inline void guest_release(uint64_t p, unsigned bits, uint64_t value) {
     default:
         __builtin_unreachable();
     }
+}
+static inline uint64_t guest_load(uint64_t p, unsigned bits) {
+#ifdef RT_TSO_ALL
+    return guest_acquire(p, bits);
+#else
+    return guest_plain_load(p, bits);
+#endif
+}
+static inline void guest_store(uint64_t p, unsigned bits, uint64_t value) {
+#ifdef RT_TSO_ALL
+    guest_release(p, bits, value);
+#else
+    guest_plain_store(p, bits, value);
+#endif
+}
+// Host/test calls that populate the integer and floating banks independently.
+// A full callback instead borrows the current guest stack via Host::invokeAddress.
+static inline uint64_t guest_call_win64(GuestDispatch* d, uint32_t rva, uint64_t a, uint64_t b,
+                                        uint64_t third, uint64_t fourth, double x, double y,
+                                        double z, Lane128* xmm0) {
+    static __thread uint8_t stack[1 << 20] __attribute__((aligned(16)));
+    GuestCpu cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = (uint64_t)(uintptr_t)(stack + sizeof(stack) - 0x48);
+    guest_store(cpu.r[4], 64, 0);
+    cpu.r[1] = a;
+    cpu.r[2] = b;
+    cpu.r[8] = third;
+    cpu.r[9] = fourth;
+    cpu.x[0].d[0] = x;
+    cpu.x[1].d[0] = y;
+    cpu.x[2].d[0] = z;
+    d->call(d, &cpu, (uint64_t)(uintptr_t)(d->image + rva));
+    if (xmm0) {
+        *xmm0 = cpu.x[0];
+    }
+    return cpu.r[0];
 }
 static inline void guest_enter(GuestCpu* c, unsigned bytes, unsigned level) {
     c->r[4] -= 8;
@@ -319,6 +391,17 @@ static inline uint64_t guest_adcx(uint64_t a, uint64_t b, unsigned bits, unsigne
     unsigned __int128 full = (unsigned __int128)a + b + ((*flags & flag) != 0);
     *flags = (*flags & ~flag) | (((full >> bits) & 1) * flag);
     return (uint64_t)full & guest_mask(bits);
+}
+static inline void guest_compare_dwords(GuestCpu* c, uint64_t address, unsigned* flags) {
+    uint64_t expected = (c->r[2] << 32) | (uint32_t)c->r[0];
+    uint64_t next = (c->r[1] << 32) | (uint32_t)c->r[3];
+    int equal = __atomic_compare_exchange_n((uint64_t*)(uintptr_t)address, &expected, next, 0,
+                                            __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    *flags = (*flags & ~GUEST_ZERO) | (equal * GUEST_ZERO);
+    if (!equal) {
+        c->r[0] = (uint32_t)expected;
+        c->r[2] = expected >> 32;
+    }
 }
 static inline int guest_compare_pair(GuestCpu* c, uint64_t address, unsigned* flags) {
     if (!address || (address & 15)) {
