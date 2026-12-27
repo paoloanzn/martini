@@ -32,6 +32,8 @@ jobs:
           cmake --build "$RUNNER_TEMP/build" --target lint
           ctest --test-dir "$RUNNER_TEMP/build" --output-on-failure
       - name: Verify pinned shader reference on public tests
+        # A failed native or Metal test must not suppress the reference checks.
+        if: ${{ !cancelled() }}
         run: |
           git clone --no-checkout https://github.com/BareMetalVI/BareMetalVI "$RUNNER_TEMP/upstream"
           cd "$RUNNER_TEMP/upstream"
