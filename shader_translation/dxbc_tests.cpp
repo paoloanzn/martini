@@ -284,6 +284,12 @@ void testLaneLoads() {
     wrong(wave32, 32, 0x897e157e, 0x8a7e7e6a, retry);
     wrong(wave64, 64, 0x89fe167e, 0x897e167e, retry);
     wrong(wave64, 64, 0xbf800000, 0xbeff03c1, selected);
+    // The same selected set after AND with -1, then retry with saved EXEC
+    // AND-NOT selected instead of the compiler's equivalent XOR.
+    auto equivalent = wave32;
+    std::ranges::replace(equivalent, 0xbf800000u, 0x877ec17eu);
+    std::ranges::replace(equivalent, 0x897e157eu, 0x8a7e7e15u);
+    check(waterfall(equivalent, 32).heapTextures.size() == 1);
     auto missing = wave32;
     missing[23] = missing[24] = 0xbf800000u;
     rejects([&] { waterfall(missing, 32); }, selected);
