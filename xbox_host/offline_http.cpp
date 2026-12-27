@@ -407,6 +407,19 @@ class OfflineHttp {
         host.bind("WinHttpSetStatusCallback", "iiwi>i", callback);
         host.bind("WinHttpCloseHandle", "i>w", close);
         host.bind("WinHttpCrackUrl", "iwwi>w", crackUrl);
+
+        // The offline console has no certificate store. These crypt32 probes
+        // must never fall back to the user's keychain or a network lookup.
+        host.bind(
+            "CertOpenSystemStoreW", "ii>i",
+            +[](uint64_t, uint64_t) -> uint64_t { return error(2); });
+        host.bind(
+            "CertFindChainInStore", "iwwwii>i",
+            +[](uint64_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t) -> uint64_t {
+                return error(2);
+            });
+        host.bind("CertCloseStore", "iw>w", +[](uint64_t, uint32_t) { return 1; });
+        host.bind("CertFreeCertificateChain", "i>v", +[](uint64_t) {});
     }
 };
 std::shared_ptr<OfflineHttp> bindOfflineHttp(Host& host) {
