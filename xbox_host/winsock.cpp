@@ -56,7 +56,8 @@ class Winsock {
         char description[257], status[129];
         uint8_t reserved[6];
     };
-    static_assert(sizeof(Data) == 408);
+    static_assert(sizeof(Data) == 408 && offsetof(Data, description) == 16 &&
+                  offsetof(Data, status) == 273);
     static int startup(uint16_t version, void* data) {
         unsigned major = version & 255, minor = version >> 8;
         if (!major || major > 2 || (major == 2 && minor > 2)) {
@@ -613,6 +614,7 @@ class Winsock {
         uint32_t* values[2];
         uint32_t ip;
     };
+    static_assert(offsetof(HostEntry, addresses) == 24 && offsetof(HostEntry, text) == 32);
     static HostEntry* lookup(const char* name) {
         if (!active()) {
             return nullptr;
@@ -644,7 +646,9 @@ class Winsock {
         uint8_t storage[32];
         char text[256];
     };
-    static_assert(offsetof(Address, storage) == 48);
+    static_assert(sizeof(Address) == 336 && offsetof(Address, canonical) == 24 &&
+                  offsetof(Address, addr) == 32 && offsetof(Address, next) == 40 &&
+                  offsetof(Address, storage) == 48 && offsetof(Address, text) == 80);
     using Records = std::vector<Address>;
     std::map<Address*, Records> records_;
     static bool numeric(const char* name) {
@@ -759,31 +763,35 @@ class Winsock {
         uint64_t id;
         uint16_t events, returned;
         uint32_t padding;
+        constexpr short interests() const {
+            return ((events & 0x300) ? POLLIN : 0) | ((events & 0x30) ? POLLOUT : 0);
+        }
+        static constexpr uint16_t response(const pollfd& item) {
+            uint16_t bits = 0;
+            if (item.fd < 0 || (item.revents & POLLNVAL)) {
+                bits |= 4;
+            }
+            if (item.revents & POLLIN) {
+                bits |= 0x100;
+            }
+            if (item.revents & POLLOUT) {
+                bits |= 0x10;
+            }
+            if (item.revents & POLLERR) {
+                bits |= 1;
+            }
+            if (item.revents & POLLHUP) {
+                bits |= 2;
+            }
+            return bits;
+        }
     };
     static_assert(sizeof(PollEntry) == 16 && offsetof(PollEntry, returned) == 10);
-    static short pollEvents(uint16_t events) {
-        return ((events & 0x300) ? POLLIN : 0) | ((events & 0x30) ? POLLOUT : 0);
-    }
-    static uint16_t pollResponse(const pollfd& item) {
-        uint16_t bits = 0;
-        if (item.fd < 0 || (item.revents & POLLNVAL)) {
-            bits |= 4;
-        }
-        if (item.revents & POLLIN) {
-            bits |= 0x100;
-        }
-        if (item.revents & POLLOUT) {
-            bits |= 0x10;
-        }
-        if (item.revents & POLLERR) {
-            bits |= 1;
-        }
-        if (item.revents & POLLHUP) {
-            bits |= 2;
-        }
-        return bits;
-    }
     static int pollSockets(uint8_t* entries, uint32_t count, int timeout) {
+        static_assert(PollEntry{1, 0x210, 0, 0}.interests() == (POLLIN | POLLOUT));
+        static_assert(PollEntry::response({-1, 0, 0}) == 4);
+        static_assert(PollEntry::response({1, 0, POLLIN | POLLHUP}) == 0x102);
+        static_assert(PollEntry::response({1, 0, POLLOUT | POLLERR}) == 0x11);
         auto& self = current();
         std::unique_lock lock(self.lock_);
         if (!self.references_) {
@@ -803,7 +811,7 @@ class Winsock {
                 fd = it->second->fd;
                 pins.push_back(it->second);
             }
-            fds.push_back({fd, pollEvents(entry.events), 0});
+            fds.push_back({fd, entry.interests(), 0});
         }
         lock.unlock();
         if (::poll(fds.data(), count, timeout) < 0) {
@@ -811,7 +819,7 @@ class Winsock {
         }
         int ready = 0;
         for (size_t i = 0; i < count; ++i) {
-            auto bits = pollResponse(fds[i]);
+            auto bits = PollEntry::response(fds[i]);
             auto offset = i * sizeof(PollEntry) + offsetof(PollEntry, returned);
             std::memcpy(entries + offset, &bits, sizeof(bits));
             ready += bits != 0;
@@ -825,6 +833,7 @@ class Winsock {
             return {ids, std::min(count, 64u)};
         }
     };
+    static_assert(sizeof(Set) == 520 && offsetof(Set, ids) == 8);
     struct Watch {
         Handle socket;
         uint64_t id;
