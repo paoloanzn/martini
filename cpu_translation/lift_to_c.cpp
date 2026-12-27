@@ -774,7 +774,10 @@ struct Emitter {
     }
     string special() const {
         if (mnemonic.starts_with("cmov")) {
-            return format("a={};if({}){{{}}}", value(1), condition(mnemonic.substr(4)), store("a"));
+            // The pinned lift selects before writing. A false 32-bit CMOV still
+            // clears the upper destination, without touching an unselected address.
+            return store(
+                format("({}) ? ({}) : ({})", condition(mnemonic.substr(4)), value(1), value(0)));
         }
         if (mnemonic.starts_with("set")) {
             return store(format("!!({})", condition(mnemonic.substr(3))));
