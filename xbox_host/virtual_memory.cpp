@@ -58,19 +58,18 @@ struct Region {
     uint32_t initial;
     std::map<uint64_t, uint32_t> runs;
     void update(uint64_t start, uint64_t last, uint32_t access) {
-        auto next = std::prev(runs.upper_bound(last))->second;
-        runs.erase(runs.lower_bound(start), runs.lower_bound(last));
-        runs[start] = access;
-        if (last < end) {
-            runs[last] = next;
+        // A scatter can touch thousands of disjoint ranges. Only the two
+        // boundaries of this replacement can join an existing run.
+        auto first = runs.lower_bound(start);
+        auto after = runs.upper_bound(last);
+        auto next = std::prev(after)->second;
+        bool split = first == runs.begin() || std::prev(first)->second != access;
+        auto following = runs.erase(first, after);
+        if (split) {
+            runs.emplace_hint(following, start, access);
         }
-        auto it = runs.begin();
-        for (auto after = std::next(it); after != runs.end();) {
-            if (it->second == after->second) {
-                after = runs.erase(after);
-            } else {
-                it = after++;
-            }
+        if (last < end && next != access) {
+            runs.emplace_hint(following, last, next);
         }
     }
 };
