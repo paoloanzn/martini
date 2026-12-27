@@ -70,12 +70,35 @@ id<MTLTexture> solid(id<MTLDevice> device, uint32_t color) {
     [texture replaceRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0 withBytes:pair bytesPerRow:8];
     return texture;
 }
+void testHiddenWindow(id<MTLDevice> device, id<MTLTexture> source) {
+    PresentPlanes display;
+    auto layer = [CAMetalLayer layer];
+    layer.device = device;
+    layer.drawableSize = CGSizeMake(4, 4);
+    display.attach(layer);
+    display.hide(true);
+    id<CAMetalDrawable> drawable = nil;
+    for (unsigned i = 0; i < 3; ++i) {
+        expect(display.acquire(source, drawable) == PresentPlanes::Result::hidden && !drawable,
+               "hidden window skips drawable request");
+    }
+    expect(display.frames() == 3 && !display.firstWindowDrawablePresented(),
+           "hidden frames never mark the first drawable as shown");
+    display.hide(false);
+    expect(display.acquire(source, drawable) == PresentPlanes::Result::waiting &&
+               display.frames() == 3,
+           "visible window requests drawable without waiting");
+    display.close();
+    expect(display.acquire(source, drawable) == PresentPlanes::Result::failed,
+           "close stops outstanding window request");
+}
 void testComposite() {
     auto device = MTLCreateSystemDefaultDevice();
     auto queue = [device newCommandQueue];
     auto command = [queue commandBuffer];
     auto buffer = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
     id<MTLTexture> planes[] = {solid(device, 0xff0000ff), solid(device, 0x80ff0000)};
+    testHiddenWindow(device,planes[0]);
     PresentPlanes display;
     id<CAMetalDrawable> drawable = nil;
     expect(display.compose(command, planes, drawable, nullptr, 1) && !drawable,

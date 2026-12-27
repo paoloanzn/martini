@@ -472,6 +472,8 @@ struct GuestLaunch {
         xbox::TranslatedWorker worker([&run] { run(); });
         while (game.wait_for(std::chrono::milliseconds(2)) != std::future_status::ready) {
             @autoreleasepool {
+                display->hide(window.miniaturized ||
+                              !(window.occlusionState & NSWindowOcclusionStateVisible));
                 if (!pump_window(window)) {
                     display->close();
                 }
