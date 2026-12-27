@@ -152,6 +152,49 @@ MetalProgram translated(std::initializer_list<uint32_t> words,
     std::memcpy(p.code.data(), words.begin(), p.code.size());
     return computeProgram(p, buildValues(p.code, false, 8));
 }
+void testRawDescriptor() {
+    // Convert a structured SRD to raw. Only the complete conversion and a
+    // plain stride clear are equivalent to this view's untyped byte access.
+    const std::vector<RootParameter> roots{{3, 0, 1, 0, 4, 0}};
+    auto raw = [&](uint32_t mask) {
+        return translated({0xbe880304, 0xbe890380, 0xf4080204, 0xfa000160, 0xbf8cc07f, 0x938cff09,
+                           0x000e0010, 0x848c810c, 0x8709ff09, mask, 0x870bff0b, 0xcfffffff,
+                           0x930a0c0a, 0x880bff0b, 0x30000000, 0xe0781000, 0x80020007, 0xbf810000},
+                          roots);
+    };
+    auto valid = raw(0xc000ffff);
+    check(valid.buffers.size() == 1 && valid.buffers[0].offset == 0x160 &&
+          valid.writableBuffers == 1);
+    rejects(
+        [&] { raw(0xc000fffe); },
+        "a descriptor changed after loading: dword 1 masked or merged (s_and_b32 with 0xc000fffe)");
+    auto plain = translated({0xbe880304, 0xbe890380, 0xf4080204, 0xfa000160, 0x8709ff09, 0xc000ffff,
+                             0xe0703000, 0x80020005, 0xbf810000},
+                            roots);
+    check(plain.source.contains("+v[6]") && !plain.source.contains("ulong(v[5])"));
+    rejects(
+        [&] {
+            translated({0xbe880304, 0xbe890380, 0xf4080204, 0xfa000160, 0xbe8a03c0, 0xe0781000,
+                        0x80020007, 0xbf810000},
+                       roots);
+        },
+        "a descriptor changed after loading: dword 2 is a constant");
+}
+void testDescriptorCarry() {
+    // Table base + 32, high dword from a carry, masked to the 40-bit address.
+    auto withHigh = [](uint32_t high, uint32_t mask) {
+        return translated({0x8004a004, high, 0x8705ff05, mask, 0xf4080202, 0xfa000000, 0xe0700000,
+                           0x80020000, 0xbf810000},
+                          {{3, 0, 1, 0, 4, 0}});
+    };
+    for (auto high : {0x82058080u, 0x8005fd80u, 0x800580fdu}) {
+        auto table = withHigh(high, 0xff);
+        check(table.buffers.size() == 1 && table.buffers[0].offset == 32 && !table.globalMemory);
+    }
+    auto why = "an address into a descriptor heap with an untracked high half";
+    rejects([&] { withHigh(0x82058080, 0xfe); }, why);
+    rejects([&] { withHigh(0xbe850300, 0xff); }, why);
+}
 void testDescriptorSelection() {
     // resource.rs: The first pair selects the address and stride. The second
     // must pick the records and format from the very same load on both paths.
@@ -487,6 +530,8 @@ int main() {
         testDescriptorPaths();
         testDescriptorData();
         testDescriptorSelection();
+        testDescriptorCarry();
+        testRawDescriptor();
         testLoopBindings();
         testNextRecordBindings();
         testRootAddressPair();

@@ -1769,6 +1769,124 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
         }
         return {{}, id};
     }
+    std::unordered_map<Value, const Operation*> definitions;
+    struct Binary {
+        const Operation* inst;
+        Term x, y;
+    };
+    std::optional<Binary> binary(Term v, Name name) const {
+        if (!v.source || !definitions.contains(*v.source)) {
+            return {};
+        }
+        auto op = definitions.at(*v.source);
+        if (op->machine.name() != name || op->writes.front().value != *v.source) {
+            return {};
+        }
+        const auto& f = std::get<ScalarAlu>(op->fields);
+        return Binary{op, scalarWordOf(*op, f.src[0], 0), scalarWordOf(*op, f.src[1], 0)};
+    }
+    Term other(Term v, Name name, uint32_t bits) const {
+        auto pair = binary(v, name);
+        if (!pair) {
+            return {};
+        }
+        if (pair->x.bits == bits) {
+            return pair->y;
+        }
+        if (pair->y.bits == bits) {
+            return pair->x;
+        }
+        return {};
+    }
+    // The upper word of a table address can only be zero or the carry.
+    // A masked carry is equivalent only if the AND preserves bit zero.
+    bool tableHigh(Term lo, Term hi) const {
+        if (hi.bits == 0) {
+            return true;
+        }
+        if (auto mask = binary(hi, "s_and_b32")) {
+            if (mask->x.bits.value_or(0) & 1u) {
+                hi = mask->y;
+            } else if (mask->y.bits.value_or(0) & 1u) {
+                hi = mask->x;
+            }
+        }
+        if (other(hi, "s_addc_u32", 0).bits == 0) {
+            return true;
+        }
+        if (auto bfe = binary(hi, "s_bfe_u32")) {
+            return bfe->x.bits == 0 && bfe->y.bits == 0x80000;
+        }
+        auto lower = binary(lo, "s_add_u32"), upper = binary(hi, "s_add_u32");
+        if (!lower || !upper) {
+            return false;
+        }
+        const auto& args = std::get<ScalarAlu>(upper->inst->fields).src;
+        auto isScc = [](Operand a) { return a.kind == Operand::constant && a.value == 253; };
+        if (!(isScc(args[0]) && upper->y.bits == 0) && !(isScc(args[1]) && upper->x.bits == 0)) {
+            return false;
+        }
+        return lookup(upper->inst->reads, condition) == lookup(lower->inst->writes, condition);
+    }
+    // Table roots have no native numeric address. At run time their SGPRs
+    // start at zero, so a varying offset in the low word is already relative.
+    std::unordered_set<Value> tableRoots;
+    struct AddressSum {
+        std::optional<Value> base;
+        uint32_t offset = 0;
+        bool varying = false;
+    };
+    AddressSum tableSum(Term word, unsigned depth = 0) const {
+        if (word.bits) {
+            return {{}, *word.bits, false};
+        }
+        if (word.source && tableRoots.contains(*word.source)) {
+            return {word.source, 0, false};
+        }
+        if (depth >= 64) {
+            return {{}, 0, true};
+        }
+        auto pair = binary(word, "s_add_u32");
+        if (!pair) {
+            pair = binary(word, "s_add_i32");
+        }
+        if (!pair) {
+            return {{}, 0, true};
+        }
+        auto x = tableSum(pair->x, depth + 1), y = tableSum(pair->y, depth + 1);
+        if ((x.base && y.base) || (x.varying && y.varying)) {
+            return {{}, 0, true};
+        }
+        return {x.base ? x.base : y.base, x.offset + y.offset, x.varying || y.varying};
+    }
+    ScalarLoad tableLoad(const Operation& op, ScalarLoad f, auto& bindings) const {
+        if (!op.machine.name().starts_with("s_load_dword")) {
+            return f;
+        }
+        auto lo = scalarWordOf(op, f.base, 0);
+        auto sum = tableSum(lo);
+        if (!sum.base || !bindings.contains(*sum.base)) {
+            return f;
+        }
+        if (lo.source != sum.base && !tableHigh(lo, scalarWordOf(op, f.base, 1))) {
+            throw Error("an address into a descriptor heap with an untracked high half");
+        }
+        auto extra = scalarWordOf(op, f.soffset, 0);
+        if (sum.varying && !extra.bits) {
+            throw Error("an address into a descriptor heap with two computed terms");
+        }
+        if (extra.bits) {
+            f.offset = int32_t(uint32_t(f.offset) + *extra.bits);
+            f.soffset = {Operand::scalar, 1, 125};
+        }
+        if (sum.varying) {
+            f.soffset = {Operand::scalar, 1, f.base.value};
+        } else {
+            f.offset = int32_t(uint32_t(f.offset) + sum.offset);
+        }
+        bindings.insert_or_assign(lookup(op.reads, reg(f.base)), bindings.at(*sum.base));
+        return f;
+    }
     // resource.rs::picked: the condition belongs to the defining instruction,
     // not to the subsequent use. CMOV retains the old destination when clear.
     struct Pick {
@@ -1812,6 +1930,13 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
         }
     }
     std::unordered_map<Value, const Operation*> wordLoads;
+    void rememberView(const Operation& op) {
+        // A spilled root argument is user data, not a loaded view. The
+        // shader is allowed to build the descriptor around that address.
+        for (auto out : op.writes) {
+            wordLoads[out.value] = &op;
+        }
+    }
     void checkSelectedWord(Term first, Term part, unsigned k) const {
         auto found = wordLoads.find(*first.source);
         if (found == wordLoads.end()) {
@@ -1824,6 +1949,132 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
                                "load or place in it",
                                k));
         }
+    }
+    using ResourceWords = std::array<Term, 4>;
+    bool originalBuffer(const ResourceWords& words) const {
+        if (!words[0].source || !wordLoads.contains(*words[0].source)) {
+            return false;
+        }
+        auto& writes = wordLoads.at(*words[0].source)->writes;
+        auto first = std::ranges::find(writes, *words[0].source, &Binding::value);
+        if (writes.end() - first < 4) {
+            return false;
+        }
+        for (unsigned k = 1; k < 4; ++k) {
+            if (words[k].source != first[k].value) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // resource.rs::made_raw: num_records *= max(1, stride), then enable
+    // byte bounds and zero the stride. Recognise the entire transformation.
+    bool madeRaw(const ResourceWords& w, Term high) const {
+        auto flags = other(other(w[3], "s_or_b32", 0x30000000u), "s_and_b32", 0xcfffffffu);
+        auto product = binary(w[2], "s_mul_i32");
+        if (!flags || !product) {
+            return false;
+        }
+        auto matches = [&](Term count, Term stride) {
+            auto field = binary(other(stride, "s_max_u32", 1), "s_bfe_u32");
+            return field && field->x == high && field->y.bits == 0xe0010u &&
+                   originalBuffer({w[0], high, count, flags});
+        };
+        return matches(product->x, product->y) || matches(product->y, product->x);
+    }
+    string maskedReason(const Operation& op, Value id) const {
+        auto& f = std::get<ScalarAlu>(op.fields);
+        unsigned k = std::ranges::find(op.writes, id, &Binding::value) - op.writes.begin();
+        string constants;
+        for (auto src : f.src) {
+            auto word = scalarWordOf(op, src, k);
+            if (word.bits) {
+                if (!constants.empty()) {
+                    constants += " and ";
+                }
+                constants += format("{:#x}", *word.bits);
+            }
+        }
+        return format("masked or merged ({} with {})", op.machine.name(),
+                      constants.empty() ? "computed values" : constants);
+    }
+    string changeReason(Term term) const {
+        if (term.bits) {
+            return "is a constant";
+        }
+        if (!term.source) {
+            return "computed otherwise";
+        }
+        auto id = *term.source;
+        if (joins.contains(id) || picks.contains(id)) {
+            return "chosen by a select or a join";
+        }
+        if (!definitions.contains(id)) {
+            return "is a program input";
+        }
+        const auto& op = *definitions.at(id);
+        auto n = op.machine.name();
+        if (n.starts_with("s_load_")) {
+            return "comes from another load or place in it";
+        }
+        if (n.starts_with("s_add") || n.starts_with("s_sub")) {
+            return "added to (s_add, s_sub...)";
+        }
+        static constexpr Name masks[] = {"s_and",  "s_or",  "s_xor", "s_nand",  "s_nor",
+                                         "s_xnor", "s_bfi", "s_bfm", "s_bitset"};
+        static constexpr Name scales[] = {"s_lsh", "s_ash", "s_mul", "s_bfe"};
+        auto prefix = [&](Name prefixName) { return n.starts_with(prefixName); };
+        if (std::ranges::any_of(masks, prefix)) {
+            return maskedReason(op, id);
+        }
+        if (std::ranges::any_of(scales, prefix)) {
+            return "shifted, multiplied or extracted (s_lshl, s_mul, s_bfe...)";
+        }
+        return "computed otherwise";
+    }
+    void checkChanged(const ResourceWords& words) const {
+        for (unsigned k = 0; k < 4; ++k) {
+            auto v = words[k].source;
+            if (!v || !wordLoads.contains(*v)) {
+                continue;
+            }
+            auto& writes = wordLoads.at(*v)->writes;
+            auto at = std::ranges::find(writes, *v, &Binding::value) - writes.begin();
+            if (at < k) {
+                throw Error("a descriptor changed after loading: dword 0 comes from another load "
+                            "or place in it");
+            }
+            auto start = size_t(at) - k;
+            for (unsigned j = 0; j < 4; ++j) {
+                if (start + j >= writes.size() || writes[start + j].value != words[j].source) {
+                    throw Error(format("a descriptor changed after loading: dword {} {}", j,
+                                       changeReason(words[j])));
+                }
+            }
+            return;
+        }
+    }
+    BufferAccess bufferView(const Operation& op, BufferAccess f) const {
+        ResourceWords words;
+        for (unsigned k = 0; k < 4; ++k) {
+            words[k] = scalarWordOf(op, f.resource, k);
+        }
+        if (originalBuffer(words) || selection(words[0])) {
+            return f;
+        }
+        auto high = other(words[1], "s_and_b32", 0xc000ffffu);
+        if (high && (f.format >= 0 || !op.machine.name().contains("format"))) {
+            bool unstrided = f.format < 0 && originalBuffer({words[0], high, words[2], words[3]});
+            if (unstrided || madeRaw(words, high)) {
+                if (f.idxen && f.offen) {
+                    ++f.addr.value;
+                }
+                f.idxen = false;
+                return f;
+            }
+        }
+        checkChanged(words);
+        return f;
     }
     void selectOrigins(const Operation& op, const ScalarAlu& f, const auto& select) {
         noteSelection(op, f);
@@ -2094,7 +2345,12 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
                 include(merge.result);
             }
             for (auto& op : body.operations) {
-                std::ranges::for_each(op.writes, include);
+                for (auto out : op.writes) {
+                    include(out);
+                    if (out.reg < 128) {
+                        definitions[out.value] = &op;
+                    }
+                }
                 if (op.machine.name() == "v_writelane_b32") {
                     saveLane(op, std::get<VectorAlu>(op.fields));
                 }
@@ -2154,11 +2410,6 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
             noteDescriptor(op, buf->resource);
         } else if (auto load = std::get_if<ScalarLoad>(&op.fields)) {
             noteDescriptor(op, load->base);
-            if (op.machine.name().starts_with("s_load_dword")) {
-                for (auto out : op.writes) {
-                    wordLoads[out.value] = &op;
-                }
-            }
         }
         for (auto src : op.reads) {
             if (src.reg < 106 && readsWord(op, src.reg)) {
@@ -2367,6 +2618,9 @@ struct Emitter : DescriptorIndices {
             return format("{}u", arg.value);
         }
         if (arg.kind == Operand::constant) {
+            if (arg.value == 253) {
+                return fromValue(lookup(op.reads, condition));
+            }
             return constant(arg.value);
         }
         if (arg.kind == Operand::scalar && arg.value == 125) {
@@ -2383,6 +2637,9 @@ struct Emitter : DescriptorIndices {
         }
         if (coverage.contains(id)) {
             throw Error("numeric coverage mask");
+        }
+        if (tableRoots.contains(termOf(id).source.value_or(UINT32_MAX))) {
+            return "0u";
         }
         auto it = inputs.find(id);
         if (it != inputs.end()) {
@@ -3622,6 +3879,7 @@ struct Emitter : DescriptorIndices {
         descriptorLoad(op, f, {Descriptor::table, 0, 0, false, true, index.index});
     }
     void descriptorLoad(const Operation& op, const ScalarLoad& f, Descriptor d) {
+        rememberView(op);
         if (d.kind == Descriptor::buffer) {
             throw Error("nested descriptor");
         }
@@ -4021,7 +4279,8 @@ struct Emitter : DescriptorIndices {
         auto offset = uint32_t(f.offset);
         codeRead(op, f.dst, *base + offset, format("({}+{}u)", read(op, f.addr), offset));
     }
-    void emit(const Operation& op, const ScalarLoad& f) {
+    void emit(const Operation& op, const ScalarLoad& inputLoad) {
+        auto f = tableLoad(op, inputLoad, pointers);
         if (auto base = codeOffset(op, f.base);
             base && op.machine.name().starts_with("s_load_dword")) {
             auto offset = uint32_t(f.offset);
@@ -4104,7 +4363,8 @@ struct Emitter : DescriptorIndices {
         lines += format("atomic32(b{0},ranges[2*{0}],{1},{2},0u,{3}u);\n", at, offset,
                         read(op, f.data), code);
     }
-    void emit(const Operation& op, const BufferAccess& f) {
+    void emit(const Operation& op, const BufferAccess& access) {
+        auto f = bufferView(op, access);
         if (f.lds || f.tfe) {
             throw Error("unsupported buffer addressing");
         }
@@ -4657,6 +4917,7 @@ struct Emitter : DescriptorIndices {
     }
     void initialAddresses() {
         HeapRoles{}.infer(values, roots, [&](Binding b, bool sampler) {
+            tableRoots.insert(b.value);
             pointers[b.value] = {sampler ? Descriptor::samplerHeap : Descriptor::resourceHeap, 0};
         });
         for (auto& param : roots) {
@@ -4664,6 +4925,9 @@ struct Emitter : DescriptorIndices {
                 rootAddress(param, b);
                 if (b.reg != param.user) {
                     continue;
+                }
+                if (param.type == 3 || param.type == 5 || param.type == 6) {
+                    tableRoots.insert(b.value);
                 }
                 switch (param.type) {
                 case 1:
@@ -4736,8 +5000,8 @@ struct Emitter : DescriptorIndices {
         }
     }
     MetalProgram run() {
-        prepareRasterInputs();
         trackWords(values);
+        prepareRasterInputs();
         loopCounters();
         emitBlocks();
         finalizeTables();
@@ -6579,6 +6843,9 @@ void guestWrite(device const GuestSpan* spans,ulong address,uint word){
         }
         // Descriptor addresses are symbolic; use the same direct/table
         // binding as an ordinary root instead of exposing a host pointer.
+        if (param->type == 3 && user == param->user) {
+            tableRoots.insert(id);
+        }
         pointers[id] = {false, 4u * (user - param->user), param->slot, param->type == 1};
         store(dst, "0u", k);
     }
@@ -6625,7 +6892,8 @@ void guestWrite(device const GuestSpan* spans,ulong address,uint word){
         lines += "}\n";
         return true;
     }
-    void emit(const Operation& op, const ScalarLoad& f) {
+    void emit(const Operation& op, const ScalarLoad& inputLoad) {
+        auto f = tableLoad(op, inputLoad, pointers);
         if (spillLoad(op, f) || codeScalarLoad(op, f) || memoryScalarLoad(op, f)) {
             return;
         }
@@ -6648,6 +6916,7 @@ void guestWrite(device const GuestSpan* spans,ulong address,uint word){
                         [&](unsigned k, const string& expr) { store(f.data, expr, k); });
             return;
         }
+        rememberView(op);
         loadDescriptor(op, f, d);
         if (f.data.words == 4) {
             storeDescriptorRange(f, d);
@@ -6793,7 +7062,8 @@ void guestWrite(device const GuestSpan* spans,ulong address,uint word){
         access(pair->second.no);
         lines += "}\n";
     }
-    void emit(const Operation& op, const BufferAccess& f) {
+    void emit(const Operation& op, const BufferAccess& access) {
+        auto f = bufferView(op, access);
         if (f.lds || f.tfe) {
             throw Error("buffer addressing mode");
         }
@@ -7555,13 +7825,28 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
                 indices[b.value] = {b.reg};
             }
             if ((root.type == 5 || root.type == 6) && b.reg == root.user) {
+                tableRoots.insert(b.value);
                 pointers[b.value] = {false, 0, 0, false, false, true};
                 pointers[b.value].samplerHeap = root.type == 6;
             }
         }
     }
+    void bindAddressRoot(const RootParameter& root) {
+        if (root.type != 1 && root.type != 3) {
+            return;
+        }
+        for (auto& b : values.inputs) {
+            if (b.reg == root.user || (root.type == 1 && b.reg == root.user + 1)) {
+                if (root.type == 3) {
+                    tableRoots.insert(b.value);
+                }
+                pointers[b.value] = {false, 4u * (b.reg - root.user), root.slot, root.type == 1};
+            }
+        }
+    }
     void prepareRoots() {
         HeapRoles{}.infer(values, stage.roots, [&](Binding b, bool sampler) {
+            tableRoots.insert(b.value);
             pointers[b.value] = {false, 0, 0, false, false, true};
             pointers[b.value].samplerHeap = sampler;
         });
@@ -7570,15 +7855,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
                 indexRoot(root);
                 continue;
             }
-            if (root.type != 1 && root.type != 3) {
-                continue;
-            }
-            for (auto& b : values.inputs) {
-                if (b.reg == root.user || (root.type == 1 && b.reg == root.user + 1)) {
-                    pointers[b.value] = {false, 4u * (b.reg - root.user), root.slot,
-                                         root.type == 1};
-                }
-            }
+            bindAddressRoot(root);
         }
     }
     void groupLayout() {
