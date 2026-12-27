@@ -75,6 +75,7 @@ struct Descriptor {
 struct Drive {
     Descriptor root;
     bool writable;
+    Path location;
 };
 struct Parent {
     Descriptor folder;
@@ -99,30 +100,15 @@ std::string utf8(const char16_t* path) {
         return {};
     }
 }
-std::string narrow(const char* path) {
+std::string utf8(const char* path) {
     return path ? path : "";
 }
 struct Parsed {
     char letter = 'G';
     std::vector<std::string> components;
 };
-std::optional<Parsed> parse(std::string path) {
-    std::ranges::replace(path, '\\', '/');
-    if (path.starts_with("//?/")) {
-        path.erase(0, 4);
-    }
-    if (path.empty() || path.starts_with("//")) {
-        return {};
-    }
-    Parsed parsed;
-    if (path.size() >= 2 && path[1] == ':') {
-        parsed.letter = char(std::toupper(uint8_t(path[0])));
-        path.erase(0, 2);
-    }
-    if (path.contains(':')) {
-        return {};
-    }
-    for (const auto& segment : Path(path)) {
+void append(Parsed& parsed, const Path& path) {
+    for (const auto& segment : path) {
         if (segment == "/" || segment == "." || segment.empty()) {
             continue;
         }
@@ -132,7 +118,23 @@ std::optional<Parsed> parse(std::string path) {
             parsed.components.pop_back();
         }
     }
-    return parsed;
+}
+std::string windowsPath(const Parsed& parsed) {
+    std::string path{parsed.letter, ':', '\\'};
+    for (const auto& name : parsed.components) {
+        if (path.back() != '\\') {
+            path += '\\';
+        }
+        path += name;
+    }
+    return path;
+}
+template <class C> std::basic_string<C> units(const std::string& value) {
+    if constexpr (std::is_same_v<C, char>) {
+        return value;
+    } else {
+        return Path(value).u16string();
+    }
 }
 std::string caseMatch(int parent, const std::string& component) {
     struct stat status{};
@@ -196,11 +198,86 @@ class TitleDrives {
         }
         return it->second;
     }
+    Parsed working_;
+    std::optional<Parsed> mounted(const Path& path) const {
+        const Drive* best = nullptr;
+        Parsed result;
+        for (auto& [letter, drive] : mounts_) {
+            if (best && best->location.native().size() >= drive.location.native().size()) {
+                continue;
+            }
+            auto match = std::mismatch(drive.location.begin(), drive.location.end(), path.begin(),
+                                       path.end());
+            if (match.first == drive.location.end()) {
+                result.letter = letter;
+                best = &drive;
+            }
+        }
+        if (!best) {
+            return {};
+        }
+        append(result, path.lexically_relative(best->location));
+        return result;
+    }
+    std::optional<Parsed> parse(std::string path) {
+        std::ranges::replace(path, '\\', '/');
+        if (path.starts_with("//?/")) {
+            path.erase(0, 4);
+        }
+        if (path.empty() || path.starts_with("//")) {
+            return {};
+        }
+        Parsed parsed;
+        if (path.size() >= 2 && path[1] == ':') {
+            parsed.letter = char(std::toupper(uint8_t(path[0])));
+            path.erase(0, 2);
+        } else if (path.starts_with('/')) {
+            // Host-format names are usable only inside a mounted drive. Never open
+            // an absolute path directly, even when it came from a module name.
+            if (auto match = mounted(Path(path).lexically_normal())) {
+                return match;
+            }
+        } else {
+            std::scoped_lock guard(lock_);
+            parsed = working_;
+        }
+        if (path.contains(':') || !mounts_.contains(parsed.letter)) {
+            return {};
+        }
+        append(parsed, path);
+        return parsed;
+    }
+    template <class C> static uint32_t fullPath(const C* name, uint32_t size, C* out, C** part) {
+        if (!name || !*name || (!out && size)) {
+            return error(87);
+        }
+        auto& self = current();
+        auto parsed = self.parse(utf8(name));
+        if (!parsed) {
+            return error(3);
+        }
+        // A more specific mount wins when roots are nested. The leaf need not exist.
+        auto host = self.mounts_.at(parsed->letter).location;
+        for (auto& component : parsed->components) {
+            host /= component;
+        }
+        auto result = units<C>(windowsPath(self.mounted(host).value_or(*parsed)));
+        if (size <= result.size()) {
+            return result.size() + 1;
+        }
+        std::copy_n(result.c_str(), result.size() + 1, out);
+        if (part) {
+            auto pos = result.rfind('\\') + 1;
+            auto* leaf = pos == result.size() ? nullptr : out + pos;
+            std::memcpy(part, &leaf, sizeof(leaf));
+        }
+        return result.size();
+    }
     // Walk directory descriptors so a link in any path component cannot lead
     // out of the selected root. Mounts are fixed before guest startup.
     std::optional<Parent> resolve(std::string path, bool writing) {
         auto parts = parse(std::move(path));
-        if (!parts || !mounts_.contains(parts->letter)) {
+        if (!parts) {
             error(3);
             return {};
         }
@@ -210,6 +287,10 @@ class TitleDrives {
             return {};
         }
         Descriptor here(openat(root.root.fd, ".", directory));
+        if (here.fd < 0) {
+            failure();
+            return {};
+        }
         auto& names = parts->components;
         for (size_t i = 1; i < names.size(); ++i) {
             auto name = caseMatch(here.fd, names[i - 1]);
@@ -256,12 +337,21 @@ class TitleDrives {
     }
     int descriptor(std::string path, int mode, bool* existed) {
         bool writing = mode & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC);
-        auto where = resolve(std::move(path), writing);
+        // OPEN_ALWAYS with read-only access may reopen an installed file, but
+        // must never create a file on the read-only package drive.
+        auto where = resolve(std::move(path), writing && mode != (O_RDONLY | O_CREAT));
         if (!where) {
             return -1;
         }
-        int dir = where->folder.fd;
-        auto name = where->leaf.c_str();
+        if (!where->writable) {
+            mode &= ~O_CREAT;
+            writing = false;
+        }
+        return openLeaf(*where, mode, writing, existed);
+    }
+    static int openLeaf(const Parent& where, int mode, bool writing, bool* existed) {
+        int dir = where.folder.fd;
+        auto name = where.leaf.c_str();
         struct stat st{};
         bool found = !fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW);
         if (existed) {
@@ -310,7 +400,7 @@ class TitleDrives {
     }
     static uint64_t ascii(const char* name, uint32_t access, uint32_t, uint64_t, uint32_t how,
                           uint32_t, uint64_t) {
-        return create(narrow(name), access, how);
+        return create(utf8(name), access, how);
     }
     static uint32_t size(uint64_t id, uint64_t* out) {
         auto item = current().lookup(id);
@@ -586,7 +676,7 @@ class TitleDrives {
         }
         return attributes(utf8(name), data) != UINT32_MAX;
     }
-    template <int op> static int modify(const char16_t* name) {
+    template <int op, class C = char16_t> static int modify(const C* name) {
         auto where = current().resolve(utf8(name), true);
         if (!where) {
             return 0;
@@ -827,16 +917,8 @@ class TitleDrives {
         std::memcpy(path, u"T:\\", 8);
         return 3;
     }
-    struct Extra {
-        uint32_t size, attributes, flags, security;
-        uint64_t options, templateFile;
-    };
     static uint64_t create2(const char16_t* name, uint32_t access, uint32_t, uint32_t how,
-                            const Extra* extra) {
-        if (extra && extra->size < sizeof(Extra)) {
-            error(87);
-            return invalid;
-        }
+                            uint64_t) {
         return create(utf8(name), access, how);
     }
     static uint32_t copyFile(const char16_t* from, const char16_t* to, const uint32_t* params) {
@@ -902,8 +984,15 @@ class TitleDrives {
         host.bind(
             "_wrmdir", "i>w", +[](const char16_t* name) { return crtResult(modify<2>(name)); });
         host.bind("_wremove", "i>w", +[](const char16_t* name) { return removePath(utf8(name)); });
-        host.bind("remove", "i>w", +[](const char* name) { return removePath(narrow(name)); });
+        host.bind("remove", "i>w", +[](const char* name) { return removePath(utf8(name)); });
         host.bind("GetTempPathW", "wi>w", tempPath);
+        host.bind("GetFullPathNameA", "iwii>w", fullPath<char>);
+        host.bind("GetFullPathNameW", "iwii>w", fullPath<char16_t>);
+        host.bind(
+            "CreateDirectoryA", "ii>w",
+            +[](const char* name, uint64_t) { return modify<1>(name); });
+        host.bind("RemoveDirectoryA", "i>w", modify<2, char>);
+        host.bind("DeleteFileA", "i>w", modify<0, char>);
         host.bind("CreateFile2", "iwwwi>i", create2);
     }
 
@@ -921,7 +1010,12 @@ class TitleDrives {
         if (fd.fd < 0) {
             throw std::runtime_error("cannot open title drive");
         }
-        mounts_.insert_or_assign(letter, Drive{std::move(fd), writable});
+        auto location = std::filesystem::absolute(path).lexically_normal();
+        if (!location.has_filename() && location.has_relative_path()) {
+            location = location.parent_path();
+        }
+        mounts_.insert_or_assign(char(std::toupper(uint8_t(letter))),
+                                 Drive{std::move(fd), writable, std::move(location)});
     }
     bool release(uint64_t id) {
         std::scoped_lock guard(lock_);
@@ -944,14 +1038,13 @@ class TitleDrives {
             "GetFileAttributesW", "i>w",
             +[](const char16_t* name) { return attributes(utf8(name)); });
         host.bind(
-            "GetFileAttributesA", "i>w",
-            +[](const char* name) { return attributes(narrow(name)); });
+            "GetFileAttributesA", "i>w", +[](const char* name) { return attributes(utf8(name)); });
         host.bind("GetFileAttributesExW", "iwi>w", extended);
         host.bind(
             "CreateDirectoryW", "ii>w",
             +[](const char16_t* name, uint64_t) { return modify<1>(name); });
-        host.bind("RemoveDirectoryW", "i>w", modify<2>);
-        host.bind("DeleteFileW", "i>w", modify<0>);
+        host.bind("RemoveDirectoryW", "i>w", modify<2, char16_t>);
+        host.bind("DeleteFileW", "i>w", modify<0, char16_t>);
         host.bind("MoveFileExW", "iiw>w", move);
     }
 };
