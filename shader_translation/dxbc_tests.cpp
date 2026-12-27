@@ -332,6 +332,23 @@ MetalProgram waterfall(std::span<const uint32_t> words, unsigned wave) {
     std::memcpy(p.code.data(), words.data(), words.size_bytes());
     return computeProgram(p, buildValues(p.code, wave == 64, 32));
 }
+void testScalarPairs() {
+    // s[4:5] supplies both the source and destination of each pair operation.
+    auto masks = translated({0xbe8404c1, 0xbe840c04, 0x91849f04, 0xbe841ea1, 0xbe843b04, 0xbe861804,
+                             0xbe842d04, 0xb104ffff, 0xbf810000},
+                            {});
+    check(masks.source.contains("ulong(reverse_bits(s[4]))<<32u") &&
+          masks.source.contains("as_type<long>(((ulong(s[5])<<32u)|ulong(s[4])))"));
+    check(masks.source.contains("|(1ul<<(33u&63u))") &&
+          masks.source.contains("repeatBits(s[4]>>16u)"));
+    check(masks.source.contains("leadingPair(s[4],s[5],true)") &&
+          masks.source.contains("quadBits(s[5])<<8u") &&
+          masks.source.contains("scc?4294967295u:s[4]"));
+    auto words = translated({0xbe8419c1, 0xbe851a04, 0x96040504, 0x9b040504, 0xbf810000}, {});
+    check(words.source.contains("as_type<int>(s[4]<<16u)>>16u") &&
+          words.source.contains("(s[4]-s[5])") &&
+          words.source.contains("mulhi(as_type<int>(s[4]),as_type<int>(s[5]))"));
+}
 // emit/lower.rs: the volumetric reduction uses pairs of 32-bit registers.
 // A non-nearest MODE may not be silently treated as round-to-nearest-even.
 void testDoubleSums() {
@@ -835,6 +852,7 @@ int main() {
         testDescriptorCarry();
         testInferredHeaps();
         testLaneLoads();
+        testScalarPairs();
         testDoubleSums();
         testBuiltMemory();
         testImplicitTable();

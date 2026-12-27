@@ -509,6 +509,13 @@ struct TypedFormat {
         }
     }
 };
+bool shiftedAdd(Name n) {
+    return n.starts_with("s_lshl") && n.ends_with("_add_u32");
+}
+string shiftSum(Name n, const string& a, const string& b) {
+    // The full sum sets SCC if the shift alone dropped bits, even when b is zero.
+    return format("((ulong({})<<{}u)+ulong({}))", a, n[6], b);
+}
 bool addOperation(Name op) {
     return op == "s_add_i32" || op == "s_sub_i32" || op == "s_add_u32" || op == "s_sub_u32";
 }
@@ -537,6 +544,18 @@ string highWord(Operand src, const auto& read) {
     }
     ++src.value;
     return read(src);
+}
+bool accumulates(Name n) {
+    return n.starts_with("v_fmac_") || n.starts_with("v_mac_") || n == "v_pk_fmac_f16" ||
+           n == "v_dot4c_i32_i8";
+}
+bool multiplyWide(Name n) {
+    return n == "v_mad_u64_u32" || n == "v_mad_i64_i32";
+}
+string wideProduct(Name n, const VectorAlu& f, const auto& read) {
+    return format("wideMultiply({},{},(ulong({})<<32u)|ulong({}),{},{})", read(f.src[0]),
+                  read(f.src[1]), highWord(f.src[2], read), read(f.src[2]), n == "v_mad_i64_i32",
+                  f.clamp);
 }
 bool wideShift(Name n) {
     return n == "v_lshrrev_b64" || n == "v_lshlrev_b64" || n == "v_ashrrev_i64";
@@ -687,6 +706,52 @@ string rawBufferStore(Name n, unsigned at, const string& offset, unsigned count,
     return body + "}\n";
 }
 constexpr auto byteLoads = R"(
+uint sadWords(uint a,uint b,uint acc,uint width,bool masked,bool high,bool sat){
+    uint mask=0xffffffffu>>(32u-width);
+    uint sum=0u;
+    for(uint shift=0u;shift<32u;shift+=width){
+        uint x=(a>>shift)&mask,y=(b>>shift)&mask;
+        if(!masked||y)sum+=max(x,y)-min(x,y);
+    }
+    if(high)sum<<=16u;
+    return sat&&acc+sum<sum?~0u:acc+sum;
+}
+uint dotBytes(uint a,uint b,uint acc){
+    int4 product=int4(as_type<char4>(a))*int4(as_type<char4>(b));
+    return acc+uint(product.x+product.y+product.z+product.w);
+}
+ulong2 wideMultiply(uint x,uint y,ulong addend,bool sign,bool sat){
+    ulong product=sign?as_type<ulong>(long(as_type<int>(x))*long(as_type<int>(y))):ulong(x)*ulong(y);
+    ulong sum=product+addend;
+    bool overflow=sign?(((sum^product)&(sum^addend))>>63u)!=0ul:sum<addend;
+    if(sat&&overflow)sum=sign?0x7ffffffffffffffful+(product>>63u):~0ul;
+    return ulong2(sum,ulong(overflow));
+}
+uint quadExpand(uint x){
+    x|=x>>1u;
+    x|=x>>2u;
+    return (x&0x11111111u)*15u;
+}
+uint quadBits(uint x){
+    x|=x>>1u;
+    x=(x|(x>>2u))&0x11111111u;
+    x=(x|(x>>3u))&0x03030303u;
+    x=(x|(x>>6u))&0x000f000fu;
+    return (x|(x>>12u))&255u;
+}
+uint repeatBits(uint x){
+    x&=65535u;
+    x=(x|(x<<8u))&0x00ff00ffu;
+    x=(x|(x<<4u))&0x0f0f0f0fu;
+    x=(x|(x<<2u))&0x33333333u;
+    x=(x|(x<<1u))&0x55555555u;
+    return x|(x<<1u);
+}
+uint leadingPair(uint lo,uint hi,bool sign){
+    uint mask=sign?0u-(hi>>31u):0u;
+    lo^=mask;hi^=mask;
+    return hi?clz(hi):lo?32u+clz(lo):~0u;
+}
 float4 cubeParts(float x,float y,float z){
     if(fabs(z)>=fabs(x)&&fabs(z)>=fabs(y))return float4(z<0?5:4,z<0?-x:x,-y,2*z);
     if(fabs(y)>=fabs(x))return float4(y<0?3:2,x,y<0?-z:z,2*y);
@@ -977,6 +1042,104 @@ string firstBit(Name n, const string& x) {
 }
 // emit/lower.rs: bitset reads the old destination, and FFx returns
 // 0xffffffff when no qualifying bit exists (Metal ctz(0) returns 32).
+bool scalarPairOp(Name n) {
+    constexpr Name ops[] = {
+        "s_lshl_b64", "s_lshr_b64",    "s_ashr_i64",   "s_quadmask_b64", "s_bitreplicate_b64_b32",
+        "s_brev_b64", "s_bitset0_b64", "s_bitset1_b64"};
+    return std::ranges::contains(ops, n);
+}
+bool pairStatus(Name n) {
+    return n.starts_with("s_lsh") || n == "s_ashr_i64" || n == "s_quadmask_b64";
+}
+string scalarPair(Name n, const ScalarAlu& f, const auto& read) {
+    auto src = f.src[0];
+    auto lo = read(src);
+    if (n == "s_bitreplicate_b64_b32") {
+        return format("(ulong(repeatBits({0}))|(ulong(repeatBits({0}>>16u))<<32u))", lo);
+    }
+    if (n.starts_with("s_bitset")) {
+        auto bit = format("(1ul<<({}&63u))", lo);
+        return format("(((ulong({})<<32u)|{}){}{})", highWord(f.dst, read), read(f.dst),
+                      n == "s_bitset1_b64" ? "|" : "&~", bit);
+    }
+    auto hi = highWord(src, read);
+    if (n == "s_brev_b64") {
+        return format("((ulong(reverse_bits({}))<<32u)|reverse_bits({}))", lo, hi);
+    }
+    if (n == "s_quadmask_b64") {
+        return format("ulong(quadBits({})|(quadBits({})<<8u))", lo, hi);
+    }
+    auto pair = format("((ulong({})<<32u)|ulong({}))", hi, lo);
+    auto shift = read(f.src[1]);
+    if (n == "s_ashr_i64") {
+        return format("as_type<ulong>(as_type<long>({})>>({}&63u))", pair, shift);
+    }
+    return format("({}{}({}&63u))", pair, n == "s_lshl_b64" ? "<<" : ">>", shift);
+}
+string scalarLogic(Name n, const string& a, const string& b) {
+    const auto key = n.substr(2, n.find('_', 2) - 2);
+    if (key == "not") {
+        return "(~" + a + ")";
+    }
+    if (key == "wqm") {
+        return "quadExpand(" + a + ")";
+    }
+    static const std::unordered_map<Name, Name> op = {
+        {"and", "&"},    {"or", "|"},    {"xor", "^"},  {"andn1", "&"}, {"orn1", "|"},
+        {"andn2", "&~"}, {"orn2", "|~"}, {"nand", "&"}, {"nor", "|"},   {"xnor", "^"}};
+    auto symbol = op.find(key);
+    if (symbol == op.end()) {
+        return {};
+    }
+    bool invert = key == "nand" || key == "nor" || key == "xnor";
+    return format("{}({}{}{}{})", invert ? "~" : "", key.ends_with("n1") ? "~" : "", a,
+                  symbol->second, b);
+}
+bool bitCondition(Name n) {
+    return n.starts_with("s_bcnt") || n.starts_with("s_quadmask") || n == "s_absdiff_i32";
+}
+string scalarPairBits(Name n, const string& lo, const string& hi) {
+    if (n == "s_ff1_i32_b64" || n == "s_ff0_i32_b64") {
+        auto inv = n == "s_ff0_i32_b64" ? "~" : "";
+        return format("({0}{1}!=0u?ctz({0}{1}):({0}{2}!=0u?32u+ctz({0}{2}):~0u))", inv, lo, hi);
+    }
+    if (n == "s_bcnt1_i32_b64" || n == "s_bcnt0_i32_b64") {
+        auto ones = format("(popcount({})+popcount({}))", lo, hi);
+        return n == "s_bcnt0_i32_b64" ? "64u-" + ones : ones;
+    }
+    if (n == "s_flbit_i32_b64" || n == "s_flbit_i32_i64") {
+        return format("leadingPair({},{},{})", lo, hi, n.ends_with("_i64"));
+    }
+    return {};
+}
+string packedHalves(Name n, const string& x, const string& y) {
+    if (n.starts_with("s_pack_") && n.ends_with("_b32_b16")) {
+        auto low = n == "s_pack_hh_b32_b16" ? ">>16u" : "&65535u";
+        auto high = n == "s_pack_ll_b32_b16" ? "<<16u" : "&0xffff0000u";
+        return format("(({}{})|({}{}))", x, low, y, high);
+    }
+    return {};
+}
+string scalarNarrow(Name n, const string& x, const string& y) {
+    if (n == "s_sext_i32_i8" || n == "s_sext_i32_i16") {
+        unsigned shift = n.ends_with("i8") ? 24 : 16;
+        return format("as_type<uint>(as_type<int>({0}<<{1}u)>>{1}u)", x, shift);
+    }
+    if (n == "s_quadmask_b32") {
+        return "quadBits(" + x + ")";
+    }
+    if (n == "s_absdiff_i32" || n == "s_abs_i32") {
+        auto d = n == "s_absdiff_i32" ? format("({}-{})", x, y) : x;
+        return format("(as_type<int>({0})<0?0u-{0}:{0})", d);
+    }
+    if (n == "s_mul_hi_i32") {
+        return format("as_type<uint>(mulhi(as_type<int>({}),as_type<int>({})))", x, y);
+    }
+    if (n == "s_brev_b32") {
+        return format("reverse_bits({})", x);
+    }
+    return packedHalves(n, x, y);
+}
 string scalarBits(Name n, const string& x, const string& y, const auto& previous) {
     if (n == "s_bitset1_b32" || n == "s_bitset0_b32") {
         return format("({}{}(1u<<({}&31u)))", previous(), n == "s_bitset1_b32" ? "|" : "&~", x);
@@ -986,6 +1149,9 @@ string scalarBits(Name n, const string& x, const string& y, const auto& previous
     }
     if (n == "s_bcnt1_i32_b32" || n == "s_bcnt0_i32_b32") {
         return format("popcount({}{})", n == "s_bcnt1_i32_b32" ? "" : "~", x);
+    }
+    if (auto expr = scalarNarrow(n, x, y); !expr.empty()) {
+        return expr;
     }
     return firstBit(n, x);
 }
@@ -1930,6 +2096,117 @@ void guestWrite(device const GuestSpan* spans,ulong address,uint word){
         }
     }
 
+    static string pack16(Name n, const auto& arg) {
+        auto word = [&](unsigned k) -> string {
+            auto x = arg(k, n.ends_with("_f32"));
+            if (n == "v_cvt_pk_u16_u32") {
+                return format("min({},65535u)", x);
+            }
+            if (n == "v_cvt_pk_i16_i32") {
+                return format("(uint(clamp(as_type<int>({}),-32768,32767))&65535u)", x);
+            }
+            // Clamp before multiplying, then round the f32 product to nearest even.
+            if (n == "v_cvt_pknorm_i16_f32") {
+                return format(
+                    "(uint(int(rint(clamp(isnan({0})?0.0f:{0},-1.0f,1.0f)*32767.0f)))&65535u)", x);
+            }
+            return format("uint(rint(saturate(isnan({0})?0.0f:{0})*65535.0f))", x);
+        };
+        return format("({}|({}<<16u))", word(0), word(1));
+    }
+    static string dotBytes(Name n, const VectorAlu& f, const auto& arg, const auto& old) {
+        if (n == "v_dot4c_i32_i8") {
+            return format("dotBytes({},{},{})", arg(0, false), arg(1, false), old());
+        }
+        if (f.clamp || f.negHigh) {
+            throw Error("a saturating or negated dot product");
+        }
+        auto lane = [&](unsigned k) {
+            auto x = arg(k, false);
+            auto lo = f.select >> k & 1u, hi = f.selectHigh >> k & 1u;
+            if (!lo && hi) {
+                return x;
+            }
+            return format("((({0}>>{1}u)&65535u)|(({0}>>{2}u)<<16u))", x, 16 * lo, 16 * hi);
+        };
+        return format("dotBytes({},{},{})", lane(0), lane(1), arg(2, false));
+    }
+    static string productFactor(string x, bool highHalf, unsigned bits, bool sign) {
+        if (highHalf) {
+            x = format("({}>>16u)", x);
+        }
+        if (sign) {
+            return format("(as_type<int>({0}<<{1}u)>>{1}u)", x, 32 - bits);
+        }
+        return format("({}&{}u)", x, (1u << bits) - 1);
+    }
+    static string productLane(Name n, const VectorAlu& f, const auto& arg) {
+        bool small = n.ends_with("16"), sign = n.ends_with("i16") || n.ends_with("i24");
+        if (small && ((f.select & 12) || ((f.absolute | f.neg) & 3))) {
+            throw Error("op_sel or modifiers on a 32-bit operand");
+        }
+        unsigned bits = small ? 16 : 24;
+        auto a = productFactor(arg(0, false), small && (f.select & 1), bits, sign);
+        auto b = productFactor(arg(1, false), small && (f.select & 2), bits, sign);
+        if (n.starts_with("v_mul_hi_")) {
+            return format("uint(mulhi({},{}))", a, b);
+        }
+        auto d = n.starts_with("v_mad_") ? arg(2, false) : "0u";
+        if (!f.clamp) {
+            return format("(uint({})*uint({})+{})", a, b, d);
+        }
+        if (sign) {
+            return format(
+                "uint(clamp(long({})*long({})+long(as_type<int>({})),-2147483648l,2147483647l))", a,
+                b, d);
+        }
+        return format("uint(min(ulong({})*ulong({})+ulong({}),0xfffffffful))", a, b, d);
+    }
+    static string sumAbsoluteDifferences(Name n, const VectorAlu& f, const auto& arg) {
+        unsigned width = n.ends_with("u32") ? 32 : n.ends_with("u16") ? 16 : 8;
+        return format("sadWords({},{},{},{}u,{},{},{})", arg(0, false), arg(1, false),
+                      arg(2, false), width, n == "v_msad_u8", n == "v_sad_hi_u8", f.clamp);
+    }
+    static string extendedInteger(Name n, const VectorAlu& f, const auto& arg, const auto& old) {
+        constexpr Name packs[] = {"v_cvt_pk_u16_u32", "v_cvt_pk_i16_i32", "v_cvt_pknorm_i16_f32",
+                                  "v_cvt_pknorm_u16_f32"};
+        if (std::ranges::contains(packs, n)) {
+            return pack16(n, arg);
+        }
+        if (n == "v_dot4c_i32_i8" || n == "v_dot4_i32_i8") {
+            return dotBytes(n, f, arg, old);
+        }
+        constexpr Name products[] = {"v_mul_hi_i32_i24", "v_mul_hi_u32_u24", "v_mul_i32_i24",
+                                     "v_mul_u32_u24",    "v_mad_i32_i24",    "v_mad_u32_u24",
+                                     "v_mad_u32_u16",    "v_mad_i32_i16"};
+        if (std::ranges::contains(products, n)) {
+            return productLane(n, f, arg);
+        }
+        if (n.starts_with("v_sad_") || n == "v_msad_u8") {
+            return sumAbsoluteDifferences(n, f, arg);
+        }
+        if (n == "v_add_nc_i32" || n == "v_sub_nc_i32") {
+            return signedSum(n, f, arg(0, false), arg(1, false));
+        }
+        if (n == "v_min3_i32" || n == "v_max3_i32") {
+            return format("uint({0}({0}(as_type<int>({1}),as_type<int>({2})),as_type<int>({3})))",
+                          n == "v_min3_i32" ? "min" : "max", arg(0, false), arg(1, false),
+                          arg(2, false));
+        }
+        return {};
+    }
+    static string signedSum(Name n, const VectorAlu& f, const string& a, const string& b) {
+        if (f.select) {
+            throw Error("op_sel or modifiers on a 32-bit operand");
+        }
+        auto op = n == "v_add_nc_i32" ? "+" : "-";
+        if (!f.clamp) {
+            return format("({}{}{})", a, op, b);
+        }
+        return format(
+            "uint(clamp(long(as_type<int>({})){}long(as_type<int>({})),-2147483648l,2147483647l))",
+            a, op, b);
+    }
     // BMVI valu16_op and packed16 widen operands exactly, then round each result once.
     static inline const std::unordered_map<Name, Name> halfOperations = {
         {"v_med3_f16", "v_med3_f32"},   {"v_subrev_f16", "v_subrev_f32"},
@@ -3042,7 +3319,14 @@ uint2 volumeBounds(uint word,uint depth){
             return;
         }
     }
+    void foldStoreOffset(const Operation& op, BufferAccess& f) const {
+        if (op.machine.name().starts_with("buffer_store_format_") &&
+            scalarWordOf(op, f.soffset, 0).bits == 0) {
+            f.soffset = {Operand::constant, 1, 128};
+        }
+    }
     BufferAccess bufferView(const Operation& op, BufferAccess f) const {
+        foldStoreOffset(op, f);
         ResourceWords words;
         for (unsigned k = 0; k < 4; ++k) {
             words[k] = scalarWordOf(op, f.resource, k);
@@ -4318,14 +4602,6 @@ struct Emitter : DescriptorIndices {
         inputChannel(n, f.attr.value >> 6);
         assign(op, f.dst, bits(format("in.p{}[{}]", n, f.attr.value >> 6)));
     }
-    string packUnormPair(const Operation& op, const VectorAlu& f) const {
-        auto word = [&](unsigned k) {
-            // Round the f32 product to nearest even; a NaN maps to zero.
-            return format("uint(rint(saturate(isnan({0})?0.0f:{0})*65535.0f))",
-                          argument(op, f, k, true));
-        };
-        return format("({}|({}<<16u))", word(0), word(1));
-    }
     static string packHalfPair(const VectorAlu& f, const auto& read) {
         auto half = [&](unsigned k) {
             auto value = subword(read(f.src[k]), 4 + ((f.select >> k) & 1), false);
@@ -4413,6 +4689,29 @@ struct Emitter : DescriptorIndices {
         assign(op, f.dst,
                format("simd_shuffle({},ushort({}&31u))", fromValue(id), read(op, f.src[1])));
     }
+    void rasterProduct(const Operation& op, const VectorAlu& f, Name n) {
+        auto expr = wideProduct(n, f, [&](Operand a) { return read(op, a); });
+        auto id = format("wide{}", lookup(op.writes, reg(f.dst)));
+        lines += format("ulong2 {}={};\n", id, expr);
+        split64(op, f.dst, id + ".x");
+        if (f.carry && f.carry.value != 125) {
+            auto active = laneMask(lookup(op.reads, 126));
+            defineMask(op, f.carry, format("({}&&{}.y!=0ul)", active.value_or("true"), id));
+        }
+    }
+    bool rasterInteger(const Operation& op, const VectorAlu& f, Name n) {
+        if (multiplyWide(n)) {
+            rasterProduct(op, f, n);
+            return true;
+        }
+        auto arg = [&](unsigned i, bool fp) { return argument(op, f, i, fp); };
+        auto expr = extendedInteger(n, f, arg, [&] { return read(op, f.dst); });
+        if (expr.empty()) {
+            return false;
+        }
+        assign(op, f.dst, expr);
+        return true;
+    }
     void rasterCarry(const Operation& op, const VectorAlu& f, Name n) {
         if (!scalarSelection(f)) {
             throw Error("raster carry modifiers");
@@ -4450,8 +4749,8 @@ struct Emitter : DescriptorIndices {
         if (wideShift(mnemonic)) {
             return split64(op, f.dst, shift64(mnemonic, f, [&](Operand a) { return read(op, a); }));
         }
-        if (mnemonic == "v_cvt_pknorm_u16_f32") {
-            return assign(op, f.dst, packUnormPair(op, f));
+        if (f.mode == VectorAlu::plain && rasterInteger(op, f, mnemonic)) {
+            return;
         }
         if (mnemonic == "v_pack_b32_f16") {
             return assign(op, f.dst, packHalfPair(f, [&](Operand a) { return read(op, a); }));
@@ -4540,6 +4839,12 @@ struct Emitter : DescriptorIndices {
         }
     }
     static string combineMasks(Name op, const string& x, const string& y) {
+        if (op.starts_with("s_andn1_")) {
+            return format("(!{}&&{})", x, y);
+        }
+        if (op.starts_with("s_orn1_")) {
+            return format("(!{}||{})", x, y);
+        }
         if (op.starts_with("s_andn2_")) {
             return format("({}&&!{})", x, y);
         }
@@ -4647,7 +4952,7 @@ struct Emitter : DescriptorIndices {
             maskScc(op, f.dst);
             return true;
         }
-        bool retry = n == "s_andn2_wrexec_b64" || n == "s_andn2_wrexec_b32";
+        bool retry = n.contains("_wrexec_");
         if (!retry && !n.contains("saveexec")) {
             return false;
         }
@@ -4658,7 +4963,7 @@ struct Emitter : DescriptorIndices {
         }
         // WREXEC resumes only the lanes not served by this iteration. Both
         // destinations receive the new mask, unlike SAVEEXEC.
-        auto next = retry ? combineMasks(n, x, *old) : combineMasks(n, *old, x);
+        auto next = combineMasks(n, x, *old);
         defineMask(op, f.dst, retry ? next : *old);
         defineMask(op, exec, next);
         maskScc(op, exec);
@@ -5121,6 +5426,12 @@ struct Emitter : DescriptorIndices {
         auto src = f.src[0];
         if (n == "s_bfm_b64") {
             maskWords(op, f);
+            return true;
+        }
+        if (n == "s_cmovk_i32") {
+            auto test = fromValue(lookup(op.reads, condition));
+            assign(op, f.dst,
+                   format("({}?{}u:{})", test, uint32_t(int16_t(f.immediate)), read(op, f.dst)));
             return true;
         }
         if (n == "s_movk_i32") {
@@ -5950,10 +6261,9 @@ struct Emitter : DescriptorIndices {
     }
     void emit(const Operation& op, const ScalarAlu& f) {
         auto mnemonic = op.machine.name();
-        static constexpr Name hints[] = {"s_endpgm",         "s_endpgm_ordered_ps_done",
-                                         "s_inst_prefetch",  "s_clause",
-                                         "s_setprio",        "s_waitcnt",
-                                         "s_waitcnt_depctr", "s_nop"};
+        static constexpr Name hints[] = {
+            "s_endpgm",  "s_endpgm_ordered_ps_done", "s_inst_prefetch", "s_clause", "s_setprio",
+            "s_waitcnt", "s_waitcnt_depctr",         "s_nop",           "s_version"};
         if (std::ranges::find(hints, mnemonic) != std::end(hints)) {
             return;
         }
@@ -5985,6 +6295,31 @@ struct Emitter : DescriptorIndices {
         }
         scalarArithmetic(op, f, mnemonic);
     }
+    bool rasterLogic(const Operation& op, const ScalarAlu& f, Name n) {
+        if (!f.src[0] || (!n.ends_with("_b32") && !n.ends_with("_b64"))) {
+            return false;
+        }
+        if (scalarLogic(n, "", "").empty()) {
+            return false;
+        }
+        auto source = [&](Operand a) { return read(op, a); };
+        auto half = [&](Operand a, unsigned k) {
+            if (!a) {
+                return string{};
+            }
+            return k ? highWord(a, source) : source(a);
+        };
+        string flags;
+        for (unsigned k = 0; k < f.dst.words; ++k) {
+            lane(op, f.dst, k, scalarLogic(n, half(f.src[0], k), half(f.src[1], k)));
+            if (k) {
+                flags += "|";
+            }
+            flags += name(lookup(op.writes, reg(f.dst) + k));
+        }
+        define(lookup(op.writes, condition), format("uint(({})!=0u)", flags));
+        return true;
+    }
     void scalarArithmetic(const Operation& op, const ScalarAlu& f, Name n) {
         if (n == "s_round_mode") {
             ensureHardware();
@@ -6008,17 +6343,21 @@ struct Emitter : DescriptorIndices {
             define(id, format("uint(sum{})", id));
             return define(lookup(op.writes, condition), format("uint(sum{}>0xfffffffful)", id));
         }
-        if (n == "s_lshl_b64" || n == "s_lshr_b64") {
-            auto lo = read(op, f.src[0]);
-            auto hi = highWord(f.src[0], [&](Operand a) { return read(op, a); });
-            auto id = lookup(op.writes, reg(f.dst));
-            lines += format("ulong shifted{}=((ulong({})<<32u)|{}){}({}&63u);\n", id, hi, lo,
-                            n == "s_lshl_b64" ? "<<" : ">>", read(op, f.src[1]));
-            lane(op, f.dst, 0, format("uint(shifted{})", id));
-            lane(op, f.dst, 1, format("uint(shifted{}>>32u)", id));
-            return define(lookup(op.writes, condition), format("uint(shifted{}!=0ul)", id));
+        if (scalarPairOp(n)) {
+            return rasterPair(op, f, n);
         }
-        scalarMath(op, f, n);
+        if (!rasterLogic(op, f, n)) {
+            scalarMath(op, f, n);
+        }
+    }
+    void rasterPair(const Operation& op, const ScalarAlu& f, Name n) {
+        auto value = scalarPair(n, f, [&](Operand a) { return read(op, a); });
+        auto id = lookup(op.writes, reg(f.dst));
+        lines += format("ulong pair{}={};\n", id, value);
+        split64(op, f.dst, format("pair{}", id));
+        if (pairStatus(n)) {
+            define(lookup(op.writes, condition), format("uint(pair{}!=0ul)", id));
+        }
     }
     void pairSelect(const Operation& op, const ScalarAlu& f) {
         auto test = fromValue(lookup(op.reads, condition));
@@ -6034,21 +6373,19 @@ struct Emitter : DescriptorIndices {
                  const string& b) {
         IntegerAdd add(mnemonic);
         auto id = lookup(op.writes, reg(dst));
+        if (shiftedAdd(mnemonic)) {
+            lines += format("ulong sum{}={};\n", id, shiftSum(mnemonic, a, b));
+            define(id, format("uint(sum{})", id));
+            return define(lookup(op.writes, condition), format("uint(sum{}>0xfffffffful)", id));
+        }
         define(id, add.expression(a, b));
         define(lookup(op.writes, condition), "uint(" + add.status(a, b, name(id)) + ")");
     }
     string scalarBitValue(const Operation& op, const ScalarAlu& f, Name mnemonic,
                           const std::array<string, 3>& args) const {
-        if (mnemonic == "s_ff1_i32_b64" || mnemonic == "s_ff0_i32_b64") {
+        if (f.src[0].words == 2 && f.dst.words == 1) {
             auto hi = highWord(f.src[0], [&](Operand a) { return read(op, a); });
-            auto inv = mnemonic == "s_ff0_i32_b64" ? "~" : "";
-            return format("({0}{1}!=0u?ctz({0}{1}):({0}{2}!=0u?32u+ctz({0}{2}):~0u))", inv, args[0],
-                          hi);
-        }
-        if (mnemonic == "s_bcnt1_i32_b64" || mnemonic == "s_bcnt0_i32_b64") {
-            auto hi = highWord(f.src[0], [&](Operand a) { return read(op, a); });
-            auto count = format("(popcount({})+popcount({}))", args[0], hi);
-            return mnemonic == "s_bcnt1_i32_b64" ? count : "64u-" + count;
+            return scalarPairBits(mnemonic, args[0], hi);
         }
         return scalarBits(mnemonic, args[0], args[1], [&] { return read(op, f.dst); });
     }
@@ -6070,7 +6407,7 @@ struct Emitter : DescriptorIndices {
         auto expression = scalarBitValue(op, f, mnemonic, args);
         if (!expression.empty()) {
             assign(op, f.dst, expression);
-            if (mnemonic.starts_with("s_bcnt")) {
+            if (bitCondition(mnemonic)) {
                 define(lookup(op.writes, condition), format("uint({}!=0u)", expression));
             }
             return;
@@ -6080,7 +6417,7 @@ struct Emitter : DescriptorIndices {
                 op, f.dst,
                 format("({}?{}:{})", fromValue(lookup(op.reads, condition)), args[0], args[1]));
         }
-        if (addOperation(mnemonic)) {
+        if (addOperation(mnemonic) || shiftedAdd(mnemonic)) {
             return emitAdd(op, f.dst, mnemonic, args[0], args[1]);
         }
         if (mnemonic == "s_mulk_i32") {
@@ -6991,13 +7328,10 @@ struct Compute : DescriptorIndices {
         }
         store(f.dst, value);
     }
-    void multiplyAdd64(const VectorAlu& f) {
-        // Both result registers may overlap the inputs. The carry mask reflects
-        // overflow of the full 64-bit sum, before saturation.
-        lines += format("{{ulong addend=(ulong({})<<32u)|ulong({});"
-                        "ulong sum=ulong({})*ulong({})+addend;bool overflow=sum<addend;\n",
-                        word(f.src[2], 1), operand(f.src[2]), operand(f.src[0]), operand(f.src[1]));
-        split64(f.dst, f.clamp ? "overflow?~0ul:sum" : "sum");
+    void multiplyAdd64(Name n, const VectorAlu& f) {
+        auto expr = wideProduct(n, f, [](Operand a) { return operand(a); });
+        lines += format("{{ulong2 product={};bool overflow=product.y!=0ul;\n", expr);
+        split64(f.dst, "product.x");
         if (!f.carry || f.carry.value == 125) {
             lines += "}\n";
             return;
@@ -7029,8 +7363,8 @@ struct Compute : DescriptorIndices {
         subwordArithmetic(n, f);
     }
     void subwordArithmetic(Name n, const VectorAlu& f) {
-        if (n == "v_mul_i32_i24" || n == "v_mul_u32_u24") {
-            return placeResult(f, product24(n, f));
+        if (auto expr = extendedLane(n, f); !expr.empty()) {
+            return placeResult(f, expr);
         }
         auto x = vArg(f, 0, false);
         if (n == "v_cvt_f16_f32") {
@@ -7779,24 +8113,9 @@ struct Compute : DescriptorIndices {
         store(f.dst, "exchanged");
         lines += "}\n";
     }
-    static string product24(Name n, const VectorAlu& f) {
-        bool sign = n.ends_with("_i24");
-        auto factor = [&](unsigned i) {
-            auto value = vArg(f, i, false);
-            return sign ? format("(as_type<int>({}<<8u)>>8u)", value)
-                        : format("({}&0xffffffu)", value);
-        };
-        auto addend = n.starts_with("v_mad_") ? operand(f.src[2]) : "0u";
-        if (!f.clamp) {
-            return format("(uint({})*uint({})+{})", factor(0), factor(1), addend);
-        }
-        if (sign) {
-            return format("uint(clamp(long({})*long({})+long(as_type<int>({})),-2147483648l,"
-                          "2147483647l))",
-                          factor(0), factor(1), addend);
-        }
-        return format("uint(min(ulong({})*ulong({})+ulong({}),0xfffffffful))", factor(0), factor(1),
-                      addend);
+    static string extendedLane(Name n, const VectorAlu& f) {
+        auto arg = [&](unsigned i, bool fp) { return vArg(f, i, fp); };
+        return extendedInteger(n, f, arg, [&] { return operand(f.dst); });
     }
     static string laneBits(Name n, const VectorAlu& f) {
         auto src = [&](unsigned i) { return operand(f.src[i]); };
@@ -7813,10 +8132,6 @@ struct Compute : DescriptorIndices {
     }
     static string integerLanes(Name n, const VectorAlu& f) {
         auto src = [&](unsigned i) { return operand(f.src[i]); };
-        if (n == "v_mul_i32_i24" || n == "v_mad_i32_i24" || n == "v_mul_u32_u24" ||
-            n == "v_mad_u32_u24") {
-            return product24(n, f);
-        }
         if (n == "v_mul_hi_i32") {
             return format("as_type<uint>(mulhi(as_type<int>({}),as_type<int>({})))", src(0),
                           src(1));
@@ -7852,8 +8167,8 @@ struct Compute : DescriptorIndices {
     }
     void emit(const Operation& op, const VectorAlu& f) {
         auto n = op.machine.name();
-        if (n == "v_mad_u64_u32") {
-            return multiplyAdd64(f);
+        if (multiplyWide(n)) {
+            return multiplyAdd64(n, f);
         }
         if (hasCarry(n, f)) {
             return carryMath(n, f);
@@ -7888,6 +8203,9 @@ struct Compute : DescriptorIndices {
                 return store(f.dst, expr);
             }
             return split64(f.dst, expr);
+        }
+        if (auto expr = extendedLane(n, f); !expr.empty()) {
+            return store(f.dst, expr);
         }
         if (f.mode != VectorAlu::plain || f.carry || (f.select && !narrowComparison(n)) ||
             f.modifier > 3) {
@@ -7961,8 +8279,8 @@ struct Compute : DescriptorIndices {
         vectorMath(n, f);
     }
     static bool ignored(Name n) {
-        return n == "s_endpgm" || n == "s_inst_prefetch" || n == "s_waitcnt" || n == "s_clause" ||
-               n == "s_nop" || n == "s_branch" || n.starts_with("s_cbranch_");
+        return n == "s_version" || n == "s_endpgm" || n == "s_inst_prefetch" || n == "s_waitcnt" ||
+               n == "s_clause" || n == "s_nop" || n == "s_branch" || n.starts_with("s_cbranch_");
     }
     // resource.rs::spill_loads: compute user data starting at word 16 lives
     // in memory. Follow both halves of the incoming pointer through copies;
@@ -8066,95 +8384,66 @@ struct Compute : DescriptorIndices {
         }
         return operand(x, k);
     }
-    static string logicWord(Name key, const ScalarAlu& f, unsigned k) {
+    static string logicWord(Name n, const ScalarAlu& f, unsigned k) {
         auto x = word(f.src[0], k);
-        if (key == "not") {
-            return "~" + x;
+        auto y = f.src[1] ? word(f.src[1], k) : "";
+        if (n == "s_lshl_b32" || n == "s_lshr_b32") {
+            return aluExpression(n, {x, y, ""});
         }
-        static const std::unordered_map<Name, Name> symbols = {
-            {"and", "&"},   {"or", "|"},    {"xor", "^"},  {"andn2", "&~"}, {"orn2", "|~"},
-            {"lshl", "<<"}, {"lshr", ">>"}, {"nand", "&"}, {"nor", "|"},    {"xnor", "^"}};
-        auto sym = symbols.find(key);
-        if (sym == symbols.end()) {
-            throw Error("scalar bitwise " + string(key));
+        auto expression = scalarLogic(n, x, y);
+        if (expression.empty()) {
+            throw Error("scalar bitwise " + string(n));
         }
-        auto y = word(f.src[1], k);
-        if (key == "lshl" || key == "lshr") {
-            if (f.dst.words != 1) {
-                throw Error("wide scalar shift " + string(key));
-            }
-            y = "(" + y + "&31u)";
-        }
-        bool invert = key == "nand" || key == "nor" || key == "xnor";
-        return format("{}({}{}{})", invert ? "~" : "", x, sym->second, y);
+        return expression;
     }
     void logic(Name n, const ScalarAlu& f) {
         // lower.rs: capture both halves before overwriting either input.
-        auto key = n.substr(2, n.size() - 6);
         lines += "{uint flags=0u;\n";
         for (unsigned k = 0; k < f.dst.words; k++) {
-            lines += format("uint logic{0}={1};flags|=logic{0};\n", k, logicWord(key, f, k));
+            lines += format("uint logic{0}={1};flags|=logic{0};\n", k, logicWord(n, f, k));
         }
         for (unsigned k = 0; k < f.dst.words; k++) {
             store(f.dst, format("logic{}", k), k);
         }
         lines += "scc=flags!=0u;}\n";
     }
-    void wholeQuad(const ScalarAlu& f) {
-        for (unsigned k = 0; k < f.dst.words; k++) {
-            lines += format("{{uint x={};x|=x>>1u;x|=x>>2u;", word(f.src[0], k));
-            store(f.dst, "(x&0x11111111u)*15u", k);
-            lines += "}\n";
-        }
-        lines += "scc=" + any(f.dst) + ";\n";
-    }
-    void saveExec(Name n, const ScalarAlu& f) {
-        static const std::unordered_map<Name, Name> op = {
-            {"s_and", "&"}, {"s_or", "|"}, {"s_xor", "^"}, {"s_andn2", "&~"}, {"s_orn2", "|~"}};
-        auto it = op.find(n.substr(0, n.find("_saveexec")));
-        if (it == op.end()) {
-            throw Error(string(n));
-        }
+    void updateExec(Name n, const ScalarAlu& f) {
+        // S0 precedes the old EXEC in both forms. WREXEC writes the new mask
+        // to both destinations. Save every source before an overlapping SDST.
         Operand exec{Operand::scalar, f.dst.words, 126};
+        bool save = n.contains("_saveexec_");
         lines += "{\n";
-        for (unsigned k = 0; k < f.dst.words; k++) {
-            lines += format("uint old{}={},rhs{}={};\n", k, operand(exec, k), k, word(f.src[0], k));
+        for (unsigned k = 0; k < f.dst.words; ++k) {
+            auto old = format("old{}", k);
+            auto next = scalarLogic(n, word(f.src[0], k), old);
+            if (next.empty()) {
+                throw Error(string(n));
+            }
+            lines += format("uint {}={};uint mask{}={};\n", old, operand(exec, k), k, next);
         }
-        for (unsigned k = 0; k < f.dst.words; k++) {
-            store(f.dst, format("old{}", k), k);
-            store(exec, format("old{}{}rhs{}", k, it->second, k), k);
+        for (unsigned k = 0; k < f.dst.words; ++k) {
+            store(f.dst, format("{}{}", save ? "old" : "mask", k), k);
+            store(exec, format("mask{}", k), k);
         }
         lines += "scc=" + any(exec) + ";}\n";
     }
-    void selectOrPack(Name n, const ScalarAlu& f, const string& x, const string& y) {
-        if (n.starts_with("s_cselect_") || n.starts_with("s_cmov_")) {
-            auto other = n.starts_with("s_cmov_") ? f.dst : f.src[1];
-            for (unsigned k = 0; k < f.dst.words; k++) {
-                store(f.dst, format("(scc?{}:{})", word(f.src[0], k), word(other, k)), k);
-            }
-            return;
+    void scalarSelect(Name n, const ScalarAlu& f) {
+        auto other = n.starts_with("s_cmov_") ? f.dst : f.src[1];
+        for (unsigned k = 0; k < f.dst.words; k++) {
+            store(f.dst, format("(scc?{}:{})", word(f.src[0], k), word(other, k)), k);
         }
-        if (n.starts_with("s_pack_") && n.ends_with("_b32_b16")) {
-            auto a = n == "s_pack_hh_b32_b16" ? ">>16u" : "&65535u";
-            auto b = n == "s_pack_ll_b32_b16" ? "<<16u" : "&0xffff0000u";
-            return store(f.dst, format("(({}{})|({}{}))", x, a, y, b));
-        }
-        throw Error(string(n));
     }
     static string countedBits(Name n, const ScalarAlu& f, const string& x, const string& y) {
-        if (n == "s_ff1_i32_b64" || n == "s_ff0_i32_b64") {
-            auto inv = n == "s_ff0_i32_b64" ? "~" : "";
-            return format("({0}{1}!=0u?ctz({0}{1}):({0}{2}!=0u?32u+ctz({0}{2}):~0u))", inv, x,
-                          word(f.src[0], 1));
-        }
-        if (n == "s_bcnt1_i32_b64" || n == "s_bcnt0_i32_b64") {
-            auto ones = format("(popcount({})+popcount({}))", x, word(f.src[0], 1));
-            return n == "s_bcnt0_i32_b64" ? "64u-" + ones : ones;
+        if (f.src[0].words == 2 && f.dst.words == 1) {
+            return scalarPairBits(n, x, word(f.src[0], 1));
         }
         return scalarBits(n, x, y, [&] { return operand(f.dst); });
     }
     bool scalarWithStatus(Name n, Operand dst, const string& x, const string& y) {
-        if (scalarExtremum(n)) {
+        if (shiftedAdd(n)) {
+            lines += format("{{ulong sum={};scc=sum>0xfffffffful;", shiftSum(n, x, y));
+            store(dst, "uint(sum)");
+        } else if (scalarExtremum(n)) {
             lines += format("{{uint a={},b={};scc={};", x, y, preferFirst(n, "a", "b"));
             store(dst, "scc?a:b");
         } else if (n == "s_not_b32" || n == "s_bfe_i32" || n == "s_bfe_u32" || n == "s_ashr_i32") {
@@ -8175,7 +8464,7 @@ struct Compute : DescriptorIndices {
         if (!expression.empty()) {
             lines += format("{{uint changed={};", expression);
             store(f.dst, "changed");
-            if (n.starts_with("s_bcnt")) {
+            if (bitCondition(n)) {
                 lines += "scc=changed!=0u;";
             }
             lines += "}\n";
@@ -8184,18 +8473,11 @@ struct Compute : DescriptorIndices {
         if (scalarTest(n)) {
             return scalarCompare(n, f, x, y);
         }
-        if (n.starts_with("s_cselect_") || n.starts_with("s_cmov_") || n.starts_with("s_pack_")) {
-            return selectOrPack(n, f, x, y);
+        if (n.starts_with("s_cselect_") || n.starts_with("s_cmov_")) {
+            return scalarSelect(n, f);
         }
         if (scalarWithStatus(n, f.dst, x, y)) {
             return;
-        }
-        if (n == "s_abs_i32") {
-            // Negate in uint so INT_MIN wraps and SCC is untouched.
-            return store(f.dst, format("(as_type<int>({0})<0?0u-{0}:{0})", x));
-        }
-        if (n == "s_brev_b32") {
-            return store(f.dst, "reverse_bits(" + x + ")");
         }
         if (addOperation(n)) {
             return scalarAdd(n, f.dst, x, y);
@@ -8210,20 +8492,6 @@ struct Compute : DescriptorIndices {
         for (unsigned k = 0; k < f.dst.words; k++) {
             store(f.dst, word(f.src[0], k), k);
         }
-    }
-    void andNotWriteExec(const ScalarAlu& f) {
-        // Unlike SAVEEXEC, both outputs receive the new mask. The source can alias SDST.
-        Operand exec{Operand::scalar, f.dst.words, 126};
-        lines += "{\n";
-        for (unsigned k = 0; k < f.dst.words; k++) {
-            lines += format("uint mask{}={}&~{};\n", k, word(f.src[0], k), operand(exec, k));
-        }
-        for (unsigned k = 0; k < f.dst.words; k++) {
-            auto mask = format("mask{}", k);
-            store(f.dst, mask, k);
-            store(exec, mask, k);
-        }
-        lines += "scc=" + any(exec) + ";}\n";
     }
     void trackScalar(const Operation& op, const ScalarAlu& f, Name n) {
 
@@ -8248,8 +8516,8 @@ struct Compute : DescriptorIndices {
             return;
         }
         trackScalar(op, f, n);
-        if (n == "s_andn2_wrexec_b64" || n == "s_andn2_wrexec_b32") {
-            return andNotWriteExec(f);
+        if (n.contains("_wrexec_") || n.contains("_saveexec_")) {
+            return updateExec(n, f);
         }
         if (n == "s_barrier") {
             return synchronize();
@@ -8268,12 +8536,6 @@ struct Compute : DescriptorIndices {
         if (n == "s_mov_b32" || n == "s_mov_b64") {
             return moveWords(op, f);
         }
-        if (n == "s_wqm_b32" || n == "s_wqm_b64") {
-            return wholeQuad(f);
-        }
-        if (n.contains("_saveexec_")) {
-            return saveExec(n, f);
-        }
         scalarImmediate(n, f);
     }
     void split64(Operand dst, const string& expr, bool updateScc = false) {
@@ -8291,11 +8553,9 @@ struct Compute : DescriptorIndices {
             lines += setRounding(f);
             return;
         }
-        if (n == "s_lshl_b64" || n == "s_lshr_b64") {
-            auto value =
-                format("((ulong({})<<32u)|ulong({})){}({}&63u)", word(f.src[0], 1),
-                       operand(f.src[0]), n == "s_lshl_b64" ? "<<" : ">>", operand(f.src[1]));
-            return split64(f.dst, value, true);
+        if (scalarPairOp(n)) {
+            return split64(f.dst, scalarPair(n, f, [](Operand a) { return operand(a); }),
+                           pairStatus(n));
         }
         if (n == "s_bfm_b64") {
             return split64(f.dst, fieldMask64(operand(f.src[0]), operand(f.src[1])));
@@ -8306,6 +8566,10 @@ struct Compute : DescriptorIndices {
         if (n == "s_addk_i32") {
             return scalarAdd("s_add_i32", f.dst, operand(f.dst),
                              format("{}u", uint32_t(int16_t(f.immediate))));
+        }
+        if (n == "s_cmovk_i32") {
+            return store(f.dst,
+                         format("(scc?{}u:{})", uint32_t(int16_t(f.immediate)), operand(f.dst)));
         }
         if (n == "s_movk_i32") {
             return store(f.dst, format("{}u", uint32_t(int16_t(f.immediate))));
@@ -9208,11 +9472,18 @@ struct Compute : DescriptorIndices {
             return store(f.data, *word);
         }
         if (n.starts_with("buffer_load_dword")) {
-            for (unsigned k = 0; k < f.data.words; k++) {
+            bool many = f.data.words > 1;
+            if (many) {
+                lines += format("{{ulong byteOffset={};\n", offset);
+            }
+            for (unsigned k = 0; k < f.data.words; ++k) {
                 store(f.data,
-                      format("{3}(b{0},ranges[2*{0}],{1}+{2}u)", at, offset, 4 * k,
-                             fixed ? "fixed32" : "read32"),
+                      format("{3}(b{0},ranges[2*{0}],{1}+{2}u)", at, many ? "byteOffset" : offset,
+                             4 * k, fixed ? "fixed32" : "read32"),
                       k);
+            }
+            if (many) {
+                lines += "}\n";
             }
             return;
         }
@@ -9802,7 +10073,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         }
         if (auto* f = std::get_if<VectorAlu>(&op.fields)) {
             return reads(f->dst) && !std::ranges::any_of(f->src, reads) &&
-                   !op.machine.name().starts_with("v_fmac_");
+                   !accumulates(op.machine.name());
         }
         return false;
     }
