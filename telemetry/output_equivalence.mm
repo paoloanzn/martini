@@ -1015,6 +1015,109 @@ void testRender() {
     }
     fs::remove(dir);
 }
+// TEMPORARY EXPERIMENT, removed once the answer is known.
+struct Probe {
+    std::string name, source;
+};
+std::string swapped(std::string text, std::string_view from, std::string_view to) {
+    expect(text.contains(from), "probe text");
+    for (size_t at = 0; (at = text.find(from, at)) != text.npos; at += to.size()) {
+        text.replace(at, from.size(), to);
+    }
+    return text;
+}
+std::string probeLoop(std::string_view trips, bool flat) {
+    std::string text = R"(#include <metal_stdlib>
+using namespace metal;
+kernel void guest_compute(uint tid [[thread_index_in_threadgroup]],uint sl [[thread_index_in_simdgroup]],uint sg [[simdgroup_index_in_threadgroup]],device uint* dbg [[buffer(0)]]){
+threadgroup uint b[2];uint turn=0u,sum=0u,steps=0u,row=tid/8u;
+)";
+    text += flat ? R"(uint r=0u,i=0u,pc=0u;while(true){switch(pc){
+case 0u:i=0u;pc=1u;break;
+case 1u:{++i;++steps;uint vote=uint((simd_vote::vote_t)simd_ballot(i<TRIPS));pc=vote?1u:2u;break;}
+case 2u:{if(tid==0u)b[turn]=r+1u;threadgroup_barrier(mem_flags::mem_threadgroup);sum+=b[turn];turn^=1u;++r;pc=r<3u?0u:3u;break;}
+default:dbg[tid*4u]=steps;dbg[tid*4u+1u]=sum;dbg[tid*4u+2u]=sl;dbg[tid*4u+3u]=sg;return;}}}
+)"
+                 : R"(for(uint r=0u;r<3u;++r){uint i=0u;do{++i;++steps;}while(simd_any(i<TRIPS));
+if(tid==0u)b[turn]=r+1u;threadgroup_barrier(mem_flags::mem_threadgroup);sum+=b[turn];turn^=1u;}
+dbg[tid*4u]=steps;dbg[tid*4u+1u]=sum;dbg[tid*4u+2u]=sl;dbg[tid*4u+3u]=sg;}
+)";
+    return swapped(text, "TRIPS", trips);
+}
+std::vector<Probe> probes() {
+    const uint32_t words[] = {0xf40c0200, 0xfa000000, 0xf40c0400, 0xfa000020, 0x7e0e0280,
+                              0xbe98047e, 0xbe9a0383, 0x7e0c0280, 0x4a0c0c81, 0x7d820306,
+                              0x87fe6a7e, 0xbf89fffc, 0xbefe0418, 0x7e360506, 0x4a0e0d07,
+                              0x4a0e0e1b, 0x811ac11a, 0xbf07801a, 0xbf85fff4, 0x280c0281,
+                              0x4a0c0c81, 0x160c0c83, 0x7d840f06, 0xf0001f08, 0x00020200,
+                              0x7e0a0202, 0x020a0a80, 0xf0201f08, 0x00040200, 0xbf810000};
+    auto* bytes = reinterpret_cast<const uint8_t*>(words);
+    shader::Program stage{shader::Program::cs, 64, 32, 104, {bytes, bytes + sizeof(words)}};
+    stage.threads = {8, 8, 1};
+    stage.configuration = 6 | (1 << 11);
+    stage.roots.push_back({3, 0, 1, 0, 0, 0});
+    auto text =
+        shader::computeProgram(stage, shader::buildValues(stage.code, true, stage.vectorRegisters))
+            .source;
+    auto at = text.find("texture2d<float,access::read> tex0"), end = text.find("){", at);
+    expect(at != text.npos && end != text.npos, "probe signature");
+    text.replace(at, end - at, "device uint* dbg [[buffer(0)]]");
+    text = swapped(text, "tex0.read(uint2(v[0],v[1]))", "float4(0.0f)");
+    text = swapped(text, "tex1.write(pixel,uint2(v[0],v[1]));",
+                   "dbg[tid*4u]=v[6];dbg[tid*4u+1u]=v[7];dbg[tid*4u+2u]=s[27];dbg[tid*4u+3u]="
+                   "s[106u+halfWave];");
+    auto plain =
+        swapped(text, "s[106u+halfWave]=vote;", "if(halfWave)s[107]=vote;else s[106]=vote;");
+    plain = swapped(plain, "s[126u+halfWave]", "(halfWave?s[127]:s[126])");
+    constexpr std::string_view wait = "threadgroup_barrier(mem_flags::mem_threadgroup);";
+    return {{"generated", text},
+            {"plain indexing", plain},
+            {"equal trips", swapped(text, "v[1]=local[1];", "v[1]=local[1]&3u;")},
+            {"no wait", swapped(text, wait, "")},
+            {"all memory",
+             swapped(text, wait,
+                     "threadgroup_barrier(mem_flags::mem_threadgroup|mem_flags::mem_device);")},
+            {"two waits", swapped(text, wait, std::string(wait) + std::string(wait))},
+            {"loop, equal", probeLoop("(row&3u)", false)},
+            {"loop, unequal", probeLoop("row", false)},
+            {"switch, equal", probeLoop("(row&3u)", true)},
+            {"switch, unequal", probeLoop("row", true)}};
+}
+void runProbe(id<MTLDevice> device, const Probe& probe) {
+    NSError* error = nil;
+    auto library = [device newLibraryWithSource:@(probe.source.c_str()) options:nil error:&error];
+    auto function = [library newFunctionWithName:@"guest_compute"];
+    auto state =
+        function ? [device newComputePipelineStateWithFunction:function error:&error] : nil;
+    if (!state) {
+        std::fprintf(stderr, "probe %s: %s\n", probe.name.c_str(),
+                     error.localizedDescription.UTF8String);
+        return;
+    }
+    auto out = [device newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+    auto command = [[device newCommandQueue] commandBuffer];
+    auto encoder = [command computeCommandEncoder];
+    [encoder setComputePipelineState:state];
+    [encoder setBuffer:out offset:0 atIndex:0];
+    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [encoder endEncoding];
+    [command commit];
+    [command waitUntilCompleted];
+    std::fprintf(stderr, "probe %s: width=%lu status=%lu\n", probe.name.c_str(),
+                 (unsigned long)state.threadExecutionWidth, (unsigned long)command.status);
+    auto words = static_cast<const uint32_t*>(out.contents);
+    for (unsigned lane : {0u, 1u, 8u, 24u, 31u, 32u, 33u, 40u, 56u, 63u}) {
+        auto w = words + 4 * size_t(lane);
+        std::fprintf(stderr, "  %2u: %x %x %x %x\n", lane, w[0], w[1], w[2], w[3]);
+    }
+}
+void runProbes() {
+    auto device = MTLCreateSystemDefaultDevice();
+    std::fprintf(stderr, "probe device %s\n", device.name.UTF8String);
+    for (const auto& probe : probes()) {
+        runProbe(device, probe);
+    }
+}
 // The test still dies of the signal; only the log says where.
 void reportCrash(int signal) {
     std::array<void*, 48> frames{};
@@ -1042,6 +1145,7 @@ int main(int argc, char** argv) {
                 testPresentPair();
                 return 0;
             }
+            runProbes();
             testSubmitJobs();
             testFrameLookahead();
             testOrderedPacing();
