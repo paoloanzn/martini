@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cstring>
+#include <expected>
 #include <set>
 #include <thread>
 #include <tuple>
@@ -21,6 +22,12 @@ constexpr uint64_t zlibFlag = 1, bcpackMask = 30;
 // last 256 decoded blocks are live, even on a large texture request.
 namespace bcpack {
 extern "C" const uint8_t tableBytes[] asm("section$start$__TEXT$__bcpack");
+extern "C" const uint8_t tableEnd[] asm("section$end$__TEXT$__bcpack");
+constexpr size_t tableSize =
+    128 * 9 * 2 + 256 + 64 + 256 + 64 + 64 + 512 * 2 + 255 * (22 + 40 + 18 + 36 + 58 + 116);
+struct Error : std::runtime_error {
+    explicit Error(const char* reason) : std::runtime_error(std::string("BCPack: ") + reason) {}
+};
 struct Model {
     uint32_t start[10]{}, frequency[9]{};
     uint64_t reciprocal[9]{};
@@ -30,11 +37,18 @@ struct Model {
         for (unsigned i = 0; i < count; ++i) {
             uint16_t f;
             std::memcpy(&f, data + i * 2, 2);
+            if (!f) {
+                throw Error("a model has an empty bucket");
+            }
             frequency[i] = f;
             reciprocal[i] = ((1ull << 32) + f - 1) / f;
             total += uint32_t(f) << (i ? i - 1 : 0);
             start[i + 1] = total;
         }
+        if (total != 65536) {
+            throw Error("a model does not tile 65536");
+        }
+        std::fill(std::begin(start) + count + 1, std::end(start), total);
         unsigned b = 0;
         for (unsigned i = 0; i < 256; ++i) {
             while (start[b + 1] <= i * 256) {
@@ -184,8 +198,11 @@ struct Tables {
     Plain bc1[255], bc3[255], bc4[255], bc5[255];
     Hdr bc6[255];
     Rgba bc7[255];
-    Tables() {
-        const uint8_t* src = tableBytes;
+    explicit Tables(Bytes data) {
+        if (data.size() != tableSize) {
+            throw Error("table file has the wrong size");
+        }
+        const uint8_t* src = data.data();
         auto read = [&](auto& value, size_t n) {
             std::memcpy(&value, src, n);
             src += n;
@@ -238,36 +255,42 @@ unsigned interleave(const uint8_t* p) {
 unsigned residual(unsigned v) {
     return (v >> 1) ^ (0u - (v & 1));
 }
-template <class Block, unsigned Size, unsigned Per>
-bool blocks(Bytes input, std::span<uint8_t> output, const Model* models, Bytes widths,
-            const Block* dictionary, auto unpack) {
-    if (output.empty() || output.size() % Size) {
-        return false;
-    }
-    Decoder decoder(input, models, widths, Per);
-    Block history[256]{};
+using Result = std::expected<void, std::string_view>;
+template <class Block> struct BlockHistory {
+    const Block* dictionary;
+    Block saved[256]{};
     const Block zero{};
-    auto reference = [&](size_t i, unsigned distance) -> const Block& {
+    const Block& reference(size_t i, unsigned distance) const {
         if (!distance) {
             return zero;
         }
-        return distance <= i ? history[(i - distance) & 255] : dictionary[distance - i - 1];
-    };
+        return distance <= i ? saved[(i - distance) & 255] : dictionary[distance - i - 1];
+    }
+};
+template <class Block, unsigned Size, unsigned Per>
+Result blocks(Bytes input, std::span<uint8_t> output, const Model* models, Bytes widths,
+              const Block* dictionary, auto unpack) {
+    if (output.empty() || output.size() % Size) {
+        return std::unexpected("destination is not a whole number of blocks");
+    }
+    Decoder decoder(input, models, widths, Per);
+    BlockHistory<Block> history{dictionary};
     for (size_t i = 0; i < output.size() / Size; ++i) {
         if (!decoder.record()) {
-            return false;
+            return std::unexpected("the stream ends early or is corrupt");
         }
         const auto* s = decoder.s;
         const unsigned delta = Per == 2 ? interleave(s) : s[0];
         const unsigned ix = Per == 2 ? interleave(s + 2) : s[1];
-        auto& current = history[i & 255];
+        auto& current = history.saved[i & 255];
         current = {};
-        if (!unpack(s, reference(i, (ix + residual(delta)) & 255), reference(i, ix), current,
-                    output.data() + i * Size)) {
-            return false;
+        if (!unpack(s, history.reference(i, (ix + residual(delta)) & 255), history.reference(i, ix),
+                    current, output.data() + i * Size)) {
+            return std::unexpected(std::is_same_v<Block, Hdr> ? "BC6H mode out of range"
+                                                              : "unused BC7 control code");
         }
     }
-    return true;
+    return {};
 }
 void color(const uint8_t* ranks, const uint8_t* s, const Plain& r, Plain& out, unsigned first,
            uint8_t* bytes) {
@@ -621,8 +644,7 @@ struct RgbaBlock {
         return true;
     }
 };
-bool decode(unsigned format, Bytes input, std::span<uint8_t> output) {
-    static const Tables t;
+Result decode(unsigned format, Bytes input, std::span<uint8_t> output, const Tables& t) {
     static constexpr uint8_t widths[][16] = {{},
                                              {7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7},
                                              {},
@@ -632,7 +654,7 @@ bool decode(unsigned format, Bytes input, std::span<uint8_t> output) {
                                              {3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4},
                                              {3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4}};
     if (format > 7) {
-        return false;
+        return std::unexpected("unsupported BC format");
     }
     const Bytes w(widths[format], format >= 6 ? 16 : 12);
     switch (format) {
@@ -649,8 +671,12 @@ bool decode(unsigned format, Bytes input, std::span<uint8_t> output) {
     case 7:
         return blocks<Rgba, 16, 2>(input, output, t.models, w, t.bc7, RgbaBlock{t});
     default:
-        return false;
+        return std::unexpected("unsupported BC format");
     }
+}
+Result decode(unsigned format, Bytes input, std::span<uint8_t> output) {
+    static const Tables builtin(Bytes(tableBytes, uintptr_t(tableEnd) - uintptr_t(tableBytes)));
+    return decode(format, input, output, builtin);
 }
 } // namespace bcpack
 struct Request {
@@ -846,6 +872,12 @@ class DirectStorage {
         }
         auto& self = *obj->owner;
         int fd = self.host_.openForStreaming(path);
+        if (self.host_.diagnostic() && std::getenv("MARTINI_TRACE_PROGRESS")) {
+            std::u16string_view name(path);
+            name.remove_prefix(name.find_last_of(u"/\\") + 1);
+            std::string leaf(name.begin(), name.end());
+            std::fprintf(stderr, "DirectStorage: open=%d file=%s\n", fd >= 0, leaf.c_str());
+        }
         if (fd < 0) {
             *out = nullptr;
             return 0x80070000u | uint32_t(guest_load(Binding::caller().gs + 0x68, 32));
@@ -1014,6 +1046,9 @@ class DirectStorage {
             uint32_t result = 0;
             try {
                 result = execute(job);
+            } catch (const bcpack::Error& problem) {
+                std::fprintf(stderr, "%s\n", problem.what());
+                result = badData;
             } catch (const std::bad_alloc&) {
                 result = 0x8007000e;
             }
