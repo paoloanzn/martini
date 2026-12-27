@@ -1904,7 +1904,7 @@ void testSharedPass(GuestObject root, GuestObject queue, GuestObject fence, unsi
     check(!l(9), "shared pass recorded");
     auto before = root.host.encoders();
     queue(10, {1, pointer(&list)});
-    check(!queue(14 + n, {fence.object, 57}) && !fence(9, {57, 0}), "shared pass fence");
+    check(!queue(14 + n, {fence.object, 59}) && !fence(9, {59, 0}), "shared pass fence");
     auto after = root.host.encoders();
     check(after[0] == before[0] + 1 && after[1] == before[1], "one pass for two draws");
     verifySharedPass(reinterpret_cast<uint32_t*>(dst(11)), colors);
@@ -2668,9 +2668,9 @@ void testMetalQueue(bool newer) {
     for (unsigned mode = 1; mode <= 7; mode++) {
         testRectangle(root, q, f, offset, mode);
     }
-    testSharedPass(root, q, f, offset);
     check(call(3, {wake}), "close fence event");
     testResubmit(root, q, f, offset);
+    testSharedPass(root, q, f, offset);
     testStoppedFence(q, f, offset);
     check(!f(2) && !q(2), "guest queue release");
 }
