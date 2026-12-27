@@ -676,7 +676,14 @@ struct ImportHistory {
         size_t index = 0;
         uint64_t image = 0;
         uint32_t tid = 0, caller = 0;
-        std::atomic_uint32_t dispatched = 0;
+        // One writer per thread. Keep the sequence and RVA in a single sample
+        // to distinguish a tight guest loop from a busy worker between imports.
+        uint32_t calls = 0;
+        std::atomic_uint64_t dispatched = 0;
+        Clock::time_point nextReport{};
+        void dispatch(uint32_t rva) {
+            dispatched.store((uint64_t(++calls) << 32) | rva, std::memory_order_relaxed);
+        }
         bool inHost = false, reported = false;
         void enter(const GuestCpu& cpu, uint64_t base, size_t method, Clock::time_point now) {
             auto sp = cpu.r[4];
@@ -724,19 +731,22 @@ struct ImportHistory {
         static void report(Transition& thread, Clock::time_point now, uint64_t base,
                            const auto& names, const auto& methods) {
             std::unique_lock guard(thread.lock, std::try_to_lock);
-            if (!guard || thread.image != base || thread.reported ||
+            if (!guard || thread.image != base ||
+                (thread.reported && (thread.inHost || now < thread.nextReport)) ||
                 now - thread.changed < std::chrono::seconds(3)) {
                 return;
             }
             thread.reported = true;
+            thread.nextReport = now + std::chrono::seconds(4);
             auto tid = thread.tid, caller = thread.caller;
             auto index = thread.index;
             bool inside = thread.inHost;
             auto last = thread.dispatched.load(std::memory_order_relaxed);
             guard.unlock();
-            std::fprintf(stderr, "guest quiet tid=%u %s=%s return_rva=%#x last_guest=%#x\n", tid,
+            std::fprintf(stderr,
+                         "guest quiet tid=%u %s=%s return_rva=%#x last_guest=%#x calls=%u\n", tid,
                          inside ? "in" : "after", label(index, names, methods).c_str(), caller,
-                         last);
+                         uint32_t(last), uint32_t(last >> 32));
         }
     };
     static Observers& observers() {
@@ -891,7 +901,7 @@ int Host::dispatch(GuestCpu& cpu, uint64_t target) {
     auto rva = target - reinterpret_cast<uint64_t>(interface_.image);
     if (auto function = primary_.find(rva)) {
         if (diagnose_ && history.transition) {
-            history.transition->dispatched.store(uint32_t(rva), std::memory_order_relaxed);
+            history.transition->dispatch(uint32_t(rva));
         }
         auto code = function(&interface_, &cpu);
         if (code < -1 && diagnose_) {
