@@ -12,6 +12,38 @@
 #include <unordered_map>
 #include <vector>
 namespace martini::xbox {
+// Submissions and queue fences share one ordered producer/consumer boundary. A guest reset
+// drops its reference to a closed recording, never the copy retained by pending submissions.
+class SubmitJobs {
+  public:
+    enum class Kind { work, present, flush };
+    struct Options {
+        bool threaded = true, frame = false;
+        size_t lead = 0;
+        static Options launch();
+    };
+    explicit SubmitJobs(Options options = Options::launch()) : options_(options) {}
+    ~SubmitJobs();
+    bool send(Kind kind, std::function<void()> run);
+    void flush();
+    void finish();
+
+  private:
+    struct Job {
+        Kind kind;
+        std::function<void()> run;
+    };
+    Options options_;
+    std::mutex lock_;
+    std::condition_variable changed_;
+    std::deque<Job> jobs_;
+    std::thread worker_;
+    size_t presents_ = 0, work_ = 0;
+    bool closing_ = false;
+    void start();
+    bool room(Kind kind) const;
+    void serve();
+};
 struct MemoryPoint {
     enum Operation { compare, write, gpuTime, systemTime } op;
     uint32_t bytes;

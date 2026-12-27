@@ -6,8 +6,118 @@
 #include <charconv>
 #include <cstdlib>
 #include <mach/mach_vm.h>
+#include <pthread.h>
+#include <semaphore>
+#include <system_error>
 #include <utility>
 namespace martini::xbox {
+SubmitJobs::Options SubmitJobs::Options::launch() {
+    Options result;
+    if (auto text = std::getenv("BAREMETAL_SUBMIT_THREAD")) {
+        result.threaded = std::string_view(text) != "0";
+    }
+    if (auto text = std::getenv("BAREMETAL_SUBMIT_LOOKAHEAD")) {
+        result.frame = std::string_view(text) == "frame";
+    }
+    if (auto text = std::getenv("BAREMETAL_SUBMIT_LEAD")) {
+        std::string_view value(text);
+        constexpr std::string_view spaces = " \t\n\v\r\f";
+        auto start = value.find_first_not_of(spaces);
+        if (start != value.npos) {
+            auto end = value.data() + value.find_last_not_of(spaces) + 1;
+            auto [ptr, error] = std::from_chars(value.data() + start, end, result.lead);
+            if (error != std::errc{} || ptr != end) {
+                result.lead = 0;
+            }
+        }
+    }
+    return result;
+}
+void SubmitJobs::start() {
+    if (options_.threaded && !worker_.joinable()) {
+        try {
+            worker_ = std::thread([this] { serve(); });
+        } catch (const std::system_error&) {
+            options_.threaded = false;
+        }
+    }
+}
+bool SubmitJobs::room(Kind kind) const {
+    if (jobs_.size() >= (options_.frame || options_.lead ? 1024u : 48u)) {
+        return false;
+    }
+    if (kind == Kind::present && options_.frame && presents_) {
+        return false;
+    }
+    return kind == Kind::flush || !options_.lead || work_ < options_.lead;
+}
+bool SubmitJobs::send(Kind kind, std::function<void()> run) {
+    std::unique_lock lock(lock_);
+    if (closing_) {
+        return false;
+    }
+    start();
+    if (!options_.threaded) {
+        run();
+        return true;
+    }
+    changed_.wait(lock, [&] { return closing_ || room(kind); });
+    if (closing_) {
+        return false;
+    }
+    jobs_.push_back({kind, std::move(run)});
+    presents_ += kind == Kind::present;
+    work_ += kind != Kind::flush;
+    changed_.notify_all();
+    return true;
+}
+void SubmitJobs::serve() {
+    pthread_setname_np("martini submit");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    std::unique_lock lock(lock_);
+    for (;;) {
+        changed_.wait(lock, [this] { return closing_ || !jobs_.empty(); });
+        if (jobs_.empty()) {
+            return;
+        }
+        auto job = std::move(jobs_.front());
+        jobs_.pop_front();
+        work_ -= job.kind != Kind::flush;
+        changed_.notify_all();
+        lock.unlock();
+        @autoreleasepool {
+            job.run();
+            job.run = {};
+        }
+        lock.lock();
+        if (job.kind == Kind::present) {
+            --presents_;
+            changed_.notify_all();
+        }
+    }
+}
+void SubmitJobs::flush() {
+    std::binary_semaphore done(0);
+    if (send(Kind::flush, [&] { done.release(); })) {
+        done.acquire();
+    }
+}
+void SubmitJobs::finish() {
+    {
+        std::scoped_lock lock(lock_);
+        if (closing_) {
+            return;
+        }
+        closing_ = true;
+        changed_.notify_all();
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+}
+SubmitJobs::~SubmitJobs() {
+    finish();
+}
 namespace {
 uint64_t holdLimit() {
     const char* text = std::getenv("BAREMETAL_HOLD_LIMIT");
