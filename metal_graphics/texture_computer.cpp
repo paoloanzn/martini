@@ -10,6 +10,23 @@ namespace martini::xbox {
 namespace {
 constexpr uint32_t invalid = 0x80070057, unsupported = 0x80004001;
 constexpr uint64_t tile = 65536;
+// XG copies can change a block outside every sampled page. Keep only the recent
+// guest ranges, not texture data. Readers with older cursors recheck the full hash.
+struct TiledWrite {
+    uint64_t base, size;
+    bool overlaps(uint64_t at, uint64_t length) const {
+        return at >= base ? at - base < size : base - at < length;
+    }
+};
+std::array<TiledWrite, 256> writes{};
+std::mutex writeLock;
+std::atomic_uint64_t published{0};
+void noteTextureWrite(const uint8_t* tiled, const PlaneLayout& plane) {
+    std::scoped_lock lock(writeLock);
+    auto index = published.load(std::memory_order_relaxed);
+    writes[index % writes.size()] = {reinterpret_cast<uintptr_t>(tiled) + plane.offset, plane.size};
+    published.store(index + 1, std::memory_order_release);
+}
 // A 256-byte microtile is a grid of contiguous runs. For each run, the row
 // and column contribute disjoint low address bits. Higher bits select the tile.
 template <size_t Columns, size_t Rows> struct MicroTile {
@@ -115,6 +132,27 @@ template <bool Into> struct Transfer {
     }
 };
 } // namespace
+bool textureWrittenSince(uint64_t& cursor, uint64_t address, uint64_t size) {
+    if (!size || cursor == published.load(std::memory_order_acquire)) {
+        return false;
+    }
+    // Never wait on the render thread. A racing writer leaves our cursor intact.
+    std::unique_lock lock(writeLock, std::try_to_lock);
+    if (!lock) {
+        return true;
+    }
+    auto first = cursor;
+    cursor = published.load(std::memory_order_relaxed);
+    if (cursor - first > writes.size()) {
+        return true;
+    }
+    while (first != cursor) {
+        if (writes[first++ % writes.size()].overlaps(address, size)) {
+            return true;
+        }
+    }
+    return false;
+}
 bool detileTexture(const TextureAddress& address, const uint8_t* src, size_t size, uint8_t* dst,
                    size_t pitch) {
     if (!src || !dst || !address.width || !address.height || !address.depth ||
@@ -208,6 +246,7 @@ uint32_t TextureComputers::transfer(Computer* c, uint32_t plane, uint32_t sub, u
     }
     if (into) {
         Transfer<true>{a, linear, tiled, row, pitch, slice, slices}.run();
+        noteTextureWrite(tiled, c->layout.planes[plane]);
     } else {
         Transfer<false>{a, tiled, linear, row, pitch, slice, slices}.run();
     }
