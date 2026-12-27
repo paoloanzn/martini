@@ -631,8 +631,7 @@ void testCompactDispatch() {
 void testBlockLoops() {
     // Backward edges 3 -> 1 and 5 -> 2 cross. The outer loop must wait
     // for both latches. Jumping straight to 1 must skip blocks 4 and 5.
-    std::vector<uint32_t> words(80 * 1024 / 4 - 512, 0xbf800000u);
-    words.push_back(0xbf068080u);
+    std::vector<uint32_t> words{0xbf068080u};
     auto start = words.size();
     words.insert(words.end(), 512, 0xbf820000u);
     words[start + 3] = 0xbf84fffdu;
@@ -655,6 +654,18 @@ void testBlockLoops() {
     }
     check(compute.contains("previous=3u;pc=(!scc)?1u:4u;"));
     check(pixel.contains("pc=~0u;"));
+
+    // Like a split entry, block 2 precedes block 1 despite its larger ID.
+    // The branch to 1 is forward in the graph and must not form a loop.
+    words[start] = 0xbf840001u;
+    words[start + 1] = 0xbf820001u;
+    words[start + 2] = 0xbf84fffeu;
+    words[start + 3] = words[start + 5] = 0xbf820000u;
+    std::memcpy(p.code.data(), words.data(), p.code.size());
+    auto reordered = computeProgram(p, buildValues(p.code, false, 8)).source;
+    check(!reordered.contains("while(pc=="));
+    check(reordered.contains("previous=2u;pc=(!scc)?1u:3u;\n}\nif(pc==1u)"));
+    check(reordered.contains("previous=1u;pc=3u;\n}\nif(pc==3u)"));
 }
 void testCompactRegisters() {
     // Unrolled copies alternate s8/v10 and s9/v11. Repeated reads must use
@@ -683,7 +694,7 @@ void testCompactRegisters() {
     p.waveSize = 32;
     p.threads[0] = 32;
     auto direct = computeProgram(p, buildValues(p.code, false, 16)).source;
-    check(!direct.contains("regTable") && direct.contains("case 512u:{"));
+    check(!direct.contains("regTable") && direct.contains("if(pc==512u){"));
 }
 void testRegisterValues() {
     auto buildWords = [](std::initializer_list<uint32_t> words, bool wave64) {

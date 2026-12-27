@@ -4169,16 +4169,50 @@ uint2 volumeBounds(uint word,uint depth){
 // cross the same loop latch. Keep the real edges: forward jumps skip guarded
 // blocks, and only a jump to a loop header repeats that interval.
 struct BlockLoops {
-    std::vector<size_t> tail, starts;
+    std::vector<size_t> layout, tail, starts;
     explicit operator bool() const {
         return !tail.empty();
     }
+    // Split entries are appended after the original blocks. Sorting by ID
+    // alone turns their jumps back into the body into enormous false loops.
+    // Reverse postorder identifies real back edges in the reducible graph.
+    // Among ready blocks prefer the earliest ID to keep loop bodies local.
+    void orderBlocks(const ControlFlow& flow) {
+        std::vector<size_t> rank(flow.blocks.size()), pending(flow.blocks.size());
+        for (size_t i = 0; i < flow.order.size(); ++i) {
+            rank[flow.order[i]] = i;
+        }
+        std::set<size_t> ready;
+        for (auto block : flow.order) {
+            if (!pending[block]) {
+                ready.insert(block);
+            }
+            for (auto target : flow.blocks[block].successors()) {
+                pending[target] += rank[target] > rank[block];
+            }
+        }
+        while (!ready.empty()) {
+            auto block = *ready.begin();
+            ready.erase(ready.begin());
+            layout.push_back(block);
+            for (auto target : flow.blocks[block].successors()) {
+                if (rank[target] > rank[block] && --pending[target] == 0) {
+                    ready.insert(target);
+                }
+            }
+        }
+    }
     void plan(const ControlFlow& flow) {
-        tail.resize(flow.blocks.size());
-        for (size_t i = 0; i < tail.size(); ++i) {
-            for (auto target : flow.blocks[i].successors()) {
-                if (target <= i) {
-                    tail[target] = i + 1;
+        orderBlocks(flow);
+        tail.resize(layout.size());
+        std::vector<size_t> position(layout.size());
+        for (size_t i = 0; i < layout.size(); ++i) {
+            position[layout[i]] = i;
+        }
+        for (size_t i = 0; i < layout.size(); ++i) {
+            for (auto target : flow.blocks[layout[i]].successors()) {
+                if (position[target] <= i) {
+                    tail[position[target]] = i + 1;
                 }
             }
         }
@@ -4205,7 +4239,7 @@ struct BlockLoops {
         }
     }
     // Lower in dominance order so descriptor and phi inference is unchanged.
-    // Only the final text is arranged by guest block number.
+    // Reorder only the final text. PC and predecessor IDs stay unchanged.
     string arrange(const ControlFlow& flow, Name text) const {
         std::vector<Name> bodies(tail.size());
         for (size_t i = 0; i < starts.size(); ++i) {
@@ -4219,9 +4253,9 @@ struct BlockLoops {
                 result += "do{\n";
                 open.push_back(i);
             }
-            result += bodies[i];
+            result += bodies[layout[i]];
             while (!open.empty() && tail[open.back()] == i + 1) {
-                result += format("}}while(pc=={}u);\n", open.back());
+                result += format("}}while(pc=={}u);\n", layout[open.back()]);
                 open.pop_back();
             }
         }
@@ -10873,8 +10907,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
             lines += "bool done=false,waiting=false;uint "
                      "pc=0;while(true){if(!waiting&&!done){switch(pc){\n";
         } else if (stage.stage == Program::cs && stage.waveSize == 32 &&
-                   values.bodies.size() >= 512 && values.bodies.size() < 4096 &&
-                   stage.code.size() >= (80u << 10)) {
+                   values.bodies.size() >= 512 && values.bodies.size() < 4096) {
             loops.plan(values.flow);
             lines += "uint pc=0;";
         } else {
