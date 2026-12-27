@@ -1,5 +1,6 @@
 #include "cpu_translation/lift_to_c.hpp"
 #include "metal_graphics/descriptor_views.hpp"
+#include "metal_graphics/render_targets.hpp"
 #include "metal_graphics/resource_footprints.hpp"
 #include "metal_graphics/root_signature.hpp"
 #include "xbox_host/game_runtime.hpp"
@@ -1156,6 +1157,91 @@ GuestObject testBuffer(GuestObject root, unsigned kind, uint64_t width = 512) {
           "committed buffer");
     return {root.host, address};
 }
+// Copy a guest-tiled array with a different number of mips per slice and
+// reinterpret the raw output of a block encoder as an edge-clipped BC1 mip.
+struct CopyImages {
+    GuestObject output;
+    std::array<uint64_t, 4> objects{};
+    void* memory = nullptr;
+    uint64_t sparse = 0;
+    size_t reserved = 0;
+    struct Location {
+        uint64_t object, kind;
+        xbox::PlacedFootprint footprint;
+    };
+    void sparseRead(GuestObject root, GuestObject list) {
+        // A streamed texture may contain a nonresident page between two
+        // resident mip regions. The gap contributes zeros, not a read fault.
+        xbox::ResourceDesc image{3, 0, 128, 128, 1, 1, 28, 1, 0, 1, 0};
+        xbox::TextureLayout layout{};
+        check(xbox::textureLayout(image, layout), "sparse layout");
+        xbox::TextureAddress texel(image, layout, 0, 0);
+        reserved = layout.size;
+        auto page = size_t(getpagesize());
+        memory = mmap(nullptr, reserved, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        check(memory != MAP_FAILED && reserved >= 3 * page, "sparse texture allocation");
+        auto base = pointer(memory);
+        check(!root(133, {base, pointer(&image), 0, 0, pointer(&resourceId), pointer(&sparse)}),
+              "guest texture over sparse pages");
+        Location src{sparse, 0, {0}}, dst{output.object, 1, {2560, 28, 1, 3, 1, 256}};
+        for (unsigned i = 0; i < 3; ++i) {
+            auto y = unsigned(i * page / texel.offset(0, 1, 0));
+            guest_store(base + texel.offset(0, y, 0), 32, 0x11223000u + i);
+            uint32_t box[] = {0, y, 0, 1, y + 1, 1};
+            list(16, {pointer(&dst), 0, i, 0, pointer(&src), pointer(box)});
+        }
+        check(!mprotect(static_cast<char*>(memory) + page, page, PROT_NONE), "evict middle page");
+    }
+    void record(GuestObject root, GuestObject list) {
+        sparseRead(root, list);
+        uint32_t heap[] = {1, 0, 0, 1, 1};
+        xbox::ResourceDesc images[] = {{3, 0, 8, 8, 2, 2, 28, 1, 0, 261, 0},
+                                       {3, 0, 8, 8, 2, 1, 28, 1, 0, 261, 0},
+                                       {3, 0, 2, 2, 1, 1, 17, 1, 0, 261, 0},
+                                       {3, 0, 7, 5, 1, 1, 71, 1, 0, 261, 0}};
+        for (size_t i = 0; i < objects.size(); ++i) {
+            check(!root(27, {pointer(heap), 0, pointer(images + i), 0, 0, pointer(&resourceId),
+                             pointer(&objects[i])}),
+                  "copy image allocation");
+        }
+        for (auto i : {0, 2}) {
+            xbox::TextureLayout layout{};
+            check(xbox::textureLayout(images[i], layout), "copy image layout");
+            xbox::TextureAddress texel(images[i], layout, 0, 0);
+            auto base = GuestObject{root.host, objects[i]}(11);
+            for (unsigned y = 0; y < 2; ++y) {
+                guest_store(base + texel.offset(1, y, i == 0), 8 * texel.bytes,
+                            0xabcd123456781234ull + y);
+            }
+        }
+        list(17, {objects[1], objects[0]});
+        Location src{objects[1], 0, {1}}, dst{output.object, 1, {0, 28, 8, 8, 1, 256}};
+        list(16, {pointer(&dst), 0, 0, 0, pointer(&src), 0});
+        src = {objects[2], 0, {0}};
+        dst = {objects[3], 0, {0}};
+        list(16, {pointer(&dst), 0, 0, 0, pointer(&src), 0});
+        src = dst;
+        dst = {output.object, 1, {2048, 71, 8, 8, 1, 256}};
+        list(16, {pointer(&dst), 0, 0, 0, pointer(&src), 0});
+    }
+    void verify() {
+        auto base = output(11);
+        for (unsigned y = 0; y < 2; ++y) {
+            check(guest_load(base + 4 + 256 * y, 32) == 0x56781234u + y, "array copy mip strides");
+            check(guest_load(base + 2056 + 256 * y, 64) == 0xabcd123456781234ull + y,
+                  "compressed block byte preservation");
+        }
+        check(guest_load(base + 2560, 32) == 0x11223000 && guest_load(base + 2816, 32) == 0 &&
+                  guest_load(base + 3072, 32) == 0x11223002,
+              "nonresident page does not hide resident texture tail");
+        check(!GuestObject{output.host, sparse}(2) && !munmap(memory, reserved),
+              "release sparse image");
+        for (auto obj : objects) {
+            check(!GuestObject{output.host, obj}(2), "release copy image");
+        }
+        check(!output(2), "release texture readback");
+    }
+};
 void testCopies(GuestObject root, GuestObject queue, GuestObject fence, unsigned n) {
     auto src = testBuffer(root, 2), mid = testBuffer(root, 1), dst = testBuffer(root, 3);
     uint64_t allocator = 0, list = 0;
@@ -1174,6 +1260,8 @@ void testCopies(GuestObject root, GuestObject queue, GuestObject fence, unsigned
     l(30, {0, 1, 0, 2, dst.object, 144});
     l(30, {0, 2, 0, 1, dst.object, 160});
     l(30, {0, 0, 0, 2, dst.object, UINT64_MAX - 7});
+    CopyImages images{testBuffer(root, 3, 4096)};
+    images.record(root, l);
     l(70 + n, {pointer(&done), 0x123456789abcdef0, 0, 0});
     check(!l(9), "close copy list");
     queue(33 + n, {1, pointer(&list), 3, 0});
@@ -1195,6 +1283,7 @@ void testCopies(GuestObject root, GuestObject queue, GuestObject fence, unsigned
           "ordered query resolution");
     check(guest_load(destination + 126, 64) == 0xa576543210abcdefull,
           "unaligned seven-byte memory blit");
+    images.verify();
     check(!l(2) && !a(2) && !src(2) && !mid(2) && !dst(2), "copy objects release");
 }
 void validateFootprints() {
@@ -1225,10 +1314,23 @@ GuestObject testSamplerHeap(GuestObject root, GuestObject list, unsigned mode) {
     auto at = views(9);
     uint32_t point[13] = {0, 3, 3, 3, 0, 1, 1, 0, 0, 0, 0, 0, 0x41700000};
     uint32_t linear[27] = {0, 1, 1, 1, 0, 0, 3, 3, 3, 0, 0x41700000};
+    if (mode == 3) {
+        // Heap bias, custom border and nearest mip clamping must be valid
+        // even on this single-level, in-bounds sample.
+        linear[3] = 0;
+        linear[6] = 4;
+        linear[11] = 0x3f000000;
+        linear[17] = 0x3f000000;
+    }
+    if (mode >= 6) {
+        point[0] = 0x80;
+        point[6] = 4;   // LESS_EQUAL
+        linear[16] = 5; // GREATER
+    }
     root(22, {pointer(point), at});
     root(61, {pointer(linear), at + 16});
     list(32, {1, pointer(&heap)});
-    list(38, {1, mode - 2, 0});
+    list(38, {1, mode & 1, 0});
     return views;
 }
 GuestObject testRasterPipeline(GuestObject device, unsigned sampled) {
@@ -1244,11 +1346,23 @@ GuestObject testRasterPipeline(GuestObject device, unsigned sampled) {
     uint32_t dynamic[] = {0x8f0e8409, 0xf4080605, 0x1c000000, 0xf40c0404, 0xfa000000,
                           0x7e0002ff, 0x3ef00000, 0x7e0202f0, 0xf0800f08, 0x00c40200,
                           0xf800180f, 0x05040302, 0xbf810000};
+    // image_sample_c_lz: compare 0.5 against a constant depth map, then
+    // write the comparison result to all channels. Heap index in s9.
+    uint32_t shadow[] = {0x8f0e8409, 0xf4080605, 0x1c000000, 0xf40c0404, 0xfa000000,
+                         0x7e0002f0, 0x7e0202f0, 0x7e0402f0, 0xf0bc0108, 0x00c40300,
+                         0xf800180f, 0x03030303, 0xbf810000};
     uint32_t metadata[28] = {0, 0,       0, 0, 0x41, 0x300, 0, 0, 0, 0x801,   0, 0, 0x41, 0, 0, 0,
                              0, 0x10901, 0, 0, 0x41, 0x600, 0, 0, 0, 0x20a01, 0, 0};
     uint32_t indirect[] = {0xf4080706, 0xfa000000, 0xf420024e, 0xfa000020, 0x8f0e8509, 0xf4080605,
                            0xfa000000, 0xf40c0404, 0x1c000000, 0x7e0002ff, 0x3ef00000, 0x7e0202f0,
                            0xf0800f08, 0x00c40200, 0xf800180f, 0x05040302, 0xbf810000};
+    // Uniform [first,end) loop, loading one texture/sampler index pair per
+    // iteration from a buffer at s8. Export the last sample, or zero if empty.
+    uint32_t loop[] = {0xf4080504, 0xfa000000, 0xf424048a, 0xfa000000, 0x7e0402f0, 0x7e0602f0,
+                       0x7e080280, 0x7e0a0280, 0x7e0c0280, 0x7e0e0280, 0xbf0a1312, 0xbf84000e,
+                       0x8f098312, 0xf424070a, 0x12000008, 0x8f1e851c, 0x8f1f841d, 0xf40c0806,
+                       0x3c000000, 0xf4080a07, 0x3e000000, 0xf09c0f08, 0x01480402, 0x80128112,
+                       0xbf0a1312, 0xbf85fff2, 0xf800080f, 0x07060504, 0xbf810000};
     uint32_t registers[64]{}, meta = 0;
     registers[1] = 4;
     registers[0xcc / 4] = 15;
@@ -1260,7 +1374,7 @@ GuestObject testRasterPipeline(GuestObject device, unsigned sampled) {
            {pointer(registers), sizeof(registers), pointer(&meta), 4,
             pointer(sampled ? textured : pixel), sampled ? sizeof(textured) : sizeof(pixel),
             pointer(&meta), 4, pointer(vertex), sizeof(vertex), pointer(&meta), 4}};
-    if (sampled >= 4) {
+    if (sampled == 4 || sampled == 5) {
         // S8 is a directly indexed resource heap. S9 indexes the second entry.
         dynamic[0] = 0x8f0e8509;
         dynamic[2] = 0xfa000000;
@@ -1277,32 +1391,50 @@ GuestObject testRasterPipeline(GuestObject device, unsigned sampled) {
         desc.pieces[6] = pointer(metadata);
         desc.pieces[7] = sizeof(metadata);
     }
+    if (sampled == 8) {
+        desc.pieces[4] = pointer(loop);
+        desc.pieces[5] = sizeof(loop);
+        metadata[13] = 0x500;
+        metadata[17] = 0x10c01;
+        metadata[25] = 0x20e01;
+    } else if (sampled >= 6) {
+        desc.pieces[4] = pointer(shadow);
+        desc.pieces[5] = sizeof(shadow);
+    }
     constexpr GuestIid pipelineId{0x4c6ff624765a30f3, 0x45246248e9ac28a8};
     uint64_t pipeline = 0;
     check(!device(57, {pointer(&desc), pointer(&pipelineId), pointer(&pipeline)}) && pipeline,
           "raster pipeline");
     return {device.host, pipeline};
 }
-void bindTiledSample(GuestObject root, GuestObject l, uint64_t* table,
-                     std::vector<uint8_t>& pixels) {
+void bindTiledSample(GuestObject root, GuestObject l, uint64_t* table, std::vector<uint8_t>& pixels,
+                     unsigned mode = 1) {
     xbox::ResourceDesc image{3, 0, 8, 8, 1, 1, 28, 1, 0, 261, 0};
+    if (mode >= 6) {
+        image.format = mode == 6 ? 39 : 53;
+        image.flags = 2;
+    }
     xbox::TextureLayout layout{};
     check(xbox::textureLayout(image, layout), "texture sample layout");
     xbox::TextureAddress addr(image, layout, 0, 0);
     pixels.resize(layout.size);
+    uint32_t srv[16] = {28, 4, 5768, 0, 0, 1};
+    uint32_t tint[] = {0xff0000fe, 0xfffe0000};
+    if (mode >= 6) {
+        srv[0] = mode == 6 ? 41 : 56;
+        tint[0] = tint[1] = mode == 6 ? 0x3f400000u : 0x4000u; // D32 0.75 or D16 0.25
+    }
     for (unsigned y = 0; y < 8; ++y) {
         for (unsigned x = 0; x < 8; ++x) {
-            uint32_t tint = x < 4 ? 0xff0000fe : 0xfffe0000;
-            std::memcpy(pixels.data() + addr.offset(x, y, 0), &tint, 4);
+            std::memcpy(pixels.data() + addr.offset(x, y, 0), &tint[x / 4], addr.bytes);
         }
     }
-    uint32_t srv[16] = {28, 4, 5768, 0, 0, 1};
     auto base = pointer(pixels.data());
     std::memcpy(srv + 10, &base, 8);
     root(70, {pointer(&image), pointer(srv), pointer(table)});
     l(36, {0, pointer(table)});
 }
-GuestObject bindSamples(GuestObject root, GuestObject l, unsigned mode,
+GuestObject bindSamples(GuestObject root, GuestObject l, unsigned mode, bool placedBuffer,
                         std::vector<uint8_t>& pixels, uint64_t* table) {
     if (mode < 2) {
         if (mode) {
@@ -1310,8 +1442,8 @@ GuestObject bindSamples(GuestObject root, GuestObject l, unsigned mode,
         }
         return {root.host, 0};
     }
-    if (mode < 4) {
-        bindTiledSample(root, l, table, pixels);
+    if (mode < 4 || mode >= 6) {
+        bindTiledSample(root, l, table, pixels, mode);
         return testSamplerHeap(root, l, mode);
     }
     auto sampler = testSamplerHeap(root, l, 2);
@@ -1324,9 +1456,21 @@ GuestObject bindSamples(GuestObject root, GuestObject l, unsigned mode,
     l(32, {2, pointer(heaps)});
     if (mode == 5) {
         thread_local std::array<uint32_t, 64> constants{};
-        constants[8] = 1;
-        uint64_t cbv[] = {pointer(constants.data()), sizeof(constants)};
-        root(17, {pointer(cbv), pointer(table)});
+        constants.fill(0);
+        if (placedBuffer) {
+            // Read the heap index at byte 32 within a raw placed UAV that
+            // starts 16 bytes into the allocation. SRV offsets give zero.
+            constants[12] = 1;
+            xbox::ResourceDesc storage{1, 0, sizeof(constants), 1, 1, 1, 0, 1, 0, 1, 4};
+            uint32_t uav[16] = {39, 1, 4, 0, 60, 0, 0, 0, 1};
+            auto address = pointer(constants.data());
+            std::memcpy(uav + 10, &address, 8);
+            root(71, {pointer(&storage), pointer(uav), pointer(table)});
+        } else {
+            constants[8] = 1;
+            uint64_t cbv[] = {pointer(constants.data()), sizeof(constants)};
+            root(17, {pointer(cbv), pointer(table)});
+        }
         l(36, {1, pointer(table)});
     } else {
         l(38, {1, 1, 0});
@@ -1334,17 +1478,113 @@ GuestObject bindSamples(GuestObject root, GuestObject l, unsigned mode,
     check(!sampler(2), "retain bound sampler");
     return views;
 }
-void verifyRectangle(const uint32_t* out, uint32_t expected) {
+void verifyRectangle(const uint32_t* out, uint32_t expected, bool masked, uint32_t background = 0) {
     for (int y = 0; y < 8; ++y) {
         for (int x = 0; x < 8; ++x) {
             bool inside = x >= 1 && y >= 2 && x < 7 && y < 5;
-            check(out[64 * y + x] == (inside ? expected : 0), "rectangle coverage and colors");
+            auto color = masked && ((x ^ y) & 1) ? background : expected;
+            check(out[64 * y + x] == (inside ? color : 0), "rectangle coverage and colors");
         }
     }
 }
+void indirectRectangle(GuestObject root, GuestObject list, GuestObject args, unsigned offset) {
+    constexpr GuestIid iid{0x4f0aec80c36a797c, 0xd1825047b2a78589};
+    uint32_t argument[4] = {};
+    struct {
+        uint32_t stride, count;
+        uint64_t args, nodes;
+    } desc{16, 1, pointer(argument), 0};
+    uint64_t signature = 0;
+    check(!root(41, {pointer(&desc), 0, pointer(&iid), pointer(&signature)}) && signature,
+          "indirect rectangle signature");
+    auto buffer = args(11);
+    guest_store(buffer, 64, 0x100000003ull);
+    guest_store(buffer + 8, 64, 0);
+    list(59 + offset, {signature, 1, args.object, 0, 0, 0});
+    check(!GuestObject{root.host, signature}(2), "release rectangle signature");
+}
+void meshRectangle(GuestObject root, GuestObject l, GuestObject args, unsigned offset) {
+    // Synthetic covering triangle. The FSPG group offset in v5 is shifted
+    // by six, supplying the compact packet's 64-thread layout. Group
+    // offset zero selects position W=1; later groups are clipped.
+    uint32_t mesh[] = {0xbefe04c1, 0x2c100a86, 0x7e0c0505, 0xbf068006, 0x850780f2, 0xbefc03ff,
+                       0x1003,     0xbf900009, 0xd7650001, 0x020100c1, 0xd7660001, 0x020202c1,
+                       0x36040281, 0x36060282, 0x7e040d02, 0x7e060d03, 0xd54b0002, 0x03cded02,
+                       0xd54b0003, 0x03cde903, 0x7e080280, 0x7e0a0207, 0x7e0c02ff, 0x200400,
+                       0xf80008cf, 0x05040302, 0xf8000941, 0x6,        0xbf810000};
+    uint32_t pixel[] = {0x7e0002f2, 0x7e020280, 0xf800080f, 0x00010100, 0xbf810000};
+    uint32_t registers[64]{}, meta = 0;
+    registers[1] = 4;
+    registers[0xcc / 4] = 15;
+    registers[0xf0 / 4] = UINT32_MAX;
+    uint64_t pieces[33] = {0, pointer(registers), sizeof(registers), pointer(&meta),
+                           4, pointer(pixel),     sizeof(pixel),     pointer(&meta),
+                           4, pointer(mesh),      sizeof(mesh),      pointer(&meta),
+                           4};
+    constexpr GuestIid pipelineId{0x4c6ff624765a30f3, 0x45246248e9ac28a8};
+    uint64_t pipeline = 0;
+    check(!root(57, {pointer(pieces), pointer(&pipelineId), pointer(&pipeline)}) && pipeline,
+          "mesh pipeline");
+    l(25, {pipeline});
+    l(20, {4});
+    if (!offset) {
+        l(98, {1, 0, 0, 0});
+    } else {
+        constexpr GuestIid iid{0x4f0aec80c36a797c, 0xd1825047b2a78589};
+        uint32_t argument[4] = {10};
+        uint64_t desc[] = {12 | (1ull << 32), pointer(argument), 0};
+        uint64_t signature = 0;
+        check(!root(41, {pointer(desc), 0, pointer(&iid), pointer(&signature)}) && signature,
+              "mesh indirect signature");
+        argument[0] = 2; // The signature owns an immutable snapshot.
+        auto base = args(11);
+        guest_store(base, 64, 1);
+        guest_store(base + 8, 32, 0); // Console (X,0,0) form.
+        l(59 + offset, {signature, 1, args.object, 0, 0, 0});
+        check(!GuestObject{root.host, signature}(2), "release mesh signature");
+    }
+    check(!GuestObject{root.host, pipeline}(2), "release recorded mesh pipeline");
+}
+struct LoopSamples {
+    std::array<std::vector<uint8_t>, 2> pixels;
+    std::array<std::array<uint64_t, 4>, 2> table{};
+    // Pair zero is intentionally invalid. Both arrays must start at one.
+    std::array<uint32_t, 8> indices{1, 3, 99, 99, 0, 0, 1, 1};
+    void record(GuestObject root, GuestObject l, uint64_t handle, const auto& source, auto dest) {
+        auto pipeline = testRasterPipeline(root, 8);
+        auto sampler = testSamplerHeap(root, l, 2);
+        constexpr GuestIid iid{0x4f49616c8efb471d, 0x51fa63b77b12f790};
+        uint64_t heaps[] = {0, sampler.object}, desc[] = {2ull << 32, 1, 0, 0};
+        check(!root(14, {pointer(desc), pointer(&iid), pointer(heaps)}), "loop resource heap");
+        GuestObject views{root.host, heaps[0]};
+        auto at = views(9);
+        for (size_t i = 0; i < pixels.size(); ++i) {
+            bindTiledSample(root, l, reinterpret_cast<uint64_t*>(at + 32 * i), pixels[i]);
+        }
+        std::ranges::fill(pixels[0], 0xff);
+        l(32, {2, pointer(heaps)});
+        l(25, {pipeline.object});
+        // Force a visible distinction between an empty draw and an empty loop.
+        float blue[] = {0, 0, 1, 1};
+        int32_t scissor[] = {1, 2, 7, 5};
+        for (size_t i = 0; i < table.size(); ++i) {
+            // The second buffer starts at pair zero, so first == end == 99.
+            uint64_t cbv[] = {pointer(indices.data() + 2 * i), sizeof(indices) - i * 8};
+            if (i) {
+                l(52, {handle, pointer(blue), 1, pointer(scissor)});
+            }
+            root(17, {pointer(cbv), pointer(table[i].data())});
+            l(36, {0, pointer(table[i].data())});
+            l(12, {3, 1, 0, 0});
+            dest.footprint.offset = 2048 * (i + 1);
+            l(16, {pointer(&dest), 0, 0, 0, pointer(&source), 0});
+        }
+        check(!sampler(2) && !views(2) && !pipeline(2), "release recorded loop resources");
+    }
+};
 void testRectangle(GuestObject root, GuestObject queue, GuestObject fence, unsigned n,
                    unsigned sampled) {
-    auto dst = testBuffer(root, 3, 2048), vertices = testBuffer(root, 2),
+    auto dst = testBuffer(root, 3, sampled == 7 ? 8192 : 2048), vertices = testBuffer(root, 2),
          pipeline = testRasterPipeline(root, sampled);
     uint64_t texture = 0, allocator = 0, list = 0;
     uint32_t heap[] = {1, 0, 0, 1, 1};
@@ -1378,33 +1618,173 @@ void testRectangle(GuestObject root, GuestObject queue, GuestObject fence, unsig
     l(48, {0, 1, pointer(buffer)});
     std::vector<uint8_t> pixels;
     uint64_t table[4]{};
-    auto sampler = bindSamples(root, l, sampled, pixels, table);
-    l(12, {3, 1, 0, 0});
+    auto sampler = bindSamples(root, l, sampled, n != 0, pixels, table);
+    if (n) {
+        l(142, {0x0001000000000001ull}); // samples 0 and 3 of every pixel quad
+    }
+    if (sampled == 3) {
+        indirectRectangle(root, l, vertices, n);
+    } else {
+        l(12, {3, 1, 0, 0});
+    }
     struct Location {
         uint64_t obj, type;
         xbox::PlacedFootprint footprint;
     };
     Location source{texture, 0, {0}}, dest{dst.object, 1, {0, 28, 8, 8, 1, 256}};
     l(16, {pointer(&dest), 0, 0, 0, pointer(&source), 0});
+    LoopSamples loops;
+    if (sampled == 7) {
+        loops.record(root, l, handle, source, dest);
+        l(52, {handle, pointer(black), 0, 0});
+        meshRectangle(root, l, vertices, n);
+        dest.footprint.offset = 6144;
+        l(16, {pointer(&dest), 0, 0, 0, pointer(&source), 0});
+    }
     check(!l(9), "draw recorded");
     queue(10, {1, pointer(&list)});
     uint64_t done = sampled ? 49 + sampled : 45;
     check(!queue(14 + n, {fence.object, done}) && !fence(9, {done, 0}), "draw fence");
     auto out = reinterpret_cast<uint32_t*>(dst(11));
-    constexpr uint32_t colors[] = {color,      0xff7f007f, 0xff0000fe,
-                                   0xff4000be, 0xff0000fe, 0xff0000fe};
+    constexpr uint32_t colors[] = {color,      0xff7f007f, 0xff0000fe, 0xff4000be,
+                                   0xff0000fe, 0xff0000fe, 0xffffffff, 0xffffffff};
     uint32_t expected = colors[sampled];
     if (sampler.object) {
         check(!sampler(2), "sampler lifetime");
     }
-    verifyRectangle(out, expected);
+    auto* mask = std::getenv("BAREMETAL_SAMPLE_MASK");
+    bool masked = n && mask && std::string_view(mask) == "1";
+    verifyRectangle(out, expected, masked);
+    if (sampled == 7) {
+        verifyRectangle(out + 512, 0xff7f007f, masked);
+        verifyRectangle(out + 1024, 0, masked, 0xffff0000);
+        verifyRectangle(out + 1536, 0xff0000ff, masked);
+    }
     check(!l(2) && !a(2) && !t(2) && !dst(2) && !vertices(2) && !pipeline(2), "raster lifetime");
 }
+void testClearValues() {
+    using xbox::clearByte;
+    using xbox::ClearColor;
+    using xbox::clearColorBits;
+    using xbox::ClearWords;
+    auto color = [](unsigned f, ClearWords v) { return clearColorBits(f, v, false).value(); };
+    check(color(42, {0x1000001, 9, 9, 9}) == ClearColor{16777217, 0, 0, 0}, "R32 precision");
+    check(color(43, {0xf0000001})[0] == -268435455, "signed clear");
+    check(color(32, {0x17f, 0x180, 0x1ff, 0x100}) == ClearColor{127, -128, -1, 0},
+          "signed channels");
+    check(color(25, {0x7ff, 3, 0x400, 7}) == ClearColor{1023, 3, 0, 3}, "10:10:10:2 clear");
+    check(color(87, {0x33, 0x1ff, 0, 0x100}) == ClearColor{.2, 1, 0, 0}, "BGRA channels");
+    check(color(31, {127, 129, 255, 128}) == ClearColor{1, -1, -1. / 127, -1}, "snorm");
+    check(color(10, {0x3c00, 0xc000, 1, 0x7c00}) == ClearColor{1, -2, 0x1p-24, INFINITY},
+          "half channels");
+    for (auto f : {29, 91, 65, 86, 115}) {
+        check(color(f, {~0u, 0, ~0u, ~0u}) == ClearColor{1, 0, 1, 1} &&
+                  !clearColorBits(f, {255}, false),
+              "binary unorm");
+    }
+    for (auto f : {26, 67, 40, 71}) {
+        check(!clearColorBits(f, {}, false), "unsupported channel format");
+    }
+    check(clearByte(30, {0x1ab, 0xab, 0x2ab, 0xab}, false) == 171 &&
+              !clearByte(30, {171, 171, 171, 172}, false),
+          "typed buffer packing");
+    check(clearByte(42, {0x80000000, 9}, true) == 0 && !clearByte(42, {0x3f800000}, true),
+          "float to integer");
+    check(clearByte(6, {0x05050505, 0x05050505, 0x05050505, 7}, false) == 5, "three-channel fill");
+    check(clearByte(12, {0x404, 0x10404, 0x404, 0x404}, false) == 4, "half-width fill");
+    check(clearByte(0, {0xabababab, 1, 2, 3}, false) == 171 && !clearByte(0, {171}, false),
+          "raw buffer fill");
+}
+void testAttachments() {
+    xbox::Attachment a;
+    xbox::ResourceDesc desc{3, 0, 20, 6, 5, 3, 28, 1, 0, 0, 1};
+    xbox::TargetRecord r{0x56545276, 0, nullptr, {29, 5, 1, 1, UINT32_MAX, 0}};
+    check(a.describe(r, desc) && !a.level && !a.first && a.count == 1 && a.format == 28,
+          "default attachment is base slice");
+    r.specified = 1;
+    check(a.describe(r, desc) && a.level == 1 && a.first == 1 && a.count == 4 && a.format == 29,
+          "layered sRGB view");
+    r.words[0] = 30;
+    check(a.describe(r, desc) && a.format == 30, "typed family cast");
+    r.words[0] = 42;
+    check(a.describe(r, desc) && a.format == 28, "unrelated format uses resource");
+    r.words[5] = 1;
+    check(!a.describe(r, desc), "color plane one");
+    r.words[5] = 0;
+    r.words[4] = 5;
+    check(!a.describe(r, desc), "overlong layer span");
+    desc.flags = 2;
+    desc.format = 39;
+    r = {0x56534476, 1, nullptr, {40, 4, 0, 2, 2, UINT32_MAX}};
+    check(a.describe(r, desc) && a.level == 2 && a.first == 2 && a.count == 3 && a.format == 40,
+          "typeless depth array");
+    r.words[0] = 55;
+    check(!a.describe(r, desc), "incompatible depth view");
+    check(xbox::imageViewFormat(desc, 41, true) == 40 &&
+              xbox::imageViewFormat(desc, 41, false) == 40 &&
+              !xbox::imageViewFormat(desc, 56, true),
+          "Depth32 SRV");
+    desc.format = 53;
+    check(xbox::imageViewFormat(desc, 56, true) == 55 &&
+              xbox::imageViewFormat(desc, 56, false) == 55, "Depth16 SRV");
+    desc.format = 118;
+    check(xbox::imageViewFormat(desc, 119, true) == 118 &&
+              xbox::imageViewFormat(desc, 120, false) == 120 &&
+              !xbox::imageViewFormat(desc, 120, true), "depth/stencil SRV planes");
+}
+void verifyClear(const unsigned char* out) {
+    constexpr unsigned char expected[]{255, 0, 128, 255};
+    constexpr unsigned char resolved[] = {4, 73, 246, 255}, cleared[] = {0, 0, 128, 255};
+    for (size_t i = 0; i < 2048; ++i) {
+        uint8_t want = 0xa5;
+        if (i < 1576 && i % 256 < 40) {
+            want = (i < 768 ? expected : i < 1536 ? resolved : cleared)[i % 4];
+        }
+        if (i >= 1920 && i < 1936) {
+            want = 0x12;
+        }
+        check(out[i] == want, "clear values, resolve and readback padding");
+    }
+}
+GuestObject stagedLayers(GuestObject root, GuestObject l, GuestObject dst) {
+    xbox::ResourceDesc desc{3, 0, 20, 6, 3, 2, 28, 1, 0, 0, 4};
+    uint32_t heap[] = {1, 0, 0, 1, 1};
+    uint64_t texture = 0;
+    check(!root(27,
+                {pointer(heap), 0, pointer(&desc), 0, 0, pointer(&resourceId), pointer(&texture)}),
+          "UAV-only texture");
+    uint32_t uav[10] = {28, 5, 1, 1, UINT32_MAX};
+    uint64_t handle[4]{};
+    uint32_t color[] = {19, 93, 252, 131};
+    root(19, {texture, 0, pointer(uav), pointer(handle)});
+    l(53, {0, pointer(handle), texture, pointer(color), 0, 0});
+    xbox::TargetRect rects[] = {{-2, 1, 3, 7}, {7, -5, 20, 1}, {5, 2, 4, 0}};
+    uint32_t cover[] = {37, 45, 91, 16};
+    l(53, {0, pointer(handle), texture, pointer(cover), 3, pointer(rects)});
+    for (unsigned layer = 1; layer < 3; layer++) {
+        struct Location {
+            uint64_t object, type;
+            xbox::PlacedFootprint footprint;
+        };
+        Location source{texture, 0, {layer * 2 + 1}},
+            dest{dst.object, 1, {2048 + 768ull * (layer - 1), 28, 10, 3, 1, 256}};
+        l(16, {pointer(&dest), 0, 0, 0, pointer(&source), 0});
+    }
+    return {root.host, texture};
+}
+void verifyRegions(const uint8_t* out) {
+    constexpr unsigned char tintBytes[] = {19, 93, 252, 131}, cover[] = {37, 45, 91, 16};
+    for (unsigned i = 2048; i < 3584; i++) {
+        unsigned x = i % 256 / 4, y = (i - 2048) / 256 % 3;
+        auto bytes = ((x < 3 && y >= 1) || (x >= 7 && !y)) ? cover : tintBytes;
+        check(out[i] == (x < 10 ? bytes[i % 4] : 0xa5), "staged clipped clear layers");
+    }
+}
 void testClear(GuestObject root, GuestObject queue, GuestObject fence, unsigned n) {
-    auto dst = testBuffer(root, 3, 1024);
+    auto dst = testBuffer(root, 3, 3584);
     uint64_t texture = 0, allocator = 0, list = 0;
     uint32_t heap[] = {1, 0, 0, 1, 1};
-    xbox::ResourceDesc desc{3, 0, 20, 6, 2, 2, 28, 1, 0, 0, 1};
+    xbox::ResourceDesc desc{3, 0, 20, 6, 2, 2, 28, 1, 0, 0, 5};
     check(!root(27,
                 {pointer(heap), 0, pointer(&desc), 0, 0, pointer(&resourceId), pointer(&texture)}),
           "render texture allocation");
@@ -1412,27 +1792,44 @@ void testClear(GuestObject root, GuestObject queue, GuestObject fence, unsigned 
               !root(12, {1, 0, allocator, 0, pointer(&listId), pointer(&list)}),
           "clear list creation");
     GuestObject l{root.host, list}, a{root.host, allocator}, t{root.host, texture};
-    uint32_t rtv[]{28, 5, 1, 1, 1, 0};
+    uint32_t rtv[]{28, 5, 1, 0, UINT32_MAX, 0};
     uint64_t view[16]{};
     root(20, {texture, pointer(rtv), pointer(view)});
     float tint[]{1, 0, 0.5f, 1};
     l(52, {pointer(view), pointer(tint), 0, 0});
     auto* out = reinterpret_cast<unsigned char*>(dst(11));
-    std::memset(out, 0xa5, 1024);
+    std::memset(out, 0xa5, 3584);
+    auto staged = stagedLayers(root, l, dst);
     struct Location {
         uint64_t obj, type;
         xbox::PlacedFootprint footprint;
     };
     Location source{texture, 0, {3}}, dest{dst.object, 1, {0, 28, 10, 3, 1, 256}};
     l(16, {pointer(&dest), 0, 0, 0, pointer(&source), 0});
+    uint32_t uav[10] = {28, 5, 1, 1, 1};
+    root(19, {texture, 0, pointer(uav), pointer(view)});
+    uint32_t bits[] = {4, 73, 246, 255};
+    l(53, {0, pointer(view), texture, pointer(bits), 0, 0});
+    l(19, {texture, 1, texture, 3, 28});
+    tint[0] = 0.f;
+    l(54, {0, pointer(view), texture, pointer(tint), 0, 0});
+    source.footprint.offset = 1;
+    dest.footprint.offset = 768;
+    l(16, {pointer(&dest), 0, 0, 0, pointer(&source), 0});
+    source.footprint.offset = 3;
+    dest.footprint.offset = 1536;
+    uint32_t region[] = {0, 0, 0, 10, 1, 1};
+    l(16, {pointer(&dest), 0, 0, 0, pointer(&source), pointer(region)});
+    uint32_t raw[10] = {39, 1, 480, 0, 4, 0, 0, 0, 1};
+    root(19, {dst.object, 0, pointer(raw), pointer(view)});
+    bits[0] = 0x12121212u;
+    l(53, {0, pointer(view), dst.object, pointer(bits), 0, 0});
     check(!l(9), "clear and readback recorded");
     queue(10, {1, pointer(&list)});
     check(!queue(14 + n, {fence.object, 44}) && !fence(9, {44, 0}), "clear and readback fence");
-    constexpr unsigned char expected[]{255, 0, 128, 255};
-    for (size_t i = 0; i < 1024; ++i) {
-        check(out[i] == ((i < 768 && i % 256 < 40) ? expected[i % 4] : 0xa5),
-              "clear colors and readback padding");
-    }
+    verifyClear(out);
+    verifyRegions(out);
+    check(!staged(2), "release staged texture");
     check(!l(2) && !a(2) && !t(2) && !dst(2), "clear resource lifetime");
 }
 GuestObject testComputePipeline(GuestObject device) {
@@ -1459,8 +1856,41 @@ GuestObject testComputePipeline(GuestObject device) {
           "compute image pipeline");
     return {device.host, pipeline};
 }
+void signatureLifetime(GuestObject root, const GuestIid& iid) {
+    uint64_t object = 0;
+    uint64_t desc[] = {16 | (1ull << 32), 0, 0};
+    auto create = [&](uint64_t id, uint64_t out) { return root(41, {pointer(desc), 0, id, out}); };
+    check(root(41, {0, 0, pointer(&iid), pointer(&object)}) == 0x80070057 &&
+              create(pointer(&iid), pointer(&object)) == 0x80070057,
+          "null command signature arguments");
+    desc[0] = 16;
+    check(create(pointer(&iid), 0) == 1, "command signature probe");
+    object = UINT64_MAX;
+    check(create(0, pointer(&object)) == 0x80004002 && !object, "signature null interface");
+    check(!create(pointer(&iid), pointer(&object)) && object, "empty signature");
+    GuestObject sig{root.host, object};
+    GuestIid ids[] = {iid,
+                      {0x4835126863ee58fb, 0xd6f062ce08f0da86},
+                      {0x4140a00c905db94b, 0x57a39eca642bf59d},
+                      {0x4e957966c4fec28f, 0xb8c356cb31f4949f}};
+    uint64_t acquired = 0;
+    for (auto& id : ids) {
+        check(!sig(0, {pointer(&id), pointer(&acquired)}) && acquired == object,
+              "signature pageable interface");
+    }
+    GuestIid bad{};
+    check(sig(0, {pointer(&bad), pointer(&acquired)}) == 0x80004002 && !acquired &&
+              sig(0, {0, pointer(&acquired)}) == 0x80004002 && !acquired &&
+              sig(0, {pointer(&iid), 0}) == 0x80004003,
+          "signature query errors");
+    check(sig(1) == 6, "signature acquired reference count");
+    for (unsigned left = 6; left; --left) {
+        check(sig(2) == left - 1, "signature release");
+    }
+}
 void dispatchRecords(GuestObject root, GuestObject list, GuestObject args, unsigned n) {
     constexpr GuestIid iid{0x4f0aec80c36a797c, 0xd1825047b2a78589};
+    signatureLifetime(root, iid);
     uint32_t argument[4] = {105, 0x8000, 60000, 0};
     struct {
         uint32_t stride, count;
@@ -1469,6 +1899,7 @@ void dispatchRecords(GuestObject root, GuestObject list, GuestObject args, unsig
     uint64_t sig = 0;
     check(!root(41, {pointer(&desc), 0, pointer(&iid), pointer(&sig)}) && sig,
           "indirect dispatch signature");
+    argument[1] = 0x20; // Modifying the original memory must not change the command.
     auto buffer = args(11);
     guest_store(buffer + 4, 32, 1);
     guest_store(buffer + 32, 64, 0x100000001ull);
@@ -1530,11 +1961,21 @@ void testDispatch(GuestObject root, GuestObject queue, GuestObject fence, unsign
             check(out[64 * y + x] == (color(x, y) | 0xff000000u), "tiled compute copy");
         }
     }
+    // Reuse the recorded work, replacing its object UAV with a placed view
+    // of the same memory. A private duplicate would leave the readback stale.
     std::ranges::fill(in, 0);
+    // Select constant one for G. The placed SRV has the mapping after
+    // its ResourceDesc, not at word two of the placement itself.
+    srv[2] = 4096 | (5 << 3) | (2 << 6) | (3 << 9);
+    root(70, {pointer(&desc), pointer(srv), pointer(table)});
+    uint32_t placed[16] = {28, 4};
+    auto backing = t(11);
+    std::memcpy(placed + 10, &backing, 8);
+    root(71, {pointer(&desc), pointer(placed), pointer(table + 4)});
     queue(10, {1, pointer(&list)});
     check(!queue(14 + n, {fence.object, 49}) && !fence(9, {49, 0}), "repeat texture fence");
-    check(out[0] == 0xff000000u && out[7 * 64 + 7] == 0xff000000u,
-          "CPU texture updated after first upload");
+    check(out[0] == 0xff00ff00u && out[7 * 64 + 7] == 0xff00ff00u,
+          "updated CPU texture and component mapping through aliased UAV");
     check(!arguments(2) && !l(2) && !a(2) && !t(2) && !dst(2) && !pipeline(2), "compute lifetime");
 }
 void testPipeline(GuestObject device, uint64_t signature) {
@@ -1684,7 +2125,7 @@ void testMetalQueue(bool newer) {
     testRectangle(root, q, f, offset, 0);
     testPageMapping(q, f, offset);
     testDispatch(root, q, f, offset);
-    for (unsigned mode = 1; mode <= 5; mode++) {
+    for (unsigned mode = 1; mode <= 7; mode++) {
         testRectangle(root, q, f, offset, mode);
     }
     check(call(3, {wake}), "close fence event");
@@ -3016,6 +3457,8 @@ int main(int argc, char** argv) {
         testCrtFiles();
         testDirectoryScan();
         testStorage();
+        testClearValues();
+        testAttachments();
         testGameInput();
         testDates();
         testPhysicalPages();
