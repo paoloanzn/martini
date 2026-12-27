@@ -406,7 +406,10 @@ void bindClock(Host& host) {
 }
 } // namespace
 void captureExceptionContext(void* out);
+class FunctionTables;
+std::shared_ptr<FunctionTables> makeFunctionTables();
 class ProcessStartup {
+    std::shared_ptr<FunctionTables> functionTables_ = makeFunctionTables();
     ExitTable pending_{}, quick_{};
     std::atomic<uint64_t> threadExit_{};
     std::recursive_mutex lock_;
@@ -663,6 +666,9 @@ class ProcessStartup {
     }
 
   public:
+    static FunctionTables& tables() {
+        return *current().functionTables_;
+    }
     explicit ProcessStartup(Host& host) {
         bindClock(host);
         bindMedia(host);
@@ -703,6 +709,9 @@ class ProcessStartup {
         std::free(quick_.first);
     }
 };
+FunctionTables& currentFunctionTables() {
+    return ProcessStartup::tables();
+}
 std::shared_ptr<ProcessStartup> bindStartup(Host& host) {
     return std::make_shared<ProcessStartup>(host);
 }

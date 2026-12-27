@@ -9,7 +9,7 @@
 
 namespace martini::xbox {
 namespace {
-struct Context {
+struct alignas(16) Context {
     uint64_t home[6];
     uint32_t flags, mxcsr;
     uint16_t segments[6];
@@ -17,10 +17,15 @@ struct Context {
     uint64_t debug[6], gpr[16], ip;
     uint8_t floating[160];
     Lane128 xmm[16];
-    uint8_t rest[560];
+    uint8_t reserved[96];
+    Lane128 vectors[26];
+    uint64_t vectorControl, debugControl, branch[4];
 };
-static_assert(offsetof(Context, gpr) == 120 && offsetof(Context, xmm) == 416 &&
-              sizeof(Context) == 1232);
+static_assert(alignof(Context) == 16 && sizeof(Context) == 0x4d0);
+static_assert(offsetof(Context, flags) == 0x30 && offsetof(Context, eflags) == 0x44 &&
+              offsetof(Context, gpr) == 0x78 && offsetof(Context, ip) == 0xf8);
+static_assert(offsetof(Context, floating) == 0x100 && offsetof(Context, xmm) == 0x1a0 &&
+              offsetof(Context, vectors) == 0x300);
 struct Entry {
     uint32_t begin, end, unwind;
 };
@@ -53,6 +58,7 @@ void capture(void* out) {
     Context c{};
     c.flags = 0x10000f;
     c.mxcsr = 0x1f80;
+    std::memcpy(c.floating + 24, &c.mxcsr, sizeof c.mxcsr);
     c.eflags = 0x246;
     constexpr uint16_t segments[] = {0x33, 0x2b, 0x2b, 0x53, 0x2b, 0x2b};
     std::memcpy(c.segments, segments, sizeof segments);
@@ -64,37 +70,102 @@ void capture(void* out) {
 }
 uint64_t imageBase(uint64_t pc, uint64_t* out) {
     auto base = current().containingModule(pc);
+    if (base && current().moduleBytes(base).empty()) {
+        base = 0; // A synthetic system DLL header does not describe translated code.
+    }
     if (out) {
         *out = base;
     }
     return base;
 }
-uint64_t lookup(uint64_t pc, uint64_t* out, uint64_t) {
-    auto base = imageBase(pc, out);
-    if (!base) {
-        return 0;
-    }
-    auto bytes = current().moduleBytes(base);
-    try {
-        auto pe = read<uint32_t>(bytes, 60);
-        auto directory = read<Directory>(bytes, size_t(pe) + 24 + 112 + 3 * 8);
-        size_t first = 0, last = directory.length / sizeof(Entry);
+// A dynamic table can live outside the PE mapping. Probe caller-owned entries
+// through Mach, but keep the usual .pdata search entirely in the mapped image.
+struct Table {
+    uint64_t base, entries;
+    size_t count;
+    uint64_t lookup(uint64_t pc, Bytes image = {}) const {
+        if (pc < base || pc - base > UINT32_MAX) {
+            return 0;
+        }
+        size_t first = 0, last = count;
         while (first < last) {
             auto mid = first + (last - first) / 2;
-            auto at = directory.rva + mid * sizeof(Entry);
-            auto e = read<Entry>(bytes, at);
+            auto at = entries + mid * sizeof(Entry);
+            auto e = image.empty() ? stack<Entry>(at) : read<Entry>(image, at - base);
             if (pc - base < e.begin) {
                 last = mid;
             } else if (pc - base >= e.end) {
                 first = mid + 1;
             } else {
-                return base + at;
+                return at;
             }
         }
-    } catch (const InvalidFrame&) {
         return 0;
     }
-    return 0;
+};
+} // namespace
+class FunctionTables {
+    std::mutex lock_;
+    std::vector<Table> added_;
+
+  public:
+    uint32_t add(uint64_t entries, uint32_t count, uint64_t base) {
+        if (count && (!entries || count > (UINT64_MAX - entries) / sizeof(Entry))) {
+            return 0;
+        }
+        std::scoped_lock lock(lock_);
+        added_.push_back({base, entries, count});
+        return 1;
+    }
+    uint32_t remove(uint64_t entries) {
+        std::scoped_lock lock(lock_);
+        return std::erase_if(added_, [=](const Table& t) { return t.entries == entries; }) != 0;
+    }
+    uint64_t find(uint64_t pc, uint64_t& base) {
+        std::scoped_lock lock(lock_);
+        for (const auto& table : added_) {
+            if (auto entry = table.lookup(pc)) {
+                base = table.base;
+                return entry;
+            }
+        }
+        return 0;
+    }
+};
+std::shared_ptr<FunctionTables> makeFunctionTables() {
+    return std::make_shared<FunctionTables>();
+}
+FunctionTables& currentFunctionTables();
+namespace {
+uint64_t mappedEntry(uint64_t pc, uint64_t base) {
+    auto bytes = current().moduleBytes(base);
+    if (bytes.empty()) {
+        return 0;
+    }
+    auto pe = read<uint32_t>(bytes, 60);
+    auto directory = read<Directory>(bytes, size_t(pe) + 24 + 112 + 3 * 8);
+    if (!directory.rva || uint64_t(directory.rva) + directory.length > bytes.size()) {
+        return 0;
+    }
+    Table table{base, base + directory.rva, directory.length / sizeof(Entry)};
+    return table.lookup(pc, bytes);
+}
+uint64_t lookup(uint64_t pc, uint64_t* out, uint64_t) {
+    uint64_t base = current().containingModule(pc), entry = 0;
+    try {
+        if (base) {
+            entry = mappedEntry(pc, base);
+        }
+        if (!entry) {
+            entry = currentFunctionTables().find(pc, base);
+        }
+    } catch (const InvalidFrame&) {
+        entry = 0;
+    }
+    if (out) {
+        *out = entry ? base : 0;
+    }
+    return entry;
 }
 struct Unwind {
     Bytes bytes;
@@ -104,6 +175,25 @@ struct Unwind {
     bool machine = false;
     uint64_t handler = 0, data = 0;
     uint64_t locations[32]{};
+    template <class T> T field(size_t offset) const {
+        if (!bytes.empty()) {
+            return read<T>(bytes, offset);
+        }
+        if (offset > UINT32_MAX || offset > UINT64_MAX - base) {
+            throw InvalidFrame{};
+        }
+        return stack<T>(base + offset);
+    }
+    Entry function(uint64_t at, uint64_t pc) const {
+        if (at - base < bytes.size()) {
+            return read<Entry>(bytes, at - base);
+        }
+        uint64_t owner = 0;
+        if (!at || currentFunctionTables().find(pc, owner) != at || owner != base) {
+            throw InvalidFrame{};
+        }
+        return stack<Entry>(at);
+    }
     uint64_t& rsp() {
         return c.gpr[4];
     }
@@ -157,30 +247,30 @@ struct Unwind {
         if (op == 1) {
             return reg ? 3 : 2;
         }
-        if (op == 4 || op == 8) {
+        if (op == 4 || op == 6 || op == 8) {
             return 2;
         }
-        if (op == 5 || op == 9) {
+        if (op == 5 || op == 7 || op == 9) {
             return 3;
         }
         return 1;
     }
     void codes(size_t info, unsigned count, uint64_t offset) {
-        auto fp = read<uint8_t>(bytes, info + 3);
+        auto fp = field<uint8_t>(info + 3);
         for (unsigned i = 0; i < count;) {
             auto at = info + 4 + 2 * i;
-            auto word = read<uint16_t>(bytes, at);
+            auto word = field<uint16_t>(at);
             unsigned op = (word >> 8) & 15, reg = word >> 12;
             auto size = slots(op, reg);
-            if (size > count - i) {
+            if (op > 10 || size > count - i) {
                 throw InvalidFrame{};
             }
             uint32_t extra = 0;
             if (size == 2) {
-                extra = read<uint16_t>(bytes, at + 2);
+                extra = field<uint16_t>(at + 2);
             }
             if (size == 3) {
-                extra = read<uint32_t>(bytes, at + 2);
+                extra = field<uint32_t>(at + 2);
             }
             if (offset >= (word & 255)) {
                 execute(op, reg, fp, extra);
@@ -195,7 +285,7 @@ struct Unwind {
     // Decode the entire suffix before changing the context; pop instructions in
     // a function body are not necessarily part of a return sequence.
     std::optional<ReturnStep> step(size_t& pc) {
-        auto byte = [&](size_t k) { return read<uint8_t>(bytes, pc + k); };
+        auto byte = [&](size_t k) { return field<uint8_t>(pc + k); };
         unsigned rex = byte(0) == 0x41;
         if ((byte(rex) & 0xf8) == 0x58) {
             auto reg = (byte(rex) & 7u) + 8 * rex;
@@ -205,24 +295,24 @@ struct Unwind {
         if (byte(0) != 0x48) {
             return {};
         }
-        auto pair = read<uint16_t>(bytes, pc + 1);
+        auto pair = field<uint16_t>(pc + 1);
         bool add = pair == 0xc483 || pair == 0xc481;
         bool lea = pair == 0x658d || pair == 0xa58d;
         if (!add && !lea) {
             return {};
         }
         bool small = pair == 0xc483 || pair == 0x658d;
-        auto offset = small ? int32_t(read<int8_t>(bytes, pc + 3)) : read<int32_t>(bytes, pc + 3);
+        auto offset = small ? int32_t(field<int8_t>(pc + 3)) : field<int32_t>(pc + 3);
         pc += small ? 4 : 7;
         return ReturnStep{add ? 16u : 17u, offset};
     }
     bool tail(size_t pc, bool haveSteps) {
-        auto op = read<uint8_t>(bytes, pc);
-        if (op == 0xc3 || (op == 0xf3 && read<uint8_t>(bytes, pc + 1) == 0xc3)) {
+        auto op = field<uint8_t>(pc);
+        if (op == 0xc3 || (op == 0xf3 && field<uint8_t>(pc + 1) == 0xc3)) {
             return true;
         }
         return haveSteps &&
-               (op == 0xe9 || op == 0xeb || (op == 0xff && read<uint8_t>(bytes, pc + 1) == 0x25));
+               (op == 0xe9 || op == 0xeb || (op == 0xff && field<uint8_t>(pc + 1) == 0x25));
     }
     bool epilogue(size_t pc, size_t end) {
         ReturnStep steps[12];
@@ -253,30 +343,29 @@ struct Unwind {
     }
     void walk(Entry entry, uint64_t pc, uint32_t kind) {
         uint64_t offset = pc - base - entry.begin;
-        if (offset >= entry.end - entry.begin) {
+        if (entry.end <= entry.begin || offset >= entry.end - entry.begin) {
             throw InvalidFrame{};
         }
-        if (offset >= read<uint8_t>(bytes, size_t(entry.unwind) + 1) &&
-            epilogue(pc - base, entry.end)) {
+        if (offset >= field<uint8_t>(size_t(entry.unwind) + 1) && epilogue(pc - base, entry.end)) {
             return;
         }
         for (unsigned depth = 0; depth < 64; depth++) {
             size_t info = entry.unwind;
-            auto version = read<uint8_t>(bytes, info);
+            auto version = field<uint8_t>(info);
             auto flags = unsigned(version >> 3);
             if ((version & 7) < 1 || (version & 7) > 2) {
                 throw InvalidFrame{};
             }
-            auto count = read<uint8_t>(bytes, info + 2);
+            auto count = field<uint8_t>(info + 2);
             codes(info, count, offset);
             auto after = info + 4 + ((count + 1) & ~1) * 2;
             if (flags & 4) {
-                entry = read<Entry>(bytes, after);
+                entry = field<Entry>(after);
                 offset = UINT64_MAX;
                 continue;
             }
             if (flags & kind) {
-                handler = base + read<uint32_t>(bytes, after);
+                handler = base + field<uint32_t>(after);
                 data = base + after + 4;
             }
             if (!machine) {
@@ -287,20 +376,21 @@ struct Unwind {
         throw InvalidFrame{};
     }
 };
-uint64_t unwind(uint32_t kind, uint64_t base, uint64_t pc, uint64_t entry, Context* context,
+uint64_t unwind(uint32_t kind, uint64_t base, uint64_t pc, uint64_t entry, void* context,
                 uint64_t* data, uint64_t* frame, uint64_t* pointers) {
     if (!context) {
         return 0;
     }
-    Context copy = *context;
+    Context copy;
+    std::memcpy(&copy, context, sizeof copy);
     Unwind state{current().moduleBytes(base), base, copy, copy.gpr[4]};
     try {
-        state.walk(read<Entry>(state.bytes, entry - base), pc, kind);
+        state.walk(state.function(entry, pc), pc, kind);
     } catch (const InvalidFrame&) {
         ThreadEnvironment::setError(87);
         return 0;
     }
-    *context = copy;
+    std::memcpy(context, &copy, sizeof copy);
     if (data) {
         *data = state.data;
     }
@@ -317,6 +407,13 @@ void captureExceptionContext(void* out) {
     capture(out);
 }
 void bindUnwinding(Host& host) {
+    host.bind(
+        "RtlAddFunctionTable", "iwi>w", +[](uint64_t entries, uint32_t count, uint64_t base) {
+            return currentFunctionTables().add(entries, count, base);
+        });
+    host.bind(
+        "RtlDeleteFunctionTable", "i>w",
+        +[](uint64_t entries) { return currentFunctionTables().remove(entries); });
     host.bind("RtlLookupFunctionEntry", "iii>i", lookup);
     host.bind("RtlCaptureContext", "i>v", capture);
     host.bind("RtlVirtualUnwind", "wiiiiiii>i", unwind);
