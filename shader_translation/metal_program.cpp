@@ -1,8 +1,10 @@
 #include "metal_program.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <charconv>
+#include <cstdio>
 #include <cstdlib>
 #include <format>
 #include <map>
@@ -49,18 +51,20 @@ Name trimmed(Name input) {
     }
     return input.substr(first, input.find_last_not_of(space) - first + 1);
 }
-bool numericSwitch(Name input) {
-    auto text = trimmed(input);
+bool numericSwitch(const char* key) {
+    auto text = trimmed(option(key));
     if (text.empty()) {
         return false;
     }
-    if (text.front() == '+') {
+    if (text.starts_with('+') || text.starts_with('-')) {
         text.remove_prefix(1);
     }
-    unsigned n = 0;
-    auto end = text.data() + text.size();
-    auto [rest, ec] = std::from_chars(text.data(), end, n);
-    return ec == std::errc{} && rest == end && n != 0;
+    // The title switches test digits for nonzero, not integer range.
+    if (text.empty() || text.find_first_not_of("0123456789") != text.npos) {
+        std::fprintf(stderr, "%s is not a numeric switch; keeping it off\n", key);
+        return false;
+    }
+    return text.find_first_not_of('0') != text.npos;
 }
 // native/shaders.rs: use the same normalized switch values for compilation
 // and retention. In particular, "true" is not a request to build a BVH.
@@ -77,6 +81,10 @@ struct NativeOptions {
         if (value == "lds") {
             return lds;
         }
+        if (!value.empty()) {
+            std::fprintf(stderr, "BAREMETAL_BARRIER_FENCE: expected combined, lds or split; "
+                                 "keeping the translator's barriers\n");
+        }
         return automatic;
     }
     static uint32_t readBits() {
@@ -91,20 +99,21 @@ struct NativeOptions {
         return ec == std::errc{} && ptr == end ? bits : 0;
     }
     uint32_t shaderBits = readBits();
-    bool builder = numericSwitch(option("BAREMETAL_BVH_BUILDER"));
+    bool builder = numericSwitch("BAREMETAL_BVH_BUILDER");
     bool paired = trimmed(option("BAREMETAL_PAIRED_WAVES")) != "0";
     bool graphicsMemory = option("BAREMETAL_GFX_PAGE_TABLE") != "0";
-    bool half = numericSwitch(option("BAREMETAL_NATIVE_F16"));
+    bool half = numericSwitch("BAREMETAL_NATIVE_F16");
     bool volume = option("BAREMETAL_VOLUME_UAV_RANGE") == "1";
-    bool localWaves = numericSwitch(option("BAREMETAL_SHADER_PARTICLE_LOCAL_WAVES"));
-    bool ifConvert = !numericSwitch(option("BAREMETAL_NO_IF_CONVERT"));
-    bool syncLoops = !numericSwitch(option("BAREMETAL_NO_SYNC_LOOPS"));
-    bool commWaves = !numericSwitch(option("BAREMETAL_NO_COMM_WAVES"));
+    bool typedUnchecked = numericSwitch("BAREMETAL_TYPED_WRITES_UNCHECKED");
+    bool localWaves = numericSwitch("BAREMETAL_SHADER_PARTICLE_LOCAL_WAVES");
+    bool ifConvert = !numericSwitch("BAREMETAL_NO_IF_CONVERT");
+    bool syncLoops = !numericSwitch("BAREMETAL_NO_SYNC_LOOPS");
+    bool commWaves = !numericSwitch("BAREMETAL_NO_COMM_WAVES");
     bool wideExits = option("BAREMETAL_SHADER_WIDE_LOOP_EXITS") != "0";
     bool waterLighting = option("BAREMETAL_SHADER_WATER_TILE_LIGHTING") != "0";
-    bool shadow = numericSwitch(option("BAREMETAL_SHADER_SHADOW_OCCLUSION"));
-    bool init = numericSwitch(option("BAREMETAL_LDS_FIRST_INIT"));
-    bool bounds = numericSwitch(option("BAREMETAL_LDS_BOUNDS"));
+    bool shadow = numericSwitch("BAREMETAL_SHADER_SHADOW_OCCLUSION");
+    bool init = option("BAREMETAL_LDS_FIRST_INIT") != "0";
+    bool bounds = numericSwitch("BAREMETAL_LDS_BOUNDS");
     Fence fence = barrierFence(option("BAREMETAL_BARRIER_FENCE"));
     unsigned branch() const {
         auto mode = trimmed(option("BAREMETAL_BVH_BRANCH"));
@@ -118,7 +127,8 @@ struct NativeOptions {
                (uint64_t(shadow) << 11) | (uint64_t(localWaves) << 12) |
                (uint64_t(ifConvert) << 13) | (uint64_t(syncLoops) << 14) |
                (uint64_t(commWaves) << 15) | (uint64_t(wideExits) << 16) |
-               (uint64_t(waterLighting) << 17) | (uint64_t(shaderBits) << 32);
+               (uint64_t(waterLighting) << 17) | (uint64_t(typedUnchecked) << 19) |
+               (uint64_t(shaderBits) << 32);
     }
 };
 const NativeOptions& nativeOptions() {
@@ -1184,9 +1194,43 @@ string cubeCoords(unsigned dimension, const auto& read) {
 string textureDeclaration(const ImageBinding& binding) {
     return (binding.comparison ? "depth" : "texture") + textureKind(binding.dimension);
 }
+// Host fallback for Apple7 and the atomic-lock override. Only one lane in a
+// SIMD group may spin at a time: otherwise it can wait on a sibling whose
+// unlock is on the other side of a divergent branch.
+string wideImageMaximum(MetalProgram& result, unsigned tex, const string& coords, const string& low,
+                        const string& high, Name lane, unsigned dim) {
+    auto value = format("(ulong({})|(ulong({})<<32u))", low, high);
+    if (!useAtomicLocks()) {
+        return format("tex{}.atomic_max({},ulong4({},0ul,0ul,0ul));", tex, coords, value);
+    }
+    if (dim != 1 && dim != 2 && dim != 5) {
+        throw Error("atomic lock dimension");
+    }
+    result.atomicLocks = true;
+    auto position = format("uint{}({})", dim == 1 ? 2 : 3, coords);
+    auto at = dim == 5 ? "lockedPos.xy,lockedPos.z" : "lockedPos";
+    auto depth = dim == 1 ? "" : "h^=lockedPos.z*0xc2b2ae3du;h^=h>>15u;";
+    return format(R"({{auto lockedPos={0};uint h=lockedPos.x*0x9e3779b1u;h^=h>>15u;
+h^=lockedPos.y*0x85ebca77u;h^=h>>15u;{1}
+device atomic_uint* word=atomicLocks+(h&65535u);
+for(uint turn=0u;turn<32u;++turn){{
+    if(turn=={2}){{
+        while(atomic_exchange_explicit(word,1u,memory_order_relaxed)!=0u){{}}
+        atomic_thread_fence(mem_flags::mem_device|mem_flags::mem_texture,memory_order_acq_rel,memory_scope_device);
+        uint2 pair=tex{3}.read({4}).xy;
+        ulong old=ulong(pair.x)|(ulong(pair.y)<<32u),candidate={5};
+        if(candidate>old)tex{3}.write(uint4(uint(candidate),uint(candidate>>32u),0u,0u),{4});
+        atomic_thread_fence(mem_flags::mem_device|mem_flags::mem_texture,memory_order_acq_rel,memory_scope_device);
+        atomic_store_explicit(word,0u,memory_order_relaxed);
+    }}
+}}
+}})",
+                  position, depth, lane, tex, at, value);
+}
 Name heapAccess(const ImageBinding& image) {
     if (image.atomic) {
-        return image.wideAtomic ? "ulong,access::read_write" : "uint,access::read_write";
+        return image.wideAtomic && !useAtomicLocks() ? "ulong,access::read_write"
+                                                     : "uint,access::read_write";
     }
     if (image.writable) {
         return "float,access::write";
@@ -3270,6 +3314,7 @@ struct Emitter : DescriptorIndices {
     const RegisterValues& values;
     MetalProgram result{};
     Bytes stageCode{};
+    std::optional<uint32_t> frameSecondsAt;
     string lines, declarations;
     uint8_t position = 0;
     uint32_t flat = 0;
@@ -4938,9 +4983,9 @@ struct Emitter : DescriptorIndices {
             }
             auto high = f.data;
             ++high.value;
-            lines +=
-                format("tex{}.atomic_max(pos,ulong4(ulong({})|(ulong({})<<32u),0ul,0ul,0ul));}}\n",
-                       tex, low, read(op, high));
+            lines += wideImageMaximum(result, tex, "pos", low, read(op, high), "pixelLane", f.dim);
+            simdLane |= result.atomicLocks;
+            lines += "}\n";
             return;
         }
         auto fn = imageAtomicFunction(n);
@@ -5014,7 +5059,12 @@ struct Emitter : DescriptorIndices {
         auto base = fixed ? "0u" : read(op, f.soffset);
         for (unsigned i = 0; i < f.data.words; ++i) {
             auto delta = unsigned(f.offset) + 4 * i;
-            lane(op, f.data, i, load(at, format("({}+{}u)", base, delta)));
+            if (fixed && frameSecondsAt == delta) {
+                result.frameSeconds = true;
+                lane(op, f.data, i, "roots[127]");
+            } else {
+                lane(op, f.data, i, load(at, format("({}+{}u)", base, delta)));
+            }
         }
     }
     void codeRead(const Operation& op, Operand dst, uint32_t base, const string& address) {
@@ -5527,6 +5577,9 @@ struct Emitter : DescriptorIndices {
         if (result.heapSamplers) {
             args += ",samplerHeap";
         }
+        if (result.atomicLocks) {
+            args += ",atomicLocks";
+        }
         if (result.needsRoots()) {
             args += ",roots";
         }
@@ -5568,8 +5621,7 @@ struct Emitter : DescriptorIndices {
     string textureArguments(bool annotations) const {
         string signature;
         for (size_t i = 0; i < result.images.size(); i++) {
-            auto type = result.images[i].wideAtomic ? "ulong,access::read_write"
-                        : result.images[i].atomic   ? "uint,access::read_write"
+            auto type = result.images[i].atomic     ? heapAccess(result.images[i])
                         : result.images[i].writable ? "float,access::write"
                                                     : "float";
             signature += format(",{}<{}> tex{}", textureDeclaration(result.images[i]), type, i);
@@ -5579,6 +5631,12 @@ struct Emitter : DescriptorIndices {
         }
         signature += samplerArguments(result, annotations);
         appendHeapArguments(signature, annotations);
+        if (result.atomicLocks) {
+            signature += ",device atomic_uint* atomicLocks";
+            if (annotations) {
+                signature += " [[buffer(21)]]";
+            }
+        }
         return signature;
     }
     void appendHeapArguments(string& signature, bool annotations) const {
@@ -5814,6 +5872,9 @@ struct Emitter : DescriptorIndices {
         }
         if (result.imageWords) {
             slots &= ~(1u << 23u);
+        }
+        if (result.atomicLocks) {
+            slots &= ~(1u << 21u);
         }
         return slots;
     }
@@ -9219,6 +9280,39 @@ struct Compute : DescriptorIndices {
         }
         store(f.data, metadataExpr(record, k % 8), k);
     }
+    // A second form may leave a constant, in-table span to the dispatch
+    // check. Keep indirect and far reads guarded in MSL, including short
+    // vector tails. Null views remain zero even when they have no backing.
+    bool hostRead(const BufferBinding& d, Operand base, uint32_t offset, unsigned words) {
+        if (!(options.additional & 8192u) || d.direct || d.heap || d.offset % 32 ||
+            d.index != DescriptorPath{} || !words) {
+            return false;
+        }
+        auto constant = base.kind == Operand::scalar && base.value == 125 ? std::optional{0u}
+                                                                          : literalMask(base);
+        if (!constant) {
+            return false;
+        }
+        auto end = uint64_t(*constant) + offset + 4 * words;
+        if (end > 16384) {
+            return false;
+        }
+        auto& reads = checkedByHost();
+        for (auto& read : reads) {
+            if (read.slot == d.slot && read.entry == d.offset / 32) {
+                read.bytes = std::max(read.bytes, unsigned(end));
+                return true;
+            }
+        }
+        reads.push_back({d.slot, d.offset / 32, unsigned(end)});
+        return true;
+    }
+    std::vector<FixedRead>& checkedByHost() {
+        if (!result.fixedReads) {
+            result.fixedReads.emplace();
+        }
+        return *result.fixedReads;
+    }
     void scalarBuffer(const Operation& op, const ScalarLoad& f, const BufferBinding& d) {
         string source;
         if (indexed(d)) {
@@ -9229,9 +9323,10 @@ struct Compute : DescriptorIndices {
             rememberRead(op, f, idx);
             source = format("b{0},ranges[2*{0}]", idx);
         }
+        auto load = hostRead(d, f.soffset, f.offset, f.data.words) ? "fixed32" : "read32";
         lines += format("{{uint byteOffset={}+{}u;\n", operand(f.soffset), unsigned(f.offset));
         for (unsigned k = 0; k < f.data.words; k++) {
-            store(f.data, format("read32({},byteOffset+{}u)", source, 4 * k), k);
+            store(f.data, format("{}({},byteOffset+{}u)", load, source, 4 * k), k);
         }
         lines += "}\n";
     }
@@ -9264,6 +9359,9 @@ struct Compute : DescriptorIndices {
     }
     void writeBuffer(Name n, const BufferAccess& f, unsigned at, const string& offset) {
         result.writableBuffers |= uint64_t{1} << at;
+        if (options.additional & 8192u) {
+            checkedByHost();
+        }
         if (n.starts_with("buffer_store_dword")) {
             return storeWords(f, at, offset);
         }
@@ -9278,12 +9376,17 @@ struct Compute : DescriptorIndices {
         if (!n.starts_with("buffer_store_format_")) {
             throw Error(string(n));
         }
+        storeFormatted(n, f, at, offset);
+    }
+    void storeFormatted(Name n, const BufferAccess& f, unsigned at, const string& offset) {
         bool zero = (f.soffset.kind == Operand::constant && f.soffset.value == 128) ||
                     (f.soffset.kind == Operand::scalar && f.soffset.value == 125);
         if (f.offen || f.offset || !zero) {
             throw Error("a typed buffer store at an offset");
         }
         result.formatted |= uint64_t{1} << at;
+        result.typedUnchecked = nativeOptions().typedUnchecked || options.secondUnchecked ||
+                                result.fixedReads.has_value();
         // lower.rs: typed stores write a full element; channels missing
         // from the opcode are zero. D16 packs two values per VGPR, low first.
         bool d16 = n.contains("_d16_");
@@ -9359,7 +9462,9 @@ struct Compute : DescriptorIndices {
     }
     void boundBuffer(Name n, const BufferAccess& f, const BufferBinding& d) {
         if (!indexed(d)) {
-            return accessBuffer(n, f, binding(result.buffers, d), d.direct);
+            bool fixed = n.starts_with("buffer_load_dword") && !f.offen && !f.idxen &&
+                         hostRead(d, f.soffset, f.offset, f.data.words);
+            return accessBuffer(n, f, binding(result.buffers, d), d.direct, fixed);
         }
         // Reuse the exact same typed/raw access paths for indirect views.
         auto entry = bufferEntry(d);
@@ -9373,7 +9478,8 @@ struct Compute : DescriptorIndices {
         result.formatted = formatted;
         lines += "}\n";
     }
-    void accessBuffer(Name n, const BufferAccess& f, unsigned at, bool direct = false) {
+    void accessBuffer(Name n, const BufferAccess& f, unsigned at, bool direct = false,
+                      bool fixed = false) {
         if (at >= 64) {
             throw Error("compute buffer access mask limit");
         }
@@ -9385,6 +9491,10 @@ struct Compute : DescriptorIndices {
         if (n.starts_with("buffer_load_format_")) {
             return loadFormatted(n, f, at, offset);
         }
+        rawBufferRead(n, f, at, offset, fixed);
+    }
+    void rawBufferRead(Name n, const BufferAccess& f, unsigned at, const string& offset,
+                       bool fixed) {
         if (n.contains("_d16")) {
             throw Error("buffer addressing mode");
         }
@@ -9393,7 +9503,10 @@ struct Compute : DescriptorIndices {
         }
         if (n.starts_with("buffer_load_dword")) {
             for (unsigned k = 0; k < f.data.words; k++) {
-                store(f.data, format("read32(b{0},ranges[2*{0}],{1}+{2}u)", at, offset, 4 * k), k);
+                store(f.data,
+                      format("{3}(b{0},ranges[2*{0}],{1}+{2}u)", at, offset, 4 * k,
+                             fixed ? "fixed32" : "read32"),
+                      k);
             }
             return;
         }
@@ -9604,9 +9717,10 @@ float4 gatherLevel(texture2d<float> tex,float2 uv,float lod,uint offset,uint cha
             if (f.cache.glc || op != "image_atomic_umax") {
                 throw Error("wide image atomic result");
             }
-            lines += format("if(active)tex{}.atomic_max({},ulong4(ulong({})|(ulong({})<<32u),"
-                            "0ul,0ul,0ul));\n",
-                            n, coords, low, operand(f.data, 1));
+            lines +=
+                "if(active)" +
+                wideImageMaximum(result, n, coords, low, operand(f.data, 1), "(tid&31u)", f.dim) +
+                "\n";
             return;
         }
         auto call = format("tex{}.atomic_fetch_{}({},uint4({},0u,0u,0u))", n,
@@ -10130,9 +10244,8 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
             auto& target = result.images[i];
             auto kind = textureDeclaration(target);
             if (target.atomic) {
-                auto type = target.wideAtomic ? "ulong" : "uint";
                 signature +=
-                    format(",{}<{},access::read_write> tex{} [[texture({})]]", kind, type, i, i);
+                    format(",{}<{}> tex{} [[texture({})]]", kind, heapAccess(target), i, i);
                 continue;
             }
             auto access = readWrites.contains(i) ? "read_write"
@@ -10150,6 +10263,9 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
                                  "[[threadgroup_position_in_grid]], uint tid "
                                  "[[thread_index_in_threadgroup]], uint3 "
                                  "groupSize [[threads_per_threadgroup]]";
+        if (result.atomicLocks) {
+            signature += ",device atomic_uint* atomicLocks [[buffer(21)]]";
+        }
         appendBufferParameters(signature);
         appendImageParameters(signature);
         signature += samplerArguments(result);
@@ -10305,6 +10421,9 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         if (!result.querySources.empty()) {
             return 14;
         }
+        if (result.atomicLocks) {
+            return 21;
+        }
         if (options.rayCounters) {
             return 22;
         }
@@ -10323,6 +10442,9 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         return result.needsRoots() ? 28 : 29;
     }
     void validateBindings() {
+        if (result.querySources.size() > (result.atomicLocks ? 3u : 4u)) {
+            throw Error("acceleration structure binding limit");
+        }
         if (result.buffers.size() > 64 || result.images.size() > 128) {
             throw Error("compute binding limit");
         }
@@ -10348,6 +10470,14 @@ using namespace metal;
             result.source += bvhNodes;
         }
         result.source += codeTable(stage.code);
+        if (result.fixedReads && !result.fixedReads->empty()) {
+            result.source += R"(
+uint fixed32(device const uchar* p,uint4 r,ulong a){
+    if(!r.y)return 0u;
+    return as_type<uint>(*reinterpret_cast<device const packed_uchar4*>(p+r.x+a));
+}
+)";
+        }
         result.source += formattedLoads;
         if (result.writableBuffers || result.heapBufferWrites) {
             result.source += bufferWrites;
@@ -10375,11 +10505,31 @@ using namespace metal;
     }
 };
 } // namespace
+// Set by the device before prewarming. CPU-only translation targets a host
+// with native atomics unless BAREMETAL_ATOMIC_LOCKS overrides that choice.
+static std::atomic_bool imageAtomics64{true};
+void setImageAtomics64(bool supported) {
+    imageAtomics64.store(supported, std::memory_order_relaxed);
+}
+bool locksWanted(std::string_view value, bool supported) {
+    value = trimmed(value);
+    if (value == "0" || value == "1") {
+        return value == "1";
+    }
+    return !supported;
+}
+bool useAtomicLocks() {
+    static const std::string mode(trimmed(option("BAREMETAL_ATOMIC_LOCKS")));
+    return locksWanted(mode, imageAtomics64.load(std::memory_order_relaxed));
+}
+bool builderRuns() {
+    return nativeOptions().builder;
+}
 uint64_t nativeOptionKey() {
-    return nativeOptions().key();
+    return nativeOptions().key() | (uint64_t(useAtomicLocks()) << 18);
 }
 bool quadMaskEnabled() {
-    static const bool enabled = numericSwitch(option("BAREMETAL_SAMPLE_MASK"));
+    static const bool enabled = numericSwitch("BAREMETAL_SAMPLE_MASK");
     return enabled;
 }
 bool earlyDepthEnabled() {
@@ -10401,8 +10551,8 @@ MetalProgram metalProgram(Program::Stage stage, const RegisterValues& values,
                           std::span<const VertexAttribute> attributes,
                           std::span<const PixelInput> pixels, uint32_t depthControl,
                           bool enableEarlyDepth, bool quadMask,
-                          std::span<const ParameterOutput> outputs, RasterWidths* link,
-                          Bytes code) {
+                          std::span<const ParameterOutput> outputs, RasterWidths* link, Bytes code,
+                          std::optional<uint32_t> frameSecondsAt) {
     if (stage != Program::vs && stage != Program::ps) {
         throw Error("unsupported Metal stage");
     }
@@ -10413,6 +10563,7 @@ MetalProgram metalProgram(Program::Stage stage, const RegisterValues& values,
     emit.link = link;
     emit.outputLayout = outputs;
     if (stage == Program::ps) {
+        emit.frameSecondsAt = frameSecondsAt;
         emit.pixelInputs(pixelAddress);
         // DB_SHADER_CONTROL: early tests can change coverage or conflict
         // with MRTZ exports and pixel-ordering operations (POPS).

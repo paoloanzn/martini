@@ -928,7 +928,7 @@ ComputePipeline::ComputePipeline(id<MTLDevice> device, const Pipeline& pipeline,
         if (auto alternative = stage->nativeSecond(first, threadCounts)) {
             auto other = std::shared_ptr<ComputePipeline>(new ComputePipeline());
             other->compile(device, pipeline, events, frame, archive, alternative);
-            registerSecondForm(stage->hash);
+            registerSecondForm(stage->hash, *first, *alternative, stage->stages);
             second = std::move(other);
         }
     } catch (const std::exception& e) {
@@ -1185,6 +1185,48 @@ RenderPipeline::remainingPasses(const RenderVariant& key) const {
     std::shared_lock lock(statesLock_);
     return std::span(states_.at(key)).subspan(1);
 }
+static unsigned boundColors(const RenderVariant& variant) {
+    auto count = unsigned(variant.colors.size());
+    while (count && variant.colors[count - 1] == MTLPixelFormatInvalid) {
+        --count;
+    }
+    return count;
+}
+static void checkRasterTargets(const GraphicsSettings& settings, const RenderVariant& variant) {
+    // A targetless UAV pass uses extra sample positions for coverage, not MSAA targets.
+    bool targets = variant.depth != MTLPixelFormatInvalid ||
+                   variant.stencil != MTLPixelFormatInvalid || boundColors(variant) != 0;
+    if (settings.samples > 1 || (variant.samples > 1 && targets)) {
+        throw Error("multisampled targets");
+    }
+}
+static void tracePipeline(std::string_view name, const GraphicsSettings& settings,
+                          const RenderVariant& variant, bool pageTable) {
+    static const bool trace = std::getenv("BAREMETAL_TRACE_PIPES") != nullptr;
+    if (!trace) {
+        return;
+    }
+    auto fields = [](std::span<const uint32_t> words) {
+        std::string result;
+        for (auto word : words) {
+            if (!result.empty()) {
+                result += ',';
+            }
+            result += std::to_string(word);
+        }
+        return result;
+    };
+    auto depth = std::span(settings.depth);
+    auto text = std::format("guessed pipeline state name={} stencil=[{}] depth=[{}] color_state=[",
+                            name, fields(depth.subspan(3)), fields(depth.first(3)));
+    auto count = boundColors(variant);
+    for (unsigned i = 0; i < count; ++i) {
+        auto state = std::span(settings.blend).subspan(2 + (settings.blend[1] ? i * 10 : 0), 10);
+        text += std::format("{}{}:[{}]", i ? "," : "", unsigned(variant.colors[i]), fields(state));
+    }
+    text += std::format("] rect_strip={} page_table={}\n", variant.rectangle, pageTable);
+    std::fputs(text.c_str(), stderr);
+}
 id<MTLRenderPipelineState> RenderPipeline::variant(id<MTLDevice> device,
                                                    const GraphicsSettings& settings,
                                                    const RenderVariant& variant, Events* events,
@@ -1196,6 +1238,9 @@ id<MTLRenderPipelineState> RenderPipeline::variant(id<MTLDevice> device,
         }
     }
     Interval timer(events, Stage::pipeline, frame);
+    checkRasterTargets(settings, variant);
+    tracePipeline(stageKey_, settings, variant,
+                  stage(false).globalMemory || stage(true).globalMemory);
     Passes passes;
     auto pixel = fragment(device, settings, variant);
     auto library = pixel ? pixel->library : nil;
@@ -1318,6 +1363,7 @@ struct PipelineJob {
         std::shared_ptr<ComputePipeline> compute;
         id<MTLRenderPipelineState> state = nil;
         std::string error;
+        bool counted = false;
     };
     std::map<RenderVariant, Variant> variants;
     bool scheduled = false;
@@ -1325,7 +1371,7 @@ struct PipelineJob {
     bool ready(const RenderVariant& key) const {
         return !failure.empty() || variants.contains(key);
     }
-    CompiledWork result(const RenderVariant& key) const {
+    CompiledWork result(const RenderVariant& key, bool cached) {
         if (!failure.empty()) {
             throw shader::Error(failure);
         }
@@ -1336,7 +1382,14 @@ struct PipelineJob {
         if (!it->second.error.empty()) {
             throw shader::Error(it->second.error);
         }
-        return {it->second.compute, render, it->second.state};
+        // Both result paths hold the pool lock. Only the first title draw with
+        // a completed graphics variant counts, never prewarm or a deferred acquire.
+        auto& variant = it->second;
+        if (variant.state && !std::exchange(variant.counted, true)) {
+            shaderStats().countSolid(program->settings, boundColors(key),
+                                     std::ranges::any_of(key.colors, integerFormat), cached);
+        }
+        return {variant.compute, render, variant.state};
     }
 };
 struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
@@ -1391,7 +1444,10 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
                          size_t(device.maximumConcurrentCompilationTaskCount));
         }
     }
-    Duration waitFor(uint64_t frame, bool needed) {
+    Duration waitFor(uint64_t frame, bool needed, bool builder) {
+        if (builder) {
+            return std::chrono::seconds(120);
+        }
         auto stamp = now();
         auto wait = budget.left(frame, stamp);
         if (pastFrame != frame) {
@@ -1601,11 +1657,14 @@ CompiledWork PipelineCompiler::Pool::acquire(std::shared_ptr<PipelineJob> job, u
     std::unique_lock guard(lock);
     if (job->ready(key)) {
         shaderStats().hit();
-        return job->result(key);
+        return job->result(key, true);
     }
-    auto wait = waitFor(frame, essential(*job->program, key));
-    auto capture = compileOfflock(job->program->compute) ? lookupLock : nullptr;
-    bool awaited = !cap || wait > std::chrono::milliseconds(*cap);
+    // A one-shot builder pass is never postponed to another frame: later
+    // dispatches consume its output, including during a streaming transition.
+    bool builder = job->program->isBuilder();
+    auto wait = waitFor(frame, essential(*job->program, key), builder);
+    auto capture = builder || compileOfflock(job->program->compute) ? lookupLock : nullptr;
+    bool awaited = builder || !cap || wait > std::chrono::milliseconds(*cap);
     auto end = std::chrono::steady_clock::now() + wait;
     while (!stopped && !job->ready(key)) {
         bool started = submitRequest(job, key, frame, awaited);
@@ -1622,7 +1681,7 @@ CompiledWork PipelineCompiler::Pool::acquire(std::shared_ptr<PipelineJob> job, u
     if (!job->ready(key) && pastFrame == frame && !budget.left(frame, now()).count()) {
         past = true;
     }
-    return job->result(key);
+    return job->result(key, false);
 }
 std::shared_ptr<PipelineCompiler::Pool> PipelineCompiler::current() {
     std::scoped_lock guard(access_);
@@ -1720,8 +1779,17 @@ bool PipelineCompiler::makeAhead(const std::shared_ptr<const Pipeline>& pipeline
         return false;
     }
     auto before = compilerClock.started.load();
-    auto made = std::make_shared<ComputePipeline>(pool->device, *pipeline, pool->events.get(), 0,
-                                                  &pool->archive, threadCounts);
+    std::shared_ptr<ComputePipeline> made;
+    try {
+        made = std::make_shared<ComputePipeline>(pool->device, *pipeline, pool->events.get(), 0,
+                                                 &pool->archive, threadCounts);
+    } catch (const std::exception& error) {
+        if (archiveFlag("BAREMETAL_TRACE_WARM_FAILS")) {
+            std::fprintf(stderr, "warm: compute pipeline %s failed before the title: %s\n",
+                         stage->hash.c_str(), error.what());
+        }
+        throw;
+    }
     std::scoped_lock guard(pool->lock);
     if (!pool->stopped) {
         auto job = pool->lookup(pipeline);

@@ -248,6 +248,26 @@ struct MemoryPoint {
 class QueueDependencies {
   public:
     enum class Kind { action, fence, memory, signal };
+    // Queue entries own this identity, not a guest address. A released fence can
+    // therefore finish its held signals and waits even if its address is reused.
+    class Fence;
+    using Timeline = std::shared_ptr<Fence>;
+    class Unmade;
+    using Ticket = std::shared_ptr<Unmade>;
+    using Factory = std::function<id<MTLCommandQueue>()>;
+    using Command = std::function<id<MTLCommandBuffer>(id<MTLCommandQueue>)>;
+    static Ticket retryQueue(Factory make);
+    id<MTLCommandQueue> ensureQueue(const Ticket& ticket);
+    using Pool = std::function<std::shared_ptr<uint8_t>(uint64_t, size_t)>;
+    static Timeline fence(id<MTLDevice> device, uint64_t initial);
+    static uint64_t completed(const Timeline& timeline);
+    bool signalCpu(const Timeline& timeline, uint64_t value);
+    void queueEvent(id<MTLCommandQueue> queue, Timeline timeline, uint64_t target,
+                    Command signal = {}, const Ticket& unmade = {});
+    void signalInternal(id<MTLCommandQueue> queue, uint64_t value);
+    uint64_t pollInternal();
+    static void noteWrite(id<MTLCommandBuffer> command, uint64_t address, uint64_t bytes,
+                          std::optional<uint8_t> fill = {});
     struct Hold {
         id<MTLCommandQueue> queue;
         Kind kind;
@@ -257,16 +277,25 @@ class QueueDependencies {
     };
     struct Pumped {
         uint64_t pieces = 0, segments = 0, unknown = 0, holds = 0, released = 0, broken = 0,
-                 waited = 0, retired = 0;
+                 waited = 0, retired = 0, loweredFences = 0, loweredValues = 0, early = 0,
+                 valueEvents = 0, ahead = 0, aheadSaved = 0, retries = 0, waits = 0;
     };
     Pumped counters() const;
     std::vector<Hold> holds() const;
+    std::vector<std::string> stuck(uint64_t limitNs) const;
+    bool timerNeeded() const;
+    bool timerPollNeeded() const;
     bool holdsWork(id<MTLCommandQueue> queue) const;
     bool empty() const;
     std::vector<id<MTLCommandBuffer>> segments() const;
 
   private:
     Pumped pumped_;
+    struct Lowering;
+    std::unique_ptr<Lowering> lower_;
+    Pool pool_;
+    Timeline internal_;
+    std::optional<uint64_t> readTitle(uint64_t address, size_t bytes) const;
     using Backlog = std::shared_ptr<std::atomic_uint64_t>;
     std::unordered_map<uintptr_t, Backlog> outstanding_;
     Backlog backlog(id<MTLCommandQueue> queue);
@@ -286,6 +315,11 @@ class QueueDependencies {
         uint64_t key = 0, target = 0;
         std::vector<MemoryPoint> waits{};
         std::function<void()> prepare{};
+        Timeline fence{};
+        Command create{};
+        id<MTLCommandQueue> signalQueue = nil;
+        MetalFence::Point signalPoint{};
+        uint64_t retryAt = 0;
         bool matches(const QueueDependencies& dependencies) const;
     };
     struct Held {
@@ -293,7 +327,13 @@ class QueueDependencies {
         std::deque<Step> work;
     };
     std::vector<Held> held_;
+    id<MTLCommandQueue> resolve(const Ticket& ticket, bool force);
+    bool checkHead(Step& step);
     bool runnable(Step& step, size_t depth);
+    std::string describe(const Step& step) const;
+    void traceHold(const Step& step, size_t depth, uint64_t elapsed, bool ok, bool broken) const;
+    bool armSignal(Step& step);
+    bool tryLower(Held& queue);
     void enqueue(id<MTLCommandQueue> queue, Step step);
     void issue(const Step& step, bool first = true);
     bool test(const MemoryPoint& point) const;
@@ -309,6 +349,7 @@ class QueueDependencies {
     bool closed_ = false;
     std::atomic_bool failed_ = false;
     void run();
+    void pumpTimer();
     bool ready(Pending& item);
 
   public:
@@ -316,15 +357,13 @@ class QueueDependencies {
     static constexpr uint64_t gpuTicks(uint64_t counter) {
         return counter / (1'000'000'000 / gpuFrequency);
     }
-    explicit QueueDependencies(std::function<uint64_t()> counter) : counter_(std::move(counter)) {}
+    explicit QueueDependencies(std::function<uint64_t()> counter, Pool pool = {});
     ~QueueDependencies();
     bool encode(id<MTLCommandBuffer> command, const MemoryPoint& point,
                 std::function<bool()> action = {});
     void ordered(id<MTLCommandQueue> queue, std::function<bool()> action);
     void submit(id<MTLCommandBuffer> command, std::span<const MemoryPoint> waitAfter = {},
                 std::function<void()> prepare = {});
-    void signal(id<MTLCommandBuffer> command);
-    void wait(id<MTLCommandBuffer> command, id<MTLSharedEvent> event, uint64_t value);
     bool failed() const {
         return failed_.load();
     }

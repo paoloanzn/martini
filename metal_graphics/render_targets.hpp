@@ -218,14 +218,14 @@ class PassPlanner {
         std::vector<Texture> textures{};
         // All that a computed heap index could name. The title must place a
         // barrier between writing such a texture and reading it this way.
-        std::vector<const Table*> tables{};
+        std::vector<std::shared_ptr<const Table>> tables{};
         // The shader writes memory or textures itself.
         bool stores = false;
         bool names(Texture texture) const {
             return std::ranges::find(textures, texture) != textures.end();
         }
         bool reaches(Texture texture) const {
-            return std::ranges::any_of(tables, [&](auto* t) { return t->contains(texture); });
+            return std::ranges::any_of(tables, [&](auto& t) { return t->contains(texture); });
         }
     };
     static constexpr size_t depthSlot = 8, stencilSlot = 9;
@@ -278,7 +278,7 @@ class PassPlanner {
         // The first draw, and the oldest clear that its load actions absorbed.
         uint64_t first, oldest;
         std::array<bool, 10> sampled{};
-        std::vector<const Table*> tables{};
+        std::vector<std::shared_ptr<const Table>> tables{};
         bool stores = false;
     };
     uint64_t epoch_ = 0;
@@ -297,7 +297,7 @@ class PassPlanner {
         if (!target.written || pass_->targets.slots[slot].written) {
             return false;
         }
-        auto reaches = [&](auto* table) { return table->contains(target.texture); };
+        auto reaches = [&](auto& table) { return table->contains(target.texture); };
         return pass_->sampled[slot] || (barrier && std::ranges::any_of(pass_->tables, reaches));
     }
     bool joins(const Targets& targets, const Access& access) const {
@@ -363,7 +363,7 @@ class PassPlanner {
             pass_->sampled[i] = pass_->sampled[i] || (slot.texture && access.names(slot.texture));
         }
         pass_->stores |= access.stores;
-        for (auto* table : access.tables) {
+        for (auto& table : access.tables) {
             if (std::ranges::find(pass_->tables, table) == pass_->tables.end()) {
                 pass_->tables.push_back(table);
             }

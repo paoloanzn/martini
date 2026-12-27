@@ -92,11 +92,13 @@ struct GraphicsSettings;
 struct ShaderStats {
     struct Counts {
         uint64_t pipelines = 0, cached = 0, putOff = 0, meshOverLimit = 0, refusedPastCap = 0,
-                 meshSplit = 0, formsLate = 0, shaderHits = 0, shaderMisses = 0;
+                 meshSplit = 0, formsLate = 0, shaderHits = 0, shaderMisses = 0, solidAhead = 0,
+                 solidLate = 0;
         std::vector<std::pair<std::string, uint64_t>> refused;
         uint64_t refusals() const;
     };
     void made(bool split = false);
+    void countSolid(const GraphicsSettings& settings, unsigned colors, bool integer, bool ready);
     void hit();
     void deferred();
     void translated(bool cached, bool form);
@@ -120,6 +122,27 @@ struct RayCount {
 };
 void noteRayCounts(std::span<const uint32_t> data);
 void registerSecondForm(std::string_view hash);
+void registerSecondForm(std::string_view hash, const shader::MetalProgram& first,
+                        const shader::MetalProgram& second,
+                        std::span<const shader::Program> stages);
+struct ComputeDispatch {
+    // When both are recorded, insert a barrier before the selected final walk.
+    bool both = false, secondLast = false;
+};
+struct FixedView {
+    uint64_t bytes;
+    bool nullView;
+};
+bool secondFits(std::string_view hash, const shader::MetalProgram& program,
+                const std::function<std::optional<FixedView>(const shader::FixedRead&)>& lookup);
+uint64_t secondShortCount();
+void shaderPresent(bool shown);
+uint32_t shaderFrameStep();
+ComputeDispatch computeDispatch(std::string_view hash, const shader::MetalProgram& primary,
+                                const shader::MetalProgram* second, bool structuresReady);
+ComputeDispatch computeDispatch(std::string_view hash, const shader::MetalProgram& primary,
+                                const shader::MetalProgram* second, bool structuresReady,
+                                bool queriesEnabled, bool secondEnabled, size_t phase);
 bool secondFormSelected(std::string_view hash, bool enabled, size_t phase = 0);
 std::optional<std::string> secondFormsByPlace();
 struct RasterStage;

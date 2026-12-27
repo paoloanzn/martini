@@ -71,6 +71,21 @@ void testRootAddressPair() {
     check(src.buffers.size() == 1 && src.buffers.front().direct && src.buffers.front().slot == 3);
     check(src.source.contains("ranges[1][1]") && src.source.contains("read32(b0"));
 }
+void testExposureInterval() {
+    // A two-dword CBV read at 0x3a0. Replace only the high dword with the
+    // measured step and leave the stock translation free of the extra root.
+    const uint32_t words[] = {0xf4080504, 0xfa000000, 0xf424048a, 0xfa0003a0, 0x7e080213,
+                              0x7e0a0212, 0xf800080f, 0x04050405, 0xbf810000};
+    auto ssa = buildValues({reinterpret_cast<const uint8_t*>(words), sizeof(words)}, true, 48);
+    RootParameter table{3, 0, 1, 0, 8, 0};
+    auto stock = metalProgram(Program::ps, ssa, {&table, 1});
+    auto measured = metalProgram(Program::ps, ssa, {&table, 1}, 0, {}, {}, 0, false, false, {},
+                                 nullptr, {}, 0x3a4u);
+    check(!stock.frameSeconds && stock.source.contains("0u+932u"));
+    check(measured.frameSeconds && measured.needsRoots());
+    check(measured.source.contains("0u+928u") && measured.source.contains("roots[127]") &&
+          !measured.source.contains("0u+932u"));
+}
 void testLoopBindings() {
     // Synthetic PS: visit [start,end), reading texture and sampler numbers
     // from a table of pairs. Return the last sample, or black on an empty range.
@@ -541,6 +556,43 @@ void testMipFilters() {
         check(sampler.hostFilter(false) == (i + unsigned((i & 127) == 0x54)));
     }
 }
+void testAlternateBindings() {
+    // shader_tests.rs: load dword at offset 2048 from table entry 1, then
+    // store the result through entry 0. Only B can rely on the host check.
+    std::array<uint32_t, 14> words{0xbe8a0304, 0xbe8b0380, 0xf4080305, 0xfa000000, 0xf4080405,
+                                   0xfa000020, 0xbf8cc07f, 0x7e000281, 0xe0300800, 0x80040100,
+                                   0xbf8c3f70, 0xe0102000, 0x80030100, 0xbf810000};
+    Program p{};
+    p.stage = Program::cs;
+    p.waveSize = 32;
+    p.vectorRegisters = 8;
+    p.threads = {8, 1, 1};
+    p.roots = {{3, 0, 1, 0, 4, 0}};
+    p.code.resize(sizeof(words));
+    auto run = [&](uint32_t bits, bool unchecked = false) {
+        std::memcpy(p.code.data(), words.data(), sizeof(words));
+        auto values = buildValues(p.code, false, 8);
+        return computeProgram(p, values, nullptr, {bits, {}, false, unchecked});
+    };
+    auto first = run(0), checked = run(8192), typed = run(0, true);
+    check(!first.fixedReads && !typed.fixedReads);
+    check(checked.fixedReads == std::vector<FixedRead>{{0, 1, 2052}});
+    check(!first.typedUnchecked && checked.typedUnchecked && typed.typedUnchecked);
+    check(first.buffers == checked.buffers && first.buffers == typed.buffers);
+    check(checked.source.contains("fixed32(") && !first.source.contains("fixed32("));
+    // An atomic in place of the load does its own range check instead.
+    words[8] = 0xe0c84800;
+    auto atomic = run(8192);
+    check(atomic.fixedReads && atomic.fixedReads->empty());
+}
+void testNativeOptions() {
+    for (bool supported : {false, true}) {
+        check(locksWanted("", supported) != supported);
+        check(locksWanted("yes", supported) != supported);
+        check(locksWanted(" 1 ", supported));
+        check(!locksWanted(" 0 ", supported));
+    }
+}
 void testGroupDimensions() {
     Container container{};
     check(!container.threads());
@@ -864,7 +916,7 @@ struct PlannedFrame {
 struct RandomFrame {
     PlannedFrame frame;
     std::mt19937 random;
-    Planner::Table table;
+    std::shared_ptr<Planner::Table> table = std::make_shared<Planner::Table>();
     std::array<uint8_t, PlannedFrame::resources> since{};
     using Uses = PlannedFrame::Uses;
     explicit RandomFrame(unsigned seed) : random(seed) {}
@@ -893,8 +945,8 @@ struct RandomFrame {
     // Half of the images are reached by an index computed on the GPU.
     void expose(Planner::Access& access, Planner::Texture image, bool indexed) {
         if (indexed) {
-            table.insert(image);
-            access.tables = {&table};
+            table->insert(image);
+            access.tables = {table};
         } else {
             access.textures.push_back(image);
         }
@@ -1030,6 +1082,8 @@ int main() {
         testStaticSamplers();
         testMipFilters();
         testMeshLayout();
+        testAlternateBindings();
+        testNativeOptions();
         testGroupDimensions();
         testGraphicsLayout();
         testDecoder();
@@ -1046,6 +1100,7 @@ int main() {
         testImplicitTable();
         testMemoryInputs();
         testRawDescriptor();
+        testExposureInterval();
         testLoopBindings();
         testNextRecordBindings();
         testRootAddressPair();

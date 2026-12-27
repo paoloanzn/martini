@@ -45,6 +45,22 @@ struct MartiniOwedFill {
 @end
 @implementation MartiniCommandOwed
 @end
+// native/title.rs: shadow just the writes that can overlap a memory wait.
+// Associate them with the command so an abandoned encoding drops them too.
+namespace {
+struct WriteRange {
+    uint64_t address, bytes;
+    std::optional<uint8_t> fill;
+    std::optional<uint64_t> value;
+};
+} // namespace
+@interface MartiniTitleWrites : NSObject {
+  @public
+    std::vector<WriteRange> ranges;
+}
+@end
+@implementation MartiniTitleWrites
+@end
 namespace martini::xbox {
 namespace {
 std::atomic_uint64_t queuesMade = 0;
@@ -1194,6 +1210,669 @@ bool compareValue(uint32_t condition, uint64_t value, uint64_t ref) {
     }
 }
 } // namespace
+namespace {
+struct Producer {
+    id<MTLCommandQueue> queue = nil;
+    std::optional<uint64_t> serial{};
+    void submitted(id<MTLCommandQueue> q) {
+        queue = q;
+        if (auto pair = MetalQueue::progress(q)) {
+            serial = pair->first;
+        }
+    }
+    std::optional<uint64_t> ahead() const {
+        if (auto pair = MetalQueue::progress(queue); serial && pair) {
+            return *serial - std::min(*serial, pair->second);
+        }
+        return {};
+    }
+    bool bounded(bool far = false) const {
+        if (MetalQueue::globalInFlight() >= 48) {
+            return false;
+        }
+        if (auto n = ahead()) {
+            return far || *n <= 8;
+        }
+        return MetalQueue::inFlight(queue) <= 2;
+    }
+};
+constexpr uint64_t retryDelay = 4'000'000;
+uint64_t readPoolAtomic(uint8_t* ptr, size_t n) {
+    if (n == 8 && !(uintptr_t(ptr) & 7)) {
+        return __atomic_load_n(reinterpret_cast<uint64_t*>(ptr), __ATOMIC_ACQUIRE);
+    }
+    if (n == 4 && !(uintptr_t(ptr) & 3)) {
+        return __atomic_load_n(reinterpret_cast<uint32_t*>(ptr), __ATOMIC_ACQUIRE);
+    }
+    uint64_t result = 0;
+    for (size_t i = 0; i < n; ++i) {
+        result |= uint64_t(__atomic_load_n(ptr + i, __ATOMIC_ACQUIRE)) << (i * 8);
+    }
+    return result;
+}
+} // namespace
+class QueueDependencies::Fence {
+  public:
+    Fence(id<MTLDevice> device, uint64_t initial) : device_(device), initial_(initial) {
+        ensure();
+    }
+    uint64_t completed() const {
+        std::scoped_lock guard(lock_);
+        return made_ ? made_->completed() : initial_;
+    }
+    // Only the queue pump mutates the committed producer. Readers on the
+    // completion thread need the timeline itself, never that producer.
+    std::optional<Producer> producer;
+    uint64_t value = 0;
+    MetalFence::Point point{};
+    void submitted(id<MTLCommandQueue> queue, uint64_t target) {
+        if (producer && target < value) {
+            producer.reset();
+        } else {
+            producer.emplace().submitted(queue);
+        }
+        value = target;
+    }
+    bool signalCpu(uint64_t target) {
+        std::scoped_lock guard(lock_);
+        if (made_ && !made_->signal(target)) {
+            return false;
+        }
+        initial_ = target;
+        if (target < value) {
+            producer.reset();
+        }
+        return true;
+    }
+    MetalFence* ensure() {
+        std::scoped_lock guard(lock_);
+        if (made_) {
+            return made_.get();
+        }
+        if (now() < retry_) {
+            return nullptr;
+        }
+        auto event = [device_ newSharedEvent];
+        if (!event) {
+            retry_ = now() + retryDelay;
+            return nullptr;
+        }
+        MetalQueue::trackEvent(event);
+        made_ = std::make_unique<MetalFence>(event, initial_);
+        return made_.get();
+    }
+
+  private:
+    mutable std::mutex lock_;
+    id<MTLDevice> device_;
+    uint64_t initial_, retry_ = 0;
+    std::unique_ptr<MetalFence> made_;
+};
+namespace {
+char titleWrites;
+MartiniTitleWrites* writesFor(id<MTLCommandBuffer> command) {
+    MartiniTitleWrites* writes = objc_getAssociatedObject(command, &titleWrites);
+    if (!writes) {
+        writes = [MartiniTitleWrites new];
+        objc_setAssociatedObject(command, &titleWrites, writes, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return writes;
+}
+std::span<const WriteRange> rangesOf(id<MTLCommandBuffer> command) {
+    if (MartiniTitleWrites* writes = objc_getAssociatedObject(command, &titleWrites)) {
+        return writes->ranges;
+    }
+    return {};
+}
+bool overlaps(uint64_t a, uint64_t n, uint64_t b, uint64_t m) {
+    return n && m && (a <= b ? b - a < n : a - b < m);
+}
+bool valueHolds(const MemoryPoint& wait, uint64_t value) {
+    return wait.comparison < 1 || wait.comparison > 8 ||
+           compareValue(wait.comparison, value & wait.mask, wait.value);
+}
+bool fullGe(const MemoryPoint& wait) {
+    return wait.comparison == 7 && wait.mask == (wait.bytes == 4 ? UINT32_MAX : UINT64_MAX);
+}
+unsigned valueEvents() {
+    static const unsigned mode = [] {
+        auto text = trimmed(std::getenv("BAREMETAL_VALUE_EVENTS"));
+        return text == "2" || text == "verify" ? 2u : text == "1" ? 1u : 0u;
+    }();
+    return mode;
+}
+struct WrittenValue {
+    uint64_t address, bytes, value;
+    bool ambiguous = false, chain = false;
+    std::optional<uint64_t> observed{};
+    Producer producer{};
+    MetalFence::Point event{};
+    bool same(const auto& item) const {
+        return address == item.address && bytes == item.bytes;
+    }
+    bool intersects(const auto& item) const {
+        return overlaps(address, bytes, item.address, item.bytes);
+    }
+};
+using Writes = std::vector<WrittenValue>;
+void appendValue(Writes& out, WrittenValue entry) {
+    for (auto& previous : out) {
+        if (previous.intersects(entry)) {
+            previous.ambiguous = entry.ambiguous = true;
+        }
+    }
+    out.push_back(std::move(entry));
+}
+Writes trailingFills(std::span<const WriteRange> ranges) {
+    auto byte = [](const auto& range) { return range.fill && range.bytes == 1; };
+    size_t i = ranges.size();
+    while (i && byte(ranges[i - 1])) {
+        --i;
+    }
+    Writes result;
+    while (i < ranges.size()) {
+        auto base = ranges[i].address;
+        auto begin = i++;
+        while (i < ranges.size() && ranges[i].address - base == i - begin) {
+            ++i;
+        }
+        auto n = i - begin;
+        if (n == 4 || n == 8) {
+            uint64_t value = 0;
+            for (size_t j = 0; j < n; ++j) {
+                value |= uint64_t(*ranges[begin + j].fill) << (j * 8);
+            }
+            appendValue(result, {base, n, value});
+        }
+    }
+    return result;
+}
+Writes trailingWrites(std::span<const WriteRange> ranges) {
+    Writes result;
+    for (auto& range : ranges) {
+        if (range.value) {
+            appendValue(result, {range.address, range.bytes, *range.value});
+        }
+    }
+    if (result.empty()) {
+        return trailingFills(ranges);
+    }
+    for (auto& write : result) {
+        write.ambiguous |= std::ranges::any_of(
+            ranges, [&](const auto& range) { return !range.value && write.intersects(range); });
+    }
+    return result;
+}
+} // namespace
+void QueueDependencies::noteWrite(id<MTLCommandBuffer> command, uint64_t address, uint64_t bytes,
+                                  std::optional<uint8_t> fill) {
+    if (command && bytes) {
+        writesFor(command)->ranges.push_back({address, bytes, fill, {}});
+    }
+}
+class QueueDependencies::Unmade {
+  public:
+    Factory make;
+    id<MTLCommandQueue> queue = nil;
+    std::deque<Step> work;
+    uint64_t retryAt = now() + retryDelay;
+};
+struct QueueDependencies::Lowering {
+    std::vector<Ticket> unmade;
+    struct Requested {
+        std::weak_ptr<Fence> fence;
+        uint64_t target, since;
+    };
+    std::unordered_map<const Fence*, Requested> requested;
+    void request(const Timeline& timeline, uint64_t value) {
+        auto& pending = requested[timeline.get()];
+        if (pending.fence.expired() || value > pending.target) {
+            pending = {timeline, value, now()};
+        }
+        if (requested.size() > 256) {
+            forgetReached();
+        }
+    }
+    void forgetReached() {
+        std::erase_if(requested, [](const auto& entry) {
+            auto timeline = entry.second.fence.lock();
+            return !timeline || timeline->completed() >= entry.second.target;
+        });
+    }
+    std::atomic_uint approaching = 0;
+    bool handedOff = false;
+    bool shouldPump(bool mayDefer) {
+        if (!mayDefer || !approaching.load(std::memory_order_relaxed)) {
+            return true;
+        }
+        return std::exchange(handedOff, true);
+    }
+    struct Plan {
+        std::vector<MetalFence::Point> points;
+        std::vector<Producer> sentAhead;
+        uint64_t fences = 0, values = 0;
+        void add(MetalFence::Point point) {
+            if (point.reached()) {
+                return;
+            }
+            for (auto& previous : points) {
+                if (previous.event == point.event) {
+                    previous.raw = std::max(previous.raw, point.raw);
+                    return;
+                }
+            }
+            points.push_back(point);
+        }
+        bool fenceWait(const Step& step) {
+            auto& f = step.fence;
+            if (!f) {
+                return false;
+            }
+            if (f->completed() >= step.target) {
+                return true;
+            }
+            if (!f->producer || f->value < step.target || !f->producer->bounded()) {
+                return false;
+            }
+            add(f->point);
+            ++fences;
+            return true;
+        }
+        bool submit(id<MTLCommandQueue> queue) const {
+            if (points.empty()) {
+                return true;
+            }
+            // The guest segment is already encoded. Its wait must precede
+            // every encoder in it, never be appended to the segment itself.
+            auto command = [queue commandBuffer];
+            if (!command) {
+                return false;
+            }
+            for (auto& point : points) {
+                [command encodeWaitForEvent:point.event value:point.raw];
+            }
+            MetalQueue::commit(command);
+            return true;
+        }
+    };
+    struct Slot {
+        const MemoryPoint& wait;
+        std::vector<const MemoryPoint*> observers;
+        std::vector<const WrittenValue*> producers;
+        bool matches(const auto& item) const {
+            return item.address == wait.address && item.bytes == wait.bytes;
+        }
+        bool collect(const Writes& committed) {
+            for (auto& w : committed) {
+                if (!w.intersects(wait)) {
+                    continue;
+                }
+                if (!matches(w) || w.ambiguous || w.event.reached()) {
+                    return false;
+                }
+                if (!producers.empty() && (!producers.front()->chain || !w.chain ||
+                                           producers.front()->producer.queue != w.producer.queue)) {
+                    return false;
+                }
+                producers.push_back(&w);
+            }
+            return !producers.empty();
+        }
+        void observe(const std::vector<Held>& queues) {
+            for (auto& queue : queues) {
+                for (auto& step : queue.work) {
+                    for (auto& w : step.waits) {
+                        if (matches(w)) {
+                            observers.push_back(&w);
+                        }
+                    }
+                }
+            }
+        }
+        bool allGe() const {
+            return std::ranges::all_of(observers, [](auto* w) { return fullGe(*w); });
+        }
+        bool conflict(const Held& queue, const WrittenValue& candidate, bool monotonic) const {
+            for (auto& step : queue.work) {
+                // The consumer's own post-wait writes cannot race this wait.
+                if (std::ranges::any_of(step.waits, [this](const auto& w) { return matches(w); })) {
+                    break;
+                }
+                if (step.command &&
+                    conflictsWith(rangesOf(step.command), candidate,
+                                  monotonic && queue.queue == candidate.producer.queue)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        static bool conflictsWith(std::span<const WriteRange> ranges, const WrittenValue& candidate,
+                                  bool monotonic) {
+            bool covered = false;
+            for (auto& range : ranges) {
+                if (candidate.intersects(range)) {
+                    if (!monotonic || covered || !candidate.same(range) || !range.value ||
+                        *range.value <= candidate.value) {
+                        return true;
+                    }
+                    covered = true;
+                }
+            }
+            return false;
+        }
+        const WrittenValue* choose(uint64_t current, bool ge) const {
+            auto chain = producers.front()->chain;
+            if (chain && !ge) {
+                return nullptr;
+            }
+            const WrittenValue* best = nullptr;
+            for (auto* item : producers) {
+                if (!item->observed || !item->producer.bounded(valueEvents() == 2)) {
+                    continue;
+                }
+                bool stable = !chain && *item->observed == current;
+                if (stable || (ge && current >= *item->observed && current < item->value)) {
+                    best = item;
+                }
+            }
+            return best;
+        }
+        const WrittenValue* writer(const std::vector<Held>& queues, uint64_t current) const {
+            auto ge = allGe();
+            auto* candidate = choose(current, ge);
+            if (!candidate || !valueHolds(wait, candidate->value)) {
+                return nullptr;
+            }
+            for (auto* other : observers) {
+                if (valueHolds(*other, current) && !valueHolds(*other, candidate->value)) {
+                    return nullptr;
+                }
+            }
+            for (auto& queue : queues) {
+                if (conflict(queue, *candidate, ge)) {
+                    return nullptr;
+                }
+            }
+            // A monotonic chain can be waited on at the earliest sufficient
+            // value; later work on that queue must not hold back the consumer.
+            for (auto* item : producers) {
+                if (valueHolds(wait, item->value)) {
+                    return item;
+                }
+            }
+            return nullptr;
+        }
+    };
+    bool memoryWait(QueueDependencies& owner, const MemoryPoint& wait, Plan& plan) const {
+        if (wait.comparison < 1 || wait.comparison > 8) {
+            return true;
+        }
+        auto value = owner.readTitle(wait.address, wait.bytes);
+        if (!value) {
+            return false;
+        }
+        if (valueHolds(wait, *value)) {
+            return true;
+        }
+        Slot slot{wait, {}, {}};
+        if (!slot.collect(writes)) {
+            return false;
+        }
+        slot.observe(owner.held_);
+        auto* writer = slot.writer(owner.held_, *value);
+        if (!writer) {
+            return false;
+        }
+        plan.add(writer->event);
+        ++plan.values;
+        if (writer->producer.ahead().value_or(0) > 8) {
+            plan.sentAhead.push_back(writer->producer);
+        }
+        return true;
+    }
+    bool canLower(QueueDependencies& owner, const Step& step, Plan& plan) const {
+        if (step.kind == Kind::fence) {
+            return plan.fenceWait(step);
+        }
+        if (!step.ready || !step.ready()) {
+            return false;
+        }
+        return std::ranges::all_of(step.waits,
+                                   [&](const auto& w) { return memoryWait(owner, w, plan); });
+    }
+    Writes writes;
+    struct Sequence {
+        __weak id<MTLCommandQueue> queue = nil;
+        MetalFence::Point last{};
+    };
+    std::unordered_map<uintptr_t, Sequence> sequences;
+    std::vector<std::pair<Producer, uint64_t>> sentAhead;
+    MetalFence::Point next(id<MTLCommandBuffer> command, Pumped& stats) {
+        auto queue = valueEvents() ? command.commandQueue : nil;
+        auto key = reinterpret_cast<uintptr_t>((__bridge void*)queue);
+        auto& sequence = sequences[key];
+        if (sequence.queue != queue || !sequence.last.event) {
+            sequence.queue = queue;
+            sequence.last = {[command.device newSharedEvent], 0};
+            if (!sequence.last.event) {
+                return {};
+            }
+            MetalQueue::trackEvent(sequence.last.event);
+        }
+        auto& point = sequence.last;
+        ++point.raw;
+        [command encodeSignalEvent:point.event value:point.raw];
+        MetalQueue::owe(command, point.event, point.raw);
+        stats.valueEvents += key != 0;
+        return point;
+    }
+    void dropReached(Pumped& stats) {
+        std::erase_if(writes, [&](const WrittenValue& item) {
+            bool reached = item.event.reached();
+            if (reached && item.producer.ahead().value_or(0)) {
+                ++stats.early;
+            }
+            return reached;
+        });
+        std::erase_if(sentAhead, [&](const auto& pair) {
+            if (pair.first.ahead().value_or(0) > 8) {
+                return false;
+            }
+            stats.aheadSaved += now() - pair.second;
+            return true;
+        });
+    }
+    void invalidate(const Producer& producer, std::span<const WriteRange> ranges,
+                    const Writes& added) {
+        for (auto& old : writes) {
+            auto later = [&](const WrittenValue& w) {
+                return !w.ambiguous && w.same(old) && w.value > old.value;
+            };
+            bool monotonic =
+                producer.queue == old.producer.queue && std::ranges::any_of(added, later);
+            for (auto& range : ranges) {
+                if (old.intersects(range) &&
+                    !(monotonic && (range.bytes == 1 || old.same(range)))) {
+                    old.ambiguous = true;
+                }
+            }
+        }
+    }
+    void retain(WrittenValue item) {
+        bool overlap = false;
+        for (auto& old : writes) {
+            if (!old.intersects(item)) {
+                continue;
+            }
+            if (!old.ambiguous && !item.ambiguous && old.same(item) &&
+                old.producer.queue == item.producer.queue && item.value > old.value) {
+                old.chain = item.chain = true;
+            } else {
+                old.ambiguous = overlap = true;
+            }
+        }
+        item.ambiguous |= overlap;
+        writes.push_back(std::move(item));
+    }
+    void commit(QueueDependencies& owner, id<MTLCommandBuffer> command) {
+        auto ranges = rangesOf(command);
+        if (ranges.empty()) {
+            MetalQueue::commit(command);
+            return;
+        }
+        auto added = trailingWrites(ranges);
+        auto event = added.empty() ? MetalFence::Point{} : next(command, owner.pumped_);
+        for (auto& value : added) {
+            value.observed = owner.readTitle(value.address, value.bytes);
+        }
+        MetalQueue::commit(command);
+        Producer producer;
+        producer.submitted(command.commandQueue);
+        dropReached(owner.pumped_);
+        invalidate(producer, ranges, added);
+        if (event.event) {
+            for (auto& value : added) {
+                value.event = event;
+                value.producer = producer;
+                retain(std::move(value));
+            }
+        }
+    }
+};
+QueueDependencies::QueueDependencies(std::function<uint64_t()> counter, Pool pool)
+    : lower_(std::make_unique<Lowering>()), pool_(std::move(pool)), counter_(std::move(counter)) {}
+std::optional<uint64_t> QueueDependencies::readTitle(uint64_t address, size_t bytes) const {
+    auto n = std::min<size_t>(bytes, 8);
+    if (!n) {
+        return 0;
+    }
+    if (pool_) {
+        if (auto data = pool_(address, n)) {
+            return readPoolAtomic(data.get(), n);
+        }
+    }
+    uint64_t value = 0;
+    mach_vm_size_t size = 0;
+    if (mach_vm_read_overwrite(mach_task_self(), address, n,
+                               reinterpret_cast<mach_vm_address_t>(&value),
+                               &size) == KERN_SUCCESS &&
+        size == n) {
+        return value;
+    }
+    return {};
+}
+QueueDependencies::Timeline QueueDependencies::fence(id<MTLDevice> device, uint64_t initial) {
+    return std::make_shared<Fence>(device, initial);
+}
+uint64_t QueueDependencies::completed(const Timeline& timeline) {
+    return timeline->completed();
+}
+bool QueueDependencies::signalCpu(const Timeline& timeline, uint64_t value) {
+    std::scoped_lock guard(lock_);
+    if (!timeline->signalCpu(value)) {
+        return false;
+    }
+    changed_.notify_one();
+    return true;
+}
+QueueDependencies::Ticket QueueDependencies::retryQueue(Factory make) {
+    auto ticket = std::make_shared<Unmade>();
+    ticket->make = std::move(make);
+    return ticket;
+}
+id<MTLCommandQueue> QueueDependencies::resolve(const Ticket& ticket, bool force) {
+    if (ticket->queue || (!force && now() < ticket->retryAt)) {
+        return ticket->queue;
+    }
+    ticket->queue = ticket->make();
+    if (!ticket->queue) {
+        ticket->retryAt = now() + retryDelay;
+        ++pumped_.retries;
+        return nil;
+    }
+    ticket->make = {};
+    while (!ticket->work.empty()) {
+        enqueue(ticket->queue, std::move(ticket->work.front()));
+        ticket->work.pop_front();
+    }
+    return ticket->queue;
+}
+id<MTLCommandQueue> QueueDependencies::ensureQueue(const Ticket& ticket) {
+    std::scoped_lock guard(lock_);
+    return ticket ? resolve(ticket, true) : nil;
+}
+void QueueDependencies::queueEvent(id<MTLCommandQueue> queue, Timeline timeline, uint64_t target,
+                                   Command signal, const Ticket& unmade) {
+    std::scoped_lock guard(lock_);
+    if (closed_) {
+        return;
+    }
+    if (signal) {
+        lower_->request(timeline, target);
+    }
+    Step step{nil,
+              {},
+              0,
+              signal ? Kind::signal : Kind::fence,
+              reinterpret_cast<uintptr_t>(timeline.get()),
+              target};
+    step.fence = std::move(timeline);
+    step.create = std::move(signal);
+    if (!queue && unmade) {
+        queue = resolve(unmade, false);
+        if (!queue) {
+            if (unmade->work.empty()) {
+                lower_->unmade.push_back(unmade);
+            }
+            unmade->work.push_back(std::move(step));
+            wake();
+            return;
+        }
+    }
+    enqueue(queue, std::move(step));
+}
+void QueueDependencies::signalInternal(id<MTLCommandQueue> queue, uint64_t value) {
+    std::scoped_lock guard(lock_);
+    if (!internal_) {
+        internal_ = fence(queue.device, 0);
+    }
+    Step step{nil, {}, 0, Kind::signal, 0, value};
+    step.fence = internal_;
+    step.create = [](id<MTLCommandQueue> q) { return [q commandBuffer]; };
+    enqueue(queue, std::move(step));
+}
+uint64_t QueueDependencies::pollInternal() {
+    std::scoped_lock guard(lock_);
+    advance();
+    return internal_ ? completed(internal_) : 0;
+}
+bool QueueDependencies::armSignal(Step& step) {
+    if (!step.create) {
+        return true;
+    }
+    if (now() < step.retryAt) {
+        return false;
+    }
+    auto timeline = step.fence->ensure();
+    if (timeline && !step.command) {
+        step.command = step.create(step.signalQueue);
+    }
+    if (timeline && step.command) {
+        auto points = timeline->encodeSignal(step.target);
+        if (!points.empty()) {
+            for (auto& point : points) {
+                [step.command encodeSignalEvent:point.event value:point.raw];
+                MetalQueue::owe(step.command, point.event, point.raw);
+            }
+            step.signalPoint = points.front();
+            step.create = {};
+            return true;
+        }
+    }
+    ++pumped_.retries;
+    step.retryAt = now() + retryDelay;
+    return false;
+}
 bool QueueDependencies::ready(Pending& item) {
     if (!item.event.signaledValue) {
         return false;
@@ -1222,12 +1901,8 @@ bool QueueDependencies::test(const MemoryPoint& point) const {
     if (point.comparison < 1 || point.comparison > 8) {
         return true;
     }
-    uint64_t value = 0;
-    mach_vm_size_t size = 0;
-    return mach_vm_read_overwrite(mach_task_self(), point.address, point.bytes,
-                                  reinterpret_cast<mach_vm_address_t>(&value),
-                                  &size) == KERN_SUCCESS &&
-           size == point.bytes && compareValue(point.comparison, value & point.mask, point.value);
+    auto value = readTitle(point.address, point.bytes);
+    return value && valueHolds(point, *value);
 }
 void QueueDependencies::wake() {
     if (!worker_.joinable()) {
@@ -1241,7 +1916,7 @@ QueueDependencies::Pumped QueueDependencies::counters() const {
 }
 bool QueueDependencies::empty() const {
     std::scoped_lock lock(lock_);
-    return held_.empty();
+    return held_.empty() && lower_->unmade.empty();
 }
 bool QueueDependencies::holdsWork(id<MTLCommandQueue> queue) const {
     std::scoped_lock lock(lock_);
@@ -1274,6 +1949,73 @@ std::vector<QueueDependencies::Hold> QueueDependencies::holds() const {
     }
     return result;
 }
+bool QueueDependencies::timerNeeded() const {
+    std::scoped_lock guard(lock_);
+    lower_->forgetReached();
+    return !held_.empty() || !lower_->unmade.empty() || !pending_.empty() ||
+           !lower_->requested.empty();
+}
+bool QueueDependencies::timerPollNeeded() const {
+    std::scoped_lock guard(lock_);
+    return fastPoll();
+}
+std::string QueueDependencies::describe(const Step& step) const {
+    std::ostringstream text;
+    if (step.kind == Kind::memory) {
+        text << "value wait";
+        for (auto& w : step.waits) {
+            text << " 0x" << std::hex << w.address << " cmp " << std::dec << w.comparison
+                 << " ref 0x" << std::hex << w.value << " mask 0x" << w.mask << " now ";
+            if (auto actual = readTitle(w.address, w.bytes)) {
+                text << "0x" << *actual;
+            } else {
+                text << "unmapped";
+            }
+        }
+    } else if (step.kind == Kind::fence && step.fence) {
+        text << "fence " << step.fence.get() << " wait for " << step.target << ", GPU at "
+             << completed(step.fence);
+    } else {
+        text << "a signal or present not queued yet";
+    }
+    return text.str();
+}
+std::vector<std::string> QueueDependencies::stuck(uint64_t limitNs) const {
+    std::scoped_lock guard(lock_);
+    auto stamp = now();
+    std::vector<std::string> result;
+    lower_->forgetReached();
+    for (auto& [key, request] : lower_->requested) {
+        if (auto timeline = request.fence.lock(); timeline && stamp - request.since >= limitNs) {
+            std::ostringstream text;
+            text << "fence " << key << ": signal of " << request.target << " requested "
+                 << double(stamp - request.since) / 1e6 << " ms ago, GPU at "
+                 << completed(timeline);
+            result.push_back(text.str());
+        }
+    }
+    for (auto& queue : held_) {
+        auto& head = queue.work.front();
+        if (head.since && stamp - head.since >= limitNs) {
+            std::ostringstream text;
+            text << "queue " << (__bridge void*)queue.queue << ": " << queue.work.size()
+                 << " held, head for " << double(stamp - head.since) / 1e6 << " ms, "
+                 << describe(head);
+            result.push_back(text.str());
+        }
+    }
+    return result;
+}
+void QueueDependencies::traceHold(const Step& step, size_t depth, uint64_t elapsed, bool ok,
+                                  bool broken) const {
+    bool action = step.kind == Kind::action || step.kind == Kind::signal;
+    if (action && (!ok || elapsed < 1'000'000'000)) {
+        return;
+    }
+    auto disposition = broken ? "broken" : ok ? "released" : "waiting";
+    std::fprintf(stderr, "Metal hold %s depth=%zu ms=%.2f %s\n", disposition, depth,
+                 double(elapsed) / 1e6, describe(step).c_str());
+}
 bool QueueDependencies::Step::matches(const QueueDependencies& dependencies) const {
     auto satisfied = [&](const auto& w) { return dependencies.test(w); };
     if (!std::ranges::all_of(waits, satisfied)) {
@@ -1282,13 +2024,19 @@ bool QueueDependencies::Step::matches(const QueueDependencies& dependencies) con
     // A producer can revoke an earlier predicate while the later address is read.
     return waits.size() < 2 || std::all_of(waits.rbegin(), waits.rend(), satisfied);
 }
+bool QueueDependencies::checkHead(Step& step) {
+    if (!step.fence) {
+        return !step.ready || (step.ready() && step.matches(*this));
+    }
+    if (step.kind == Kind::signal) {
+        return armSignal(step);
+    }
+    return completed(step.fence) >= step.target;
+}
 bool QueueDependencies::runnable(Step& step, size_t depth) {
     static const auto limit = holdLimit();
     static const bool trace = std::getenv("BAREMETAL_TRACE_HOLD") != nullptr;
-    if (!step.ready) {
-        return true;
-    }
-    auto ok = step.ready() && step.matches(*this);
+    bool ok = checkHead(step);
     if (ok && !step.since) {
         return true;
     }
@@ -1297,20 +2045,18 @@ bool QueueDependencies::runnable(Step& step, size_t depth) {
     if (first) {
         step.since = stamp;
         ++pumped_.holds;
+        pumped_.waits += step.kind == Kind::memory;
     }
     auto elapsed = stamp - step.since;
-    bool broken = !ok && limit && elapsed >= limit && step.kind != Kind::action;
+    bool broken =
+        !ok && limit && elapsed >= limit && (step.kind == Kind::memory || step.kind == Kind::fence);
     if (ok || broken) {
         ++pumped_.released;
         pumped_.broken += broken;
         pumped_.waited += elapsed;
     }
     if (broken || (trace && (first || ok))) {
-        auto disposition = std::array{"waiting", "released", "broken"};
-        std::fprintf(stderr, "Metal hold %s kind=%u key=%llx target=%llu depth=%zu ms=%.2f\n",
-                     disposition[unsigned(ok) + 2 * unsigned(broken)], unsigned(step.kind),
-                     (unsigned long long)step.key, (unsigned long long)step.target, depth,
-                     double(elapsed) / 1e6);
+        traceHold(step, depth, elapsed, ok, broken);
     }
     return ok || broken;
 }
@@ -1333,13 +2079,21 @@ void QueueDependencies::issue(const Step& step, bool first) {
         auto count = backlog(step.command.commandQueue);
         ++*count;
         MetalQueue::onRetire(step.command, ^(id<MTLCommandBuffer>) { --*count; });
-        MetalQueue::commit(step.command);
+        lower_->commit(*this, step.command);
+        if (step.kind == Kind::signal && step.fence) {
+            step.fence->point = step.signalPoint;
+            step.fence->submitted(step.command.commandQueue, step.target);
+        }
     }
 }
 void QueueDependencies::enqueue(id<MTLCommandQueue> queue, Step step) {
+    if (step.kind == Kind::signal) {
+        step.signalQueue = queue;
+    }
     for (auto& held : held_) {
         if (held.queue == queue) {
             held.work.push_back(std::move(step));
+            changed_.notify_one();
             return;
         }
     }
@@ -1364,7 +2118,10 @@ void QueueDependencies::ordered(id<MTLCommandQueue> queue, std::function<bool()>
 }
 void QueueDependencies::submit(id<MTLCommandBuffer> command, std::span<const MemoryPoint> waitAfter,
                                std::function<void()> prepare) {
+    lower_->approaching.fetch_add(1, std::memory_order_relaxed);
     std::scoped_lock lock(lock_);
+    lower_->approaching.fetch_sub(1, std::memory_order_relaxed);
+    lower_->handedOff = false;
     Step segment{command, {}};
     segment.prepare = std::move(prepare);
     if (waitAfter.empty()) {
@@ -1395,17 +2152,6 @@ void QueueDependencies::submit(id<MTLCommandBuffer> command, std::span<const Mem
                                    waitAfter.front().value,
                                    {waitAfter.begin(), waitAfter.end()}});
 }
-void QueueDependencies::signal(id<MTLCommandBuffer> command) {
-    std::scoped_lock lock(lock_);
-    enqueue(command.commandQueue, {command, {}, 0, Kind::signal});
-}
-void QueueDependencies::wait(id<MTLCommandBuffer> command, id<MTLSharedEvent> event,
-                             uint64_t value) {
-    std::scoped_lock lock(lock_);
-    enqueue(command.commandQueue,
-            {command, [event, value] { return event.signaledValue >= value; }, 0, Kind::fence,
-             reinterpret_cast<uintptr_t>((__bridge void*)event), value});
-}
 // A wait, fence or ordered action separates two pieces. Finish the current
 // piece's resource preparation in order, never crossing a still-held head.
 void QueueDependencies::preparePiece(Held& queue) {
@@ -1419,13 +2165,56 @@ void QueueDependencies::preparePiece(Held& queue) {
         }
     }
 }
+bool QueueDependencies::tryLower(Held& queue) {
+    Lowering::Plan plan;
+    size_t n = 0;
+    for (auto& step : queue.work) {
+        if (step.kind != Kind::fence && step.kind != Kind::memory) {
+            break;
+        }
+        if (!lower_->canLower(*this, step, plan)) {
+            return false;
+        }
+        ++n;
+    }
+    if (!n || n == queue.work.size()) {
+        return false;
+    }
+    auto& next = queue.work[n];
+    if (next.kind == Kind::signal && !armSignal(next)) {
+        return false;
+    }
+    if (!plan.submit(queue.queue)) {
+        return false;
+    }
+    pumped_.loweredFences += plan.fences;
+    pumped_.loweredValues += plan.values;
+    pumped_.ahead += plan.sentAhead.size();
+    for (auto& producer : plan.sentAhead) {
+        lower_->sentAhead.emplace_back(producer, now());
+    }
+    while (n--) {
+        auto& step = queue.work.front();
+        if (step.since) {
+            ++pumped_.released;
+            pumped_.waited += now() - step.since;
+        }
+        issue(step);
+        queue.work.pop_front();
+    }
+    return true;
+}
 bool QueueDependencies::issueReady(Held& queue) {
     bool moved = false;
     bool first = true;
     while (!queue.work.empty()) {
         auto& step = queue.work.front();
         if (!runnable(step, queue.work.size())) {
-            break;
+            if (!tryLower(queue)) {
+                break;
+            }
+            moved = first = true;
+            continue;
         }
         if (step.prepare) {
             preparePiece(queue);
@@ -1438,6 +2227,10 @@ bool QueueDependencies::issueReady(Held& queue) {
     return moved;
 }
 void QueueDependencies::advance() {
+    lower_->handedOff = false;
+    std::erase_if(lower_->unmade,
+                  [&](const Ticket& ticket) { return resolve(ticket, false) != nil; });
+    lower_->dropReached(pumped_);
     bool moved;
     do {
         moved = false;
@@ -1448,25 +2241,35 @@ void QueueDependencies::advance() {
     } while (moved && !held_.empty());
 }
 bool QueueDependencies::fastPoll() const {
-    return !pending_.empty() || std::ranges::any_of(held_, [](const Held& queue) {
-        return queue.work.front().kind != Kind::fence;
+    return !pending_.empty() || !lower_->unmade.empty() ||
+           std::ranges::any_of(
+               held_, [](const Held& queue) { return queue.work.front().kind != Kind::fence; });
+}
+void QueueDependencies::pumpTimer() {
+    static const auto limit = holdLimit();
+    if (lower_->shouldPump(!limit && pending_.empty())) {
+        advance();
+    }
+    std::erase_if(pending_, [this](Pending& item) {
+        if (!ready(item)) {
+            return false;
+        }
+        item.event.signaledValue = 2;
+        return true;
     });
 }
 void QueueDependencies::run() {
     std::unique_lock lock(lock_);
+    auto needed = [&] { return !pending_.empty() || !held_.empty() || !lower_->unmade.empty(); };
     while (!closed_) {
-        changed_.wait(lock, [&] { return closed_ || !pending_.empty() || !held_.empty(); });
-        @autoreleasepool {
-            advance();
-            std::erase_if(pending_, [&](Pending& item) {
-                if (!ready(item)) {
-                    return false;
-                }
-                item.event.signaledValue = 2;
-                return true;
-            });
+        changed_.wait(lock, [&] { return closed_ || needed(); });
+        if (closed_) {
+            break;
         }
-        if (!closed_ && (!pending_.empty() || !held_.empty())) {
+        @autoreleasepool {
+            pumpTimer();
+        }
+        if (needed()) {
             changed_.wait_for(lock, std::chrono::microseconds(fastPoll() ? 20 : 500));
         }
     }
@@ -1484,6 +2287,9 @@ bool QueueDependencies::encode(id<MTLCommandBuffer> command, const MemoryPoint& 
     [command encodeSignalEvent:event value:1];
     [command encodeWaitForEvent:event value:2];
     MetalQueue::owe(command, event, 1);
+    if (!action && point.op == MemoryPoint::write) {
+        writesFor(command)->ranges.push_back({point.address, point.bytes, {}, point.value});
+    }
     pending_.push_back({event, point, std::move(action)});
     wake();
     return true;
@@ -1505,7 +2311,12 @@ void QueueDependencies::finish() {
                 if (step.prepare) {
                     step.prepare();
                 }
-                MetalQueue::commit(step.command);
+                if (step.kind == Kind::signal) {
+                    armSignal(step);
+                }
+                if (step.command) {
+                    MetalQueue::commit(step.command);
+                }
             }
         }
         held_.clear();

@@ -104,6 +104,10 @@ struct TextureList {
     BufferBinding records, indices;
     unsigned stride, offset, firstField, secondField;
 };
+struct FixedRead {
+    unsigned slot, entry, bytes;
+    bool operator==(const FixedRead&) const = default;
+};
 struct MetalProgram {
     // The encoder and generated MSL must agree on view and format representations.
     static constexpr bool packedBufferFormats = false, heightOneTextures = false;
@@ -149,8 +153,14 @@ struct MetalProgram {
     // Only for emitted hardware queries: slots 14+i and 18+i carry the
     // places buffer and the TLAS registered to the same guest SRV.
     std::vector<BufferBinding> querySources;
+    // Buffer 21 is the lock table, so only three TLAS slots coexist with it.
+    bool atomicLocks = false;
+    std::optional<std::vector<FixedRead>> fixedReads;
+    bool typedUnchecked = false;
+    // The frame interval is an inline word, not a write into the guest CBV.
+    bool frameSeconds = false;
     bool needsRoots() const {
-        return !constants.empty() || !memoryInputs.empty();
+        return frameSeconds || !constants.empty() || !memoryInputs.empty();
     }
 };
 constexpr uint32_t quadMask(uint64_t samples) {
@@ -162,6 +172,10 @@ constexpr uint32_t quadMask(uint64_t samples) {
 }
 // Include the effective native translation options in persistent MSL cache keys.
 uint64_t nativeOptionKey();
+bool builderRuns();
+void setImageAtomics64(bool supported);
+bool locksWanted(std::string_view value, bool supported);
+bool useAtomicLocks();
 bool quadMaskEnabled();
 bool earlyDepthEnabled();
 // Shared by the two stages of an oversized mesh pipeline. Each entry is
@@ -174,6 +188,7 @@ struct ComputeOptions {
     uint32_t additional = 0;
     std::optional<unsigned> rayCounters;
     bool builder = false;
+    bool secondUnchecked = false;
 };
 MetalProgram computeProgram(const Program& stage, const RegisterValues& values,
                             const RasterWidths* link, ComputeOptions options);
@@ -183,5 +198,6 @@ MetalProgram metalProgram(Program::Stage stage, const RegisterValues& values,
                           std::span<const PixelInput> pixels = {}, uint32_t depthControl = 0,
                           bool enableEarlyDepth = false, bool quadMask = quadMaskEnabled(),
                           std::span<const ParameterOutput> outputs = {},
-                          RasterWidths* link = nullptr, Bytes code = {});
+                          RasterWidths* link = nullptr, Bytes code = {},
+                          std::optional<uint32_t> frameSecondsAt = {});
 } // namespace martini::shader
