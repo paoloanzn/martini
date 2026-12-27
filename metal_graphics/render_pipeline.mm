@@ -888,7 +888,8 @@ auto cachedPipeline(Desc* d, const PipelineArchive* archive, Make make) {
     return coldPipeline(d, archive ? *archive : PipelineArchive{}, make);
 }
 ComputePipeline::ComputePipeline(id<MTLDevice> device, const Pipeline& pipeline, Events* events,
-                                 uint64_t frame, const PipelineArchive* archive, bool threadCounts) {
+                                 uint64_t frame, const PipelineArchive* archive,
+                                 bool threadCounts) {
     id<MTLLibrary> library = nil;
     NSError* failure = nil;
     auto& cs = computeStage(pipeline);
@@ -978,8 +979,9 @@ struct RasterStage {
     std::vector<id<MTLSamplerState>> samplers;
     unsigned meshThreads = 0;
 
-    RasterStage(id<MTLDevice> device, const shader::Program& stage,
-                const MetalShader& translation, bool dualSource = false) : program(*translation) {
+    RasterStage(id<MTLDevice> device, const shader::Program& stage, const MetalShader& translation,
+                bool dualSource = false)
+        : program(*translation) {
         bool mesh = stage.stage == shader::Program::ms;
         if (mesh) {
             meshThreads = stage.mesh.threads;
@@ -1441,8 +1443,8 @@ void PipelineCompiler::Pool::compile(const Request& request) {
     PipelineJob::Variant variant;
     try {
         if (program.compute) {
-            variant.compute = std::make_shared<ComputePipeline>(device, program, events.get(), frame,
-                                                              &archive, request.variant->threadCounts);
+            variant.compute = std::make_shared<ComputePipeline>(
+                device, program, events.get(), frame, &archive, request.variant->threadCounts);
         } else {
             if (!render) {
                 render = std::make_shared<RenderPipeline>(device, program, events.get(), frame);

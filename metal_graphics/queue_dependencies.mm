@@ -81,8 +81,9 @@ MetalFence::Point MetalFence::encodeWait(uint64_t value) {
         }
     }
     std::scoped_lock guard(lock_);
-    if (collect() >= value && std::all_of(epochs_.begin() + 1, epochs_.end(),
-                                         [value](const Epoch& run) { return run.first > value; })) {
+    if (collect() >= value &&
+        std::all_of(epochs_.begin() + 1, epochs_.end(),
+                    [value](const Epoch& run) { return run.first > value; })) {
         return {};
     }
     auto& run = epochs_.back();
