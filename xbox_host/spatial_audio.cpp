@@ -6,6 +6,8 @@
 #include <bit>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numbers>
 #include <semaphore>
@@ -39,6 +41,14 @@ constexpr uint32_t invalid = 0x80070057, badPointer = 0x80004003, noInterface = 
                    notStopped = 0x88890005, badFormat = 0x88890008, outOfOrder = 0x88890101;
 constexpr uint32_t unexpectedEvent = 0x8889001f;
 constexpr size_t period = 480;
+// Guest GUIDs have byte alignment, including those embedded in packed blobs.
+Guid readGuid(const void* ptr) {
+    Guid id{};
+    if (ptr) {
+        std::memcpy(&id, ptr, sizeof id);
+    }
+    return id;
+}
 bool audioInterface(Guid id) {
     return id == IID_AUDIO || id == IID_AUDIO2 || id == IID_AUDIO3;
 }
@@ -113,9 +123,137 @@ struct Source {
         }
     }
 };
+// The device callback is the sole producer. If storage falls behind, lose
+// diagnostic frames rather than blocking playback or growing the process.
+class WaveWriter {
+    static constexpr size_t capacity = 65536;
+    std::array<Stereo, capacity> samples_{};
+    std::atomic_uint64_t read_ = 0, write_ = 0;
+    uint64_t dropped_ = 0, frames_ = 0;
+    std::counting_semaphore<> ready_{0};
+    std::unique_ptr<FILE, decltype(&std::fclose)> file_;
+    std::jthread worker_;
+    bool header() {
+        constexpr uint32_t rate = 48000;
+        auto bytes = uint32_t(std::min<uint64_t>(UINT32_MAX - 36, frames_ * sizeof(Stereo)));
+        struct Header {
+            char riff[4];
+            uint32_t size;
+            char format[8];
+            uint32_t length;
+            uint16_t encoding, channels;
+            uint32_t frequency, throughput;
+            uint16_t align, bits;
+            char data[4];
+            uint32_t bytes;
+        } waveHeader{{'R', 'I', 'F', 'F'},
+                     36 + bytes,
+                     {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '},
+                     16,
+                     3,
+                     2,
+                     rate,
+                     rate * 8,
+                     8,
+                     32,
+                     {'d', 'a', 't', 'a'},
+                     bytes};
+        static_assert(sizeof(Header) == 44 && sizeof(Stereo) == 8);
+        auto* f = file_.get();
+        return !std::fseek(f, 0, SEEK_SET) &&
+               std::fwrite(&waveHeader, sizeof waveHeader, 1, f) == 1 &&
+               !std::fseek(f, 0, SEEK_END);
+    }
+    void drain() {
+        auto head = read_.load(std::memory_order_relaxed);
+        auto end = write_.load(std::memory_order_acquire);
+        while (head < end) {
+            size_t at = head % capacity;
+            auto count = std::min<size_t>(end - head, capacity - at);
+            frames_ += std::fwrite(samples_.data() + at, sizeof(Stereo), count, file_.get());
+            head += count;
+            read_.store(head, std::memory_order_release);
+        }
+    }
+    void run(std::stop_token stop) {
+        uint64_t last = 0;
+        while (!stop.stop_requested()) {
+            ready_.acquire();
+            drain();
+            if (frames_ - last >= 48000) {
+                header();
+                last = frames_;
+            }
+        }
+        drain();
+        header();
+    }
+    explicit WaveWriter(FILE* f) : file_(f, std::fclose) {}
+
+  public:
+    static std::unique_ptr<WaveWriter> open() {
+        auto* path = std::getenv("BAREMETAL_WASAPI_WAV");
+        auto* file = path ? std::fopen(path, "wb") : nullptr;
+        if (!file) {
+            return {};
+        }
+        auto out = std::unique_ptr<WaveWriter>(new WaveWriter(file));
+        if (!out->header()) {
+            return {};
+        }
+        out->worker_ =
+            std::jthread([writer = out.get()](std::stop_token stop) { writer->run(stop); });
+        return out;
+    }
+    void enqueue(std::span<const Stereo> src) {
+        auto tail = write_.load(std::memory_order_relaxed);
+        if (src.size() > capacity - (tail - read_.load(std::memory_order_acquire))) {
+            dropped_ += src.size();
+            return;
+        }
+        size_t at = tail % capacity;
+        auto first = std::min(src.size(), capacity - at);
+        std::copy_n(src.begin(), first, samples_.begin() + at);
+        std::ranges::copy(src.subspan(first), samples_.begin());
+        write_.store(tail + src.size(), std::memory_order_release);
+        ready_.release();
+    }
+    ~WaveWriter() {
+        if (worker_.joinable()) {
+            worker_.request_stop();
+            ready_.release();
+            worker_.join();
+        }
+        if (dropped_) {
+            std::fprintf(stderr, "WASAPI capture dropped %llu frames\n", dropped_);
+        }
+    }
+};
+struct ReleaseMeter {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point since = Clock::now();
+    size_t frames = 0;
+    float peak = 0;
+    void record(std::span<const Stereo> samples, size_t padding) {
+        frames += samples.size();
+        for (auto pair : samples) {
+            peak = std::max({peak, std::abs(pair[0]), std::abs(pair[1])});
+        }
+        auto now = Clock::now();
+        if (now - since >= std::chrono::seconds(1) && frames) {
+            std::fprintf(stderr, "WASAPI released=%zu peak=%.6g padding=%zu\n", frames, peak,
+                         padding);
+            since = now;
+            frames = 0;
+            peak = 0;
+        }
+    }
+};
 class Output {
     AudioUnit unit_ = nullptr;
     std::vector<Stereo> ring_;
+    std::unique_ptr<WaveWriter> wav_;
+    std::optional<ReleaseMeter> meter_;
     std::atomic_uint64_t read_ = 0, write_ = 0, played_ = 0, event_ = 0;
     std::atomic_bool running_ = false;
     uint32_t eventPeriod_ = 0, progress_ = 0;
@@ -147,6 +285,9 @@ class Output {
         std::fill(out.begin() + count, out.end(), Stereo{});
         read_.store(head + count, std::memory_order_release);
         played_.fetch_add(out.size(), std::memory_order_release);
+        if (wav_) {
+            wav_->enqueue(out);
+        }
         // Only plain WASAPI clients use device-driven events. Keep guest locks
         // off the audio callback and coalesce multiple periods in a single pull.
         progress_ += out.size();
@@ -187,7 +328,8 @@ class Output {
         event_ = event;
         return 0;
     }
-    bool open(uint32_t rate = 48000, size_t capacity = period * 9, bool eventMode = false) {
+    bool open(bool diagnostic, uint32_t rate = 48000, size_t capacity = period * 9,
+              bool eventMode = false) {
         eventPeriod_ = eventMode ? rate / 100 : 0;
         ring_.resize(capacity);
         AudioComponentDescription spec{kAudioUnitType_Output, kAudioUnitSubType_DefaultOutput,
@@ -213,6 +355,10 @@ class Output {
             AudioUnitInitialize(unit_)) {
             return false;
         }
+        wav_ = WaveWriter::open();
+        if (diagnostic) {
+            meter_.emplace();
+        }
         return true;
     }
     void push(std::span<const Stereo> block) {
@@ -225,6 +371,9 @@ class Output {
         std::copy_n(block.begin(), first, ring_.data() + at);
         std::ranges::copy(block.subspan(first), ring_.begin());
         write_.store(tail + block.size(), std::memory_order_release);
+        if (meter_) {
+            meter_->record(block, padding());
+        }
     }
     bool start(Host& host) {
         running_ = true;
@@ -260,6 +409,7 @@ class Output {
             AudioUnitUninitialize(unit_);
             AudioComponentInstanceDispose(unit_);
             unit_ = nullptr;
+            wav_.reset();
         }
     }
     ~Output() {
@@ -439,10 +589,12 @@ template <typename T> uint32_t put(T* out, T value) {
     return 0;
 }
 using Table = std::array<uint64_t, 11>;
+#pragma pack(push, 1)
 struct Variant {
     uint64_t type, length;
     uint8_t* blob;
 };
+#pragma pack(pop)
 } // namespace
 class SpatialAudio {
     Host& host_;
@@ -495,14 +647,15 @@ class SpatialAudio {
         return 0;
     }
     static uint32_t query(Object* p, const Guid* id, Object** out) {
-        if (!out || !id) {
+        if (!out) {
             return badPointer;
         }
         *out = nullptr;
-        bool base = (*id == IID_STREAM_BASE && p->id == IID_STREAM) ||
-                    (*id == IID_OBJECT_BASE && p->id == IID_OBJECT) ||
-                    (audioInterface(*id) && p->id == IID_AUDIO);
-        if (*id != p->id && *id != IID_UNKNOWN && !base) {
+        auto requested = readGuid(id);
+        bool base = (requested == IID_STREAM_BASE && p->id == IID_STREAM) ||
+                    (requested == IID_OBJECT_BASE && p->id == IID_OBJECT) ||
+                    (audioInterface(requested) && p->id == IID_AUDIO);
+        if (requested != p->id && requested != IID_UNKNOWN && !base) {
             return noInterface;
         }
         retain(p);
@@ -511,17 +664,18 @@ class SpatialAudio {
     }
     static uint32_t create(const Guid* cls, uint64_t outer, uint32_t, const Guid* iid,
                            Object** out) {
-        if (!out || !iid || !cls) {
+        if (!out) {
             return badPointer;
         }
         *out = nullptr;
-        if (*cls != CLSID_ENUMERATOR) {
+        if (readGuid(cls) != CLSID_ENUMERATOR) {
             return 0x80040154;
         }
         if (outer) {
             return 0x80040110;
         }
-        if (*iid != IID_ENUMERATOR && *iid != IID_UNKNOWN) {
+        auto requested = readGuid(iid);
+        if (requested != IID_ENUMERATOR && requested != IID_UNKNOWN) {
             return noInterface;
         }
         *out = current().make(current().enumerator_, IID_ENUMERATOR);
@@ -588,8 +742,7 @@ class SpatialAudio {
             return badPointer;
         }
         *out = {};
-        Guid format;
-        std::memcpy(&format, key, 16);
+        auto format = readGuid(key);
         if (format == FMTID_DEVICE || format == FMTID_INTERFACE) {
             out->type = 31;
             out->length = reinterpret_cast<uint64_t>(name(u"Default Output"));
@@ -616,15 +769,16 @@ class SpatialAudio {
     void device() {
         device_[3] = host_.method(
             "iiwii>w", +[](Object*, const Guid* iid, uint32_t, uint64_t, Object** out) {
-                if (!out || !iid) {
+                if (!out) {
                     return badPointer;
                 }
                 *out = nullptr;
                 auto& self = current();
-                if (audioInterface(*iid)) {
+                auto requested = readGuid(iid);
+                if (audioInterface(requested)) {
                     *out = self.make(self.shared_, IID_AUDIO);
                     (*out)->audio = std::make_shared<AudioClient>();
-                } else if (*iid == IID_CLIENT) {
+                } else if (requested == IID_CLIENT) {
                     *out = self.make(self.client_, IID_CLIENT);
                 } else {
                     return noInterface;
@@ -679,7 +833,8 @@ class SpatialAudio {
             return 0x8007000e;
         }
         auto buffer = std::make_unique<RenderBuffer>(*fmt, capacity);
-        if (!buffer->output.open(fmt->rate, capacity, flags & 0x40000)) {
+        if (!buffer->output.open(current().host_.diagnostic(), fmt->rate, capacity,
+                                 flags & 0x40000)) {
             return badFormat;
         }
         client.buffer = std::move(buffer);
@@ -697,9 +852,10 @@ class SpatialAudio {
         *out = nullptr;
         return withBuffer(p, [&](RenderBuffer&) {
             auto& self = current();
-            if (iid && *iid == IID_RENDER) {
+            auto requested = readGuid(iid);
+            if (requested == IID_RENDER) {
                 *out = self.make(self.render_, IID_RENDER);
-            } else if (iid && *iid == IID_CLOCK) {
+            } else if (requested == IID_CLOCK) {
                 *out = self.make(self.clock_, IID_CLOCK);
             } else {
                 return noInterface;
@@ -845,7 +1001,8 @@ class SpatialAudio {
             return badPointer;
         }
         *out = nullptr;
-        if (!iid || (*iid != IID_STREAM && *iid != IID_STREAM_BASE)) {
+        auto requested = readGuid(iid);
+        if (requested != IID_STREAM && requested != IID_STREAM_BASE) {
             return noInterface;
         }
         auto blob = reinterpret_cast<uint64_t>(params->blob);
@@ -859,7 +1016,7 @@ class SpatialAudio {
         auto stream = std::make_shared<Stream>();
         stream->maximum = std::min<uint32_t>(128, guest_load(blob + 16, 32));
         stream->event = guest_load(blob + 24, 64);
-        if (!stream->output.open()) {
+        if (!stream->output.open(self.host_.diagnostic())) {
             return badFormat;
         }
         *out = self.make(self.stream_, IID_STREAM);
