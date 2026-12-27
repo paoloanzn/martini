@@ -329,6 +329,7 @@ void Image::parseUnwind() {
     }
     auto table = bytes(rva, length);
     validate(!table.empty(), "invalid exception table");
+    functions.reserve(length / 12);
     for (size_t i = 0; i + 12 <= length; i += 12) {
         Function function{get(table, i), get(table, i + 4), get(table, i + 8)};
         if (!function.begin && !function.end) {
@@ -343,7 +344,10 @@ void Image::parseUnwind() {
         }
         functions.push_back(function);
     }
-    std::ranges::sort(functions, {}, &Function::begin);
+    // Linked .pdata is normally ordered for the Windows lookup binary search.
+    if (!std::ranges::is_sorted(functions, {}, &Function::begin)) {
+        std::ranges::sort(functions, {}, &Function::begin);
+    }
 }
 static void relocation(uint32_t page, uint16_t item, uint32_t size, std::vector<uint32_t>& dir64,
                        std::vector<uint32_t>& highLow) {
@@ -378,13 +382,19 @@ void Image::parseRelocations() {
 }
 void Image::map(std::span<uint8_t> memory, uint64_t loadAddress) const {
     validate(memory.size() >= size, "mapping too small");
-    std::fill_n(memory.begin(), size, 0);
     std::copy_n(file_.begin(), headers, memory.begin());
+    // Sections are checked for overlap and ordered by RVA at parse time. Clear
+    // only gaps and unbacked tails, even when reusing a nonzero destination.
+    size_t cursor = headers;
     for (const auto& s : sections) {
-        if (s.backed()) {
-            std::copy_n(file_.begin() + s.fileOffset, s.backed(), memory.begin() + s.rva);
+        if (!s.backed()) {
+            continue;
         }
+        std::ranges::fill(memory.subspan(cursor, s.rva - cursor), 0);
+        std::copy_n(file_.begin() + s.fileOffset, s.backed(), memory.begin() + s.rva);
+        cursor = s.rva + s.backed();
     }
+    std::ranges::fill(memory.subspan(cursor, size - cursor), 0);
     if (loadAddress == base) {
         return;
     }
