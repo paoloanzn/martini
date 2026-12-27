@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 if (( $# < 5 )); then
-    echo 'usage: replay_route.sh REFERENCE_CHECKOUT MEASUREMENTS GAME_EXE POST_STORY_ZIP SETTINGS_XML [collect|time|validate|diagnose|probe|candidate]' >&2
+    echo 'usage: replay_route.sh REFERENCE_CHECKOUT MEASUREMENTS GAME_EXE POST_STORY_ZIP SETTINGS_XML [collect|time|validate|diagnose|probe|candidate|hybrid]' >&2
     exit 2
 fi
 ref=$(cd "$1" && pwd -P)
@@ -29,7 +29,7 @@ from zipfile import ZipFile
 import json, math, os, re, shutil, signal, statistics, subprocess, sys
 ref,out,lift,exe,archive,settings=map(lambda s:Path(s).resolve(),sys.argv[1:7]); mode=sys.argv[7]
 if out.is_relative_to(Path.cwd()) or out.is_relative_to(ref): raise SystemExit('Use an out-of-tree measurements folder')
-if mode not in ('collect','time','validate','diagnose','probe','candidate'): raise SystemExit('Unknown benchmark mode')
+if mode not in ('collect','time','validate','diagnose','probe','candidate','hybrid'): raise SystemExit('Unknown benchmark mode')
 profile=Path.home()/'Library/Application Support/martini'
 launcher=Path.home()/'Library/Application Support/BareMetalVI'
 policy='(version 1)(allow default)(deny network-outbound (remote ip "*:*"))(deny file-write* '+' '.join(f'(subpath (param "R{i}"))' for i in range(5))+')'
@@ -74,6 +74,28 @@ def restore(data):
         from urllib.parse import unquote
         check=Path(os.environ['MARTINI_BUILD'])/'game-save-tests'
         subprocess.run([check,root,unquote(configs.pop())],check=True)
+
+def hybrid_lift():
+    # Use the reference main translation, host and GPU with Martini DLLs.
+    # Never modify the reference lift or put this result in reference.jsonl.
+    modules=Path(os.environ['MARTINI_DLLS']).resolve(strict=True)
+    stage=out/'hybrid-lift';stage.mkdir()
+    for item in lift.iterdir():
+        name=item.name
+        if name in ('.inputs','.settings','rt','input',exe.stem.lower()):
+            (stage/name).symlink_to(item)
+            continue
+        if not (item/f'lib{name}.dylib').is_file(): continue
+        if not re.fullmatch(r'[A-Za-z0-9._-]+',name): raise SystemExit('Invalid DLL name')
+        unit=(modules/f'{name}.dll.dylib').resolve(strict=True)
+        folder=stage/name;folder.mkdir()
+        subprocess.run(['/usr/bin/clang','-arch','arm64','-O2','-std=c17','-dynamiclib',
+                        '-Wl,-undefined,dynamic_lookup','-I',Path.cwd(),'-isystem',lift/'rt',
+                        '-DMARTINI_DLL_NAME='+json.dumps(name),
+                        '-DMARTINI_DLL_PATH='+json.dumps(str(unit),ensure_ascii=False),
+                        '-o',folder/f'lib{name}.dylib','-x','c','-'],
+                       input=b'#include "cpu_translation/translated_unit.h"\n',check=True)
+    return stage
 
 def launch(label,start):
     dest=out/(label+'.log')
@@ -284,6 +306,16 @@ elif mode=='candidate':
                    env=dict(os.environ,MARTINI_DISPLAY_ONLY='1'),check=True)
     os.environ['MARTINI_DISPLAY_UNIT']=str(display)
     compare_runs()
+elif mode=='hybrid':
+    lift=hybrid_lift()
+    print('Hybrid: reference executable, host and GPU; Martini translated DLLs',flush=True)
+    log=launch('hybrid',240)
+    loaded=re.findall(r'^Martini DLL: (\S+) entries=',log.read_text(errors='replace'),re.M)
+    if not loaded: raise SystemExit('No Martini DLLs loaded')
+    metrics=inspect(log,True)
+    metrics.update(mode='hybrid',route_start_s=240,translated_dlls=sorted(set(loaded)))
+    with (out/'hybrid.jsonl').open('x') as outlog:
+        print(json.dumps(metrics),file=outlog);print(json.dumps(metrics))
 elif mode=='diagnose':
     launch('diagnostic',0)
     if not (out/'diagnostic.ppm').is_file(): raise SystemExit('No diagnostic capture')
