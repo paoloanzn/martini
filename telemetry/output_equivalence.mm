@@ -1024,12 +1024,6 @@ int main(int argc, char** argv) {
                 testPresentPair();
                 return 0;
             }
-            auto device = MTLCreateSystemDefaultDevice();
-            std::fprintf(stderr, "device %s apple7=%d apple8=%d mac2=%d metal3=%d\n",
-                         device.name.UTF8String, int([device supportsFamily:MTLGPUFamilyApple7]),
-                         int([device supportsFamily:MTLGPUFamilyApple8]),
-                         int([device supportsFamily:MTLGPUFamilyMac2]),
-                         int([device supportsFamily:MTLGPUFamilyMetal3]));
             testSubmitJobs();
             testFrameLookahead();
             testOrderedPacing();
@@ -1041,6 +1035,10 @@ int main(int argc, char** argv) {
             testPixelProgram(true);
             testPixelProgram(false, true);
             testPixelProgram(false, false, true);
+            testMeshTriangle(true);
+            testMeshTriangle(false);
+            testMeshTriangle(true, true);
+            testMeshTriangle(false, true);
             testPixelProgram(false, false, false, 1);
             testPixelProgram(false, false, false, 2);
             testPixelProgram(false, false, false, 3);
@@ -1074,11 +1072,6 @@ int main(int argc, char** argv) {
             testMaskedWave();
             testBufferFetch();
             testRender();
-            std::fprintf(stderr, "everything but mesh draws passed\n");
-            testMeshTriangle(true);
-            testMeshTriangle(false);
-            testMeshTriangle(true, true);
-            testMeshTriangle(false, true);
             return 0;
         } catch (const std::exception& e) {
             std::fprintf(stderr, "%s\n", e.what());
