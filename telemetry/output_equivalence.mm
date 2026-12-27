@@ -757,6 +757,14 @@ void attributeData(id<MTLDevice> device, id<MTLRenderCommandEncoder> draw) {
     uint32_t ranges[] = {0, 48, 16, 0x304, 0, 0, 0, 0, 12, 36, 16, 0x30401, 0, 0, 0, 0};
     [draw setVertexBytes:ranges length:sizeof(ranges) atIndex:30];
 }
+void bindSampledImage(id<MTLRenderCommandEncoder> draw, id<MTLTexture> texture) {
+    // One direct SRV and its matching control record (no LOD trim or clamp).
+    uint32_t type = texture.textureType == MTLTextureType2DArray ? 13 : 9;
+    auto w = uint32_t(texture.width - 1), h = uint32_t(texture.height - 1);
+    uint32_t words[8] = {0, 1u | (w << 30), (w >> 2) | (h << 14), 0xfacu | (type << 28)};
+    [draw setFragmentTexture:texture atIndex:0];
+    [draw setFragmentBytes:words length:sizeof(words) atIndex:23];
+}
 void arrayData(id<MTLDevice> device, id<MTLRenderCommandEncoder> draw) {
     auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                    width:8
@@ -778,7 +786,7 @@ void arrayData(id<MTLDevice> device, id<MTLRenderCommandEncoder> draw) {
                    bytesPerRow:32
                  bytesPerImage:256];
     }
-    [draw setFragmentTexture:texture atIndex:0];
+    bindSampledImage(draw, texture);
 }
 void verifyPixels(const std::array<uint32_t, 64>& pixels, bool position, bool array,
                   unsigned samples) {
@@ -816,7 +824,7 @@ void gatherData(id<MTLDevice> device, id<MTLRenderCommandEncoder> draw) {
                mipmapLevel:0
                  withBytes:data.data()
                bytesPerRow:16];
-    [draw setFragmentTexture:texture atIndex:0];
+    bindSampledImage(draw, texture);
     auto sampler = [MTLSamplerDescriptor new];
     [draw setFragmentSamplerState:[device newSamplerStateWithDescriptor:sampler] atIndex:0];
 }
@@ -842,7 +850,7 @@ void sampleTextures(id<MTLDevice> device, id<MTLRenderCommandEncoder> draw, id<M
     }
     auto sampler = [MTLSamplerDescriptor new];
     sampler.compareFunction = MTLCompareFunctionLess;
-    [draw setFragmentTexture:depth atIndex:0];
+    bindSampledImage(draw, depth);
     [draw setFragmentSamplerState:[device newSamplerStateWithDescriptor:sampler] atIndex:0];
 }
 uint32_t sampledPixels(unsigned mode) {

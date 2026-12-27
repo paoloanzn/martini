@@ -10,6 +10,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <format>
+#include <fstream>
 #include <mach-o/getsect.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -179,6 +180,27 @@ struct Host::Published {
     std::atomic<Fallback> fallback{nullptr};
     std::atomic<FaultHook> fault{nullptr};
     std::set<uint64_t> unresolved;
+    struct Translation {
+        std::string stem;
+        std::filesystem::path seeds;
+    };
+    std::map<uint64_t, Translation> translations;
+    bool recordSeed(uint64_t base, uint64_t target, uint64_t from, uint64_t caller) const {
+        auto dest = translations.find(base);
+        if (dest == translations.end()) {
+            return false;
+        }
+        auto source = translations.find(from);
+        auto origin = source == translations.end()
+                          ? std::format("{:#x}", caller)
+                          : std::format("{}+{:#x}", source->second.stem, caller - from);
+        auto line = std::format("{} {:#x} caller {}\n", dest->second.stem, target - base, origin);
+        std::ofstream out(dest->second.seeds, std::ios::app);
+        out << line << std::flush;
+        std::fprintf(stderr, "missing translation (%s): %s",
+                     out ? "seed recorded" : "seed write failed", line.c_str());
+        return true;
+    }
     struct Table {
         GuestDispatch* dispatch = nullptr;
         size_t size = 0;
@@ -358,6 +380,10 @@ thread_local LiftedFrame* LiftedFrame::top;
 thread_local LiftedFrame* LiftedFrame::pending;
 thread_local uint64_t runningTarget;
 } // namespace
+void Host::trackTranslation(uint64_t base, std::string stem, std::filesystem::path seeds) {
+    std::scoped_lock guard(published_->registration);
+    published_->translations[base] = {std::move(stem), std::move(seeds)};
+}
 void Host::setFallback(Fallback fallback) {
     published_->fallback.store(fallback, std::memory_order_release);
 }
@@ -1025,15 +1051,17 @@ Host::Links Host::linkLibraries() {
     return report;
 }
 int Host::missingCall(GuestCpu& cpu, uint64_t target) {
-    bool fresh;
+    bool fresh, recorded = false;
+    auto base = containingModule(target);
+    auto from = containingModule(runningTarget);
     {
         std::scoped_lock guard(published_->registration);
         auto& seen = published_->unresolved;
         fresh = seen.size() == 2048 ? !seen.contains(target) : seen.insert(target).second;
+        recorded = fresh && published_->recordSeed(base, target, from, runningTarget);
     }
     auto fallback = published_->fallback.load(std::memory_order_acquire);
     if (diagnose_ && fresh) {
-        auto base = containingModule(target);
         if (base == address(0)) {
             std::fprintf(stderr, "missing function: %u\n", uint32_t(target - base));
         } else {
@@ -1045,7 +1073,7 @@ int Host::missingCall(GuestCpu& cpu, uint64_t target) {
     if (fallback) {
         return fallback(cpu, target, runningTarget);
     }
-    if (diagnose_) {
+    if (diagnose_ || recorded) {
         requestExit(0xc000001d);
     }
     return -1;

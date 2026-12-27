@@ -172,56 +172,35 @@ const TranslatedUnit& validateUnit(void* module, const xbox::Image& image) {
 struct Modules {
     using Handle = std::unique_ptr<void, decltype(&dlclose)>;
     std::vector<Handle> loaded;
-    const TranslatedUnit& open(const xbox::Image& image, const fs::path& path) {
+    const TranslatedUnit& open(const xbox::Image& image, const fs::path& pe, const fs::path& path) {
         loaded.emplace_back(dlopen(fs::absolute(path).c_str(), RTLD_LOCAL | RTLD_NOW), dlclose);
         if (!loaded.back()) {
             throw std::runtime_error(dlerror());
         }
-        return validateUnit(loaded.back().get(), image);
+        auto module = loaded.back().get();
+        auto* key = static_cast<const char*>(dlsym(module, "martini_inputs"));
+        if (!key) {
+            throw std::runtime_error("incomplete or legacy translation: " + path.string());
+        }
+        const auto& unit = validateUnit(module, image);
+        auto seeds = cpu::readSeeds(cpu::seedFile(path.parent_path()), cpu::imageStem(pe));
+        auto expected = cpu::translationKey(image.fileBytes(), seeds, image.isDll());
+        if (expected != key) {
+            throw std::runtime_error("stale translation: rebuild " + path.string());
+        }
+        return unit;
     }
-    static bool validPreset(const TranslatedUnit& display) {
-        constexpr uint32_t required[]{0x7e93f0, 0x22434a0, 0x247ad10, 0x28f1e70};
-        constexpr uint32_t timers[]{0x8df00, 0x2226040, 0x22264d0};
-        auto entries = std::span(display.entries, display.count);
-        auto has = [&](uint32_t rva) {
-            return std::ranges::count(entries, rva, &GuestEntry::rva) == 1;
-        };
-        auto count = std::size(required) + has(0x2215a60);
-        if (std::ranges::all_of(timers, has)) {
-            count += std::size(timers);
+    uint32_t attachMain(xbox::Host& host, const xbox::Image& image, const fs::path& pe,
+                        const fs::path& path) {
+        if (std::getenv("MARTINI_DISPLAY_UNIT") || std::getenv("MARTINI_INTERIOR_UNIT") ||
+            std::getenv("MARTINI_ORDERED_UNIT")) {
+            throw std::runtime_error("overlays are obsolete; rebuild a single full translation");
         }
-        return display.count == count && std::ranges::all_of(required, has);
-    }
-    uint32_t attachMain(xbox::Host& host, const xbox::Image& image, const fs::path& path) {
-        const auto& unit = open(image, path);
-        std::span<const GuestEntry> entries(unit.entries, unit.count);
-        if (const auto* preset = std::getenv("MARTINI_DISPLAY_UNIT")) {
-            const auto& display = open(image, preset);
-            // Merge at load so dispatch has no per-call preset checks. Reject
-            // incomplete overlays and entries not present in the base unit.
-            if (!validPreset(display)) {
-                throw std::runtime_error("incomplete display preset");
-            }
-            std::vector<GuestEntry> combined(entries.begin(), entries.end());
-            for (const auto& entry : std::span(display.entries, display.count)) {
-                auto found = std::ranges::find(combined, entry.rva, &GuestEntry::rva);
-                if (found == combined.end() || !entry.function) {
-                    throw std::runtime_error("unknown display preset entry");
-                }
-                *found = entry;
-            }
-            host.attach(combined);
-            std::cerr << "Series S display preset entries=" << display.count << '\n';
-        } else {
-            host.attach(entries);
-        }
-        uint32_t count = unit.count;
-        if (const auto* extra = std::getenv("MARTINI_INTERIOR_UNIT")) {
-            const auto& tail = open(image, extra);
-            host.attach({tail.entries, tail.count});
-            count += tail.count;
-        }
-        return count;
+        const auto& unit = open(image, pe, path);
+        host.attach({unit.entries, unit.count});
+        host.trackTranslation(host.address(0), cpu::imageStem(pe),
+                              cpu::seedFile(path.parent_path()));
+        return unit.count;
     }
     void attach(xbox::Host& host, const fs::path& folder, const fs::path& units) {
         for (const auto& item : fs::directory_iterator(folder)) {
@@ -235,8 +214,9 @@ struct Modules {
                 continue;
             }
             auto lib = xbox::Image::open(item.path());
-            auto& guest = open(lib, units / (name + ".dylib"));
-            host.addLibrary(name, lib, {guest.entries, guest.count});
+            auto& guest = open(lib, item.path(), units / (name + ".dylib"));
+            auto base = host.addLibrary(name, lib, {guest.entries, guest.count});
+            host.trackTranslation(base, cpu::imageStem(item.path()), cpu::seedFile(units));
         }
     }
 };
@@ -357,7 +337,7 @@ int launchGuest(const fs::path& pe, const fs::path& path, const fs::path& units,
     }
     uint32_t count = 0;
     if (!audit) {
-        count = modules.attachMain(host, image, path);
+        count = modules.attachMain(host, image, pe, path);
     }
     if (!units.empty()) {
         modules.attach(host, fs::absolute(pe).parent_path(), units);

@@ -1105,6 +1105,20 @@ void testDescriptorHandoff() {
     pending.drain(consume);
     pending.drain(consume);
     check(order.size() == 5 && order.back() == 4096, "retired heap no longer coalesces copies");
+    uint64_t slots[3][4]{};
+    auto base = pointer(slots);
+    Views views;
+    pending.watch(base, 3);
+    views.record(base, view);
+    views.record(base + 64, view);
+    pending.batch(views, base, 3);
+    views.record(base + 32, view);
+    slots[0][0] = 0;
+    slots[2][1] ^= 1; // Change only the generation, not the descriptor index.
+    pending.batch(views, base, 3);
+    order.clear();
+    pending.drain(consume);
+    check(order == std::vector<uint64_t>{base + 32}, "batch removes null and stale copies");
 }
 void testViewSlots() {
     xbox::DescriptorViews views;
@@ -2042,6 +2056,12 @@ void testClear(GuestObject root, GuestObject queue, GuestObject fence, unsigned 
         xbox::PlacedFootprint footprint;
     };
     Location source{texture, 0, {3}}, dest{dst.object, 1, {0, 28, 10, 3, 1, 256}};
+    // Refused or empty texture copies cannot discard the valid clear and readback.
+    uint32_t empty[] = {4, 0, 0, 4, 3, 1}, reversed[] = {7, 0, 0, 6, 3, 1};
+    l(16, {pointer(&dest), 0, 0, 0, pointer(&source), pointer(empty)});
+    l(16, {pointer(&dest), 0, 0, 0, pointer(&source), pointer(reversed)});
+    l(16, {pointer(&dest), 3, 0, 0, pointer(&source), 0});
+    l(19, {texture, 1, texture, 4, 28});
     l(16, {pointer(&dest), 0, 0, 0, pointer(&source), 0});
     uint32_t uav[10] = {28, 5, 1, 1, 1};
     root(19, {texture, 0, pointer(uav), pointer(view)});
@@ -3799,6 +3819,24 @@ void testBitStrings(xbox::Host& host) {
     check(host.invoke(0x2400, std::array{pointer}).value().r[0] == 1ULL << 56, "movbe");
     check(host.invoke(0x2410, std::array<uint64_t, 1>{0x8000}).value().r[0] == 0xffff8000, "cwde");
 }
+extern "C" const GuestEntry simd[31];
+void testVectorInputs(xbox::Host& host) {
+    host.attach(simd);
+    uint64_t rhs[4]{7, 0, 0, 0};
+    auto op = [&](uint32_t rva) {
+        std::array<uint64_t, 3> args{reinterpret_cast<uint64_t>(rhs), UINT64_MAX, 7};
+        return host.invoke(rva, args, 6).value().x[0].q[0];
+    };
+    check(op(0x2970) == UINT64_MAX && op(0x2980) == UINT64_MAX, "signed min and unsigned max");
+    check(op(0x2990) == 7 && op(0x29a0) == 7, "unsigned min and signed max from memory");
+    auto convert = [&](uint32_t rva, auto value) {
+        return host.invoke(rva, std::array{reinterpret_cast<uint64_t>(&value)}).value().r[0];
+    };
+    check(convert(0x29b0, -3.75) == uint64_t(-3) && convert(0x29c0, -3.5) == uint64_t(-4),
+          "memory double truncation and rounding");
+    check(convert(0x29d0, -3.75f) == uint32_t(-3) && convert(0x29e0, 2.5f) == 2,
+          "memory float zero extension and ties to even");
+}
 void testVector(xbox::Host& host) {
     host.attach(lanes);
     auto run = [&](uint32_t rva, uint64_t a, uint64_t b = 0, uint64_t mask = 0) {
@@ -3877,6 +3915,7 @@ void testExecution() {
     check(division.r[0] == uint64_t(-5) && division.r[2] == uint64_t(-1), "integer division");
     check(!host.invoke(0x1800, std::array<uint64_t, 2>{8, 0}), "division by zero");
     testVector(host);
+    testVectorInputs(host);
     testAtomics(host);
     auto fused =
         host.invoke(0x1c00, std::array<uint64_t, 3>{floats[0], floats[1], floats[0]}, 7).value();
@@ -4009,9 +4048,23 @@ void testImage(const char* exportFixture) {
     }
     throw std::runtime_error("invalid relocation accepted");
 }
+void testCpuTranslation() {
+    testFlags();
+    testCallTargets();
+    testImage(nullptr);
+    testExecution();
+}
 } // namespace
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--make-fixture") {
+            testImage(argv[2]);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--cpu-translation") {
+            testCpuTranslation();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--metal-queue") {
             testFirstBindBudget();
             testDescriptorHandoff();
@@ -4072,10 +4125,7 @@ int main(int argc, char** argv) {
         testWindowsText();
         testStartup();
         testArguments();
-        testFlags();
-        testCallTargets();
-        testImage(argc == 3 && std::string_view(argv[1]) == "--make-fixture" ? argv[2] : nullptr);
-        testExecution();
+        testCpuTranslation();
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

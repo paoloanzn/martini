@@ -422,6 +422,19 @@ struct TypedFormat {
         }
         throw Error("unsupported typed buffer format");
     }
+    // lower.rs::norm_parts: keeping 24-width bits in the high factor
+    // makes its product with every representable code exact. A fused final
+    // sum avoids rounding endpoints before a D16 conversion or integer use.
+    static string normalized(const string& code, unsigned width) {
+        double reciprocal = 1.0 / ((1u << width) - 1u);
+        unsigned dropped = 53 - (24 - width);
+        auto hi =
+            std::bit_cast<double>((std::bit_cast<uint64_t>(reciprocal) >> dropped) << dropped);
+        auto high = std::bit_cast<uint32_t>(float(hi));
+        auto low = std::bit_cast<uint32_t>(float(reciprocal - hi));
+        return bits(format("fma(float({0}),as_type<float>({1}u),float({0})*as_type<float>({2}u))",
+                           code, high, low));
+    }
     string convert(string raw, unsigned width) const {
         if (width == 32) {
             return raw;
@@ -430,9 +443,9 @@ struct TypedFormat {
         auto x = format("(as_type<int>({}<<{}u)>>{}u)", raw, shift, shift);
         switch (type) {
         case unorm:
-            return bits(format("(float({})/{}.0f)", raw, (1u << width) - 1));
+            return normalized(raw, width);
         case snorm:
-            return bits(format("max(-1.0f,float({})/{}.0f)", x, (1u << (width - 1)) - 1));
+            return normalized(format("max({},-{})", x, (1u << (width - 1)) - 1), width - 1);
         case uscaled:
             return bits("float(" + raw + ")");
         case sscaled:
@@ -456,7 +469,10 @@ struct TypedFormat {
         }
         unsigned width = widths.at(i);
         if (!width) {
-            throw Error("typed buffer component missing");
+            if (i != 3) {
+                return "0u";
+            }
+            return type == uint_ || type == sint ? "1u" : "0x3f800000u";
         }
         auto raw = format("read{0}(b{1},ranges[2*{1}],{2}+{3}u)", std::min(total, 32u), slot,
                           offset, 4 * (pos / 32));
@@ -464,6 +480,34 @@ struct TypedFormat {
             raw = format("(({}>>{}u)&{}u)", raw, pos % 32, (1u << width) - 1);
         }
         return convert(raw, width);
+    }
+    string halfChannel(unsigned slot, const string& offset, unsigned i) const {
+        if (!widths.at(i)) {
+            if (i != 3) {
+                return "0u";
+            }
+            return type == uint_ || type == sint ? "1u" : "0x3c00u";
+        }
+        auto raw = channel(slot, offset, i);
+        if (type == uint_ || type == sint) {
+            return format("({}&65535u)", raw);
+        }
+        return format("uint(as_type<ushort>(half({})))", real(raw));
+    }
+    void load(Name n, unsigned slot, const string& offset, const auto& write) const {
+        unsigned count = n.size() - n.rfind('_') - 1;
+        bool d16 = n.contains("_d16_");
+        for (unsigned i = 0; i < count; i += d16 ? 2 : 1) {
+            if (!d16) {
+                write(i, channel(slot, offset, i));
+                continue;
+            }
+            auto word = halfChannel(slot, offset, i);
+            if (i + 1 < count) {
+                word += format("|({}<<16u)", halfChannel(slot, offset, i + 1));
+            }
+            write(i / 2, word);
+        }
     }
 };
 bool addOperation(Name op) {
@@ -597,6 +641,52 @@ string bufferOffset(const BufferAccess& f, unsigned at, Read read, bool rootView
     }
     return offset + ")";
 }
+std::optional<string> narrowLoad(Name n, unsigned at, const string& offset) {
+    bool half = n == "buffer_load_sshort" || n == "buffer_load_ushort";
+    if (!half && n != "buffer_load_sbyte" && n != "buffer_load_ubyte") {
+        return {};
+    }
+    auto load = format("read{0}(b{1},ranges[2*{1}],{2})", half ? 16 : 8, at, offset);
+    if (n.starts_with("buffer_load_s")) {
+        auto count = half ? 16 : 24;
+        return format("as_type<uint>(as_type<int>({0}<<{1}u)>>{1}u)", load, count);
+    }
+    return load;
+}
+string bufferAtomicCall(Name n, unsigned at, const string& offset, const auto& read) {
+    // lower.rs: subtraction uses negated input, and compare-exchange takes
+    // (replacement, expected). GLC determines whether to retain the old word.
+    constexpr Name operations[] = {
+        "buffer_atomic_add",  "buffer_atomic_and",    "buffer_atomic_or",   "buffer_atomic_xor",
+        "buffer_atomic_smin", "buffer_atomic_smax",   "buffer_atomic_umin", "buffer_atomic_umax",
+        "buffer_atomic_swap", "buffer_atomic_cmpswap"};
+    auto value = read(0);
+    if (n == "buffer_atomic_sub") {
+        value = format("(0u-{})", value);
+        n = "buffer_atomic_add";
+    }
+    auto it = std::ranges::find(operations, n);
+    if (it == std::end(operations)) {
+        throw Error(string(n));
+    }
+    auto expected = n == "buffer_atomic_cmpswap" ? read(1) : "0u";
+    return format("atomic32(b{0},ranges[2*{0}],{1},{2},{3},{4}u)", at, offset, value, expected,
+                  it - operations);
+}
+string rawBufferStore(Name n, unsigned at, const string& offset, unsigned count, const auto& read) {
+    if (n == "buffer_store_short" || n == "buffer_store_byte") {
+        return format("writeSubword(b{0},ranges[2*{0}],{1},{2},{3}u);\n", at, offset, read(0),
+                      n == "buffer_store_short" ? 2 : 1);
+    }
+    if (!n.starts_with("buffer_store_dword")) {
+        throw Error(string(n));
+    }
+    string body = format("{{ulong base={};\n", offset);
+    for (unsigned k = 0; k < count; k++) {
+        body += format("write32(b{0},ranges[2*{0}],base+{1}u,{2});\n", at, 4 * k, read(k));
+    }
+    return body + "}\n";
+}
 constexpr auto byteLoads = R"(
 float4 cubeParts(float x,float y,float z){
     if(fabs(z)>=fabs(x)&&fabs(z)>=fabs(y))return float4(z<0?5:4,z<0?-x:x,-y,2*z);
@@ -689,7 +779,13 @@ constexpr auto formattedLoads = R"(
 uint4 fetch(device const uchar* p,uint4 r,ulong a){
     // The host encodes scalar width, component count and numeric conversion.
     uint count=(r.w>>8)&255u,bytes=r.w&255u,mode=r.w>>16;
-    if(a+bytes*count>r.y)return uint4(0u);
+    if(!r.w||a>r.y||bytes*count>r.y-a)return uint4(0u);
+    if(mode==5u||mode==6u){
+        uint value=read32(p,r,a);
+        uint4 texel=(uint4(value)>>uint4(0,10,20,30))&uint4(1023,1023,1023,3);
+        if(mode==6u)return texel;
+        return as_type<uint4>(float4(texel)/float4(1023.f,1023.f,1023.f,3.f));
+    }
     uint4 result(0u,0u,0u,mode==1u||mode==2u?1u:0x3f800000u);
     for(uint i=0;i<count;i++){
         uint v=bytes==4u?read32(p,r,a):bytes==2u?read16(p,r,a):read8(p,r,a);
@@ -717,12 +813,33 @@ uint storeChannel(uint word,uint bytes,uint kind,bool d16){
     if(kind==3u)return uint(rint(saturate(x)*(bytes==1u?255.0f:65535.0f)));
     return uint(int(rint(clamp(x,-1.0f,1.0f)*(bytes==1u?127.0f:32767.0f))));
 }
+uint pack1010102(uint4 value,bool integerMode,bool d16){
+    uint packed=0u;
+    for(uint i=0u;i<4u;++i){
+        uint mask=i==3u?3u:1023u;
+        uint field=value[i]&mask;
+        if(!integerMode){
+            float x=d16?float(as_type<half>(ushort(value[i]))):as_type<float>(value[i]);
+            field=isnan(x)?0u:uint(rint(saturate(x)*float(mask)));
+        }
+        packed|=field<<(10u*i);
+    }
+    return packed;
+}
+uint4 formatHalfWords(uint4 value,uint mode){
+    if(mode==1u||mode==2u||mode==6u)return value&65535u;
+    return uint4(as_type<ushort4>(half4(as_type<float4>(value))));
+}
 void storeFormat(device uchar* b, uint4 range, ulong offset, uint4 value, bool d16){
     uint bytes=range.w&255u,channels=(range.w>>8)&255u,kind=range.w>>16;
     uint size=bytes*channels;
     if(!size||offset>range.y||size>range.y-offset)return;
     // GFX10 writes the whole element. The emitter supplies zero for omitted channels.
     device uchar* dst=b+range.x+offset;
+    if(kind==5u||kind==6u){
+        *reinterpret_cast<device packed_uchar4*>(dst)=as_type<packed_uchar4>(pack1010102(value,kind==6u,d16));
+        return;
+    }
     for(uint i=0;i<channels;i++){
         uint word=storeChannel(value[i],bytes,kind,d16);
         for(uint k=0;k<bytes;k++)dst[i*bytes+k]=uchar(word>>(8u*k));
@@ -735,7 +852,9 @@ uint atomic32(device uchar* p, uint4 range, ulong offset, uint word, uint compar
     auto dst=reinterpret_cast<device atomic_uint*>(p+range.x+offset);
     switch(op){
         case 0u:return atomic_fetch_add_explicit(dst,word,memory_order_relaxed);
+        case 1u:return atomic_fetch_and_explicit(dst,word,memory_order_relaxed);
         case 2u:return atomic_fetch_or_explicit(dst,word,memory_order_relaxed);
+        case 3u:return atomic_fetch_xor_explicit(dst,word,memory_order_relaxed);
         case 4u:return as_type<uint>(atomic_fetch_min_explicit(
             reinterpret_cast<device atomic_int*>(dst),as_type<int>(word),memory_order_relaxed));
         case 5u:return as_type<uint>(atomic_fetch_max_explicit(
@@ -847,11 +966,12 @@ bool narrowComparison(Name n) {
     return n.starts_with("v_cmp") && n.ends_with("16") && !n.contains("class");
 }
 string firstBit(Name n, const string& x) {
-    if (n == "s_ff1_i32_b32" || n == "s_ff0_i32_b32") {
-        return format("({0}!=0u?ctz({0}):~0u)", n == "s_ff1_i32_b32" ? x : "~(" + x + ")");
+    if (n == "s_ff1_i32_b32" || n == "s_ff0_i32_b32" || n == "v_ffbl_b32") {
+        return format("({0}!=0u?ctz({0}):~0u)", n == "s_ff0_i32_b32" ? "~(" + x + ")" : x);
     }
-    if (n == "s_flbit_i32_b32" || n == "s_flbit_i32") {
-        auto bits = n == "s_flbit_i32_b32" ? x : format("({0}^uint(int({0})>>31))", x);
+    if (n == "s_flbit_i32_b32" || n == "s_flbit_i32" || n == "v_ffbh_i32" || n == "v_ffbh_u32") {
+        auto bits =
+            n == "s_flbit_i32_b32" || n == "v_ffbh_u32" ? x : format("({0}^uint(int({0})>>31))", x);
         return format("({0}==0u?~0u:clz({0}))", bits);
     }
     return {};
@@ -895,8 +1015,8 @@ static string aluExpression(Name op, const std::array<string, 3>& v) {
     if (op == "v_cos_f32" || op == "v_sin_f32") {
         return format("precise::{}(6.283185307179586f*{})", op == "v_cos_f32" ? "cos" : "sin", x);
     }
-    if (op == "v_ffbl_b32") {
-        return format("({0}==0u?~0u:ctz({0}))", x);
+    if (op.starts_with("v_ffb")) {
+        return firstBit(op, x);
     }
     if (op == "v_fmac_f32" || op == "v_fmamk_f32" || op == "v_fmaak_f32") {
         op = "v_fma_f32";
@@ -989,15 +1109,66 @@ class InterpolationMask {
 };
 // emit/lower.rs: a gather selects one component of four texels. The
 // offset operand (when present) precedes the coordinates, even with A16.
+// GFX10 dimension codes. The guest address still has one spatial value for
+// 1D (and one extra for a layer); Metal uses a height-one mipmapped view.
+unsigned coordinateCount(unsigned dim) {
+    constexpr std::array<unsigned, 6> counts{1, 2, 3, 3, 2, 3};
+    if (dim >= counts.size()) {
+        throw Error("image dimension");
+    }
+    return counts[dim];
+}
+bool singleAxis(unsigned dim) {
+    return dim == 0 || dim == 4;
+}
+unsigned metalDimension(unsigned dim) {
+    return MetalProgram::heightOneTextures && singleAxis(dim) ? dim + 1 : dim;
+}
+string singleAxisCoords(unsigned dim, bool sample, const auto& read) {
+    auto x = read(0);
+    if (MetalProgram::heightOneTextures) {
+        x = sample ? format("float2({},0.5f)", x) : format("uint2({},0u)", x);
+    }
+    if (dim == 4) {
+        x += sample ? format(",toUnsigned(rint({}))", read(1)) : "," + read(1);
+    }
+    return x;
+}
+Name sampleBase(Name n) {
+    return n.ends_with("_o") ? n.substr(0, n.size() - 2) : n;
+}
 bool comparisonSample(Name name) {
+    name = sampleBase(name);
     return name == "image_sample_c_lz" || name == "image_sample_c" || name == "image_gather4_c_lz";
 }
 bool comparisonSlot(const MetalProgram& p, unsigned slot) {
     return (p.comparisonSamplers & (1u << slot)) != 0;
 }
 bool gathers(Name name) {
-    return name == "image_gather4_lz" || name == "image_gather4_lz_o" ||
-           name == "image_gather4_c_lz";
+    name = sampleBase(name);
+    return name == "image_gather4_lz" || name == "image_gather4_c_lz";
+}
+string storeTexel(const ImageAccess& f, const auto& read) {
+    // The enabled components are consecutive in the source, not a swizzle.
+    std::array<string, 4> values{"0.f", "0.f", "0.f", "0.f"};
+    unsigned next = 0;
+    for (unsigned i = 0; i < values.size(); ++i) {
+        if (!(f.dmask & (1u << i))) {
+            continue;
+        }
+        auto word = read(f.d16 ? next / 2 : next);
+        values[i] = f.d16 ? format("float(as_type<half2>({})[{}])", word, next % 2) : real(word);
+        ++next;
+    }
+    return format("float4({},{},{},{})", values[0], values[1], values[2], values[3]);
+}
+void imageMask(Name name, ImageAccess& f) {
+    if (!f.dmask) {
+        if (name.starts_with("image_store")) {
+            throw Error("an image store of no channel");
+        }
+        f.dmask = 1;
+    }
 }
 void imageResults(const ImageAccess& f, bool gather, const string& pixel, const auto& write) {
     std::array<unsigned, 4> channels{};
@@ -1017,37 +1188,22 @@ void imageResults(const ImageAccess& f, bool gather, const string& pixel, const 
         write(k / 2, format("as_type<uint>(half2({},{}))", x, y));
     }
 }
-string gatherTexels(const ImageAccess& f, unsigned tex, unsigned sampler, bool offset,
-                    const auto& readWord) {
-    if ((f.dim != 1 && f.dim != 5) || !std::has_single_bit(f.dmask) || f.unorm) {
-        throw Error("gather mode");
-    }
-    auto word = [&](unsigned i) {
-        auto src = f.addr[0];
-        if (src.words > 1) {
-            src.value += i;
-        } else {
-            src = f.addr.at(i);
-        }
-        return readWord(src);
+// The address of image_get_resinfo is the level, not the X coordinate.
+// A missing axis returns one. Never pass an invalid mip to a Metal getter.
+std::array<string, 4> imageShape(const string& tex, unsigned kind, const string& mip) {
+    auto levels = tex + ".get_num_mip_levels()";
+    auto size = [&](Name axis) {
+        return format("({0}<{1}?{2}.get_{3}({0}):0u)", mip, levels, tex, axis);
     };
-    auto coord = [&](unsigned i) {
-        auto x = word(unsigned(offset) + (f.a16 ? i / 2 : i));
-        return f.a16 ? format("float(as_type<half2>({})[{}])", x, i % 2) : real(x);
-    };
-    string uv = format("float2({},{})", coord(0), coord(1));
-    if (offset) {
-        // Metal gather offsets must be constant. Translate the normalized
-        // coordinate by the signed six-bit texel displacements instead.
-        uv += format("+float2(int(({0})<<26u)>>26,int(({0})<<18u)>>26)/"
-                     "float2(tex{1}.get_width(),tex{1}.get_height())",
-                     word(0), tex);
+    std::array<string, 4> shape{size("width"), kind ? size("height") : "1u", "1u", levels};
+    if (kind == 4) {
+        shape[1] = tex + ".get_array_size()";
+    } else if (kind == 2) {
+        shape[2] = size("depth");
+    } else if (kind == 5 || kind == ImageBinding::cubeArray) {
+        shape[2] = tex + ".get_array_size()";
     }
-    if (f.dim == 5) {
-        uv += format(",uint(max(rint({}),0.f))", coord(2));
-    }
-    return format("tex{}.gather(smp{},{},int2(0),component::{})", tex, sampler, uv,
-                  "xyzw"[std::countr_zero(f.dmask)]);
+    return shape;
 }
 unsigned staticSampler(MetalProgram& result, const std::unordered_map<Value, uint32_t>& literals,
                        const Operation& op, Operand src) {
@@ -1176,6 +1332,8 @@ string textureKind(unsigned dimension) {
         return "cube";
     case ImageBinding::cubeArray:
         return "cube_array";
+    case 4:
+        return "1d_array";
     case 5:
         return "2d_array";
     default:
@@ -1192,7 +1350,8 @@ string cubeCoords(unsigned dimension, const auto& read) {
     return xyz;
 }
 string textureDeclaration(const ImageBinding& binding) {
-    return (binding.comparison ? "depth" : "texture") + textureKind(binding.dimension);
+    return (binding.comparison ? "depth" : "texture") +
+           textureKind(metalDimension(binding.dimension));
 }
 // Host fallback for Apple7 and the atomic-lock override. Only one lane in a
 // SIMD group may spin at a time: otherwise it can wait on a sibling whose
@@ -1246,35 +1405,6 @@ string heapTexture(const ImageBinding& image, const string& slot) {
     }
     return format("{}->entries[min({},textureHeap->header.x)].value", heap, slot);
 }
-string compareDepth(const Operation& op, const ImageAccess& f, const string& tex, const string& smp,
-                    unsigned kind, const auto& read) {
-    if (f.a16 || f.unorm || !std::has_single_bit(f.dmask)) {
-        throw Error("depth comparison mode");
-    }
-    auto coord = [&](unsigned i) {
-        auto src = f.addr[0];
-        if (src.words == 1) {
-            src = f.addr.at(i);
-        } else {
-            src.value += i;
-        }
-        return real(read(src));
-    };
-    auto args = format("float2({},{})", coord(1), coord(2));
-    if (kind == 5) {
-        args += ",toUnsigned(rint(" + coord(3) + "))";
-    } else if (kind == ImageBinding::cube || kind == ImageBinding::cubeArray) {
-        args = cubeCoords(kind, [&](unsigned i) { return coord(i + 1); });
-    } else if (kind != 1) {
-        throw Error("depth texture dimension");
-    }
-    auto n = op.machine.name();
-    if (n == "image_gather4_c_lz") {
-        return format("{}.gather_compare({},{},{})", tex, smp, args, coord(0));
-    }
-    return format("float4({}.sample_compare({},{},{}{}))", tex, smp, args, coord(0),
-                  n.ends_with("_lz") ? ",level(0.0f)" : "");
-}
 Name imageAtomicFunction(Name n) {
     static const std::unordered_map<Name, Name> names = {
         {"image_atomic_or", "or"},   {"image_atomic_and", "and"},  {"image_atomic_xor", "xor"},
@@ -1288,10 +1418,12 @@ Name imageAtomicFunction(Name n) {
 // Bias precedes coordinates. Gradients are full-precision X then Y
 // regardless of the coordinate packing. Array layers are not differentiated.
 unsigned firstCoord(Name name, const ImageAccess& f) {
+    unsigned offset = name.ends_with("_o");
+    name = sampleBase(name);
     if (name == "image_sample_d" || name == "image_sample_d_cl") {
-        return f.dim == 2 ? 6 : 4;
+        return offset + (singleAxis(f.dim) ? 2 : (f.dim == 2 ? 6 : 4));
     }
-    return name == "image_sample_b";
+    return offset + unsigned(name == "image_sample_b" || comparisonSample(name));
 }
 struct SampleAddress {
     const ImageAccess& f;
@@ -1312,26 +1444,94 @@ struct SampleAddress {
         auto v = read(word(start + (f.a16 ? k / 2 : k)));
         return f.a16 ? format("float(as_type<half2>({})[{}])", v, k % 2) : real(v);
     }
-    string gradient(unsigned kind, unsigned tex, const auto& read) const {
-        auto d = [&](unsigned i) { return real(read(word(i))); };
+    string bias(const auto& read) const {
+        auto v = read(word(start - 1));
+        return f.a16 ? format("float(as_type<half2>({}).x)", v) : real(v);
+    }
+    string gradient(Name name, unsigned kind, const string& tex, const auto& read) const {
+        auto clamp =
+            sampleBase(name).ends_with("_cl") ? coord(coordinateCount(f.dim), read) : string{};
+        auto d = [&](unsigned i) { return real(read(word(i + name.ends_with("_o")))); };
         auto xy = [&](unsigned i) { return format("float2({},{})", d(i), d(i + 1)); };
         if (kind == ImageBinding::cube || kind == ImageBinding::cubeArray) {
             // Cube gradients are face-local. Convert their footprint to
             // explicit LOD, as emit/lower.rs does for sampleGrad on a cube.
-            return format(",level(0.5f*log2(max(length_squared({0}),length_squared({1}))*float(tex{"
-                          "2}.get_width())*float(tex{2}.get_width())))",
-                          xy(0), xy(2), tex);
+            auto lod = format("0.5f*log2(max(length_squared({0}),length_squared({1}))*float({2}."
+                              "get_width())*float({2}.get_width()))",
+                              xy(0), xy(2), tex);
+            return clamp.empty() ? format(",level({})", lod)
+                                 : format(",level(max({},{}))", lod, clamp);
+        }
+        string result;
+        if (singleAxis(kind)) {
+            result = format(",gradient2d(float2({},0.f),float2({},0.f))", d(0), d(1));
+        } else if (kind == 2) {
+            result = format(",gradient3d(float3({},{},{}),float3({},{},{}))", d(0), d(1), d(2),
+                            d(3), d(4), d(5));
+        } else {
+            result = format(",gradient2d({},{})", xy(0), xy(2));
+        }
+        return clamp.empty() ? result : result + format(",min_lod_clamp({})", clamp);
+    }
+    string normalized(unsigned i, const string& tex, const auto& read) const {
+        constexpr Name axes[] = {"width", "height", "depth"};
+        auto value = coord(i, read);
+        return f.unorm ? format("({}/float({}.get_{}()))", value, tex, axes[i]) : value;
+    }
+    string spatial(unsigned kind, const string& tex, bool query, const auto& read) const {
+        auto coordinate = [&](unsigned i) { return coord(i, read); };
+        if (kind == ImageBinding::cube || kind == ImageBinding::cubeArray) {
+            if (f.unorm || query) {
+                throw Error("a cube sample with texel coordinates or a level query");
+            }
+            return cubeCoords(kind, coordinate);
+        }
+        auto axis = [&](unsigned i) { return normalized(i, tex, read); };
+        if (singleAxis(kind)) {
+            return singleAxisCoords(query ? 0 : kind, true,
+                                    [&](unsigned i) { return i ? coordinate(i) : axis(i); });
         }
         if (kind == 2) {
-            return format(",gradient3d(float3({},{},{}),float3({},{},{}))", d(0), d(1), d(2), d(3),
-                          d(4), d(5));
+            return format("float3({},{},{})", axis(0), axis(1), axis(2));
         }
-        if (kind != 1 && kind != 5) {
-            throw Error("gradient dimension");
+        auto uv = format("float2({},{})", axis(0), axis(1));
+        if (kind == 5 && !query) {
+            uv += format(",toUnsigned(rint({}))", coordinate(2));
         }
-        return format(",gradient2d({},{})", xy(0), xy(2));
+        return uv;
     }
 };
+// Gathers accept computed signed six-bit offsets. Metal requires literal
+// offsets, so displace only the spatial coordinates, never the array slice.
+string gatherCoords(const SampleAddress& address, const string& tex, unsigned kind, bool offset,
+                    const auto& read) {
+    if (kind == ImageBinding::cube || kind == ImageBinding::cubeArray) {
+        return address.spatial(kind, tex, false, read);
+    }
+    if (kind != 1 && kind != 5) {
+        throw Error("gather mode");
+    }
+    auto uv = address.spatial(kind, tex, true, read);
+    if (offset) {
+        uv += format("+float2(int(({0})<<26u)>>26,int(({0})<<18u)>>26)/"
+                     "float2({1}.get_width(),{1}.get_height())",
+                     read(address.word(0)), tex);
+    }
+    if (kind == 5) {
+        uv += format(",toUnsigned(rint({}))", address.coord(2, read));
+    }
+    return uv;
+}
+string gatherTexels(const ImageAccess& f, const string& tex, const string& sampler, unsigned kind,
+                    bool offset, const auto& read) {
+    if (!std::has_single_bit(f.dmask)) {
+        throw Error("a gather of several channels");
+    }
+    auto uv = gatherCoords({f, unsigned(offset)}, tex, kind, offset, read);
+    auto args = kind == 1 || kind == 5 ? ",int2(0)" : "";
+    return format("{}.gather({},{}{},component::{})", tex, sampler, uv, args,
+                  "xyzw"[std::countr_zero(f.dmask)]);
+}
 // A condition describes one lane, not whether the entire wave took a branch.
 // Terminals 0/1 and ordered, interned nodes let a path share the predicates of
 // its predecessors. The split budget is conservative: exhaustion never proves
@@ -1502,6 +1702,159 @@ struct LaneConditions {
     }
 };
 struct DescriptorIndices {
+    // lower.rs::add_f64_bits and f64_bits_to_f32_bits. The Metal target has
+    // no FP64. Align with guard, round and sticky bits and round only once,
+    // including the transition between normal and subnormal results.
+    static constexpr auto doubleBits = R"(
+ulong add64bits(ulong a,ulong b){
+    const ulong magnitude=0x7ffffffffffffffful,inf=0x7ff0000000000000ul;
+    const ulong quiet=1ul<<51u,hidden=1ul<<52u;
+    ulong ma=a&magnitude,mb=b&magnitude;
+    if(ma>inf)return a|quiet;
+    if(mb>inf)return b|quiet;
+    ulong x=ma<mb?b:a,ax=max(ma,mb),ay=min(ma,mb);
+    bool sub=((a^b)>>63u)!=0ul;
+    if(ax==inf)return sub&&ay==inf?inf|quiet:x;
+    uint ex=uint(ax>>52u),ey=uint(ay>>52u);
+    ulong sx=((ax&(hidden-1ul))|(ex?hidden:0ul))<<3u;
+    ulong sy=((ay&(hidden-1ul))|(ey?hidden:0ul))<<3u;
+    ex=max(ex,1u);
+    uint distance=min(ex-max(ey,1u),63u);
+    sy=(sy>>distance)|ulong((sy&((1ul<<distance)-1ul))!=0ul);
+    ulong sig=sub?sx-sy:sx+sy;
+    if(sig==0ul)return sub?0ul:(x&~magnitude);
+    if((sig&(1ul<<56u))!=0ul){sig=(sig>>1u)|(sig&1ul);++ex;}
+    uint lead=uint(sig>>32u)?clz(uint(sig>>32u)):32u+clz(uint(sig));
+    uint shift=min(lead-8u,ex-1u);
+    sig<<=shift;
+    ex-=shift;
+    sig=(sig+3ul+((sig>>3u)&1ul))>>3u;
+    if((sig&(1ul<<53u))!=0ul){sig>>=1u;++ex;}
+    ulong result=sig<hidden?sig:(ulong(ex)<<52u)|(sig&(hidden-1ul));
+    return (x&~magnitude)|(ex>=2047u?inf:result);
+}
+uint bits64to32(ulong value){
+    uint signBit=uint(value>>32u)&0x80000000u;
+    ulong a=value&0x7ffffffffffffffful;
+    if(a>0x7ff0000000000000ul)return signBit|0x7fc00000u|(uint(a>>29u)&0x3fffffu);
+    uint e=uint(a>>52u);
+    if(e>=897u){
+        ulong r=a-(896ul<<52u);
+        r=(r+0xffffffful+((r>>29u)&1ul))>>29u;
+        return signBit|uint(min(r,0x7f800000ul));
+    }
+    ulong mant=(a&((1ul<<52u)-1ul))|(1ul<<52u);
+    uint shift=min(926u-e,63u);
+    ulong q=mant>>shift,mid=1ul<<(shift-1u);
+    bool up=(mant&mid)!=0ul&&((mant&(mid-1ul))!=0ul||(q&1ul)!=0ul);
+    return signBit|uint(q+ulong(up));
+}
+)";
+    bool usesDouble = false;
+    enum : unsigned { unknownRound = 4, unreached = 5 };
+    std::unordered_map<const Operation*, unsigned> doubleModes;
+    static unsigned afterRound(const Operation& op, unsigned mode) {
+        auto n = op.machine.name();
+        if (n == "s_round_mode") {
+            return (std::get<ScalarAlu>(op.fields).immediate >> 2) & 3;
+        }
+        if (n != "s_setreg_b32" && n != "s_setreg_imm32_b32") {
+            return mode;
+        }
+        auto& control = std::get<ScalarAlu>(op.fields);
+        HardwareField field(control);
+        if (field.id != 1 || !(field.bits << field.offset & 12u)) {
+            return mode;
+        }
+        if ((field.bits << field.offset & 12u) != 12u || control.src[0].kind != Operand::literal) {
+            return unknownRound;
+        }
+        return (control.src[0].value >> (2u - field.offset)) & 3u;
+    }
+    unsigned blockRounding(const Body& body, unsigned mode) {
+        for (auto& op : body.operations) {
+            if (op.machine.name() == "v_add_f64") {
+                doubleModes[&op] = mode;
+            }
+            mode = afterRound(op, mode);
+        }
+        return mode;
+    }
+    // lower.rs::round16. A join of unlike modes stays unknown until a
+    // dominating explicit MODE write; this also handles loop back edges.
+    void roundModes(const RegisterValues& graph) {
+        std::vector<unsigned> entries(graph.bodies.size(), unreached);
+        std::vector<size_t> pending{0};
+        entries[0] = 0;
+        while (!pending.empty()) {
+            auto index = pending.back();
+            pending.pop_back();
+            auto mode = blockRounding(graph.bodies[index], entries[index]);
+            for (auto to : graph.flow.blocks[index].successors()) {
+                auto& prior = entries[to];
+                if (prior != mode && prior != unknownRound) {
+                    prior = prior == unreached ? mode : unknownRound;
+                    pending.push_back(to);
+                }
+            }
+        }
+    }
+    static string doubleWord(Operand src, const auto& read) {
+        if (src.kind == Operand::literal) {
+            return format("{}ul", uint64_t(src.value) << 32u);
+        }
+        if (src.kind == Operand::constant && src.value >= 240) {
+            if (src.value == 248) {
+                return "0x3fc45f306dc9c882ul";
+            }
+            if (src.value > 248) {
+                throw Error("a special 64-bit float constant");
+            }
+            auto value = double(std::bit_cast<float>(literal(src.value)));
+            return format("{}ul", std::bit_cast<uint64_t>(value));
+        }
+        return format("((ulong({})<<32u)|ulong({}))", highWord(src, read), read(src));
+    }
+    static string doubleArg(const VectorAlu& f, unsigned n, const auto& read) {
+        auto value = doubleWord(f.src[n], read);
+        if ((f.absolute >> n) & 1u) {
+            value = "(" + value + "&0x7ffffffffffffffful)";
+        }
+        if ((f.neg >> n) & 1u) {
+            value = "(" + value + "^0x8000000000000000ul)";
+        }
+        return value;
+    }
+    string doubleResult(const RegisterValues& graph, const Operation& op, const VectorAlu& f,
+                        const auto& read) {
+        usesDouble = true;
+        if (f.mode != VectorAlu::plain || f.select) {
+            throw Error("64-bit float lane modifiers");
+        }
+        auto x = doubleArg(f, 0, read);
+        if (op.machine.name() == "v_cvt_f32_f64") {
+            auto word = "bits64to32(" + x + ")";
+            if (!f.clamp && !f.modifier) {
+                return word;
+            }
+            auto value = outputScale(real(word), f.modifier);
+            return bits(f.clamp ? "saturate(" + value + ")" : value);
+        }
+        if (doubleModes.empty()) {
+            roundModes(graph);
+        }
+        if (doubleModes.at(&op) != 0) {
+            throw Error("a double sum rounded other than to nearest even");
+        }
+        if (f.clamp || f.modifier) {
+            throw Error("64-bit float output modifiers");
+        }
+        return format("add64bits({},{})", x, doubleArg(f, 1, read));
+    }
+    static string setRounding(const ScalarAlu& f) {
+        return format("hw[1]=(hw[1]&~15u)|{}u;\n", f.immediate & 15u);
+    }
+
     // Match memory_entry and memory_tail: a wide operation can visit unrelated
     // pool pages. Resolve each dword independently; a missing dword is null.
     static constexpr auto guestMemory = R"(
@@ -1730,6 +2083,64 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
     static constexpr auto samplerTypes =
         "struct SamplerEntry {sampler value;};\n"
         "struct SamplerHeap {uint4 header;SamplerEntry entries[1];};\n";
+    // Lowered buffer formats share a record layout in raster and compute.
+    // Integer D16 accesses use the raw low halves, float accesses use FP16.
+    static string typedStore(Name n, const BufferAccess& f, unsigned at, const string& offset,
+                             const auto& read) {
+        bool zero = (f.soffset.kind == Operand::constant && f.soffset.value == 128) ||
+                    (f.soffset.kind == Operand::scalar && f.soffset.value == 125);
+        if (f.offen || f.offset || !zero) {
+            throw Error("a typed buffer store at an offset");
+        }
+        bool d16 = n.contains("_d16_");
+        auto count = n.size() - n.rfind('_') - 1;
+        std::array<string, 4> words{"0u", "0u", "0u", "0u"};
+        for (unsigned i = 0; i < count; ++i) {
+            auto src = f.data;
+            src.value += d16 ? i / 2 : i;
+            words.at(i) = d16 ? format("(({}>>{}u)&65535u)", read(src), 16 * (i % 2)) : read(src);
+        }
+        return format("storeFormat(b{0},ranges[2*{0}],{1},uint4({2},{3},{4},{5}),{6});\n", at,
+                      offset, words[0], words[1], words[2], words[3], d16);
+    }
+    static void typedLoad(Name n, const BufferAccess& f, unsigned at, const string& offset,
+                          const string& components, string& body, const auto& write) {
+        body += format("uint4 {0}=fetch(b{1},ranges[2*{1}],{2});\n", components, at, offset);
+        bool d16 = n.contains("_d16_");
+        if (d16) {
+            body += format("{0}=formatHalfWords({0},ranges[2*{1}].w>>16u);\n", components, at);
+        }
+        auto count = n.size() - n.rfind('_') - 1;
+        for (unsigned k = 0; k < f.data.words; ++k) {
+            unsigned lo = d16 ? 2 * k : k;
+            auto word = format("{}[{}]", components, lo);
+            if (d16 && lo + 1 < count) {
+                word += format("|({}[{}]<<16u)", components, lo + 1);
+            }
+            write(k, word);
+        }
+    }
+    void appendResources(MetalProgram& result) const {
+        result.source += byteLoads;
+        if (result.imageWords) {
+            result.source += format("constant uint viewCount={}u;\n", result.images.size());
+        }
+        if (nativeOptions().volume) {
+            result.source += R"(
+uint2 volumeBounds(uint word,uint depth){
+    uint first=word&65535u;
+    uint count=word==0u?65535u:word>>16u;
+    return uint2(first,min(count,depth-min(first,depth)));
+}
+)";
+        }
+        if (usesDouble) {
+            result.source += doubleBits;
+        }
+        if (result.globalMemory) {
+            result.source += guestMemory;
+        }
+    }
     static constexpr auto textureParameter =
         ",device const TextureHeap* textureHeap [[buffer(27)]]";
     CubeAddress cube;
@@ -1739,7 +2150,7 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
             (!n.starts_with("image_sample") && !gathers(n))) {
             return f.dim;
         }
-        unsigned address = firstCoord(n, f) + 2 + n.ends_with("_o") + comparisonSample(n);
+        unsigned address = firstCoord(n, f) + 2;
         auto src = f.addr[0];
         if (src.words == 1) {
             src = f.addr.at(address);
@@ -3234,10 +3645,113 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
         }
         return format("{}[{}]", record, word);
     }
-    static string heapWords(Name table, const string& slot) {
+    // Metadata and controls are separate uint4 arrays for both direct and
+    // indexed views. A dynamic slot outside the heap resolves to the same
+    // null record as its GPU resource ID.
+    struct ImageInfo {
+        string words, control;
+        string level(const string& lod) const {
+            if (control.empty()) {
+                return lod;
+            }
+            return format("max({},float({}.x)*(1.f/256.f))", lod, control);
+        }
+        string uav() const {
+            return format("(({}.w&0x100000u)!=0u)", words);
+        }
+        string volumeWord() const {
+            return format("({}?{}.x:0u)", uav(), control);
+        }
+    };
+    static ImageInfo viewInfo(MetalProgram& result, unsigned tex, const string& slot = {}) {
+        if (slot.empty()) {
+            result.imageWords = true;
+            return {format("imageWords[{}]", tex), format("imageWords[viewCount+{}u]", tex)};
+        }
+        return {heapWords("textureHeap", slot), heapWords("textureHeap", slot, 'z')};
+    }
+    std::optional<uint32_t> sampleImmediate(const Operation& op, Operand src) const {
+        if (src.kind != Operand::vector) {
+            return scalarWordOf(op, src, 0).bits;
+        }
+        auto id = lookup(op.reads, reg(src));
+        if (literals.contains(id)) {
+            return literals.at(id);
+        }
+        if (!definitions.contains(id)) {
+            return {};
+        }
+        auto& move = *definitions.at(id);
+        if (move.machine.name() != "v_mov_b32") {
+            return {};
+        }
+        return scalarWordOf(move, std::get<VectorAlu>(move.fields).src[0], 0).bits;
+    }
+    string sampleOffset(const Operation& op, const ImageAccess& f) const {
+        if (!op.machine.name().ends_with("_o")) {
+            return {};
+        }
+        if (f.dim == 3) {
+            throw Error("a cube sample with texel offsets");
+        }
+        auto word = sampleImmediate(op, SampleAddress{f, 0}.word(0));
+        if (!word) {
+            throw Error("a sample offset that is not constant");
+        }
+        std::array<int, 3> offset{};
+        unsigned width = singleAxis(f.dim) ? 1 : f.dim == 2 ? 3 : 2;
+        for (unsigned k = 0; k < width; ++k) {
+            int x = int(((*word >> (k * 8)) & 63u) ^ 32u) - 32;
+            if (x < -8 || x > 7) {
+                throw Error("a sample offset past -8..7");
+            }
+            offset[k] = x;
+        }
+        if (width == 3) {
+            return format(",int3({},{},{})", offset[0], offset[1], offset[2]);
+        }
+        return format(",int2({},{})", offset[0], offset[1]);
+    }
+    string compareDepth(const Operation& op, const ImageAccess& f, const string& tex,
+                        const string& smp, unsigned kind, const auto& read) const {
+        if (f.a16 || !std::has_single_bit(f.dmask) || kind == 2) {
+            throw Error("depth comparison mode");
+        }
+        auto n = op.machine.name();
+        auto address = SampleAddress{f, firstCoord(n, f)};
+        auto reference = real(read(address.word(address.start - 1)));
+        if (gathers(n)) {
+            if (f.dmask != 1) {
+                throw Error("a comparison gather of a non-red channel");
+            }
+            auto args = gatherCoords(address, tex, kind, n.ends_with("_o"), read);
+            return format("{}.gather_compare({},{},{})", tex, smp, args, reference);
+        }
+        auto args = address.spatial(kind, tex, false, read);
+        auto level = sampleBase(n).ends_with("_lz") ? ",level(0.0f)" : "";
+        return format("float4({}.sample_compare({},{},{}{}{}))", tex, smp, args, reference, level,
+                      sampleOffset(op, f));
+    }
+    static bool explicitLevel(Name n) {
+        n = sampleBase(n);
+        return n == "image_sample_lz" || n == "image_sample_l";
+    }
+    static std::array<string, 4> viewShape(const ImageInfo& info, unsigned tex, unsigned kind,
+                                           const string& mip) {
+        auto shape = imageShape(format("tex{}", tex), kind, mip);
+        shape[3] = format("({}?1u:{})", info.uav(), shape[3]);
+        if (kind == 2 && nativeOptions().volume) {
+            shape[2] = format("volumeBounds({},{}).y", info.volumeWord(), shape[2]);
+        }
+        return shape;
+    }
+    static bool volumeAccess(const ImageAccess& f) {
+        return f.dim == 2 && nativeOptions().volume;
+    }
+    static string heapWords(Name table, const string& slot, char field = 'y') {
         return format("reinterpret_cast<device const "
-                      "uint4*>({0})[({0}->header.y>>4u)+min({1},{0}->header.x)]",
-                      table, slot);
+                      "uint4*>({0})[({0}->header.{2}>>4u)+min({1},{0}->header.x)]",
+                      table, slot, field);
     }
     bool samplerData(const Operation& op, const ScalarLoad& f, MetalProgram& result,
                      const auto& write) {
@@ -3413,11 +3927,8 @@ struct Emitter : DescriptorIndices {
         if (partial.contains(id)) {
             throw Error("partial interpolation read");
         }
-        if (predicates.contains(id)) {
-            throw Error("numeric vector predicate");
-        }
-        if (coverage.contains(id)) {
-            throw Error("numeric coverage mask");
+        if (predicates.contains(id) || coverage.contains(id)) {
+            return maskNumber(id);
         }
         if (tableRoots.contains(termOf(id).source.value_or(UINT32_MAX))) {
             return "0u";
@@ -3565,6 +4076,9 @@ struct Emitter : DescriptorIndices {
                 format("uint edge{}={};\n", phi.result.value, descriptorEdge(phi.result.value, v));
             if (laneMask(v)) {
                 predicates[phi.result.value] = "(" + name(phi.result.value) + "!=0u)";
+                if (maskHigh.contains(v)) {
+                    maskHigh.insert(phi.result.value);
+                }
             }
         }
         for (auto& phi : values.bodies.at(to).merges) {
@@ -3592,6 +4106,9 @@ struct Emitter : DescriptorIndices {
         const auto& block = values.flow.blocks.at(index);
         const auto& body = values.bodies.at(index);
         lines += format("case {}u:{{\n", index);
+        for (auto& phi : body.merges) {
+            maskSites[phi.result.value] = lines.size();
+        }
         for (auto& merge : body.merges) {
             copyJoinOrigin(merge, pointers, indices, samplerSlots, dynamicSamplers, pointerChoices,
                            choiceTags);
@@ -3959,9 +4476,39 @@ struct Emitter : DescriptorIndices {
         }
         vectorData(op, f, mnemonic);
     }
-    // A lane-local compare can feed cndmask directly, without materializing a
-    // ballot. Never expose a lane predicate as a numeric wave-wide bitmask.
+    // lower.rs::mask_dword: a predicate is a lane bit until a scalar op needs
+    // the whole number. Ballot where the mask was written, not on a later
+    // divergent read. Raster waves use the host's 32 lanes, so word 1 is zero.
     std::unordered_map<Value, string> predicates;
+    std::unordered_map<Value, size_t> maskSites;
+    std::unordered_set<Value> maskHigh;
+    mutable std::unordered_set<Value> ballotReads;
+    string maskNumber(Value id) const {
+        if (maskHigh.contains(id)) {
+            return "0u";
+        }
+        ballotReads.insert(id);
+        return format("maskBits{}", id);
+    }
+    void emitBallots() {
+        std::vector<std::pair<size_t, Value>> pending;
+        for (auto id : ballotReads) {
+            pending.emplace_back(maskSites.at(id), id);
+        }
+        std::ranges::sort(pending, std::greater{});
+        for (auto [at, id] : pending) {
+            declarations += format("uint maskBits{};\n", id);
+            auto predicate = laneMask(id).value();
+            lines.insert(at, format("maskBits{}=uint((simd_vote::vote_t)simd_ballot({}));\n", id,
+                                    predicate));
+        }
+    }
+    void recordMask(Value id, bool high) {
+        if (high) {
+            maskHigh.insert(id);
+        }
+        maskSites[id] = lines.size();
+    }
     std::optional<string> laneMask(Value id) const {
         if (coverage.contains(id)) {
             return "true";
@@ -3988,7 +4535,9 @@ struct Emitter : DescriptorIndices {
         define(first, "uint(" + value + ")");
         auto flag = format("({}!=0u)", name(first));
         for (unsigned k = 0; k < dst.words; k++) {
-            predicates[lookup(op.writes, reg(dst) + k)] = flag;
+            auto id = lookup(op.writes, reg(dst) + k);
+            predicates[id] = flag;
+            recordMask(id, k != 0);
         }
     }
     static string combineMasks(Name op, const string& x, const string& y) {
@@ -4003,6 +4552,18 @@ struct Emitter : DescriptorIndices {
         }
         if (op.starts_with("s_xor_")) {
             return format("({}!={})", x, y);
+        }
+        if (op.starts_with("s_orn2_")) {
+            return format("({}||!{})", x, y);
+        }
+        if (op.starts_with("s_nor_")) {
+            return format("!({}||{})", x, y);
+        }
+        if (op.starts_with("s_nand_")) {
+            return format("!({}&&{})", x, y);
+        }
+        if (op.starts_with("s_xnor_")) {
+            return format("({}=={})", x, y);
         }
         throw Error("unsupported lane mask operator");
     }
@@ -4266,6 +4827,15 @@ struct Emitter : DescriptorIndices {
         }
     }
     void vectorData(const Operation& op, const VectorAlu& f, Name n) {
+        if (n == "v_add_f64" || n == "v_cvt_f32_f64") {
+            auto expr = doubleResult(values, op, f, [&](Operand src) { return read(op, src); });
+            if (n == "v_cvt_f32_f64") {
+                return assign(op, f.dst, expr);
+            }
+            auto tmp = format("sum64_{}", lookup(op.writes, reg(f.dst)));
+            lines += "ulong " + tmp + "=" + expr + ";\n";
+            return split64(op, f.dst, tmp);
+        }
         if (halfOperations.contains(n) || halfIntegers.contains(n)) {
             return rasterHalf(op, f, n);
         }
@@ -4589,7 +5159,9 @@ struct Emitter : DescriptorIndices {
             return false;
         }
         for (unsigned k = 0; k < f.dst.words; k++) {
-            coverage[lookup(op.writes, reg(f.dst) + k)] = coverage.at(x) && coverage.at(y);
+            auto out = lookup(op.writes, reg(f.dst) + k);
+            coverage[out] = coverage.at(x) && coverage.at(y);
+            recordMask(out, k != 0 || maskHigh.contains(x));
         }
         maskScc(op, f.dst);
         return true;
@@ -4612,7 +5184,9 @@ struct Emitter : DescriptorIndices {
         }
         bool quad = coverage.at(id) || n.starts_with("s_wqm");
         for (unsigned k = 0; k < f.dst.words; k++) {
-            coverage[lookup(op.writes, reg(f.dst) + k)] = quad;
+            auto out = lookup(op.writes, reg(f.dst) + k);
+            coverage[out] = quad;
+            recordMask(out, k != 0 || maskHigh.contains(id));
         }
         maskScc(op, f.dst);
         return true;
@@ -4722,25 +5296,11 @@ struct Emitter : DescriptorIndices {
         result.images.push_back(binding);
         return result.images.size() - 1;
     }
-    string sampleCoords(const Operation& op, const ImageAccess& f, unsigned kind) const {
+    string sampleCoords(const Operation& op, const ImageAccess& f, unsigned kind,
+                        const string& tex) const {
         SampleAddress address{f, firstCoord(op.machine.name(), f)};
-        auto coord = [&](unsigned i) {
-            return address.coord(i, [&](Operand a) { return read(op, a); });
-        };
-        if (kind == 0) {
-            return coord(0);
-        }
-        if (kind == ImageBinding::cube || kind == ImageBinding::cubeArray) {
-            return cubeCoords(kind, coord);
-        }
-        auto uv = format("float2({},{})", coord(0), coord(1));
-        if (kind == 5) {
-            return uv + ",toUnsigned(rint(" + coord(2) + "))";
-        }
-        if (kind == 2) {
-            return "float3(" + uv + "," + coord(2) + ")";
-        }
-        return uv;
+        return address.spatial(kind, tex, op.machine.name() == "image_get_lod",
+                               [&](Operand a) { return read(op, a); });
     }
     string rasterTexel(const Operation& op, const ImageAccess& f) const {
         auto component = [&](unsigned i) {
@@ -4754,6 +5314,9 @@ struct Emitter : DescriptorIndices {
             auto word = read(op, src);
             return f.a16 ? subword(word, 4 + i % 2, false) : word;
         };
+        if (singleAxis(f.dim)) {
+            return singleAxisCoords(f.dim, false, component);
+        }
         if (f.dim == 1) {
             return format("uint2({},{})", component(0), component(1));
         }
@@ -4836,14 +5399,22 @@ struct Emitter : DescriptorIndices {
         loopTypes += format("struct Item{}{{{} value;}};\n", slot, kind);
         return format("items{}[{}-{}].value", slot, name(phi), name(first));
     }
+    ImageInfo loopView(const Descriptor& d) {
+        auto it = textureOffsets.find(d.index.user);
+        if (it == textureOffsets.end()) {
+            return {};
+        }
+        return viewInfo(result, 0, format("(({}+{}u)>>5u)", it->second, d.offset));
+    }
     std::optional<string> loopImage(const Operation& op, const ImageAccess& f,
                                     const Descriptor& d) {
         if (d.index.user <= 128) {
             return std::nullopt;
         }
-        auto n = op.machine.name();
+        auto n = sampleBase(op.machine.name());
         if (n != "image_sample" && n != "image_sample_lz" && n != "image_sample_l" &&
-            n != "image_sample_b" && !comparisonSample(n)) {
+            n != "image_sample_b" && n != "image_sample_d" && n != "image_sample_d_cl" &&
+            !comparisonSample(n) && !gathers(n)) {
             throw Error("descriptor loop " + string(n));
         }
         unsigned kind = dimension(values, op, f);
@@ -4872,28 +5443,35 @@ struct Emitter : DescriptorIndices {
         if (comparisonSample(n)) {
             return compareDepth(op, f, tex, smp, kind, [&](Operand src) { return read(op, src); });
         }
-        return format("{}.sample({},{}{})", tex, smp, sampleCoords(op, f, kind),
-                      sampleLevel(op, f, kind, bias));
+        if (gathers(n)) {
+            return gatherTexels(f, tex, smp, kind, op.machine.name().ends_with("_o"),
+                                [&](Operand a) { return read(op, a); });
+        }
+        return format("{}.sample({},{}{})", tex, smp, sampleCoords(op, f, kind, tex),
+                      sampleLevel(op, f, kind, bias, tex, loopView(d)) + sampleOffset(op, f));
     }
     float samplerBias(unsigned slot) const {
         return slot < result.samplers.size() ? StaticSampler::fromWords(result.samplers[slot]).bias
                                              : 0.f;
     }
-    string sampleLevel(const Operation& op, const ImageAccess& f, unsigned kind, float bias) const {
-        auto n = op.machine.name();
-        SampleAddress address{f, firstCoord(n, f)};
+    string sampleLevel(const Operation& op, const ImageAccess& f, unsigned kind, float bias,
+                       const string& tex, const ImageInfo& info) const {
+        auto n = sampleBase(op.machine.name());
+        SampleAddress address{f, firstCoord(op.machine.name(), f)};
         auto source = [&](Operand a) { return read(op, a); };
-        if (kind == 0) {
-            return {}; // Metal texture1d has a single level.
+        if (n == "image_sample_d" || n == "image_sample_d_cl") {
+            return address.gradient(op.machine.name(), kind, tex, source);
         }
-        if (n == "image_sample_lz") {
-            return ",level(0.0f)";
+        if (metalDimension(kind) == 0) {
+            return {}; // Native Metal texture1d has a single level.
         }
-        if (n == "image_sample_l") {
-            return format(",level({})", address.coord(f.dim == 1 ? 2 : 3, source));
+        if (explicitLevel(n)) {
+            auto lod =
+                n == "image_sample_lz" ? "0.0f" : address.coord(coordinateCount(f.dim), source);
+            return format(",level({})", info.level(lod));
         }
         if (n == "image_sample_b") {
-            return format(",bias({}+({:.8f}f))", real(source(address.word(0))), bias);
+            return format(",bias({}+({:.8f}f))", address.bias(source), bias);
         }
         if (n != "image_sample") {
             throw Error(string(n));
@@ -4904,27 +5482,16 @@ struct Emitter : DescriptorIndices {
         auto n = op.machine.name();
         auto kind = result.images[tex].dimension;
         auto slot = imageSampler(op, f, result, literals, lines);
-        SampleAddress address{f, firstCoord(n, f)};
-        auto source = [&](Operand a) { return read(op, a); };
-        auto coords = sampleCoords(op, f, kind);
+        auto coords = sampleCoords(op, f, kind, format("tex{}", tex));
         if (n == "image_get_lod") {
-            if (f.dim != 1 && f.dim != 2) {
-                throw Error("LOD query dimension");
-            }
             return format("float4(tex{0}.calculate_clamped_lod(smp{1},{2}),tex{0}.calculate_"
                           "unclamped_lod(smp{1},{2}),0.0f,0.0f)",
                           tex, slot, coords);
         }
-        string modifier;
-        if (n == "image_sample_d" || n == "image_sample_d_cl") {
-            modifier = address.gradient(kind, tex, source);
-            if (n == "image_sample_d_cl") {
-                modifier += format(",min_lod_clamp({})", address.coord(f.dim == 1 ? 2 : 3, source));
-            }
-        } else {
-            modifier = sampleLevel(op, f, kind, samplerBias(slot));
-        }
-        return format("tex{}.sample(smp{},{}{})", tex, slot, coords, modifier);
+        auto info = explicitLevel(n) ? viewInfo(result, tex) : ImageInfo{};
+        auto modifier = sampleLevel(op, f, kind, samplerBias(slot), format("tex{}", tex), info);
+        return format("tex{}.sample(smp{},{}{}{})", tex, slot, coords, modifier,
+                      sampleOffset(op, f));
     }
     string chosenImage(const Operation& op, const ImageAccess& f) {
         auto id = lookup(op.reads, reg(f.resource));
@@ -4946,6 +5513,32 @@ struct Emitter : DescriptorIndices {
         }
         return expression;
     }
+    string rasterRead(const Operation& op, const ImageAccess& f, unsigned tex) {
+        auto n = op.machine.name();
+        if (n == "image_get_resinfo") {
+            auto mip = read(op, SampleAddress{f, 0}.word(0));
+            auto shape =
+                viewShape(viewInfo(result, tex), tex, f.dim, f.a16 ? subword(mip, 4, false) : mip);
+            return format("as_type<float4>(uint4({},{},{},{}))", shape[0], shape[1], shape[2],
+                          shape[3]);
+        }
+        auto coords = rasterTexel(op, f);
+        string condition;
+        if (volumeAccess(f)) {
+            auto bounds = format("volumeBounds({},tex{}.get_depth())",
+                                 viewInfo(result, tex).volumeWord(), tex);
+            condition = format("{}.z<{}.y", coords, bounds);
+            coords = format("({}+uint3(0u,0u,{}.x))", coords, bounds);
+        }
+        if (n == "image_load_mip") {
+            SampleAddress address{f, 0};
+            unsigned index = coordinateCount(f.dim);
+            auto mip = read(op, address.word(f.a16 ? index / 2 : index));
+            coords += "," + (f.a16 ? subword(mip, 4 + index % 2, false) : mip);
+        }
+        auto readTexel = format("tex{}.read({})", tex, coords);
+        return condition.empty() ? readTexel : format("({}?{}:float4(0.f))", condition, readTexel);
+    }
     string rasterImage(const Operation& op, const ImageAccess& f, const Descriptor& d) {
         if (auto loop = loopImage(op, f, d)) {
             return *loop;
@@ -4958,22 +5551,25 @@ struct Emitter : DescriptorIndices {
                                 result.images[tex].dimension,
                                 [&](Operand src) { return read(op, src); });
         }
-        if (n == "image_load") {
-            return format("tex{}.read({})", tex, rasterTexel(op, f));
+        if (n == "image_load" || n == "image_load_mip" || n == "image_get_resinfo") {
+            return rasterRead(op, f, tex);
         }
         if (gathers(n)) {
-            return gatherTexels(f, tex, imageSampler(op, f, result, literals, lines),
-                                n.ends_with("_o"), [&](Operand src) { return read(op, src); });
+            return gatherTexels(f, format("tex{}", tex),
+                                format("smp{}", imageSampler(op, f, result, literals, lines)),
+                                result.images[tex].dimension, n.ends_with("_o"),
+                                [&](Operand src) { return read(op, src); });
         }
-        if ((f.dim > 3 && f.dim != 5) || f.unorm) {
+        if (f.dim > 5) {
             throw Error("image sampling mode");
         }
         return rasterSample(op, f, tex);
     }
-    void rasterImageAtomic(const Operation& op, const ImageAccess& f, unsigned tex) {
+    void rasterImageAtomic(const Operation& op, const ImageAccess& f, unsigned tex,
+                           const string& pos) {
         // Non-GLC atomics consume the data VGPRs without defining them.
         auto n = op.machine.name();
-        if (f.cache.glc || std::popcount(f.dmask) > 2) {
+        if (f.d16 || f.cache.glc || std::popcount(f.dmask) > 2) {
             throw Error(string(n));
         }
         auto low = read(op, f.data);
@@ -4983,43 +5579,67 @@ struct Emitter : DescriptorIndices {
             }
             auto high = f.data;
             ++high.value;
-            lines += wideImageMaximum(result, tex, "pos", low, read(op, high), "pixelLane", f.dim);
+            lines += wideImageMaximum(result, tex, pos, low, read(op, high), "pixelLane",
+                                      metalDimension(f.dim));
             simdLane |= result.atomicLocks;
             lines += "}\n";
             return;
         }
         auto fn = imageAtomicFunction(n);
-        lines += format("tex{}.atomic_fetch_{}(pos,uint4({},0u,0u,0u));}}\n", tex, fn, low);
+        lines += format("tex{}.atomic_fetch_{}({},uint4({},0u,0u,0u));}}\n", tex, fn, pos, low);
+    }
+    string rasterPosition(const Operation& op, const ImageAccess& f, unsigned tex) {
+        auto coords = rasterTexel(op, f);
+        unsigned kind = metalDimension(f.dim);
+        if (kind == 5) {
+            coords = format("uint3({})", coords);
+        }
+        lines += format("auto pos={};", coords);
+        if (volumeAccess(f)) {
+            auto info = viewInfo(result, tex);
+            lines += format("uint2 bounds=volumeBounds({},tex{}.get_depth());bool "
+                            "inside=pos.z<bounds.y;pos.z+=bounds.x;",
+                            info.volumeWord(), tex);
+            lines += format("if(inside&&all(pos.xy<uint2(tex{0}.get_width(),tex{0}.get_height())))",
+                            tex);
+        } else if (kind == 1) {
+            lines += format("if(all(pos<uint2(tex{0}.get_width(),tex{0}.get_height())))", tex);
+        } else {
+            auto depth = kind == 5 ? "array_size" : "depth";
+            lines += format(
+                "if(all(pos<uint3(tex{0}.get_width(),tex{0}.get_height(),tex{0}.get_{1}())))", tex,
+                depth);
+        }
+        return kind == 5 ? "pos.xy,pos.z" : "pos";
     }
     void rasterImageWrite(const Operation& op, const ImageAccess& f, const Descriptor& d) {
         auto exec = laneMask(lookup(op.reads, 126));
-        if (!exec || (f.dim != 1 && f.dim != 2) || f.d16 || !f.dmask) {
+        if (!exec || f.dim == 3 || f.dim > 5) {
             throw Error(string(op.machine.name()));
         }
         auto tex = image(op, f, d);
-        auto depth = f.dim == 2 ? format(",tex{}.get_depth()", tex) : "";
-        lines += format("if(({0})&&!simd_is_helper_thread()){{auto pos={1};"
-                        "if(all(pos<uint{2}(tex{3}.get_width(),tex{3}.get_height(){4})))",
-                        *exec, rasterTexel(op, f), f.dim + 1, tex, depth);
+        lines += format("if(({})&&!simd_is_helper_thread()){{", *exec);
+        auto pos = rasterPosition(op, f, tex);
         if (result.images[tex].atomic) {
-            return rasterImageAtomic(op, f, tex);
+            return rasterImageAtomic(op, f, tex, pos);
         }
-        // Image stores consume consecutive VGPRs for set bits, clearing omitted channels.
-        auto data = f.data;
-        std::array<string, 4> pixel{"0.0f", "0.0f", "0.0f", "0.0f"};
-        for (unsigned i = 0; i < pixel.size(); ++i) {
-            if (f.dmask & (1u << i)) {
-                pixel[i] = real(read(op, data));
-                ++data.value;
-            }
-        }
-        lines += format("tex{}.write(float4({},{},{},{}),pos);}}\n", tex, pixel[0], pixel[1],
-                        pixel[2], pixel[3]);
+        auto pixel = storeTexel(f, [&](unsigned k) {
+            auto data = f.data;
+            data.value += k;
+            return read(op, data);
+        });
+        lines += format("tex{}.write({},{});}}\n", tex, pixel, pos);
     }
-    void emit(const Operation& op, const ImageAccess& f) {
+    static bool vertexReads(Name n) {
+        constexpr Name explicitLod[] = {"image_load",     "image_load_mip",   "image_get_resinfo",
+                                        "image_sample_l", "image_sample_lz",  "image_sample_c_lz",
+                                        "image_sample_d", "image_sample_d_cl"};
+        return std::ranges::contains(explicitLod, sampleBase(n)) || gathers(n);
+    }
+    void emit(const Operation& op, ImageAccess f) {
+        imageMask(op.machine.name(), f);
         auto n = op.machine.name();
-        bool vertexLoad = stage == Program::vs && (n == "image_load" || n == "image_sample_l" ||
-                                                   n == "image_sample_lz" || n == "image_sample_d");
+        bool vertexLoad = stage == Program::vs && vertexReads(n);
         if ((stage != Program::ps && !vertexLoad) || f.tfe || f.lwe) {
             throw Error("image sampling mode");
         }
@@ -5059,7 +5679,7 @@ struct Emitter : DescriptorIndices {
         auto base = fixed ? "0u" : read(op, f.soffset);
         for (unsigned i = 0; i < f.data.words; ++i) {
             auto delta = unsigned(f.offset) + 4 * i;
-            if (fixed && frameSecondsAt == delta) {
+            if (fixed && !d.heap && !d.direct && frameSecondsAt == delta) {
                 result.frameSeconds = true;
                 lane(op, f.data, i, "roots[127]");
             } else {
@@ -5156,23 +5776,6 @@ struct Emitter : DescriptorIndices {
         }
         descriptorLoad(op, f, d);
     }
-    void rasterStore(const Operation& op, const BufferAccess& f, unsigned at,
-                     const string& offset) {
-        bool zero = (f.soffset.kind == Operand::constant && f.soffset.value == 128) ||
-                    (f.soffset.kind == Operand::scalar && f.soffset.value == 125);
-        if (f.offen || f.offset || !zero || f.data.words != 4) {
-            throw Error("unsupported raster format store");
-        }
-        auto data = f.data;
-        std::array<string, 4> words;
-        for (auto& word : words) {
-            word = read(op, data);
-            ++data.value;
-        }
-        result.formatted |= uint64_t{1} << at;
-        lines += format("storeFormat(b{0},ranges[2*{0}],{1},uint4({2},{3},{4},{5}),false);\n", at,
-                        offset, words[0], words[1], words[2], words[3]);
-    }
     void rasterBufferWrite(const Operation& op, const BufferAccess& f, unsigned at,
                            const string& offset) {
         auto n = op.machine.name();
@@ -5182,25 +5785,27 @@ struct Emitter : DescriptorIndices {
         }
         // Whole-quad execution includes helper lanes, but only covered pixels may update a UAV.
         result.writableBuffers |= uint64_t{1} << at;
-        lines += format("if(({})&&!simd_is_helper_thread())", *exec);
-        if (n == "buffer_store_format_xyzw") {
-            return rasterStore(op, f, at, offset);
+        auto guard = format("(({})&&!simd_is_helper_thread())", *exec);
+        auto data = [&](unsigned i) {
+            auto src = f.data;
+            src.value += i;
+            return read(op, src);
+        };
+        if (n.starts_with("buffer_atomic_")) {
+            auto call = bufferAtomicCall(n, at, offset, data);
+            if (f.cache.glc) {
+                return lane(op, f.data, 0, format("({}?{}:{})", guard, call, data(0)));
+            }
+            lines += format("if({}){};\n", guard, call);
+            return;
         }
-        if (f.cache.glc) {
-            throw Error(string(n));
-        }
-        unsigned code;
-        if (n == "buffer_atomic_or") {
-            code = 2;
-        } else if (n == "buffer_atomic_smin") {
-            code = 4;
-        } else if (n == "buffer_atomic_smax") {
-            code = 5;
+        lines += "if(" + guard + ")";
+        if (n.starts_with("buffer_store_format_")) {
+            result.formatted |= uint64_t{1} << at;
+            lines += typedStore(n, f, at, offset, [&](Operand src) { return read(op, src); });
         } else {
-            throw Error(string(n));
+            lines += rawBufferStore(n, at, offset, f.data.words, data);
         }
-        lines += format("atomic32(b{0},ranges[2*{0}],{1},{2},0u,{3}u);\n", at, offset,
-                        read(op, f.data), code);
     }
     void emit(const Operation& op, const BufferAccess& access) {
         if (op.machine.name().ends_with("_inv")) {
@@ -5220,8 +5825,11 @@ struct Emitter : DescriptorIndices {
     void rasterBuffer(const Operation& op, const BufferAccess& f, unsigned at) {
         auto offset = bufferOffset(f, at, [&](Operand src) { return read(op, src); });
         auto n = op.machine.name();
-        if (n.starts_with("buffer_atomic_") || n == "buffer_store_format_xyzw") {
+        if (n.starts_with("buffer_atomic_") || n.starts_with("buffer_store_")) {
             return rasterBufferWrite(op, f, at, offset);
+        }
+        if (auto word = narrowLoad(n, at, offset)) {
+            return lane(op, f.data, 0, *word);
         }
         if (op.machine.name().starts_with("buffer_load_dword")) {
             for (unsigned i = 0; i < f.data.words; ++i) {
@@ -5231,20 +5839,16 @@ struct Emitter : DescriptorIndices {
         }
         if (op.machine.name().starts_with("buffer_load_format_")) {
             auto components = format("components{}", lookup(op.writes, reg(f.data)));
-            lines += format("uint4 {0}=fetch(b{1},ranges[2*{1}],{2});\n", components, at, offset);
-            for (unsigned k = 0; k < f.data.words; k++) {
-                lane(op, f.data, k, format("{}[{}]", components, k));
-            }
+            typedLoad(n, f, at, offset, components, lines,
+                      [&](unsigned k, const string& word) { lane(op, f.data, k, word); });
             result.formatted |= uint64_t{1} << at;
             return;
         }
         if (!op.machine.name().starts_with("tbuffer_load_format_")) {
             throw Error("typed store in raster stage");
         }
-        auto layout = TypedFormat::decode(f.format);
-        for (unsigned i = 0; i < f.data.words; i++) {
-            lane(op, f.data, i, layout.channel(at, offset, i));
-        }
+        TypedFormat::decode(f.format).load(
+            n, at, offset, [&](unsigned i, const string& word) { lane(op, f.data, i, word); });
     }
     bool moveAddress(const Operation& op, const ScalarAlu& f) {
         // SMEM uses 40-bit addresses. Stripping the tag bits from the high
@@ -5384,6 +5988,11 @@ struct Emitter : DescriptorIndices {
         scalarArithmetic(op, f, mnemonic);
     }
     void scalarArithmetic(const Operation& op, const ScalarAlu& f, Name n) {
+        if (n == "s_round_mode") {
+            ensureHardware();
+            lines += setRounding(f);
+            return;
+        }
         if (n == "s_getpc_b64") {
             if (codeOffsets.empty()) {
                 findCodeAddresses(values);
@@ -5430,6 +6039,21 @@ struct Emitter : DescriptorIndices {
         define(id, add.expression(a, b));
         define(lookup(op.writes, condition), "uint(" + add.status(a, b, name(id)) + ")");
     }
+    string scalarBitValue(const Operation& op, const ScalarAlu& f, Name mnemonic,
+                          const std::array<string, 3>& args) const {
+        if (mnemonic == "s_ff1_i32_b64" || mnemonic == "s_ff0_i32_b64") {
+            auto hi = highWord(f.src[0], [&](Operand a) { return read(op, a); });
+            auto inv = mnemonic == "s_ff0_i32_b64" ? "~" : "";
+            return format("({0}{1}!=0u?ctz({0}{1}):({0}{2}!=0u?32u+ctz({0}{2}):~0u))", inv, args[0],
+                          hi);
+        }
+        if (mnemonic == "s_bcnt1_i32_b64" || mnemonic == "s_bcnt0_i32_b64") {
+            auto hi = highWord(f.src[0], [&](Operand a) { return read(op, a); });
+            auto count = format("(popcount({})+popcount({}))", args[0], hi);
+            return mnemonic == "s_bcnt1_i32_b64" ? count : "64u-" + count;
+        }
+        return scalarBits(mnemonic, args[0], args[1], [&] { return read(op, f.dst); });
+    }
     void scalarMath(const Operation& op, const ScalarAlu& f, Name mnemonic) {
         if (!f.dst || f.dst.value == 125) {
             throw Error(string(mnemonic));
@@ -5445,7 +6069,7 @@ struct Emitter : DescriptorIndices {
             retained.src[1] = f.dst;
             return pairSelect(op, retained);
         }
-        auto expression = scalarBits(mnemonic, args[0], args[1], [&] { return read(op, f.dst); });
+        auto expression = scalarBitValue(op, f, mnemonic, args);
         if (!expression.empty()) {
             assign(op, f.dst, expression);
             if (mnemonic.starts_with("s_bcnt")) {
@@ -5535,7 +6159,20 @@ struct Emitter : DescriptorIndices {
             lines += format("if(!({}))discard_fragment();\n", *active);
         }
     }
+    unsigned vertexClipCount = 0;
+    void positionDistances(const Operation& op, const Export& f) {
+        unsigned start = (f.target - 13) * 4;
+        for (unsigned i = 0; i < 4; i++) {
+            if (f.src[i]) {
+                vertexClipCount = std::max(vertexClipCount, start + i + 1);
+                lines += format("out.clip[{}]={};\n", start + i, real(read(op, f.src[i])));
+            }
+        }
+    }
     void emit(const Operation& op, const Export& f) {
+        if (stage == Program::vs && (f.target == 13 || f.target == 14)) {
+            return positionDistances(op, f);
+        }
         if (f.target == 9) {
             return nullExport(op, f);
         }
@@ -5616,6 +6253,9 @@ struct Emitter : DescriptorIndices {
                 signature += format("r.p{0}=u.p{0}+v.p{0}-r.p{0};\n", i);
             }
         }
+        for (unsigned i = 0; i < vertexClipCount; ++i) {
+            signature += format("r.clip[{0}]=u.clip[{0}]+v.clip[{0}]-r.clip[{0}];\n", i);
+        }
         return signature + "return r;}\n";
     }
     string textureArguments(bool annotations) const {
@@ -5691,6 +6331,9 @@ struct Emitter : DescriptorIndices {
             throw Error("incomplete position");
         }
         string signature = "struct Raster{float4 position [[position]];\n";
+        if (vertexClipCount) {
+            signature += format("float clip[{}] [[clip_distance]];\n", vertexClipCount);
+        }
         for (unsigned i = 0; i < 32; ++i) {
             if ((result.parameters >> i) & 1) {
                 signature += format("float4 p{0} [[user(locn{0})]];\n", i);
@@ -5853,6 +6496,7 @@ struct Emitter : DescriptorIndices {
             inputs.emplace(b.value, b.reg);
             if (b.reg == 126 || b.reg == 127) {
                 coverage[b.value] = false;
+                recordMask(b.value, b.reg == 127);
             }
         }
     }
@@ -5907,12 +6551,10 @@ struct Emitter : DescriptorIndices {
         prepareRasterInputs();
         loopCounters();
         emitBlocks();
+        emitBallots();
         finalizeTables();
         result.source = "#include <metal_stdlib>\nusing namespace metal;\n";
-        result.source += byteLoads;
-        if (result.globalMemory) {
-            result.source += guestMemory;
-        }
+        appendResources(result);
         result.source += codeTable(stageCode);
         result.source += R"(
 uint packRtz(float2 x){
@@ -8058,10 +8700,6 @@ struct Compute : DescriptorIndices {
             return format("uint(max(min({0},{1}),min(max({0},{1}),{2})))", word(0), word(1),
                           word(2));
         }
-        if (n == "v_ffbh_i32" || n == "v_ffbh_u32") {
-            auto bits = n == "v_ffbh_u32" ? src(0) : format("({0}^(0u-({0}>>31u)))", src(0));
-            return format("({0}==0u?~0u:clz({0}))", bits);
-        }
         return laneBits(n, f);
     }
     void relativeMove(const Operation& op, const VectorAlu& f) {
@@ -8116,6 +8754,13 @@ struct Compute : DescriptorIndices {
         plainVector(op, f, n);
     }
     void plainVector(const Operation& op, const VectorAlu& f, Name n) {
+        if (n == "v_add_f64" || n == "v_cvt_f32_f64") {
+            auto expr = doubleResult(values, op, f, [](Operand src) { return operand(src); });
+            if (n == "v_cvt_f32_f64") {
+                return store(f.dst, expr);
+            }
+            return split64(f.dst, expr);
+        }
         if (f.mode != VectorAlu::plain || f.carry || (f.select && !narrowComparison(n)) ||
             f.modifier > 3) {
             throw Error(format("compute vector modifiers {} mode={} carry={} select={} mod={}", n,
@@ -8519,6 +9164,10 @@ struct Compute : DescriptorIndices {
         lines += "}\n";
     }
     void scalarImmediate(Name n, const ScalarAlu& f) {
+        if (n == "s_round_mode") {
+            lines += setRounding(f);
+            return;
+        }
         if (n == "s_lshl_b64" || n == "s_lshr_b64") {
             auto value =
                 format("((ulong({})<<32u)|ulong({})){}({}&63u)", word(f.src[0], 1),
@@ -9330,97 +9979,34 @@ struct Compute : DescriptorIndices {
         }
         lines += "}\n";
     }
-    void storeWords(const BufferAccess& f, unsigned at, const string& offset) {
-        // lower.rs rawBufferStore.i32: EXEC guards the store, not address
-        // generation on other lanes. Offsets and limits are view-relative.
-        lines += format("if(active){{ulong base={};\n", offset);
-        for (unsigned k = 0; k < f.data.words; ++k) {
-            lines += format("write32(b{0},ranges[2*{0}],base+{1}u,{2});\n", at, 4 * k,
-                            operand(f.data, k));
-        }
-        lines += "}\n";
-    }
-    void atomicBuffer(Name n, const BufferAccess& f, unsigned at, const string& offset) {
-        // lower.rs buffer atomics: the returned VGPR is the old value only
-        // for GLC, and compare-exchange takes (replacement, expected).
-        static const std::unordered_map<Name, unsigned> operations = {
-            {"buffer_atomic_add", 0},  {"buffer_atomic_or", 2},     {"buffer_atomic_smin", 4},
-            {"buffer_atomic_smax", 5}, {"buffer_atomic_umin", 6},   {"buffer_atomic_umax", 7},
-            {"buffer_atomic_swap", 8}, {"buffer_atomic_cmpswap", 9}};
-        auto op = operations.find(n);
-        if (op == operations.end()) {
-            throw Error(string(n));
-        }
-        auto value = operand(f.data);
-        auto expected = n == "buffer_atomic_cmpswap" ? operand(f.data, 1) : "0u";
-        auto assign = f.cache.glc ? value + "=" : "";
-        lines += format("if(active){0}atomic32(b{1},ranges[2*{1}],{2},{3},{4},{5}u);\n", assign, at,
-                        offset, value, expected, op->second);
-    }
     void writeBuffer(Name n, const BufferAccess& f, unsigned at, const string& offset) {
         result.writableBuffers |= uint64_t{1} << at;
         if (options.additional & 8192u) {
             checkedByHost();
         }
-        if (n.starts_with("buffer_store_dword")) {
-            return storeWords(f, at, offset);
+        if (n.starts_with("buffer_store_format_")) {
+            return storeFormatted(n, f, at, offset);
         }
-        if (n == "buffer_store_short" || n == "buffer_store_byte") {
-            lines += format("if(active)writeSubword(b{0},ranges[2*{0}],{1},{2},{3}u);\n", at,
-                            offset, operand(f.data), n == "buffer_store_short" ? 2 : 1);
+        auto data = [&](unsigned k) { return operand(f.data, k); };
+        if (n.starts_with("buffer_atomic_")) {
+            auto assign = f.cache.glc ? data(0) + "=" : "";
+            lines += "if(active)" + assign + bufferAtomicCall(n, at, offset, data) + ";\n";
             return;
         }
-        if (n.starts_with("buffer_atomic_")) {
-            return atomicBuffer(n, f, at, offset);
-        }
-        if (!n.starts_with("buffer_store_format_")) {
-            throw Error(string(n));
-        }
-        storeFormatted(n, f, at, offset);
+        lines += "if(active)" + rawBufferStore(n, at, offset, f.data.words, data);
     }
     void storeFormatted(Name n, const BufferAccess& f, unsigned at, const string& offset) {
-        bool zero = (f.soffset.kind == Operand::constant && f.soffset.value == 128) ||
-                    (f.soffset.kind == Operand::scalar && f.soffset.value == 125);
-        if (f.offen || f.offset || !zero) {
-            throw Error("a typed buffer store at an offset");
-        }
         result.formatted |= uint64_t{1} << at;
         result.typedUnchecked = nativeOptions().typedUnchecked || options.secondUnchecked ||
                                 result.fixedReads.has_value();
-        // lower.rs: typed stores write a full element; channels missing
-        // from the opcode are zero. D16 packs two values per VGPR, low first.
-        bool d16 = n.contains("_d16_");
-        auto count = n.size() - n.rfind('_') - 1;
-        std::array<string, 4> words{"0u", "0u", "0u", "0u"};
-        for (unsigned i = 0; i < count; ++i) {
-            words.at(i) = d16 ? format("(({}>>{}u)&65535u)", operand(f.data, i / 2), 16 * (i % 2))
-                              : operand(f.data, i);
-        }
         lines +=
-            format("if(active)storeFormat(b{0},ranges[2*{0}],{1},uint4({2},{3},{4},{5}),{6});\n",
-                   at, offset, words[0], words[1], words[2], words[3], d16);
+            "if(active)" + typedStore(n, f, at, offset, [](Operand src) { return operand(src); });
     }
     void loadFormatted(Name n, const BufferAccess& f, unsigned at, const string& offset) {
         result.formatted |= uint64_t{1} << at;
-        lines +=
-            format("if(active){{uint4 components=fetch(b{0},ranges[2*{0}],{1});\n", at, offset);
-        bool d16 = n.contains("_d16_");
-        if (d16) {
-            // Integer views supply raw low halves. Otherwise convert each
-            // float component to binary16 before packing the result.
-            lines += format("uint mode=ranges[2*{}].w>>16u;\n", at);
-            lines += "if(mode==1u||mode==2u)components&=65535u;else "
-                     "components=uint4(as_type<ushort4>(half4(as_type<float4>(components))));\n";
-        }
-        auto count = n.size() - n.rfind('_') - 1;
-        for (unsigned k = 0; k < f.data.words; ++k) {
-            unsigned lo = d16 ? 2 * k : k;
-            auto word = format("components[{}]", lo);
-            if (d16 && lo + 1 < count) {
-                word += format("|(components[{}]<<16u)", lo + 1);
-            }
-            store(f.data, word, k);
-        }
+        lines += "if(active){";
+        typedLoad(n, f, at, offset, "components", lines,
+                  [&](unsigned k, const string& word) { store(f.data, word, k); });
         lines += "}\n";
     }
     // A selected descriptor may feed a buffer or an image. Branch at the
@@ -9495,11 +10081,8 @@ struct Compute : DescriptorIndices {
     }
     void rawBufferRead(Name n, const BufferAccess& f, unsigned at, const string& offset,
                        bool fixed) {
-        if (n.contains("_d16")) {
-            throw Error("buffer addressing mode");
-        }
-        if (n == "buffer_load_ushort") {
-            return store(f.data, format("read16(b{0},ranges[2*{0}],{1})", at, offset));
+        if (auto word = narrowLoad(n, at, offset)) {
+            return store(f.data, *word);
         }
         if (n.starts_with("buffer_load_dword")) {
             for (unsigned k = 0; k < f.data.words; k++) {
@@ -9511,10 +10094,13 @@ struct Compute : DescriptorIndices {
             return;
         }
         if (n.starts_with("tbuffer_load_format_")) {
-            auto fields = TypedFormat::decode(f.format);
-            for (unsigned k = 0; k < f.data.words; k++) {
-                store(f.data, fields.channel(at, offset, k), k);
-            }
+            // The address and destination may alias. Read it once before
+            // writing either half of a multi-register load.
+            lines += format("{{ulong elementAddress={};\n", offset);
+            TypedFormat::decode(f.format).load(
+                n, at, "elementAddress",
+                [&](unsigned k, const string& word) { store(f.data, word, k); });
+            lines += "}\n";
             return;
         }
         throw Error(string(n));
@@ -9527,37 +10113,29 @@ struct Compute : DescriptorIndices {
         }
         return f.a16 ? format("(({}>>{}u)&65535u)", word, 16 * (k % 2)) : word;
     }
-    static string coordinates(const ImageAccess& f, bool sample) {
-        unsigned dimensions = f.dim == 5 ? 2 : f.dim + 1;
-        string text = sample ? "float" : "uint";
-        if (dimensions > 1) {
-            text += std::to_string(dimensions);
-        }
-        text += '(';
-        for (unsigned k = 0; k < dimensions; k++) {
-            if (k) {
-                text += ',';
-            }
-            text += component(f, k, sample);
-        }
-        text += ')';
-        if (f.dim == 5) {
-            auto slice = component(f, 2, sample);
-            text += sample ? format(",toUnsigned(rint({}))", slice) : "," + slice;
-        }
-        return text;
-    }
-    static string computeAddress(unsigned kind, const ImageAccess& f, bool gather, bool sample) {
-        if (gather) {
+    static string computeAddress(const Operation& op, const ImageBinding& image,
+                                 const ImageAccess& f, unsigned tex) {
+        auto name = op.machine.name();
+        if (gathers(name) || comparisonSample(name)) {
             return {};
         }
-        if (kind == ImageBinding::cube || kind == ImageBinding::cubeArray) {
-            if (!sample) {
-                throw Error("non-sampled cube");
-            }
-            return cubeCoords(kind, [&](unsigned i) { return component(f, i, true); });
+        if (image.sampled) {
+            SampleAddress address{f, firstCoord(name, f)};
+            return address.spatial(image.dimension, format("tex{}", tex), false,
+                                   [](Operand a) { return operand(a); });
         }
-        return coordinates(f, sample);
+        if (f.dim == 3) {
+            throw Error("non-sampled cube");
+        }
+        auto word = [&](unsigned i) { return component(f, i, false); };
+        if (singleAxis(f.dim)) {
+            return singleAxisCoords(f.dim, false, word);
+        }
+        if (f.dim == 2) {
+            return format("uint3({},{},{})", word(0), word(1), word(2));
+        }
+        auto xy = format("uint2({},{})", word(0), word(1));
+        return f.dim == 5 ? xy + "," + word(2) : xy;
     }
     string quadSample(const Operation& op, const ImageAccess& f, unsigned tex,
                       const string& coords) {
@@ -9565,9 +10143,15 @@ struct Compute : DescriptorIndices {
         bool tiled = (width == 8 && (height == 4 || height == 8) && depth == 1) ||
                      (width == 4 && height == 4 && depth == 2);
         // The reference only synthesizes gradients for tiled 2D groups.
-        if (stage.stage == Program::cs && height == 1 && depth == 1 && !f.unorm) {
+        auto offset = sampleOffset(op, f);
+        bool biased = sampleBase(op.machine.name()) == "image_sample_b";
+        auto bias = biased ? SampleAddress{f, firstCoord(op.machine.name(), f)}.bias(
+                                 [](Operand a) { return operand(a); })
+                           : string{};
+        if (stage.stage == Program::cs && height == 1 && depth == 1) {
             return format("tex{}.sample(smp{},{})", tex,
-                          imageSampler(op, f, result, literals, lines), coords);
+                          imageSampler(op, f, result, literals, lines),
+                          coords + (biased ? format(",level(max({},0.f))", bias) : "") + offset);
         }
         if (stage.stage != Program::cs || f.dim != 1 || !tiled) {
             throw Error("image_sample");
@@ -9577,20 +10161,26 @@ struct Compute : DescriptorIndices {
         auto id = op.machine.offset;
         auto samp = imageSampler(op, f, result, literals, lines);
         lines += format("float2 uv{}={};\n", id, coords);
-        if (f.unorm) {
-            lines += format("uv{0}/=float2(tex{1}.get_width(),tex{1}.get_height());\n", id, tex);
-        }
         lines += format("ushort tile{0}=ushort(tid&{1}u);\n"
                         "float2 origin{0}=simd_shuffle(uv{0},tile{0});\n"
                         "float2 dx{0}=simd_shuffle(uv{0},ushort(tile{0}|1u))-origin{0};\n"
                         "float2 dy{0}=simd_shuffle(uv{0},ushort(tile{0}|{2}u))-origin{0};\n",
                         id, 31u & ~(width | 1u), width);
-        return format("tex{0}.sample(smp{1},uv{2},gradient2d(dx{2},dy{2}))", tex, samp, id);
+        if (biased) {
+            lines +=
+                format("float scale{0}=exp2({1});dx{0}*=scale{0};dy{0}*=scale{0};\n", id, bias);
+        }
+        return format("tex{0}.sample(smp{1},uv{2},gradient2d(dx{2},dy{2}){3})", tex, samp, id,
+                      offset);
     }
-    string imageValue(const Operation& op, const ImageAccess& f, unsigned tex, unsigned dimension,
-                      const string& coords) {
-        auto n = op.machine.name();
-        if (n == "image_sample") {
+    ImageInfo computeInfo(const ImageBinding& image, unsigned tex) {
+        return viewInfo(result, tex, indexed(image.origin) ? heapSlot(image.origin) : string{});
+    }
+    string imageValue(const Operation& op, const ImageAccess& f, unsigned tex,
+                      const ImageBinding& image, const string& coords) {
+        auto dimension = image.dimension;
+        auto n = sampleBase(op.machine.name());
+        if (n == "image_sample" || n == "image_sample_b") {
             return quadSample(op, f, tex, coords);
         }
         if (comparisonSample(n) && n != "image_sample_c") {
@@ -9599,26 +10189,33 @@ struct Compute : DescriptorIndices {
                                 dimension, [](Operand src) { return operand(src); });
         }
         if (n == "image_load_mip") {
-            auto mip = component(f, f.dim == 5 ? 3 : f.dim + 1, false);
+            auto mip = component(f, coordinateCount(f.dim), false);
             return format("tex{}.read({},{})", tex, coords, mip);
         }
         if (n == "image_load") {
             return format("tex{}.read({})", tex, coords);
         }
         if (gathers(n)) {
-            return gatherTexels(f, tex, imageSampler(op, f, result, literals, lines),
-                                n.ends_with("_o"), [](Operand src) { return operand(src); });
-        }
-        if ((n != "image_sample_lz" && n != "image_sample_l") || f.unorm) {
-            throw Error(string(n));
+            return gatherTexels(f, format("tex{}", tex),
+                                format("smp{}", imageSampler(op, f, result, literals, lines)),
+                                dimension, op.machine.name().ends_with("_o"),
+                                [](Operand src) { return operand(src); });
         }
         auto samp = imageSampler(op, f, result, literals, lines);
-        // Metal 1D textures have only the base level.
-        if (dimension == 0) {
-            return format("tex{}.sample(smp{},{})", tex, samp, coords);
+        SampleAddress address{f, firstCoord(op.machine.name(), f)};
+        auto read = [](Operand a) { return operand(a); };
+        string modifier;
+        if (n == "image_sample_d" || n == "image_sample_d_cl") {
+            modifier = address.gradient(op.machine.name(), dimension, format("tex{}", tex), read);
+        } else if (explicitLevel(n)) {
+            auto lod =
+                n == "image_sample_lz" ? "0.0f" : address.coord(coordinateCount(f.dim), read);
+            modifier = format(",level({})", computeInfo(image, tex).level(lod));
+        } else {
+            throw Error(string(n));
         }
-        auto lod = n == "image_sample_lz" ? "0.0f" : component(f, f.dim >= 3 ? 3 : f.dim + 1, true);
-        return format("tex{}.sample(smp{},{},level({}))", tex, samp, coords, lod);
+        return format("tex{}.sample(smp{},{}{}{})", tex, samp, coords, modifier,
+                      sampleOffset(op, f));
     }
     std::unordered_set<unsigned> readWrites;
     unsigned imageSlot(ImageBinding image) {
@@ -9687,19 +10284,9 @@ float4 gatherLevel(texture2d<float> tex,float2 uv,float lod,uint offset,uint cha
     return values;
 }
 )";
-    void dimensions(const ImageAccess& f, unsigned n, unsigned kind) {
-        // lower.rs image_get_resinfo: the first address is a mip, not X.
-        // An absent dimension is one; only selected channels consume VGPRs.
-        auto tex = format("tex{}", n);
-        lines += format("if(active){{uint mip={};uint levels={}.get_num_mip_levels();",
-                        component(f, 0, false), tex);
-        auto size = [&](Name axis) { return format("(mip<levels?{}.get_{}(mip):0u)", tex, axis); };
-        std::array<string, 4> shape{size("width"), kind ? size("height") : "1u", "1u", "levels"};
-        if (kind == 2) {
-            shape[2] = size("depth");
-        } else if (kind == 5 || kind == ImageBinding::cubeArray) {
-            shape[2] = tex + ".get_array_size()";
-        }
+    void dimensions(const ImageAccess& f, unsigned n, const ImageBinding& image) {
+        lines += format("if(active){{uint mip={};", component(f, 0, false));
+        auto shape = viewShape(computeInfo(image, n), n, image.dimension, "mip");
         unsigned dst = 0;
         for (unsigned k = 0; k < 4; ++k) {
             if ((f.dmask >> k) & 1u) {
@@ -9717,10 +10304,10 @@ float4 gatherLevel(texture2d<float> tex,float2 uv,float lod,uint offset,uint cha
             if (f.cache.glc || op != "image_atomic_umax") {
                 throw Error("wide image atomic result");
             }
-            lines +=
-                "if(active)" +
-                wideImageMaximum(result, n, coords, low, operand(f.data, 1), "(tid&31u)", f.dim) +
-                "\n";
+            lines += "if(active)" +
+                     wideImageMaximum(result, n, coords, low, operand(f.data, 1), "(tid&31u)",
+                                      metalDimension(f.dim)) +
+                     "\n";
             return;
         }
         auto call = format("tex{}.atomic_fetch_{}({},uint4({},0u,0u,0u))", n,
@@ -9739,19 +10326,42 @@ float4 gatherLevel(texture2d<float> tex,float2 uv,float lod,uint offset,uint cha
             return gatherLevel(op, f, n);
         }
         if (op.machine.name() == "image_get_resinfo") {
-            return dimensions(f, n, image.dimension);
+            return dimensions(f, n, image);
         }
-        bool gather = gathers(op.machine.name());
-        auto coords = computeAddress(image.dimension, f, gather, image.sampled);
+        auto coords = computeAddress(op, image, f, n);
+        if (volumeAccess(f) && !image.sampled) {
+            return volumeOperation(op, f, image, n, coords);
+        }
+        imageAccess(op, f, image, n, coords);
+    }
+    void volumeOperation(const Operation& op, const ImageAccess& f, const ImageBinding& image,
+                         unsigned n, const string& coords) {
+        auto info = computeInfo(image, n);
+        lines += format(
+            "{{uint3 pos={};uint2 "
+            "bounds=volumeBounds({},tex{}.get_depth());if(pos.z<bounds.y){{pos.z+=bounds.x;\n",
+            coords, info.volumeWord(), n);
+        imageAccess(op, f, image, n, "pos");
+        if (!image.writable || (image.atomic && f.cache.glc)) {
+            lines += "}else{\n";
+            for (unsigned k = 0; k < f.data.words; k++) {
+                store(f.data, "0u", k);
+            }
+        }
+        lines += "}}\n";
+    }
+    void imageAccess(const Operation& op, const ImageAccess& f, const ImageBinding& image,
+                     unsigned n, const string& coords) {
         if (image.atomic) {
             return atomicPixel(op.machine.name(), f, n, coords, image.wideAtomic);
         }
         if (image.writable) {
             return writePixels(f, n, coords);
         }
-        auto pixel = imageValue(op, f, n, image.dimension, coords);
+        auto pixel = imageValue(op, f, n, image, coords);
         lines += format("if(active){{float4 pixel={};\n", pixel);
-        imageResults(f, gather, "pixel", [&](unsigned k, const string& x) { store(f.data, x, k); });
+        imageResults(f, gathers(op.machine.name()), "pixel",
+                     [&](unsigned k, const string& x) { store(f.data, x, k); });
         lines += "}\n";
     }
     // emit/lower/bvh.rs: one node per instruction. The guest shader owns
@@ -9882,11 +10492,12 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
                         vector(start + 1), vector(start + 4), vector(start + 7));
         writeNode(f);
     }
-    void emit(const Operation& op, const ImageAccess& f) {
+    void emit(const Operation& op, ImageAccess f) {
+        imageMask(op.machine.name(), f);
         if (!f.tfe && !f.lwe && op.machine.name().starts_with("image_bvh")) {
             return intersectRay(f, op.machine.name() == "image_bvh64_intersect_ray");
         }
-        if (f.tfe || f.lwe || (f.dim > 3 && f.dim != 5)) {
+        if (f.tfe || f.lwe || f.dim > 5) {
             throw Error("image dimensions or format");
         }
         auto n = op.machine.name();
@@ -9909,19 +10520,8 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         lines += "}\n";
     }
     void writePixels(const ImageAccess& f, unsigned n, const string& coords) {
-        lines += "if(active){float4 pixel=0.0f;\n";
-        unsigned next = 0;
-        for (unsigned i = 0; i < 4; i++) {
-            if (!(f.dmask & (1u << i))) {
-                continue;
-            }
-            auto word = operand(f.data, f.d16 ? next / 2 : next);
-            auto value =
-                f.d16 ? format("float(as_type<half2>({})[{}])", word, next % 2) : real(word);
-            lines += format("pixel[{}]={};\n", i, value);
-            ++next;
-        }
-        lines += format("tex{}.write(pixel,{});}}\n", n, coords);
+        auto pixel = storeTexel(f, [&](unsigned k) { return operand(f.data, k); });
+        lines += format("if(active)tex{}.write({},{});\n", n, pixel, coords);
     }
     template <typename T> void emit(const Operation& op, const T&) {
         throw Error(string(op.machine.name()));
@@ -10045,7 +10645,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         }
         string decl = "struct Raster{float4 position [[position]];\n";
         if (auto n = std::popcount(stage.mesh.clip & 255u)) {
-            decl += format("float clip [[clip_distance]][{}];\n", n);
+            decl += format("float clip[{}] [[clip_distance]];\n", n);
         }
         for (unsigned k = 0; k < 32; k++) {
             if (result.parameters & (1u << k)) {
@@ -10462,10 +11062,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         result.source = R"(#include <metal_stdlib>
 using namespace metal;
 )";
-        result.source += byteLoads;
-        if (result.globalMemory) {
-            result.source += guestMemory;
-        }
+        appendResources(result);
         if (usesBvh) {
             result.source += bvhNodes;
         }

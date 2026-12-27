@@ -127,6 +127,7 @@ class Host {
     const char* importName(uint64_t target) const;
     using Fallback = int (*)(GuestCpu&, uint64_t target, uint64_t caller);
     void setFallback(Fallback fallback);
+    void trackTranslation(uint64_t base, std::string stem, std::filesystem::path seeds);
     size_t unresolvedCount() const;
     // These cells and the two byte arrays must outlive concurrent guest accesses.
     void setDescriptorMarks(const GuestDescriptorMarks* marks);

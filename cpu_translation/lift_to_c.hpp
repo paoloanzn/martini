@@ -31,8 +31,13 @@ LiftDiagnostics inspectLift(std::span<const Fragment> parts, const RecoveryTarge
 struct Coverage {
     size_t total = 0, lifted = 0, instructions = 0, additional = 0;
     std::map<std::string, size_t> failures;
+    std::map<uint32_t, std::string> findings;
     size_t descriptorStores = 0;
 };
+struct LiftOptions {
+    std::span<const uint32_t> seeds{};
+    bool validate = false, checkOnly = false, innerOnly = false;
+};
 Coverage translate(const xbox::Image& image, std::span<const xbox::Function> functions,
-                   std::ostream* output, bool innerOnly = false);
+                   std::ostream* output, LiftOptions options = {});
 } // namespace martini::cpu

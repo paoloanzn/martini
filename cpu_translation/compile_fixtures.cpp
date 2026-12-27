@@ -105,6 +105,51 @@ void verifySwitches() {
     test.code(0x120d, {0x0f, 0xb7, 0x04, 0x8a, 0x48, 0x01, 0xd0, 0xff, 0xe0});
     verify(0x1243);
 }
+void verifyImageChecks() {
+    DiscoveryImage test;
+    test.code(0x1100, {0xe8, 0x3b, 0, 0, 0, 0xc3}); // call 1140; ret
+    test.code(0x1140, {0xc3});
+    test.code(0x1160, {0x90, 0x90, 0xc3});
+    auto image = martini::xbox::Image::parse(test.bytes);
+    using martini::xbox::Function;
+    auto check = [&](std::initializer_list<Function> functions,
+                     std::span<const uint32_t> seeds = {}) {
+        return martini::cpu::translate(image, functions, nullptr,
+                                       {.seeds = seeds, .checkOnly = true})
+            .findings;
+    };
+    const Function caller{0x1100, 0x1106}, callee{0x1140, 0x1141};
+    constexpr uint32_t invalid[]{0x4000};
+    if (!check({caller, callee}).empty() || !check({caller}).contains(callee.begin) ||
+        !check({callee}, invalid).contains(invalid[0]) ||
+        !check({{0x1160, 0x1161}}).contains(0x1161) ||
+        !check({{0x1160, 0x1163}, {0x1161, 0x1163}}).contains(0x1161)) {
+        throw std::runtime_error("unexpected whole-image validation result");
+    }
+}
+void verifyAdjacentSwitches() {
+    DiscoveryImage test;
+    // Two tables with different relative bases sit next to each other. The
+    // second table's address is saved in RBX across a call and restored.
+    test.code(0x1100, {0x48, 0x8d, 0x15});
+    test.put(0x1103, 0x2300 - 0x1107);
+    test.code(0x1107, {0x48, 0x63, 4, 0x8a, 0x48, 1, 0xd0, 0xff, 0xe0});
+    test.code(0x1110, {0x48, 0x8d, 0x15});
+    test.put(0x1113, 0x2308 - 0x1117);
+    test.code(0x1117, {0x48, 0x89, 0xd3, 0xe8, 0,    0,    0, 0,    0x48, 0x89,
+                       0xda, 0x48, 0x63, 4,    0x8a, 0x48, 1, 0xd0, 0xff, 0xe0});
+    test.code(0x1130, {0xc3, 0xc3, 0xc3, 0xc3});
+    test.put(0x2300, 0x1130u - 0x2300);
+    test.put(0x2304, 0x1131u - 0x2300);
+    test.put(0x2308, 0x1132u - 0x2308);
+    test.put(0x230c, 0x1133u - 0x2308);
+    auto image = martini::xbox::Image::parse(test.bytes);
+    auto targets = martini::cpu::recoveryTargets(image, {0x1100, 0x1134}, {});
+    if (targets.cases[0x110e] != std::vector<uint32_t>{0x1130, 0x1131} ||
+        targets.cases[0x1129] != std::vector<uint32_t>{0x1132, 0x1133}) {
+        throw std::runtime_error("adjacent switch tables overlapped or lost a saved base");
+    }
+}
 void verifySplitSwitch() {
     // Synthetic MSVC layout: the bounded dispatch, cases and final return are
     // separate chained .pdata entries. The table tails the last range.
@@ -520,8 +565,18 @@ void simdFixtures(std::ostream& out) {
     // Signed high product clamped between two vectors, with upper YMM cleared.
     emit(out, 0x2960,
          {0xc5, 0xf1, 0xe5, 0xc2, 0xc5, 0xf9, 0xee, 0xc3, 0xc5, 0xf9, 0xea, 0xc4, 0xc3});
+    // AVX-512VL qword extrema, unmasked register and memory sources.
+    emit(out, 0x2970, {0x62, 0xf2, 0xf5, 0x28, 0x39, 0xc2, 0xc3});
+    emit(out, 0x2980, {0x62, 0xf2, 0xf5, 0x08, 0x3f, 0xc2, 0xc3});
+    emit(out, 0x2990, {0x62, 0xf2, 0xf5, 0x28, 0x3b, 0x01, 0xc3});
+    emit(out, 0x29a0, {0x62, 0xf2, 0xf5, 0x08, 0x3d, 0x01, 0xc3});
+    // CVTTSD2SI, CVTSD2SI, CVTTSS2SI, CVTSS2SI with no XMM operands.
+    emit(out, 0x29b0, {0xf2, 0x48, 0x0f, 0x2c, 1, 0xc3});
+    emit(out, 0x29c0, {0xf2, 0x48, 0x0f, 0x2d, 1, 0xc3});
+    emit(out, 0x29d0, {0xf3, 0x0f, 0x2c, 1, 0xc3});
+    emit(out, 0x29e0, {0xf3, 0x0f, 0x2d, 1, 0xc3});
     out << "const GuestEntry simd[]={";
-    for (unsigned i = 0x2800; i <= 0x2960; i += 16) {
+    for (unsigned i = 0x2800; i <= 0x29e0; i += 16) {
         out << "{" << i << ",fn_" << i << "},";
     }
     out << "};\n";
@@ -566,6 +621,8 @@ void generate(std::ostream& out) {
     verifyContinuations();
     recoveryFixtures(out);
     verifySwitches();
+    verifyAdjacentSwitches();
+    verifyImageChecks();
     verifySplitSwitch();
     verifyImageLoads();
     verifyDescriptorCopy();

@@ -28,6 +28,7 @@ class SubmitJobs {
     explicit SubmitJobs(Options options = Options::launch()) : options_(options) {}
     ~SubmitJobs();
     bool send(Kind kind, std::function<void()> run);
+    bool tryResume(std::function<void()> run);
     void flush();
     void finish();
 
@@ -268,6 +269,35 @@ class QueueDependencies {
     uint64_t pollInternal();
     static void noteWrite(id<MTLCommandBuffer> command, uint64_t address, uint64_t bytes,
                           std::optional<uint8_t> fill = {});
+    struct WriteRange {
+        uint64_t address, bytes;
+        std::optional<uint8_t> fill{};
+        std::optional<uint64_t> value{};
+    };
+    // All parts of a list are visible to the scheduler before its first draw.
+    // Only the submit thread may resolve descriptors or create a command.
+    using Points = std::vector<MetalFence::Point>;
+    // Pieces, distinct slots, changes, newly named slots, missed images,
+    // and changes seen only after the consumer had already completed.
+    using LateCounts = std::array<uint64_t, 6>;
+    using Inspect = std::function<LateCounts(bool)>;
+    bool verifyHeld(id<MTLCommandQueue> queue, std::span<const MetalFence::Point> points) const;
+    LateCounts lateCounts() const;
+    struct Encoded {
+        id<MTLCommandBuffer> command = nil;
+        std::function<bool()> present{};
+        std::function<void()> recover{};
+        Inspect verify{};
+    };
+    struct Segment {
+        std::vector<MemoryPoint> waits;
+        std::vector<WriteRange> writes;
+        std::function<Encoded(std::span<const MetalFence::Point>)> encode;
+        std::function<bool()> warm{};
+        Points points{};
+    };
+    void schedule(SubmitJobs& jobs, id<MTLCommandQueue> queue, std::vector<Segment> pieces,
+                  const Ticket& unmade = {});
     struct Hold {
         id<MTLCommandQueue> queue;
         Kind kind;
@@ -302,6 +332,7 @@ class QueueDependencies {
     std::function<uint64_t()> counter_;
     struct Pending {
         id<MTLSharedEvent> event;
+        __weak id<MTLCommandBuffer> command;
         MemoryPoint point;
         std::function<bool()> action;
     };
@@ -320,6 +351,7 @@ class QueueDependencies {
         id<MTLCommandQueue> signalQueue = nil;
         MetalFence::Point signalPoint{};
         uint64_t retryAt = 0;
+        std::shared_ptr<Segment> segment{};
         bool matches(const QueueDependencies& dependencies) const;
     };
     struct Held {
@@ -334,7 +366,11 @@ class QueueDependencies {
     void traceHold(const Step& step, size_t depth, uint64_t elapsed, bool ok, bool broken) const;
     bool armSignal(Step& step);
     bool tryLower(Held& queue);
-    void enqueue(id<MTLCommandQueue> queue, Step step);
+    void enqueue(id<MTLCommandQueue> queue, Step step, const Ticket& unmade = {});
+    void drainSegments(bool posted);
+    void finishSegment(const std::shared_ptr<Segment>& segment, Encoded result);
+    void releaseWork(std::unique_lock<std::mutex>& lock);
+    void warmHeld();
     void issue(const Step& step, bool first = true);
     bool test(const MemoryPoint& point) const;
     void wake();
@@ -349,7 +385,11 @@ class QueueDependencies {
     bool closed_ = false;
     std::atomic_bool failed_ = false;
     void run();
+    struct TimerGuard;
+    void notifyTimer();
     void pumpTimer();
+    void waitTimer(unsigned micros);
+    bool tickTimer(unsigned& delay);
     bool ready(Pending& item);
 
   public:
@@ -361,6 +401,8 @@ class QueueDependencies {
     ~QueueDependencies();
     bool encode(id<MTLCommandBuffer> command, const MemoryPoint& point,
                 std::function<bool()> action = {});
+    void abandon(id<MTLCommandBuffer> command);
+    void writeTitle(uint64_t address, size_t bytes, uint64_t value);
     void ordered(id<MTLCommandQueue> queue, std::function<bool()> action);
     void submit(id<MTLCommandBuffer> command, std::span<const MemoryPoint> waitAfter = {},
                 std::function<void()> prepare = {});

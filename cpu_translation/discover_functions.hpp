@@ -21,6 +21,23 @@ InnerEntries innerEntries(const xbox::Image& image, std::span<const xbox::Functi
 struct RecoveryTargets {
     std::vector<uint32_t> continuations;
     std::map<uint32_t, std::vector<uint32_t>> cases;
+    struct Table {
+        uint32_t begin, end;
+        bool bounded;
+    };
+    std::vector<Table> data{};
+    std::set<uint32_t> boundedJumps{};
+    bool overlapsTable(uint32_t pc, uint32_t next, bool bounded) const {
+        return std::ranges::any_of(data, [&](auto range) {
+            return (!bounded || range.bounded) && pc < range.end && next > range.begin;
+        });
+    }
+    void appendBounded(std::vector<uint32_t>& wanted) const {
+        for (auto pc : boundedJumps) {
+            const auto& labels = cases.at(pc);
+            wanted.insert(wanted.end(), labels.begin(), labels.end());
+        }
+    }
 };
 std::vector<uint32_t> landingPads(const xbox::Image& image, const xbox::Function& owner);
 RecoveryTargets recoveryTargets(const xbox::Image& image, const xbox::Function& owner,
