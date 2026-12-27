@@ -6,6 +6,7 @@
 #include <cstring>
 #include <set>
 #include <thread>
+#include <tuple>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -698,8 +699,10 @@ struct Job {
     uint64_t seq;
     Request request;
     std::shared_ptr<File> file;
+    uint64_t order = 0;
     uint64_t staging() const {
-        return file && (request.flags & 31) ? request.length : 0;
+        constexpr auto buffered = pageDestination | zlibFlag | bcpackMask;
+        return file && (request.flags & buffered) ? request.length : 0;
     }
 };
 struct Marker {
@@ -712,23 +715,41 @@ struct Lane {
     int priority = 0;
     uint64_t next = 0, submitted = 0, explicitEnd = 0, clock = 0;
     bool closed = false;
-    std::deque<Job> jobs;
+    // A half-full queue releases ordinary reads; page lists are populated
+    // by the guest immediately before explicit Submit. Keep them separate
+    // so an unready page never stalls a later ordinary read in the batch.
+    std::deque<Job> jobs, pages;
     std::deque<Marker> markers;
     std::set<uint64_t> running;
     std::map<uint64_t, uint32_t> errors;
     size_t count() const {
-        return jobs.size() + running.size() + markers.size();
+        return jobs.size() + pages.size() + running.size() + markers.size();
     }
-    bool ready() const {
-        if (jobs.empty() || jobs.front().seq >= submitted) {
-            return false;
+    std::deque<Job>& nextQueue() {
+        if (!pages.empty() && pages.front().seq < explicitEnd &&
+            (jobs.empty() || pages.front().seq < jobs.front().seq)) {
+            return pages;
         }
-        return !(jobs.front().request.flags & pageDestination) || jobs.front().seq < explicitEnd;
+        return jobs;
+    }
+    bool ready() {
+        auto& queue = nextQueue();
+        return !queue.empty() && queue.front().seq < submitted;
+    }
+    void sequence(uint64_t firstOrder) {
+        for (auto* queue : {&jobs, &pages}) {
+            for (auto it = queue->rbegin(); it != queue->rend() && it->seq >= submitted; ++it) {
+                it->order = firstOrder + (it->seq - submitted);
+            }
+        }
     }
     void flush() {
         while (!markers.empty() && markers.front().seq < submitted) {
             auto& marker = markers.front();
             if (!jobs.empty() && jobs.front().seq < marker.seq) {
+                return;
+            }
+            if (!pages.empty() && pages.front().seq < marker.seq) {
                 return;
             }
             if (!running.empty() && *running.begin() < marker.seq) {
@@ -761,6 +782,8 @@ class DirectStorage {
     std::condition_variable changed_;
     std::vector<std::jthread> workers_;
     uint64_t staged_ = 0, budget_ = 32 << 20;
+    uint64_t order_ = 0, now_ = 0;
+    uint64_t clocks_[3]{}, laneNow_[3]{};
     bool stopping_ = false;
     uint64_t completed_ = 0, failures_ = 0, readBytes_ = 0, textureBytes_ = 0;
     void record(const Request& r, uint32_t status) {
@@ -868,7 +891,7 @@ class DirectStorage {
         }
         auto lane = std::make_shared<Lane>();
         lane->capacity = std::max<int>(desc->capacity, 2);
-        lane->priority = std::clamp<int>(desc->priority, -1, 1);
+        lane->priority = 1 + std::clamp<int>(desc->priority, -1, 1);
         self.lanes_.push_back(lane);
         *out = self.make(self.queueMethods_.data());
         (*out)->lane = std::move(lane);
@@ -948,18 +971,35 @@ class DirectStorage {
     }
     std::shared_ptr<Lane> next() {
         std::shared_ptr<Lane> result;
+        auto rank = [&](Lane& lane) {
+            return std::tuple(clocks_[lane.priority], lane.priority, lane.clock,
+                              lane.nextQueue().front().order);
+        };
         for (auto& lane : lanes_) {
-            if (!lane->ready()) {
-                continue;
-            }
-            if (staged_ && lane->jobs.front().staging() + staged_ > budget_) {
-                continue;
-            }
-            if (!result || lane->clock < result->clock) {
+            if (lane->ready() && (!result || rank(*lane) < rank(*result))) {
                 result = lane;
             }
         }
+        if (result && staged_ && result->nextQueue().front().staging() + staged_ > budget_) {
+            return {};
+        }
         return result;
+    }
+    Job take(Lane& lane) {
+        // Priority applies to bytes across the whole class, not the number of
+        // queues belonging to it. Within the class favor the least-served lane.
+        static constexpr uint64_t cost[]{100, 10, 1};
+        auto& jobs = lane.nextQueue();
+        auto job = std::move(jobs.front());
+        jobs.pop_front();
+        lane.running.insert(job.seq);
+        uint64_t bytes = std::max({job.request.capacity, job.request.length, 1u});
+        now_ = clocks_[lane.priority];
+        clocks_[lane.priority] += bytes * cost[lane.priority];
+        laneNow_[lane.priority] = lane.clock;
+        lane.clock += bytes;
+        staged_ += job.staging();
+        return job;
     }
     void worker() {
         std::unique_lock lock(lock_);
@@ -969,11 +1009,7 @@ class DirectStorage {
                 changed_.wait(lock);
                 continue;
             }
-            auto job = std::move(lane->jobs.front());
-            lane->jobs.pop_front();
-            lane->running.insert(job.seq);
-            lane->clock += uint64_t(std::max(1u, job.request.capacity)) << (1 - lane->priority);
-            staged_ += job.staging();
+            auto job = take(*lane);
             lock.unlock();
             uint32_t result = 0;
             try {
@@ -1001,6 +1037,18 @@ class DirectStorage {
         }
     }
     void publish(Lane& lane, bool explicitSubmit) {
+        const int priority = lane.priority;
+        if (!lane.ready()) {
+            lane.clock = std::max(lane.clock, laneNow_[priority]);
+            auto busy = [priority](const auto& other) {
+                return other->priority == priority && other->ready();
+            };
+            if (std::ranges::none_of(lanes_, busy)) {
+                clocks_[priority] = std::max(clocks_[priority], now_);
+            }
+        }
+        lane.sequence(order_);
+        order_ += lane.unsubmitted;
         lane.unsubmitted = 0;
         lane.submitted = lane.next;
         if (explicitSubmit) {
@@ -1040,7 +1088,8 @@ class DirectStorage {
                 job.file = it->second->file;
             }
         }
-        lane->jobs.push_back(std::move(job));
+        auto& jobs = request->flags & pageDestination ? lane->pages : lane->jobs;
+        jobs.push_back(std::move(job));
         self.added(*lane);
     }
     static void mark(Object* obj, Object* array, uint32_t index) {
@@ -1070,6 +1119,7 @@ class DirectStorage {
         }
         lane.closed = true;
         lane.jobs.clear();
+        lane.pages.clear();
         for (auto& marker : lane.markers) {
             (*marker.values)[marker.index].store(0x80004004);
         }
@@ -1111,6 +1161,9 @@ class DirectStorage {
     void shutdown() {
         {
             std::scoped_lock guard(lock_);
+            if (stopping_) {
+                return;
+            }
             stopping_ = true;
             while (!lanes_.empty()) {
                 auto lane = lanes_.back();

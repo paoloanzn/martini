@@ -439,6 +439,35 @@ void testTextureStreaming(const GuestObject& lane, const GuestObject& state) {
               "raw and zlib-wrapped BCPack texture");
     }
 }
+void testStoragePages(const GuestObject& make, const GuestObject& state) {
+    auto call = [&](unsigned i, std::array<uint64_t, 5> args) {
+        return make.host.invoke(imports[i].rva, args).value().r[0];
+    };
+    uint64_t count = 2, ids[2]{}, pendingIds[2]{}, queue = 0;
+    check(call(1, {0, pointer(&count), pointer(ids)}), "allocate streaming pages");
+    auto base = call(4, {0, 131072, 0x20402000, 3, 4});
+    check(base && call(3, {base, 2, pointer(ids)}) == base, "map streaming pages");
+    std::array<uint64_t, 4> desc{1, 4};
+    check(!make(10, {pointer(&desc), 0, pointer(&queue)}), "small streaming queue");
+    GuestObject lane{make.host, queue};
+    uint64_t input = 0xfedcba9876543210;
+    uint64_t request[]{0x600000, pointer(pendingIds), 65532, 8, pointer(&input), 0, 8, 0, 0};
+    lane(3, {pointer(request)});
+    // Half-full auto-submit precedes the guest writing the page list. The
+    // marker must remain pending until the explicit submit below.
+    lane(4, {state.object, 0});
+    check(!state(3, {0}), "hold page read across automatic submission");
+    std::memcpy(pendingIds, ids, sizeof(ids));
+    lane(6);
+    for (int i = 0; i < 1000 && !state(3, {0}); ++i) {
+        usleep(1000);
+    }
+    check(!state(4, {0}) && guest_load(base + 65532, 64) == input,
+          "read across two physical pages");
+    lane(8);
+    lane(2);
+    check(call(2, {2, pointer(ids)}) && call(5, {base, 0, 0x8000}), "release streaming pages");
+}
 void testStorage() {
     DriveRoot root;
     uint8_t input[] = {7, 31, 16, 5, 1, 6, 24, 8};
@@ -453,11 +482,16 @@ void testStorage() {
     std::filesystem::create_symlink(root.dir / "Packed.bin", root.dir / "link");
     xbox::Image main;
     main.size = 0x3000;
-    main.imports = {{"XCRDAPI.dll", "DStorageGetFactory", 0x2100}};
+    main.imports = {{"XCRDAPI.dll", "DStorageGetFactory", 0x2100},
+                    {"xmem.dll", "XMemAllocatePhysicalPages", 0x2108},
+                    {"xmem.dll", "XMemFreePhysicalPages", 0x2110},
+                    {"xmem.dll", "XMemMapPhysicalPages", 0x2118},
+                    {"xmem.dll", "XMemVirtualAlloc", 0x2120},
+                    {"kernel32.dll", "VirtualFree", 0x2128}};
     xbox::Host host(main);
     host.mountDrive('G', root.dir, false);
     host.attach(imports);
-    check(host.link(main) == 1, "storage imports");
+    check(host.link(main) == main.imports.size(), "storage imports");
     auto ptr = [](auto* p) { return reinterpret_cast<uint64_t>(p); };
     uint64_t factory = 0, array = 0, file = 0, queue = 0;
     check(host.invoke(imports[0].rva, std::array<uint64_t, 2>{0, ptr(&factory)})->r[0] == 0 &&
@@ -498,6 +532,7 @@ void testStorage() {
     check(!std::memcmp(output, input, 8) && !std::memcmp(output + 8, input, 4),
           "file zlib and plain memory bytes");
     testTextureStreaming(lane, state);
+    testStoragePages(make, state);
     lane(8);
     lane(2);
     state(2);
@@ -747,6 +782,48 @@ void testOpus() {
     check(output[512] == 1000 && call(3, connection, pointer(result)) == 0x8ac81001 &&
               !call(4, connection) && call(4, connection) == 0x80070057,
           "Opus disconnect");
+}
+void testTimeFormats() {
+    xbox::Image main;
+    main.size = 0x3000;
+    for (auto name : {"_Getdays", "_W_Getmonths", "_Gettnames", "_Strftime", "_Wcsftime",
+                      "strftime", "_ftime64_s", "_gmtime64_s", "free", "_errno"}) {
+        main.imports.push_back({"ucrtbase.dll", name, 0x2100u + uint32_t(main.imports.size()) * 8});
+    }
+    xbox::Host host(main);
+    host.attach(imports);
+    check(host.link(main) == 10, "time imports");
+    auto call = [&](unsigned i, std::array<uint64_t, 7> args = {}) {
+        return host.invoke(imports[i].rva, args).value().r[0];
+    };
+    auto days = call(0), months = call(1), loc = call(2);
+    check(std::string_view(reinterpret_cast<char*>(days)).starts_with(":Sun:Sunday:Mon:Monday") &&
+              std::u16string_view(reinterpret_cast<char16_t*>(months)).ends_with(u":Dec:December"),
+          "locale table strings");
+    int32_t date[9]{};
+    int64_t seconds = 0;
+    char text[100] = {};
+    char16_t wide[100] = {};
+    check(!call(7, {pointer(date), pointer(&seconds)}), "UTC epoch");
+    auto n = call(3, {pointer(text), 100, pointer("%#x %X"), pointer(date), loc});
+    check(std::string_view(text, n) == "Thursday, January 01, 1970 00:00:00", "guest long date");
+    n = call(4, {pointer(wide), 100, pointer(u"%F %r %a %#d"), pointer(date), loc});
+    check(std::u16string_view(wide, n) == u"1970-01-01 12:00:00 AM Thu 1", "guest wide date");
+    check(!call(5, {pointer(text), 4, pointer("%Y"), pointer(date)}) && !*text &&
+              guest_load(call(9), 32) == 34,
+          "short date buffer");
+    date[4] = 12;
+    check(!call(5, {pointer(text), 100, pointer("%B"), pointer(date)}) &&
+              guest_load(call(9), 32) == 22,
+          "invalid month");
+    uint8_t stamp[16] = {};
+    stamp[14] = 42;
+    check(!call(6, {pointer(stamp)}) && stamp[14] == 42 &&
+              guest_load(pointer(stamp + 8), 16) < 1000,
+          "ftime layout");
+    for (auto allocation : {days, months, loc}) {
+        call(8, {allocation});
+    }
 }
 void testOfflineHttp() {
     xbox::Image main;
@@ -2864,6 +2941,7 @@ int main(int argc, char** argv) {
         testDsp();
         testOpus();
         testResolver();
+        testTimeFormats();
         testOfflineHttp();
         testRandom();
         testProcessor();
