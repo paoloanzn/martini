@@ -1,5 +1,7 @@
 #include "render_targets.hpp"
 
+#include "shader_translation/metal_program.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
@@ -179,7 +181,7 @@ MTLTextureType textureType(const ResourceDesc& desc) {
     if (desc.samples > 1) {
         return array ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample;
     }
-    if (desc.dimension == 2) {
+    if (desc.dimension == 2 && !shader::MetalProgram::heightOneTextures) {
         return array ? MTLTextureType1DArray : MTLTextureType1D;
     }
     return array ? MTLTextureType2DArray : MTLTextureType2D;
@@ -215,7 +217,7 @@ id<MTLTexture> newTexture(id<MTLDevice> device, const ResourceDesc& desc, uint32
     texture.textureType = textureType(desc);
     texture.pixelFormat = kind;
     texture.width = desc.width;
-    texture.height = std::max(desc.height, 1u);
+    texture.height = desc.dimension == 2 ? 1u : std::max(desc.height, 1u);
     texture.depth = desc.dimension == 4 ? desc.depth : 1;
     texture.arrayLength = desc.dimension == 4 ? 1 : desc.depth;
     texture.mipmapLevelCount = mipCount(desc);

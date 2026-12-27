@@ -1,6 +1,8 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -97,29 +99,211 @@ class DescriptorViews {
         placedShader,
         placedUnordered
     };
+    using Words = std::array<uint32_t, 4>;
+    struct Buffer {
+        uint64_t address = 0;
+        uint32_t size = 0, stride = 0, count = 0, type = 0;
+        static constexpr uint32_t constantType = 0x2403c;
+        static constexpr uint32_t structured =
+            4 | (5 << 3) | (6 << 6) | (7 << 9) | (22 << 12) | (1 << 24);
+        static constexpr uint32_t raw = structured | (3u << 28);
+        constexpr Words words() const {
+            auto hi = uint32_t(address >> 32) & 0xffff;
+            return {uint32_t(address), hi | ((stride & 0x3fff) << 16), count, type};
+        }
+        static constexpr Buffer constant(uint64_t base, uint32_t length) {
+            return {base, length, 16, length / 16 + unsigned(length % 16 != 0), constantType};
+        }
+        static constexpr Buffer whole(uint64_t base, uint64_t width) {
+            auto length = uint32_t(std::min<uint64_t>(width, UINT32_MAX));
+            return {base, length, 0, length, raw};
+        }
+    };
     struct View {
         Kind kind;
         bool described = false;
         uint64_t resource = 0, counter = 0;
         std::array<uint32_t, 30> words{};
         auto operator<=>(const View&) const = default;
-        bool placed() const {
+        constexpr bool placed() const {
             return kind == placedShader || kind == placedUnordered;
         }
-        bool isUav() const {
+        constexpr bool isUav() const {
             return kind == unordered || kind == placedUnordered;
         }
         // Both ABIs use the same SRV/UAV union. Only placed views prefix
         // it with a ResourceDesc and append the guest address after it.
-        const uint32_t* descriptor() const {
+        constexpr const uint32_t* descriptor() const {
             return words.data() + (placed() ? 14 : 0);
         }
-        uint64_t placementAddress() const {
+        constexpr uint64_t placementAddress() const {
             auto d = descriptor();
             return d[10] | (uint64_t(d[11]) << 32);
         }
+        constexpr uint64_t structureLocation() const {
+            auto d = descriptor();
+            if (kind != shader || !described || d[1] != 11) {
+                return 0;
+            }
+            return d[4] | (uint64_t(d[5]) << 32);
+        }
+        constexpr Buffer bufferView(uint64_t base, uint64_t width, uint32_t bytes) const {
+            if (kind == constant) {
+                return Buffer::constant(words[0] | (uint64_t(words[1]) << 32), words[2]);
+            }
+            if (auto location = structureLocation()) {
+                return Buffer::whole(location, UINT32_MAX);
+            }
+            if (!described) {
+                return Buffer::whole(base, width);
+            }
+            auto d = descriptor();
+            auto fields = d + (isUav() ? 2 : 4);
+            auto first = fields[0] | (uint64_t(fields[1]) << 32);
+            auto count = fields[2];
+            bool raw = !fields[3] && (d[8] & 1);
+            auto stride = fields[3] ? fields[3] : (raw ? 4u : bytes);
+            if (!stride || first > (UINT64_MAX - base) / stride) {
+                return {};
+            }
+            auto size = uint32_t(std::min<uint64_t>(uint64_t(count) * stride, UINT32_MAX));
+            auto element = count ? size / count : fields[3];
+            return {base + first * stride, size, raw ? 0u : element, raw ? size : count,
+                    raw ? Buffer::raw : Buffer::structured};
+        }
+        constexpr bool isBuffer() const {
+            if (placed()) {
+                return words[0] == 1;
+            }
+            return (kind == shader || kind == unordered) && (!described || descriptor()[1] == 1);
+        }
+        // Only views whose shader-visible shape is fully described by a V#
+        // can bypass the host mirror. Typed formats and counters need it.
+        constexpr Words guestWords(uint64_t base, uint64_t width, bool owned) const {
+            if (owned || counter || !base) {
+                return {};
+            }
+            if (kind == constant) {
+                if (words[2] % 16 != 0) {
+                    return {};
+                }
+            } else if (!isBuffer() || (described && descriptor()[1] == 11)) {
+                return {};
+            }
+            auto record = bufferView(base, width, 0).words();
+            if (described && kind != constant &&
+                descriptor()[isUav() ? 5 : 7] != (record[1] >> 16)) {
+                return {};
+            }
+            return (record[0] || (record[1] & 0xffff)) && record[2] ? record : Words{};
+        }
+        struct ImageRange {
+            uint32_t first = 0, mips = UINT32_MAX, slice = 0, count = UINT32_MAX;
+            constexpr bool operator==(const ImageRange&) const = default;
+        };
+        constexpr std::optional<ImageRange> imageRange() const {
+            if (!described) {
+                return isUav() ? std::nullopt : std::optional{ImageRange{}};
+            }
+            auto d = descriptor();
+            auto range =
+                isUav() ? ImageRange{d[2], 1, d[3], d[4]} : ImageRange{d[4], d[5], d[6], d[7]};
+            switch (d[1]) {
+            case 2:
+            case 4:
+                return ImageRange{range.first, range.mips, 0, 1};
+            case 3:
+            case 5:
+                break;
+            case 6:
+                return ImageRange{0, 1, 0, 1};
+            case 7:
+                range = isUav() ? ImageRange{0, 1, d[2], d[3]} : ImageRange{0, 1, d[4], d[5]};
+                break;
+            case 8:
+                return ImageRange{range.first, range.mips};
+            case 9:
+                range.slice = 0;
+                range.count = 6;
+                break;
+            case 10:
+                range.count = range.count > UINT32_MAX / 6 ? UINT32_MAX : range.count * 6;
+                break;
+            default:
+                return placed() ? std::nullopt : std::optional{ImageRange{}};
+            }
+            if (!range.mips || !range.count || (d[1] >= 9 && isUav())) {
+                return {};
+            }
+            return range;
+        }
+        // ResourceMinLODClamp is relative to resource mip zero, not the
+        // beginning of the view or the trimmed physical texture.
+        float minLod(uint32_t dropped = 0) const {
+            if (!described || isUav()) {
+                return 0;
+            }
+            constexpr uint32_t fields[] = {0, 0, 6, 8, 7, 9, 0, 0, 6, 6, 8};
+            auto d = descriptor();
+            if (d[1] >= std::size(fields) || !fields[d[1]]) {
+                return 0;
+            }
+            auto clamp = std::bit_cast<float>(d[fields[d[1]]]);
+            return std::isfinite(clamp) ? std::max(0.f, clamp - float(std::max(d[4], dropped)))
+                                        : 0.f;
+        }
+        uint32_t imageWord(uint32_t dropped, bool volumeRange) const {
+            if (!described) {
+                return 0;
+            }
+            auto d = descriptor();
+            if (isUav() && d[1] == 8 && volumeRange) {
+                // Zero encodes the whole volume. Preserve an empty range.
+                auto first = std::min(d[3], 0xffffu), count = std::min(d[4], 0xffffu);
+                return count ? first | (count << 16) : 0xffffu;
+            }
+            return uint32_t(
+                std::min(std::round(double(minLod(dropped)) * 256), double(UINT32_MAX)));
+        }
+        static constexpr uint32_t componentKind(uint32_t format) {
+            constexpr uint32_t integer = 1u << 31, sign = 1u << 30;
+            constexpr uint32_t unsignedFormats[] = {3, 7, 12, 17, 25, 30, 36, 42, 50, 57, 62};
+            constexpr uint32_t signedFormats[] = {4, 8, 14, 18, 32, 38, 43, 52, 59, 64};
+            if (std::ranges::contains(signedFormats, format)) {
+                return integer | sign;
+            }
+            return std::ranges::contains(unsignedFormats, format) ? integer : 0;
+        }
+        constexpr uint32_t strideWord(bool buffer, uint32_t elementBytes) const {
+            if (kind == constant) {
+                return 4;
+            }
+            if (!described) {
+                return buffer ? 4 : 0;
+            }
+            auto d = descriptor();
+            if (placed() ? words[0] != 1 : d[1] != 1) {
+                return componentKind(d[0]);
+            }
+            if (!buffer) {
+                return 0;
+            }
+            if (auto stride = d[isUav() ? 5 : 7]) {
+                return stride & 0x3fffffffu;
+            }
+            return d[8] & 1 ? 4 : std::max(elementBytes, 1u) | componentKind(d[0]);
+        }
     };
-    void record(uint64_t at, View view) {
+    static constexpr uint32_t slotCheck(uint32_t index, uint32_t generation, const Words& v) {
+        uint32_t hash = 0x811c9dc5;
+        for (auto word : {index, generation, v[0], v[1], v[2], v[3]}) {
+            for (unsigned shift = 0; shift < 32; shift += 8) {
+                hash = (hash ^ ((word >> shift) & 255)) * 0x01000193;
+            }
+        }
+        return hash | 1;
+    }
+    void record(uint64_t at, View view, std::optional<Words> guest = {}) {
         if (!at) {
             return;
         }
@@ -128,8 +312,17 @@ class DescriptorViews {
         if (created) {
             it->second = allocate(&it->first);
         }
-        uint32_t record[3]{tag, it->second, slots_[it->second].generation};
-        std::memcpy(reinterpret_cast<void*>(at), record, sizeof(record));
+        auto index = it->second, generation = slots_[index].generation;
+        std::array<uint32_t, 8> slot{tag, index, generation};
+        size_t count = 3;
+        if (guest) {
+            count = view.kind == sampler || view.kind == consoleSampler ? 4 : 8;
+            if (count == 8 && (*guest)[2]) {
+                slot[3] = slotCheck(index, generation, *guest);
+                std::copy(guest->begin(), guest->end(), slot.begin() + 4);
+            }
+        }
+        std::memcpy(reinterpret_cast<void*>(at), slot.data(), count * sizeof(uint32_t));
     }
     void erase(uint64_t resource) {
         std::scoped_lock guard(lock_);
