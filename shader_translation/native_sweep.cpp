@@ -186,7 +186,7 @@ void validate(id<MTLDevice> device, shader::Program::Stage kind, const std::stri
         throw shader::Error("Metal compute pipeline rejected");
     }
 }
-std::string emitStage(const shader::Program& program, id<MTLDevice> device) {
+shader::MetalProgram translate(const shader::Program& program) {
     auto values =
         shader::buildValues(program.code, program.waveSize == 64, program.vectorRegisters);
     auto metal =
@@ -199,6 +199,10 @@ std::string emitStage(const shader::Program& program, id<MTLDevice> device) {
     if (metal.source.empty()) {
         throw shader::Error("empty Metal output");
     }
+    return metal;
+}
+std::string emitStage(const shader::Program& program, id<MTLDevice> device) {
+    auto metal = translate(program);
     if (device) {
         validate(device, program.stage, metal.source);
     }
@@ -222,13 +226,14 @@ std::string stageResult(const shader::Program& program, id<MTLDevice> device) {
         return "refused:" + reason;
     }
 }
+const shader::Part* nativePart(const shader::Container& container) {
+    auto* part = container.part("DXIL");
+    return part ? part : container.part("ACCC");
+}
 std::string emit(shader::Bytes data, id<MTLDevice> device) {
     try {
         auto container = shader::Container::parse(data);
-        auto* part = container.part("DXIL");
-        if (!part) {
-            part = container.part("ACCC");
-        }
+        auto* part = nativePart(container);
         if (!part) {
             return "no native part";
         }
@@ -245,7 +250,15 @@ std::string emit(shader::Bytes data, id<MTLDevice> device) {
         return "error";
     }
 }
-void measure(const fs::path& path, bool metal, id<MTLDevice> device) {
+void measure(std::string_view name, shader::Bytes data, bool metal, id<MTLDevice> device) {
+    auto start = std::chrono::steady_clock::now();
+    auto result = metal ? emit(data, device) : extract(data);
+    auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                     std::chrono::steady_clock::now() - start)
+                     .count();
+    std::cout << name << '\t' << result << '\t' << nanos << '\n';
+}
+std::vector<uint8_t> readShader(const fs::path& path) {
     const auto name = path.filename().string();
     const auto length = fs::file_size(path);
     if (length > 256ULL << 20 || name.find_first_of("\t\r\n") != std::string::npos) {
@@ -256,39 +269,96 @@ void measure(const fs::path& path, bool metal, id<MTLDevice> device) {
     if (!input.read(reinterpret_cast<char*>(data.data()), length)) {
         throw std::runtime_error("unreadable shader");
     }
-    auto start = std::chrono::steady_clock::now();
-    auto result = metal ? emit(data, device) : extract(data);
-    auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                     std::chrono::steady_clock::now() - start)
-                     .count();
-    std::cout << name << '\t' << result << '\t' << nanos << '\n';
+    return data;
+}
+std::string singleSource(shader::Bytes data) {
+    auto container = shader::Container::parse(data);
+    auto* part = nativePart(container);
+    if (!part) {
+        throw shader::Error("no native part");
+    }
+    auto stages = shader::nativeStages(container, part->data);
+    if (stages.size() != 1) {
+        throw shader::Error("expected one shader stage");
+    }
+    return translate(stages.front()).source;
+}
+// Accept the same length-prefixed captures as the live diagnostics, without
+// extracting individual shader files. Process only complete containers.
+int batch(const auto& consume) {
+    size_t index = 0;
+    uint64_t size;
+    while (std::cin.read(reinterpret_cast<char*>(&size), sizeof(size))) {
+        if (!size || size > 256ULL << 20) {
+            throw std::runtime_error("invalid shader size");
+        }
+        @autoreleasepool {
+            std::vector<uint8_t> data(size);
+            if (!std::cin.read(reinterpret_cast<char*>(data.data()), size)) {
+                throw std::runtime_error("truncated shader");
+            }
+            consume(index++, data);
+        }
+    }
+    if (!std::cin.eof() || std::cin.gcount()) {
+        throw std::runtime_error("truncated shader length");
+    }
+    return !index || !std::cout;
+}
+int printSource(std::string_view input) {
+    if (input == "-") {
+        // Frame the source strings identically to the input containers so
+        // a caller can stream the corpus without holding it in memory.
+        return batch([](size_t, shader::Bytes data) {
+            auto source = singleSource(data);
+            uint64_t length = source.size();
+            std::cout.write(reinterpret_cast<const char*>(&length), sizeof(length));
+            std::cout << source;
+        });
+    }
+    std::cout << singleSource(readShader(input));
+    return !std::cout;
+}
+int sweep(const fs::path& directory, bool metal, id<MTLDevice> device) {
+    std::vector<fs::path> paths;
+    for (const auto& item : fs::directory_iterator(directory)) {
+        if (!item.is_symlink() && item.is_regular_file() && item.path().extension() == ".bin" &&
+            !item.path().filename().string().starts_with('.')) {
+            paths.push_back(item.path());
+        }
+    }
+    std::ranges::sort(paths);
+    for (const auto& path : paths) {
+        @autoreleasepool {
+            measure(path.filename().string(), readShader(path), metal, device);
+        }
+    }
+    return paths.empty() || !std::cout;
 }
 } // namespace
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && std::string_view(argv[2]) == "--source") {
+            @autoreleasepool {
+                return printSource(argv[1]);
+            }
+        }
         bool metal = argc == 3 && std::string_view(argv[2]) == "--metal";
         bool compile = argc == 3 && std::string_view(argv[2]) == "--compile";
         if (argc != 2 && !metal && !compile) {
-            throw std::runtime_error("usage: native-sweep CORPUS [--metal|--compile]");
+            throw std::runtime_error(
+                "usage: native-sweep CORPUS|- [--metal|--compile] or native-sweep FILE|- --source");
         }
-        std::vector<fs::path> paths;
-        for (const auto& item : fs::directory_iterator(argv[1])) {
-            if (!item.is_symlink() && item.is_regular_file() && item.path().extension() == ".bin" &&
-                !item.path().filename().string().starts_with('.')) {
-                paths.push_back(item.path());
-            }
-        }
-        std::ranges::sort(paths);
         id<MTLDevice> device = compile ? MTLCreateSystemDefaultDevice() : nil;
         if (compile && !device) {
             throw std::runtime_error("no Metal device");
         }
-        for (const auto& path : paths) {
-            @autoreleasepool {
-                measure(path, metal || compile, device);
-            }
+        if (std::string_view(argv[1]) == "-") {
+            return batch([&](size_t index, shader::Bytes data) {
+                measure(std::to_string(index), data, metal || compile, device);
+            });
         }
-        return paths.empty() || !std::cout;
+        return sweep(argv[1], metal || compile, device);
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;
