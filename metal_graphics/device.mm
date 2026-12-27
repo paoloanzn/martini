@@ -4274,18 +4274,45 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return true;
         }
-        static void saveBatch(const ListRecord& list) {
+        static bool saveList(std::FILE* file, const ListRecord& list,
+                             std::set<const PipelineShader*>& saved) {
+            for (const auto& op : list.operations) {
+                auto* work = std::get_if<ShaderWork>(&op);
+                if (work && work->pipeline && work->pipeline->data().program &&
+                    !savePrograms(file, *work->pipeline->data().program, saved)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        std::vector<std::shared_ptr<Object>> otherLists(const ListRecord& list) {
+            std::vector<std::shared_ptr<Object>> result;
+            std::unique_lock lock(device.lock_, std::try_to_lock);
+            if (lock) {
+                for (auto& [obj, held] : device.objects_) {
+                    if (obj != &list && (obj->methods == device.lists_.data() ||
+                                         obj->methods == device.newLists_.data())) {
+                        result.push_back(held);
+                    }
+                }
+            }
+            return result;
+        }
+        void saveBatch(const ListRecord& list) {
             auto path = std::getenv("MARTINI_FAILED_BATCH");
             auto* file = path ? std::fopen(path, "wbx") : nullptr;
             if (!file) {
                 return;
             }
             std::set<const PipelineShader*> saved;
-            for (const auto& op : list.operations) {
-                auto* work = std::get_if<ShaderWork>(&op);
-                if (work && work->pipeline && work->pipeline->data().program &&
-                    !savePrograms(file, *work->pipeline->data().program, saved)) {
-                    break;
+            if (saveList(file, list, saved)) {
+                std::fprintf(stderr, "shader batch: failed list=%zu\n", saved.size());
+                for (const auto& obj : otherLists(list)) {
+                    auto& other = recording(obj.get());
+                    std::unique_lock guard(other.lock, std::try_to_lock);
+                    if (guard && !saveList(file, other, saved)) {
+                        break;
+                    }
                 }
             }
             bool failed = std::ferror(file);
