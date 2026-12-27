@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <stdexcept>
 
@@ -37,7 +38,9 @@ Image Image::parse(std::vector<uint8_t> file) {
     Image image;
     image.file_ = std::move(file);
     image.parseHeaders();
-    image.parseImports();
+    image.parseImports(false);
+    image.parseImports(true);
+    image.parseCodeView();
     image.parseExports();
     image.parseTLS();
     image.parseUnwind();
@@ -53,7 +56,57 @@ ImageIdentity Image::identity() const {
             hash = (hash ^ file_[i]) * 0x100000001b3ULL;
         }
     }
-    return {get(file_, pe + 8), size, hash};
+    return {timestamp, size, hash};
+}
+std::string_view Image::subsystemName() const {
+    switch (subsystem) {
+    case 2:
+        return "windows-gui";
+    case 3:
+        return "windows-cui";
+    case 14:
+        return "xbox";
+    case 17:
+        return "xbox-code-catalog";
+    default:
+        return "other";
+    }
+}
+std::string CodeView::symbolKey() const {
+    // The first three fields are little-endian integers, the last eight bytes are in wire order.
+    auto key = std::format("{:08X}{:04X}{:04X}", get(guid), get<uint16_t>(guid, 4),
+                           get<uint16_t>(guid, 6));
+    for (auto byte : Bytes(guid).subspan(8)) {
+        key += std::format("{:02X}", byte);
+    }
+    return key + std::format("{:X}", age);
+}
+void Image::parseCodeView() {
+    const auto [rva, length] = directories[6];
+    if (!rva || !length) {
+        return;
+    }
+    auto table = bytes(rva, length);
+    validate(!table.empty(), "invalid debug directory");
+    for (size_t at = 0; at + 28 <= length; at += 28) {
+        if (get(table, at + 12) != 2) {
+            continue;
+        }
+        auto count = get(table, at + 16);
+        auto offset = get(table, at + 24);
+        validate(uint64_t(offset) + count <= file_.size(), "invalid CodeView file offset");
+        auto record = Bytes(file_).subspan(offset, count);
+        if (get(record) != 0x53445352) { // RSDS
+            continue;
+        }
+        auto guid = get<std::array<uint8_t, 16>>(record, 4);
+        auto age = get(record, 20);
+        auto path = record.subspan(24);
+        auto end = std::ranges::find(path, 0);
+        validate(end != path.end(), "unterminated CodeView path");
+        codeView = CodeView{guid, age, {path.begin(), end}};
+        return;
+    }
 }
 void Image::parseHeaders() {
     const Bytes data = file_;
@@ -65,6 +118,13 @@ void Image::parseHeaders() {
     validate(length >= 112 && optional + length <= data.size() &&
                  get<uint16_t>(data, optional) == 0x20b,
              "expected PE32+ optional header");
+    machine = get<uint16_t>(data, pe + 4);
+    timestamp = get(data, pe + 8);
+    characteristics = get<uint16_t>(data, pe + 22);
+    subsystem = get<uint16_t>(data, optional + 68);
+    dllCharacteristics = get<uint16_t>(data, optional + 70);
+    stackReserve = get<uint64_t>(data, optional + 72);
+    stackCommit = get<uint64_t>(data, optional + 80);
     entry = get(data, optional + 16);
     base = get<uint64_t>(data, optional + 24);
     size = get(data, optional + 56);
@@ -83,17 +143,19 @@ void Image::parseSections(size_t offset, size_t count) {
         const auto p = offset + i * 40;
         Section section{get(file_, p + 12), get(file_, p + 8), get(file_, p + 20),
                         get(file_, p + 16), get(file_, p + 36)};
-        validate(uint64_t(section.fileOffset) + section.fileSize <= file_.size(),
+        auto name = Bytes(file_).subspan(p, 8);
+        section.name.assign(name.begin(), std::ranges::find(name, 0));
+        validate(!section.fileSize ||
+                     uint64_t(section.fileOffset) + section.fileSize <= file_.size(),
                  "section extends past file");
-        validate(uint64_t(section.rva) + std::max(section.virtualSize, section.fileSize) <= size,
-                 "section extends past image");
+        validate(uint64_t(section.rva) + section.extent() <= size, "section extends past image");
         sections.push_back(section);
     }
     std::ranges::sort(sections, {}, &Section::rva);
     size_t previous = headers;
     for (const auto& section : sections) {
         validate(section.rva >= previous, "overlapping PE sections");
-        previous = section.rva + std::max(section.virtualSize, section.fileSize);
+        previous = section.rva + section.extent();
     }
 }
 const Section* Image::section(uint32_t rva) const {
@@ -102,33 +164,49 @@ const Section* Image::section(uint32_t rva) const {
         return nullptr;
     }
     const auto& item = *std::prev(next);
-    return rva - item.rva < std::max(item.virtualSize, item.fileSize) ? &item : nullptr;
+    return rva - item.rva < item.extent() ? &item : nullptr;
+}
+std::optional<uint32_t> Image::fileOffset(uint32_t rva) const {
+    const auto* s = section(rva);
+    if (!s || rva - s->rva >= s->backed()) {
+        return {};
+    }
+    auto delta = rva - s->rva;
+    if (delta > UINT32_MAX - s->fileOffset) {
+        return {};
+    }
+    return s->fileOffset + delta;
+}
+Bytes Image::sectionTail(uint32_t rva) const {
+    const auto* s = section(rva);
+    if (!s || rva - s->rva >= s->backed()) {
+        return {};
+    }
+    auto delta = rva - s->rva;
+    return Bytes(file_).subspan(size_t(s->fileOffset) + delta, s->backed() - delta);
 }
 Bytes Image::bytes(uint32_t rva, size_t length) const {
     if (rva < headers && length <= headers - rva) {
         return Bytes(file_).subspan(rva, length);
     }
-    auto* s = section(rva);
-    if (!s || rva - s->rva > s->fileSize || length > s->fileSize - (rva - s->rva)) {
-        return {};
-    }
-    return Bytes(file_).subspan(s->fileOffset + size_t(rva - s->rva), length);
+    const auto tail = sectionTail(rva);
+    return length <= tail.size() ? tail.first(length) : Bytes{};
 }
 bool Image::executable(uint32_t rva) const {
     auto* s = section(rva);
-    return s && s->executable() && rva - s->rva < s->fileSize;
+    return s && s->executable() && rva - s->rva < s->backed();
 }
 std::string Image::text(uint32_t rva) const {
-    const auto* s = section(rva);
-    validate(s && rva - s->rva < s->fileSize, "unmapped PE name");
-    auto chars = bytes(rva, std::min<uint32_t>(4096, s->fileSize - (rva - s->rva)));
+    auto chars = sectionTail(rva);
     auto end = std::ranges::find(chars, 0);
     validate(end != chars.end(), "unterminated PE name");
     return {chars.begin(), end};
 }
 void Image::parseThunks(const std::string& module, uint32_t names, uint32_t iat) {
-    for (size_t i = 0; i < 65536; ++i) {
-        const auto name = get<uint64_t>(bytes(address(names + 8 * i), 8));
+    auto table = sectionTail(names);
+    validate(iat != 0, "missing IAT");
+    for (size_t i = 0; i < table.size() / 8; ++i) {
+        const auto name = get<uint64_t>(table, i * 8);
         if (name == 0) {
             return;
         }
@@ -137,25 +215,38 @@ void Image::parseThunks(const std::string& module, uint32_t names, uint32_t iat)
         if (name >> 63) {
             imports.push_back({module, {}, slot, static_cast<uint16_t>(name)});
         } else {
-            imports.push_back({module, text(address(name + 2)), slot});
+            auto record = sectionTail(address(name));
+            validate(record.size() > 2, "invalid import hint/name");
+            imports.push_back({module, text(address(name + 2)), slot, 0, get<uint16_t>(record)});
         }
     }
     throw std::runtime_error("unterminated import table");
 }
-void Image::parseImports() {
-    const auto [rva, length] = directories[1];
+void Image::parseImports(bool delayed) {
+    const auto [rva, length] = directories[delayed ? 13 : 1];
     if (!rva || !length) {
         return;
     }
     auto table = bytes(rva, length);
-    validate(!table.empty(), "invalid import directory");
-    for (size_t offset = 0; offset + 20 <= length; offset += 20) {
-        auto names = get(table, offset), name = get(table, offset + 12),
-             iat = get(table, offset + 16);
-        if (!name && !iat) {
-            return;
+    struct Descriptor {
+        size_t stride, name, lookup, iat;
+    };
+    const auto layout = delayed ? Descriptor{32, 4, 16, 12} : Descriptor{20, 12, 0, 16};
+    const auto stride = layout.stride;
+    const auto before = imports.size();
+    validate(table.size() >= stride, "invalid import directory");
+    for (size_t at = 0; at + stride <= length; at += stride) {
+        const auto descriptor = table.subspan(at, stride);
+        if (std::ranges::all_of(descriptor, [](uint8_t b) { return !b; })) {
+            break;
         }
-        parseThunks(text(name), names ? names : iat, iat);
+        const auto name = get(descriptor, layout.name);
+        const auto names = get(descriptor, layout.lookup);
+        const auto iat = get(descriptor, layout.iat);
+        parseThunks(text(name), !delayed && !names ? iat : names, iat);
+    }
+    if (delayed) {
+        delayImportCount = imports.size() - before;
     }
 }
 void Image::parseExports() {
@@ -168,18 +259,26 @@ void Image::parseExports() {
     validate(count <= (1 << 20) && named <= (1 << 20), "invalid export counts");
     auto targets = bytes(get(table, 28), count * 4), names = bytes(get(table, 32), named * 4),
          ordinals = bytes(get(table, 36), named * 2);
-    std::vector<std::string> symbols(count);
-    for (size_t i = 0; i < named; ++i) {
-        symbols.at(get<uint16_t>(ordinals, i * 2)) = text(get(names, i * 4));
-    }
-    for (size_t i = 0; i < count; ++i) {
-        auto target = get(targets, i * 4);
-        if (!target) {
-            continue;
+    std::vector<bool> hasName(count);
+    auto emit = [&](uint32_t slot, std::string name) {
+        const auto target = get(targets, size_t(slot) * 4);
+        if (target) {
+            const bool forwarded = target >= rva && target - rva < length;
+            exports.push_back({std::move(name), target, address(uint64_t(first) + slot),
+                               forwarded ? text(target) : ""});
         }
-        const bool forwarded = target >= rva && target - rva < length;
-        exports.push_back(
-            {std::move(symbols[i]), target, address(first + i), forwarded ? text(target) : ""});
+    };
+    // Two export names may share an address-table slot and its ordinal.
+    for (size_t i = 0; i < named; ++i) {
+        auto slot = get<uint16_t>(ordinals, i * 2);
+        validate(slot < count, "invalid export ordinal");
+        hasName[slot] = true;
+        emit(slot, text(get(names, i * 4)));
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!hasName[i]) {
+            emit(i, {});
+        }
     }
 }
 void Image::parseTLS() {
@@ -207,16 +306,18 @@ void Image::parseTLS() {
     if (scale) {
         tls.alignment = 1U << (scale - 1);
     }
-    auto table = get<uint64_t>(directory, 24);
-    if (!table) {
+    callbacksVA = get<uint64_t>(directory, 24);
+    if (!callbacksVA) {
         return;
     }
-    const auto start = address(table - base);
-    for (size_t i = 0; i < 4096; ++i) {
-        auto va = get<uint64_t>(bytes(address(start + i * 8), 8));
+    validate(callbacksVA >= base, "invalid TLS table");
+    const auto table = sectionTail(address(callbacksVA - base));
+    for (size_t i = 0; i < table.size() / 8; ++i) {
+        auto va = get<uint64_t>(table, i * 8);
         if (!va) {
             return;
         }
+        validate(va >= base && va - base < size, "invalid TLS callback");
         callbacks.push_back(address(va - base));
     }
     throw std::runtime_error("unterminated TLS callbacks");
@@ -244,12 +345,24 @@ void Image::parseUnwind() {
     }
     std::ranges::sort(functions, {}, &Function::begin);
 }
+static void relocation(uint32_t page, uint16_t item, uint32_t size, std::vector<uint32_t>& dir64,
+                       std::vector<uint32_t>& highLow) {
+    const auto type = item >> 12;
+    if (!type) {
+        return;
+    }
+    validate(type == 3 || type == 10, "unsupported relocation type");
+    auto target = uint64_t(page) + (item & 4095);
+    validate(target + (type == 3 ? 4 : 8) <= size, "relocation outside image");
+    (type == 3 ? highLow : dir64).push_back(address(target));
+}
 void Image::parseRelocations() {
     auto [rva, length] = directories[5];
     if (!rva || !length) {
         return;
     }
     auto table = bytes(rva, length);
+    validate(!table.empty(), "invalid relocation directory");
     for (size_t offset = 0; offset + 8 <= length;) {
         const auto page = get(table, offset), block = get(table, offset + 4);
         if (!page && !block) {
@@ -258,10 +371,7 @@ void Image::parseRelocations() {
         validate(block >= 8 && block <= length - offset && !(block & 1),
                  "invalid relocation block");
         for (size_t i = 8; i < block; i += 2) {
-            auto item = get<uint16_t>(table, offset + i);
-            if (item >> 12 == 10) {
-                relocations.push_back(address(uint64_t(page) + (item & 4095)));
-            }
+            relocation(page, get<uint16_t>(table, offset + i), size, relocations, highLow_);
         }
         offset += block;
     }
@@ -271,7 +381,17 @@ void Image::map(std::span<uint8_t> memory, uint64_t loadAddress) const {
     std::fill_n(memory.begin(), size, 0);
     std::copy_n(file_.begin(), headers, memory.begin());
     for (const auto& s : sections) {
-        std::copy_n(file_.begin() + s.fileOffset, s.fileSize, memory.begin() + s.rva);
+        if (s.backed()) {
+            std::copy_n(file_.begin() + s.fileOffset, s.backed(), memory.begin() + s.rva);
+        }
+    }
+    if (loadAddress == base) {
+        return;
+    }
+    // HIGHLOW adjusts only the low word. Keep these out of the translator's DIR64 seeds.
+    for (const auto rva : highLow_) {
+        uint32_t value = get(memory.first(size), rva) + uint32_t(loadAddress - base);
+        std::memcpy(memory.data() + rva, &value, sizeof(value));
     }
     for (const auto rva : relocations) {
         auto value = get<uint64_t>(memory.first(size), rva) + loadAddress - base;
