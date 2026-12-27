@@ -13,6 +13,32 @@
 
 namespace martini::xbox {
 extern thread_local int guestErrno;
+// Darwin and the UCRT only agree on a subset of filesystem errno values.
+int crtFileError(int code) {
+    switch (code) {
+    case ENOENT:
+    case EEXIST:
+    case EINVAL:
+    case ENOTDIR:
+    case EISDIR:
+    case EMFILE:
+    case ENOSPC:
+    case EROFS:
+    case EPIPE:
+    case ESPIPE:
+        return code;
+    case EAGAIN:
+        return 11;
+    case ENAMETOOLONG:
+        return 38;
+    case ENOSYS:
+        return 40;
+    case ENOTEMPTY:
+        return 41;
+    default:
+        return EACCES;
+    }
+}
 namespace {
 using Path = std::filesystem::path;
 constexpr auto invalid = UINT64_MAX;
@@ -364,16 +390,19 @@ class TitleDrives {
             *existed = found;
         }
         if (found && !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) {
+            errno = EACCES;
             error(5);
             return -1;
         }
         if (found && writing && st.st_nlink != 1) {
+            errno = EACCES;
             error(5);
             return -1;
         }
         auto fd = openat(dir, name, (mode & ~O_TRUNC) | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
         if (fd >= 0 && !validate(fd, mode, writing)) {
             close(fd);
+            errno = EACCES;
             error(5);
             return -1;
         }
@@ -1059,7 +1088,8 @@ class TitleDrives {
         // then the same three 64-bit timestamps eight bytes earlier.
         data.padding = std::min<int64_t>(bytes, INT32_MAX);
         std::memcpy(result, &data, 24);
-        std::memcpy(result + 24, &data.accessed, 24);
+        std::memcpy(result + 24,
+                    reinterpret_cast<const uint8_t*>(&data) + offsetof(Stat64, accessed), 24);
     }
     template <class C, bool large> static int metadata(const C* name, uint8_t* result) {
         if (!result) {
@@ -1072,7 +1102,7 @@ class TitleDrives {
         }
         struct stat st{};
         if (fstatat(where->folder.fd, where->leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW)) {
-            return crtError(errno);
+            return crtError(crtFileError(errno));
         }
         if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) {
             return crtError(EACCES);
@@ -1099,7 +1129,7 @@ class TitleDrives {
         Descriptor file(openLeaf(*where, O_RDONLY, false, nullptr));
         struct stat st{};
         if (file.fd < 0 || fstat(file.fd, &st)) {
-            return crtError(errno ? errno : EACCES);
+            return crtError(crtFileError(errno));
         }
         if (!S_ISDIR(st.st_mode) && st.st_nlink != 1) {
             return crtError(EACCES);
@@ -1113,7 +1143,7 @@ class TitleDrives {
         if (ok) {
             return 0;
         }
-        return crtError(errno ? errno : EACCES);
+        return crtError(crtFileError(errno));
     }
     template <int op, class C> static int changePath(const C* name) {
         errno = 0;
@@ -1135,7 +1165,7 @@ class TitleDrives {
         }
         Descriptor folder(openat(where->folder.fd, where->leaf.c_str(), directory));
         if (folder.fd < 0) {
-            return crtError(errno);
+            return crtError(crtFileError(errno));
         }
         // Guest chdir must not redirect the launcher's relative paths.
         std::scoped_lock guard(self.lock_);
@@ -1385,7 +1415,7 @@ class TitleDrives {
     static int statCrt(int fd, uint8_t* result, bool large) {
         struct stat st{};
         if (fstat(fd, &st)) {
-            return crtError(errno);
+            return crtError(crtFileError(errno));
         }
         packStat(st, {}, result, large);
         return 0;
@@ -1394,7 +1424,7 @@ class TitleDrives {
         errno = 0;
         int fd = current().descriptor(std::move(path), mode, nullptr);
         if (fd < 0) {
-            guestErrno = errno ? errno : EACCES;
+            guestErrno = crtFileError(errno);
         }
         return fd;
     }
