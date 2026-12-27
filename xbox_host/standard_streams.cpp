@@ -8,6 +8,7 @@
 
 namespace martini::xbox {
 int openTitleDescriptor(std::string path, int mode);
+int statTitleDescriptor(int fd, uint8_t* result, bool large);
 extern thread_local int guestErrno;
 class StandardStreams {
     // Guest FILE is opaque. Never pass a guest address to libc as a Darwin FILE*.
@@ -304,7 +305,27 @@ class StandardStreams {
             return int(done);
         });
     }
+    template <bool large> static int statNumber(int id, uint8_t* result) {
+        if (!result) {
+            guestErrno = EINVAL;
+            return -1;
+        }
+        if (id >= 0 && id < 3) {
+            std::memset(result, 0, large ? 56 : 48);
+            result[7] = 0x20; // _S_IFCHR
+            return 0;
+        }
+        auto* p = byNumber(id);
+        if (!p || descriptor(p) < 0) {
+            guestErrno = EBADF;
+            return -1;
+        }
+        return withFile(p, -1,
+                        [&](FILE* f) { return statTitleDescriptor(fileno(f), result, large); });
+    }
     static void bindNumbers(Host& host) {
+        host.bind("_fstat64", "wi>w", statNumber<true>);
+        host.bind("_fstat64i32", "wi>w", statNumber<false>);
         host.bind("_open", "iww>w", openNumber<char>);
         host.bind("_wopen", "iww>w", openNumber<char16_t>);
         host.bind("_close", "w>w", +[](int fd) { return finish(byNumber(fd)); });

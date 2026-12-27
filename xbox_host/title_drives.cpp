@@ -695,7 +695,7 @@ class TitleDrives {
         }
         return unlinkat(fd, leaf, op == 2 ? AT_REMOVEDIR : 0) ? failure() : 1;
     }
-    static int move(const char16_t* existing, const char16_t* dest, uint32_t options) {
+    template <class C> static int move(const C* existing, const C* dest, uint32_t options) {
         auto src = current().resolve(utf8(existing), true);
         auto dst = current().resolve(utf8(dest), true);
         if (!src || !dst) {
@@ -914,6 +914,73 @@ class TitleDrives {
             });
     }
 
+    std::map<uint64_t, Search> crtScans_;
+    static uint64_t seconds(std::array<uint32_t, 2> time) {
+        uint64_t ticks = time[0] | (uint64_t(time[1]) << 32);
+        constexpr uint64_t epoch = 116444736000000000ULL;
+        return ticks > epoch ? (ticks - epoch) / 10000000 : 0;
+    }
+    template <class C, bool large> static void fillCrt(const Entry& entry, uint8_t* out) {
+        auto& m = entry.data;
+        uint64_t size = (uint64_t(m.high) << 32) | m.low;
+        if (!large && m.high) {
+            size = UINT32_MAX;
+        }
+        // Both layouts use 64-bit time_t, but the name immediately follows
+        // the size field, at byte 36 or 40 depending on its width.
+        uint64_t header[] = {m.attributes & 17u, seconds(m.created), seconds(m.accessed),
+                             seconds(m.written), size};
+        constexpr size_t offset = large ? 40 : 36;
+        std::memcpy(out, header, offset);
+        auto name = units<C>(entry.name);
+        name.resize(std::min<size_t>(259, name.size()));
+        std::memcpy(out + offset, name.c_str(), (name.size() + 1) * sizeof(C));
+    }
+    template <class C, bool large> static int64_t firstCrt(const C* spec, uint8_t* out) {
+        if (!spec || !out) {
+            return crtError(EINVAL);
+        }
+        auto& self = current();
+        auto search = self.scan(utf8(spec), false, false);
+        if (!search) {
+            return crtError(ENOENT);
+        }
+        fillCrt<C, large>(search->entries.front(), out);
+        std::scoped_lock lock(self.lock_);
+        auto id = self.next_++;
+        self.crtScans_.emplace(id, std::move(*search));
+        return id;
+    }
+    template <class C, bool large> static int nextCrt(uint64_t id, uint8_t* out) {
+        auto& self = current();
+        std::scoped_lock lock(self.lock_);
+        auto it = self.crtScans_.find(id);
+        if (!out || it == self.crtScans_.end()) {
+            return crtError(EINVAL);
+        }
+        auto& search = it->second;
+        if (search.next == search.entries.size()) {
+            return crtError(ENOENT);
+        }
+        fillCrt<C, large>(search.entries[search.next++], out);
+        return 0;
+    }
+    static void bindCrtSearch(Host& host) {
+        host.bind("_findfirst64", "ii>i", firstCrt<char, true>);
+        host.bind("_findfirst64i32", "ii>i", firstCrt<char, false>);
+        host.bind("_wfindfirst64", "ii>i", firstCrt<char16_t, true>);
+        host.bind("_wfindfirst64i32", "ii>i", firstCrt<char16_t, false>);
+        host.bind("_findnext64", "ii>w", nextCrt<char, true>);
+        host.bind("_findnext64i32", "ii>w", nextCrt<char, false>);
+        host.bind("_wfindnext64", "ii>w", nextCrt<char16_t, true>);
+        host.bind("_wfindnext64i32", "ii>w", nextCrt<char16_t, false>);
+        host.bind(
+            "_findclose", "i>w", +[](uint64_t id) {
+                auto& self = current();
+                std::scoped_lock lock(self.lock_);
+                return self.crtScans_.erase(id) ? 0 : crtError(ENOENT);
+            });
+    }
     struct Stat64 {
         uint32_t drive;
         uint16_t ino, mode;
@@ -936,7 +1003,36 @@ class TitleDrives {
                           extension == ".bat" || extension == ".com";
         return (folder ? 0x4000 : 0x8000) | 0400 | (st.st_mode & 0200) | (executable ? 0100 : 0);
     }
-    static int metadata(const char16_t* name, Stat64* result) {
+    static void packStat(const struct stat& st, const std::string& path, uint8_t* result,
+                         bool large) {
+        uint32_t drive = path.size() > 1 && path[1] == ':' && std::isalpha(uint8_t(path[0]))
+                             ? std::toupper(uint8_t(path[0])) - 'A'
+                             : 2;
+        auto bytes = S_ISDIR(st.st_mode) ? 0 : st.st_size;
+        Stat64 data{drive,
+                    0,
+                    modeBits(st, path),
+                    1,
+                    0,
+                    0,
+                    0,
+                    drive,
+                    0,
+                    bytes,
+                    std::max<int64_t>(0, st.st_atime),
+                    std::max<int64_t>(0, st.st_mtime),
+                    std::max<int64_t>(0, st.st_birthtimespec.tv_sec)};
+        if (large) {
+            std::memcpy(result, &data, sizeof(data));
+            return;
+        }
+        // _stat64i32 puts a signed size in the padding before the 64-bit size,
+        // then the same three 64-bit timestamps eight bytes earlier.
+        data.padding = std::min<int64_t>(bytes, INT32_MAX);
+        std::memcpy(result, &data, 24);
+        std::memcpy(result + 24, &data.accessed, 24);
+    }
+    template <class C, bool large> static int metadata(const C* name, uint8_t* result) {
         if (!result) {
             return crtError(EINVAL);
         }
@@ -952,22 +1048,37 @@ class TitleDrives {
         if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) {
             return crtError(EACCES);
         }
-        uint32_t drive =
-            path.size() > 1 && path[1] == ':' ? std::toupper(uint8_t(path[0])) - 'A' : 2;
-        *result = {drive,
-                   0,
-                   modeBits(st, path),
-                   1,
-                   0,
-                   0,
-                   0,
-                   drive,
-                   0,
-                   S_ISDIR(st.st_mode) ? 0 : st.st_size,
-                   st.st_atime,
-                   st.st_mtime,
-                   st.st_birthtimespec.tv_sec};
+        packStat(st, path, result, large);
         return 0;
+    }
+    template <class C, bool secure> static int accessPath(const C* name, int mode) {
+        auto value = attributes(utf8(name));
+        if (value == UINT32_MAX) {
+            guestErrno = ENOENT;
+        } else if ((mode & 2) && (value & 1)) {
+            guestErrno = EACCES;
+        } else {
+            return 0;
+        }
+        return secure ? guestErrno : -1;
+    }
+    template <class C> static int permissions(const C* name, int mode) {
+        auto where = current().resolve(utf8(name), true);
+        if (!where) {
+            return crtError(ENOENT);
+        }
+        Descriptor file(openLeaf(*where, O_RDONLY, false, nullptr));
+        struct stat st{};
+        if (file.fd < 0 || fstat(file.fd, &st)) {
+            return crtError(errno ? errno : EACCES);
+        }
+        if (!S_ISDIR(st.st_mode) && st.st_nlink != 1) {
+            return crtError(EACCES);
+        }
+        // Never add group/other access or propagate set-id bits from the host.
+        auto bits = st.st_mode & 0777;
+        bits = mode & 0200 ? bits | S_IWUSR : bits & ~0222;
+        return crtResult(!fchmod(file.fd, bits));
     }
     static int crtResult(int ok) {
         if (ok) {
@@ -975,12 +1086,13 @@ class TitleDrives {
         }
         return crtError(errno ? errno : EACCES);
     }
-    static int removePath(std::string path) {
-        auto where = current().resolve(std::move(path), true);
-        if (!where) {
-            return crtError(EACCES);
-        }
-        return crtResult(!unlinkat(where->folder.fd, where->leaf.c_str(), 0));
+    template <int op, class C> static int changePath(const C* name) {
+        errno = 0;
+        return crtResult(modify<op>(name));
+    }
+    template <class C> static int renamePath(const C* from, const C* to) {
+        errno = 0;
+        return crtResult(move(from, to, 0));
     }
     static uint32_t tempPath(uint32_t capacity, char16_t* path) {
         if (capacity < 4) {
@@ -1052,14 +1164,28 @@ class TitleDrives {
         host.bind("WaitNamedPipeW", "iw>w", +[](uint64_t, uint32_t) { return error(2); });
     }
     static void bindFilesystem(Host& host) {
-        host.bind("_wstat64", "ii>w", metadata);
-        host.bind(
-            "_wrename", "ii>w",
-            +[](const char16_t* a, const char16_t* b) { return crtResult(move(a, b, 0)); });
-        host.bind(
-            "_wrmdir", "i>w", +[](const char16_t* name) { return crtResult(modify<2>(name)); });
-        host.bind("_wremove", "i>w", +[](const char16_t* name) { return removePath(utf8(name)); });
-        host.bind("remove", "i>w", +[](const char* name) { return removePath(utf8(name)); });
+        host.bind("_stat64", "ii>w", metadata<char, true>);
+        host.bind("_wstat64", "ii>w", metadata<char16_t, true>);
+        host.bind("_stati64", "ii>w", metadata<char, true>);
+        host.bind("_wstati64", "ii>w", metadata<char16_t, true>);
+        host.bind("_stat64i32", "ii>w", metadata<char, false>);
+        host.bind("_wstat64i32", "ii>w", metadata<char16_t, false>);
+        host.bind("_access", "iw>w", accessPath<char, false>);
+        host.bind("_waccess", "iw>w", accessPath<char16_t, false>);
+        host.bind("_access_s", "iw>w", accessPath<char, true>);
+        host.bind("_waccess_s", "iw>w", accessPath<char16_t, true>);
+        host.bind("_chmod", "iw>w", permissions<char>);
+        host.bind("_wchmod", "iw>w", permissions<char16_t>);
+        host.bind("_mkdir", "i>w", changePath<1, char>);
+        host.bind("_wmkdir", "i>w", changePath<1, char16_t>);
+        host.bind("_rmdir", "i>w", changePath<2, char>);
+        host.bind("_wrmdir", "i>w", changePath<2, char16_t>);
+        host.bind("_wremove", "i>w", changePath<0, char16_t>);
+        host.bind("remove", "i>w", changePath<0, char>);
+        host.bind("_unlink", "i>w", changePath<0, char>);
+        host.bind("_wunlink", "i>w", changePath<0, char16_t>);
+        host.bind("rename", "ii>w", renamePath<char>);
+        host.bind("_wrename", "ii>w", renamePath<char16_t>);
         host.bind("GetTempPathW", "wi>w", tempPath);
         host.bind("GetFullPathNameA", "iwii>w", fullPath<char>);
         host.bind("GetFullPathNameW", "iwii>w", fullPath<char16_t>);
@@ -1072,6 +1198,14 @@ class TitleDrives {
     }
 
   public:
+    static int statCrt(int fd, uint8_t* result, bool large) {
+        struct stat st{};
+        if (fstat(fd, &st)) {
+            return crtError(errno);
+        }
+        packStat(st, {}, result, large);
+        return 0;
+    }
     static int openCrt(std::string path, int mode) {
         errno = 0;
         int fd = current().descriptor(std::move(path), mode, nullptr);
@@ -1100,6 +1234,7 @@ class TitleDrives {
         bindFilesystem(host);
         bindFileInfo(host);
         bindSearch(host);
+        bindCrtSearch(host);
         host.bind("CreateFileW", "iwwiwwi>i", wide);
         host.bind("CreateFileA", "iwwiwwi>i", ascii);
         host.bind("ReadFile", "iiwii>w", transfer<false>);
@@ -1120,9 +1255,12 @@ class TitleDrives {
             +[](const char16_t* name, uint64_t) { return modify<1>(name); });
         host.bind("RemoveDirectoryW", "i>w", modify<2, char16_t>);
         host.bind("DeleteFileW", "i>w", modify<0, char16_t>);
-        host.bind("MoveFileExW", "iiw>w", move);
+        host.bind("MoveFileExW", "iiw>w", move<char16_t>);
     }
 };
+int statTitleDescriptor(int fd, uint8_t* result, bool large) {
+    return TitleDrives::statCrt(fd, result, large);
+}
 int openTitleDescriptor(std::string path, int mode) {
     return TitleDrives::openCrt(std::move(path), mode);
 }
