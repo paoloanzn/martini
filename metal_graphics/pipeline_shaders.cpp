@@ -3,8 +3,56 @@
 #include "resource_footprints.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 namespace martini::xbox {
+FrameBudget::Duration FrameBudget::left(uint64_t frame, uint64_t now, Duration limit) {
+    if (!started_ || frame_ != frame) {
+        frame_ = frame;
+        started_ = now;
+        crashed_ = false;
+    }
+    auto elapsed = now - std::min(now, *started_);
+    if (crashed_ || limit.count() <= 0 || elapsed >= uint64_t(limit.count())) {
+        return Duration::zero();
+    }
+    return limit - Duration(elapsed);
+}
+void FrameBudget::spend(uint64_t frame, uint64_t now) {
+    left(frame, now);
+    crashed_ = true;
+}
+bool FirstBinds::add(std::string_view hash) {
+    if (known_.size() == 16384 || hash.size() != 16 ||
+        !std::ranges::all_of(hash, [](unsigned char ch) { return std::isxdigit(ch); })) {
+        return false;
+    }
+    if (!known_.emplace(hash).second) {
+        return false;
+    }
+    order_.append(hash).push_back('\n');
+    return true;
+}
+void FirstBinds::parse(std::string_view text) {
+    constexpr std::string_view spaces = " \t\r\v\f";
+    while (!text.empty()) {
+        auto end = text.find('\n');
+        auto line = text.substr(0, end);
+        auto start = line.find_first_not_of(spaces);
+        if (start != line.npos) {
+            add(line.substr(start, line.find_last_not_of(spaces) - start + 1));
+        }
+        text.remove_prefix(end == text.npos ? text.size() : end + 1);
+    }
+    written_ = size();
+}
+std::optional<std::string> FirstBinds::due(bool flush) {
+    if (size() < written_ + (flush ? 1 : 64)) {
+        return std::nullopt;
+    }
+    written_ = size();
+    return order_;
+}
 std::vector<uint8_t> computeContainer(std::span<const Bytecode, 4> codes, shader::Bytes root) {
     constexpr uint32_t kinds[] = {0, 1, 6, 7, 0x30535452}; // RTS0
     uint32_t count = 4 + !root.empty();
@@ -153,28 +201,30 @@ void GraphicsSettings::read(unsigned kind, shader::Bytes data) {
         break;
     }
 }
-static std::pair<uint32_t, shader::Bytes> readRecord(shader::Bytes& stream) {
-    constexpr size_t sizes[] = {16, 24, 24, 24, 24, 24, 24, 40, 336, 8,  48, 56, 24,
-                                8,  8,  40, 8,  16, 8,  24, 8,  64,  32, 24, 24};
-
-    if (stream.size() < 8) {
-        throw shader::Error("truncated pipeline record");
+static unsigned streamStage(unsigned kind) {
+    // Compute uses the first slot. The console numbers amplification and
+    // mesh 23 and 24, after the five standard graphics stages.
+    if (kind == 6) {
+        return 0;
     }
-    auto kind = field(stream.data(), 0);
-    if (kind >= std::size(sizes) || sizes[kind] > stream.size()) {
-        throw shader::Error("invalid pipeline record");
-    }
-    auto bytes = stream.first(sizes[kind]);
-    stream = stream.subspan(bytes.size());
-    return {kind, bytes};
+    return kind >= 23 ? kind - 18 : kind - 1;
 }
 PipelineStream::PipelineStream(shader::Bytes stream) {
-    while (!stream.empty()) {
-        auto [kind, bytes] = readRecord(stream);
+    constexpr size_t sizes[] = {16, 24, 24, 24, 24, 24, 24, 40, 336, 8,  48, 56, 24,
+                                8,  8,  40, 8,  16, 8,  24, 8,  64,  32, 24, 24};
+    // pipeline.rs::read_stream keeps the complete prefix. An unknown console
+    // extension has no known size, so there is no safe next record to parse.
+    while (stream.size() >= 8) {
+        auto kind = field(stream.data(), 0);
+        if (kind >= std::size(sizes) || sizes[kind] > stream.size()) {
+            break;
+        }
+        auto bytes = stream.first(sizes[kind]);
+        stream = stream.subspan(bytes.size());
         if (!kind) {
             root = field<void*>(bytes.data(), 8);
         } else if (kind <= 6 || kind >= 23) {
-            auto index = kind == 6 ? 0 : (kind >= 23 ? kind - 18 : kind - 1);
+            auto index = streamStage(kind);
             codes[index] = field<Bytecode>(bytes.data(), 8);
             compute |= kind == 6 && codes[index].size != 0;
         } else {

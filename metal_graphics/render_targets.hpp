@@ -2,14 +2,41 @@
 #include "resource_footprints.hpp"
 
 #include <array>
+#include <atomic>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <string_view>
+#include <variant>
 #include <vector>
 #ifdef __OBJC__
 #import <Metal/Metal.h>
 #endif
 namespace martini::xbox {
 struct GraphicsObject;
+// Neutral sampler values use D3D addressing (3 = clamp) and the console
+// filter fields (0 = point, 1 = linear, mip 1 = point, mip 2 = linear).
+struct SamplerDesc {
+    uint32_t min = 0, mag = 0, mip = 1, reduction = 0;
+    std::array<uint32_t, 3> address{3, 3, 3};
+    uint32_t border = 0, anisotropy = 1;
+    std::optional<uint32_t> compare;
+    float lodMin = 0, lodMax = std::numeric_limits<float>::max();
+};
+struct PackedTexture {
+    std::vector<std::vector<uint8_t>> pieces;
+    size_t bytes = 0;
+    void append(std::vector<uint8_t> piece) {
+        pieces.push_back(std::move(piece));
+        bytes += pieces.back().size();
+    }
+};
+struct HeapAllocation {
+    uintptr_t id;
+    uint64_t bytes;
+    uint32_t latest;
+    bool texture;
+};
 struct CopyLocation {
     GraphicsObject* resource = nullptr;
     uint32_t kind = 0;
@@ -58,6 +85,36 @@ struct Attachment {
     bool validColorSubresource(unsigned, const uint32_t*) const;
     bool describe(const TargetRecord& view, const ResourceDesc& desc);
 };
+// resources.rs: optional passes carry the textures themselves, not borrowed
+// descriptor slots that the title may overwrite before command execution.
+enum class AmbientStage { sky, keep, raise, air, alpha, hold };
+using AmbientConstants =
+    std::variant<std::array<uint32_t, 17>, std::array<uint32_t, 29>, std::array<uint32_t, 1>>;
+template <class Texture> struct AmbientPass {
+    AmbientStage stage;
+    Texture image;
+    std::optional<Texture> depth;
+    AmbientConstants constants;
+    bool gather;
+    constexpr bool isSky() const {
+        return stage == AmbientStage::sky;
+    }
+    constexpr std::string_view label() const {
+        constexpr std::string_view labels[] = {"ambient_sky", "ambient_keep",  "ambient_raise",
+                                               "ambient_air", "ambient_alpha", "ambient_hold"};
+        return labels[static_cast<unsigned>(stage)];
+    }
+};
+template <class Texture> struct UpscalePass {
+    Texture color, depth, motion, output;
+    std::array<float, 2> jitter;
+    bool reset, replace, leftOut;
+};
+template <class Texture> struct FrameInputs {
+    Texture scene;
+    std::optional<std::pair<Texture, bool>> interface;
+    Texture drawnOn, depth, motion;
+};
 struct TargetRect {
     int32_t left, top, right, bottom;
 };
@@ -71,6 +128,8 @@ struct ClearTarget {
     uint32_t flags = 0;
     float depth = 0;
     uint8_t stencil = 0;
+    // A UAV clear on depth writes the corresponding writable colour plane.
+    std::optional<unsigned> twinPlane;
     std::vector<TargetRect> rects;
 #ifdef __OBJC__
     bool encode(id<MTLCommandBuffer> command, id<MTLTexture> texture) const;
@@ -78,6 +137,38 @@ struct ClearTarget {
 };
 #ifdef __OBJC__
 MTLPixelFormat pixelFormat(uint32_t format);
+NSUInteger linearAlignment(id<MTLDevice> device, MTLPixelFormat format);
+id<MTLTexture> textureOverMemory(id<MTLBuffer> buffer, size_t offset, const ResourceDesc& desc,
+                                 size_t rowPitch);
+Element textureBlock(MTLPixelFormat format);
+bool integerFormat(MTLPixelFormat format);
+bool depthFormat(MTLPixelFormat format);
+bool colorCastable(MTLPixelFormat source, MTLPixelFormat requested);
+bool canView(MTLPixelFormat source, MTLPixelFormat requested);
+// Both directions use the same bit-preserving plane blits: a depth target with
+// writable colour planes, or a colour source sampled through a comparison SRV.
+struct DepthTwin {
+    enum Side : uint8_t { both, depth, color };
+    Side primary = depth;
+    std::atomic<Side> newer = depth;
+    id<MTLTexture> target = nil;
+    std::array<id<MTLTexture>, 2> planes{};
+    uint64_t bytes = 0;
+    static uint32_t planeFormat(MTLPixelFormat depth, unsigned plane);
+    static uint32_t viewFormat(MTLPixelFormat depth, unsigned plane, unsigned requested);
+    static bool preserveView();
+    bool create(id<MTLTexture> texture, MTLPixelFormat comparison);
+    MTLSize size(NSUInteger mip = 0) const;
+    bool needsCopy(Side side) const {
+        auto latest = newer.load();
+        return latest != both && latest != side;
+    }
+    bool synchronize(id<MTLBlitCommandEncoder> blit, Side side, id<MTLBuffer> __strong& scratch);
+
+  private:
+    void copyPlane(id<MTLBlitCommandEncoder> blit, id<MTLBuffer> scratch, Side side, NSUInteger mip,
+                   NSUInteger slice, unsigned plane) const;
+};
 MTLBlitOption depthPlane(id<MTLTexture> texture);
 id<MTLTexture> newTexture(id<MTLDevice> device, const ResourceDesc& desc, uint32_t format);
 #endif

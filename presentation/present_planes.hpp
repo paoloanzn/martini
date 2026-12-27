@@ -12,7 +12,10 @@ class PresentPlanes {
     id<MTLTexture> output_ = nil;
     std::unique_ptr<Allocation> bytes_;
     CAMetalLayer* layer_ = nil;
-    bool build(id<MTLDevice> device, Events* events, Tick frame);
+    struct Acquisition;
+    std::shared_ptr<Acquisition> worker_;
+    MTLPixelFormat format_ = MTLPixelFormatInvalid;
+    bool build(id<MTLDevice> device, Events* events, Tick frame, MTLPixelFormat format);
     bool prepareOutput(id<MTLTexture> source, Events* events);
 
   public:

@@ -351,6 +351,29 @@ Element copyElement(uint32_t f) {
     }
     return textureElement(f);
 }
+std::optional<CopySpan> PlacedFootprint::span(std::array<uint32_t, 3> at,
+                                              std::array<uint32_t, 3> size) const {
+    const auto element = copyElement(format);
+    if (!element.bytes || !size[1] || !size[2]) {
+        return std::nullopt;
+    }
+    // The title describes BC regions in texels, but partial edge blocks
+    // occupy a full element in both the row and slice strides.
+    auto blocks = [b = element.block](uint64_t n) { return (n + b - 1) / b; };
+    uint64_t x = at[0] / element.block, y = at[1] / element.block, z = at[2];
+    auto w = blocks(size[0]), h = blocks(size[1]), rows = blocks(height);
+    if (x + w > blocks(width) || y + h > rows || z + size[2] > depth) {
+        return std::nullopt;
+    }
+    auto start = [&](uint64_t slice, uint64_t row) {
+        return (__uint128_t(slice) * rows + row) * rowPitch + x * element.bytes;
+    };
+    auto end = start(z + size[2] - 1, y + h - 1) + w * element.bytes;
+    if (end > UINT64_MAX) {
+        return std::nullopt;
+    }
+    return CopySpan{uint64_t(start(z, y)), uint64_t(end)};
+}
 AllocationInfo footprint(const ResourceDesc& resource) {
     auto info = texture(resource);
     auto bytes = info.alignment ? info.size : rawSize(resource);
@@ -389,6 +412,21 @@ struct CopyRows {
     PlacedFootprint layout;
     uint32_t rows = UINT32_MAX;
     uint64_t bytes = UINT64_MAX;
+
+    bool place(uint64_t& end) {
+        if (layout.offset == UINT64_MAX || end > UINT64_MAX - 511) {
+            return false;
+        }
+        auto start = align(end, 512);
+        auto lines = uint64_t(rows) * layout.depth;
+        auto limit = start + __uint128_t(layout.rowPitch) * (lines - 1) + bytes;
+        if (limit > UINT64_MAX) {
+            return false;
+        }
+        layout.offset = start;
+        end = uint64_t(limit);
+        return true;
+    }
 };
 CopyRows bufferRow(uint64_t width, uint32_t index) {
     if (index || width > UINT32_MAX - 255) {
@@ -405,7 +443,7 @@ CopyRows rowsOf(const ResourceDesc& desc, uint32_t index) {
     auto plane = index / levels / slices;
     bool split =
         (desc.format >= 19 && desc.format <= 22) || (desc.format >= 44 && desc.format <= 47);
-    if (plane > unsigned(split) || mip >= 32 || desc.width > UINT32_MAX - 3) {
+    if (plane > unsigned(split) || mip >= 64 || (desc.width >> mip) > UINT32_MAX) {
         return {};
     }
     auto format = split ? (plane ? 60u : 39u) : desc.format;
@@ -414,13 +452,13 @@ CopyRows rowsOf(const ResourceDesc& desc, uint32_t index) {
         return {};
     }
     auto width = align(std::max<uint64_t>(1, desc.width >> mip), block);
-    auto height = align(std::max(1u, desc.height >> mip), block);
-    auto depth = desc.dimension == 4 ? std::max(1u, unsigned(desc.depth) >> mip) : 1u;
+    auto height = align(std::max<uint64_t>(1, uint64_t(desc.height) >> mip), block);
+    auto depth = desc.dimension == 4 ? std::max<uint64_t>(1, uint64_t(desc.depth) >> mip) : 1u;
     auto row = width / block * bytes, pitch = align(row, split ? 512 : 256);
     if (pitch > UINT32_MAX || height > UINT32_MAX) {
         return {};
     }
-    return {{0, format, uint32_t(width), uint32_t(height), depth, uint32_t(pitch)},
+    return {{0, format, uint32_t(width), uint32_t(height), uint32_t(depth), uint32_t(pitch)},
             uint32_t(height / block),
             row};
 }
@@ -431,13 +469,10 @@ void copyableFootprints(const ResourceDesc* desc, uint32_t first, uint32_t count
     bool known = desc != nullptr;
     auto end = base;
     for (uint32_t i = 0; i < count; ++i) {
-        auto row = desc ? rowsOf(*desc, first + i) : CopyRows{};
-        if (row.layout.offset == UINT64_MAX) {
+        auto row = desc && i <= UINT32_MAX - first ? rowsOf(*desc, first + i) : CopyRows{};
+        if (!row.place(end)) {
+            row = {};
             known = false;
-        } else {
-            row.layout.offset = align(end, 512);
-            auto lines = uint64_t(row.rows) * row.layout.depth;
-            end = row.layout.offset + row.layout.rowPitch * (lines - 1) + row.bytes;
         }
         if (layouts) {
             layouts[i] = row.layout;

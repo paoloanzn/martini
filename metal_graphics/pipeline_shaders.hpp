@@ -2,10 +2,13 @@
 #include "shader_translation/dxbc.hpp"
 
 #include <array>
+#include <chrono>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace martini::xbox {
 struct Bytecode {
@@ -15,6 +18,38 @@ struct Bytecode {
 std::vector<uint8_t> computeContainer(std::span<const Bytecode, 4> codes, shader::Bytes root);
 std::vector<uint8_t> graphicsContainer(bool pixel, shader::Bytes code, shader::Bytes meta,
                                        shader::Bytes image, shader::Bytes root);
+// Wall time since the frame first needed a new pipeline, shared across queues.
+class FrameBudget {
+  public:
+    using Duration = std::chrono::nanoseconds;
+    static constexpr Duration firstBind = std::chrono::seconds(10);
+    Duration left(uint64_t frame, uint64_t now, Duration limit = firstBind);
+    void spend(uint64_t frame, uint64_t now);
+    bool crashed() const {
+        return crashed_;
+    }
+
+  private:
+    uint64_t frame_ = 0;
+    std::optional<uint64_t> started_;
+    bool crashed_ = false;
+};
+class FirstBinds {
+    std::unordered_set<std::string> known_;
+    std::string order_;
+    size_t written_ = 0;
+
+  public:
+    void parse(std::string_view text);
+    bool add(std::string_view hash);
+    bool contains(const std::string& hash) const {
+        return known_.contains(hash);
+    }
+    std::optional<std::string> due(bool flush = false);
+    size_t size() const {
+        return known_.size();
+    }
+};
 struct RasterStage;
 struct PipelineShader {
     std::vector<uint8_t> container;

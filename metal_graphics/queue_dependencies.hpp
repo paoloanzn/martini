@@ -6,6 +6,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <vector>
 namespace martini::xbox {
@@ -19,6 +20,28 @@ struct MemoryPoint {
 // A GPU signal makes preceding writes visible before testing a guest predicate.
 // A second signal resumes that queue, leaving other queues free to satisfy it.
 class QueueDependencies {
+  public:
+    enum class Kind { action, fence, memory };
+    struct Hold {
+        id<MTLCommandQueue> queue;
+        Kind kind;
+        size_t depth;
+        uint64_t since, key, target;
+        std::vector<MemoryPoint> unmet;
+    };
+    struct Pumped {
+        uint64_t pieces = 0, segments = 0, unknown = 0, holds = 0, released = 0, broken = 0,
+                 waited = 0, retired = 0;
+    };
+    Pumped counters() const;
+    std::vector<Hold> holds() const;
+    bool holdsWork(id<MTLCommandQueue> queue) const;
+    bool empty() const;
+    std::vector<id<MTLCommandBuffer>> segments() const;
+
+  private:
+    Pumped pumped_;
+    std::function<uint64_t()> counter_;
     struct Pending {
         id<MTLSharedEvent> event;
         MemoryPoint point;
@@ -29,17 +52,25 @@ class QueueDependencies {
     struct Step {
         id<MTLCommandBuffer> command;
         std::function<bool()> ready;
+        uint64_t since = 0;
+        Kind kind = Kind::action;
+        uint64_t key = 0, target = 0;
+        std::vector<MemoryPoint> waits{};
+        bool matches(const QueueDependencies& dependencies) const;
     };
     struct Held {
         id<MTLCommandQueue> queue;
         std::deque<Step> work;
     };
     std::vector<Held> held_;
+    bool runnable(Step& step, size_t depth);
     void enqueue(id<MTLCommandQueue> queue, Step step);
+    void issue(const Step& step);
     bool test(const MemoryPoint& point) const;
     void wake();
     void advance();
-    std::mutex lock_;
+    bool fastPoll() const;
+    mutable std::mutex lock_;
     std::condition_variable changed_;
     std::vector<Pending> pending_;
     std::jthread worker_;
@@ -49,10 +80,16 @@ class QueueDependencies {
     bool ready(Pending& item);
 
   public:
+    static constexpr uint64_t gpuFrequency = 100'000'000;
+    static constexpr uint64_t gpuTicks(uint64_t counter) {
+        return counter / (1'000'000'000 / gpuFrequency);
+    }
+    explicit QueueDependencies(std::function<uint64_t()> counter) : counter_(std::move(counter)) {}
     ~QueueDependencies();
     bool encode(id<MTLCommandBuffer> command, const MemoryPoint& point,
                 std::function<bool()> action = {});
-    void submit(id<MTLCommandBuffer> command, const MemoryPoint* waitAfter = nullptr);
+    void ordered(id<MTLCommandQueue> queue, std::function<bool()> action);
+    void submit(id<MTLCommandBuffer> command, std::span<const MemoryPoint> waitAfter = {});
     void wait(id<MTLCommandBuffer> command, id<MTLSharedEvent> event, uint64_t value);
     bool failed() const {
         return failed_.load();

@@ -6,9 +6,55 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <unordered_map>
+#include <vector>
 namespace martini::xbox {
 class Host;
+// One native thin-2D detile pass. Element extents address blocks for BC;
+// texture extents remain texels even for mips smaller than a block.
+struct DetileMip {
+    uint64_t srcOffset;
+    size_t hostMip, hostSlice;
+    uint32_t elemW, elemH, texW, texH, pitchBlocks, tailX, tailY, baseXor;
+};
+struct DetilePlan {
+    size_t tiledSize;
+    uint32_t elementBytes, blockW, blockH, blockLog2;
+    bool rotateB4G4R4A4;
+    std::array<uint32_t, 12> xBits, yBits;
+    std::vector<DetileMip> mips;
+};
+template <class Buffer, class Texture> struct PoolUpload {
+    Buffer buffer;
+    const uint8_t* title;
+    Texture texture;
+    DetilePlan plan;
+};
+// Like ResourceBackend, advertise only implemented paths. A failed batch
+// retries its entries individually; a failed entry uses the CPU detiler.
+template <class Buffer, class Texture> struct PoolDetiler {
+    using Upload = PoolUpload<Buffer, Texture>;
+    using Batch = bool (*)(std::span<const Upload>);
+    using Single = bool (*)(const Upload&);
+    Batch batch = nullptr;
+    Single single = nullptr;
+    bool detileBatch(std::span<const Upload> uploads) const {
+        return batch && batch(uploads);
+    }
+    bool detileFromPool(const Upload& upload) const {
+        return single && single(upload);
+    }
+    void upload(std::span<const Upload> uploads, const auto& cpu) const {
+        if (!detileBatch(uploads)) {
+            for (const auto& entry : uploads) {
+                if (!detileFromPool(entry)) {
+                    cpu(entry);
+                }
+            }
+        }
+    }
+};
 TextureAddress textureAddressForConsole(const ResourceDesc& desc, const TextureLayout& layout,
                                         unsigned plane, unsigned level, bool seriesX);
 // Copy all slices of one mip. A dropped top mip need not be present in the tiled prefix.

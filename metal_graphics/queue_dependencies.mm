@@ -2,10 +2,32 @@
 
 #include "telemetry/frame_events.hpp"
 
+#include <algorithm>
+#include <charconv>
+#include <cstdlib>
 #include <mach/mach_vm.h>
 namespace martini::xbox {
 namespace {
-bool holds(uint32_t condition, uint64_t value, uint64_t ref) {
+uint64_t holdLimit() {
+    const char* text = std::getenv("BAREMETAL_HOLD_LIMIT");
+    if (!text) {
+        return 0;
+    }
+    std::string_view value(text);
+    constexpr std::string_view spaces = " \t\n\v\r\f";
+    auto begin = value.find_first_not_of(spaces);
+    if (begin == value.npos) {
+        return 0;
+    }
+    auto end = value.data() + value.find_last_not_of(spaces) + 1;
+    uint64_t seconds = 0;
+    auto [ptr, ec] = std::from_chars(value.data() + begin, end, seconds);
+    if (ec != std::errc{} || ptr != end || seconds > UINT64_MAX / 1'000'000'000) {
+        return 0;
+    }
+    return seconds * 1'000'000'000;
+}
+bool compareValue(uint32_t condition, uint64_t value, uint64_t ref) {
     switch (condition) {
     case 1:
         return false;
@@ -40,7 +62,10 @@ bool QueueDependencies::ready(Pending& item) {
     if (p.op == MemoryPoint::compare) {
         return test(p);
     }
-    uint64_t value = p.op == MemoryPoint::write ? p.value : now();
+    uint64_t value = p.op == MemoryPoint::write ? p.value : counter_();
+    if (p.op == MemoryPoint::gpuTime) {
+        value = gpuTicks(value);
+    }
     if (mach_vm_write(mach_task_self(), p.address, reinterpret_cast<vm_offset_t>(&value),
                       p.bytes) != KERN_SUCCESS) {
         failed_ = true;
@@ -56,13 +81,104 @@ bool QueueDependencies::test(const MemoryPoint& point) const {
     return mach_vm_read_overwrite(mach_task_self(), point.address, point.bytes,
                                   reinterpret_cast<mach_vm_address_t>(&value),
                                   &size) == KERN_SUCCESS &&
-           size == point.bytes && holds(point.comparison, value & point.mask, point.value);
+           size == point.bytes && compareValue(point.comparison, value & point.mask, point.value);
 }
 void QueueDependencies::wake() {
     if (!worker_.joinable()) {
         worker_ = std::jthread([this] { run(); });
     }
     changed_.notify_one();
+}
+QueueDependencies::Pumped QueueDependencies::counters() const {
+    std::scoped_lock lock(lock_);
+    return pumped_;
+}
+bool QueueDependencies::empty() const {
+    std::scoped_lock lock(lock_);
+    return held_.empty();
+}
+bool QueueDependencies::holdsWork(id<MTLCommandQueue> queue) const {
+    std::scoped_lock lock(lock_);
+    return std::ranges::any_of(held_, [queue](const Held& entry) { return entry.queue == queue; });
+}
+std::vector<id<MTLCommandBuffer>> QueueDependencies::segments() const {
+    std::scoped_lock lock(lock_);
+    std::vector<id<MTLCommandBuffer>> result;
+    for (auto& q : held_) {
+        for (auto& step : q.work) {
+            if (step.command && step.kind != Kind::fence) {
+                result.push_back(step.command);
+            }
+        }
+    }
+    return result;
+}
+std::vector<QueueDependencies::Hold> QueueDependencies::holds() const {
+    std::scoped_lock lock(lock_);
+    std::vector<Hold> result;
+    for (auto& queue : held_) {
+        auto& step = queue.work.front();
+        if (!step.since) {
+            continue;
+        }
+        Hold h{queue.queue, step.kind, queue.work.size(), step.since, step.key, step.target, {}};
+        std::ranges::copy_if(step.waits, std::back_inserter(h.unmet),
+                             [this](const auto& w) { return !test(w); });
+        result.push_back(std::move(h));
+    }
+    return result;
+}
+bool QueueDependencies::Step::matches(const QueueDependencies& dependencies) const {
+    auto satisfied = [&](const auto& w) { return dependencies.test(w); };
+    if (!std::ranges::all_of(waits, satisfied)) {
+        return false;
+    }
+    // A producer can revoke an earlier predicate while the later address is read.
+    return waits.size() < 2 || std::all_of(waits.rbegin(), waits.rend(), satisfied);
+}
+bool QueueDependencies::runnable(Step& step, size_t depth) {
+    static const auto limit = holdLimit();
+    static const bool trace = std::getenv("BAREMETAL_TRACE_HOLD") != nullptr;
+    if (!step.ready) {
+        return true;
+    }
+    auto ok = step.ready() && step.matches(*this);
+    if (ok && !step.since) {
+        return true;
+    }
+    auto stamp = now();
+    bool first = !step.since;
+    if (first) {
+        step.since = stamp;
+        ++pumped_.holds;
+    }
+    auto elapsed = stamp - step.since;
+    bool broken = !ok && limit && elapsed >= limit && step.kind != Kind::action;
+    if (ok || broken) {
+        ++pumped_.released;
+        pumped_.broken += broken;
+        pumped_.waited += elapsed;
+    }
+    if (broken || (trace && (first || ok))) {
+        auto disposition = std::array{"waiting", "released", "broken"};
+        std::fprintf(stderr, "Metal hold %s kind=%u key=%llx target=%llu depth=%zu ms=%.2f\n",
+                     disposition[unsigned(ok) + 2 * unsigned(broken)], unsigned(step.kind),
+                     (unsigned long long)step.key, (unsigned long long)step.target, depth,
+                     double(elapsed) / 1e6);
+    }
+    return ok || broken;
+}
+void QueueDependencies::issue(const Step& step) {
+    // Queue segments are prepared before submission in this backend. The head
+    // is the only step allowed to request further preparation (ordered action).
+    // A fence token is retired by dropping its retained event, not GPU work.
+    if (step.kind == Kind::fence) {
+        ++pumped_.retired;
+    } else if (step.command) {
+        ++pumped_.pieces;
+        ++pumped_.segments;
+    }
+    [step.command commit];
 }
 void QueueDependencies::enqueue(id<MTLCommandQueue> queue, Step step) {
     for (auto& held : held_) {
@@ -71,16 +187,24 @@ void QueueDependencies::enqueue(id<MTLCommandQueue> queue, Step step) {
             return;
         }
     }
-    if (closed_ || !step.ready || step.ready()) {
-        [step.command commit];
+    if (closed_ || runnable(step, 1)) {
+        issue(step);
         return;
     }
     held_.push_back({queue, {std::move(step)}});
     wake();
 }
-void QueueDependencies::submit(id<MTLCommandBuffer> command, const MemoryPoint* waitAfter) {
+void QueueDependencies::ordered(id<MTLCommandQueue> queue, std::function<bool()> action) {
     std::scoped_lock lock(lock_);
-    if (!waitAfter) {
+    if (!closed_) {
+        advance();
+        enqueue(queue, {nil, std::move(action)});
+    }
+}
+void QueueDependencies::submit(id<MTLCommandBuffer> command,
+                               std::span<const MemoryPoint> waitAfter) {
+    std::scoped_lock lock(lock_);
+    if (waitAfter.empty()) {
         return enqueue(command.commandQueue, {command, {}});
     }
     auto event = [command.device newSharedEvent];
@@ -90,30 +214,52 @@ void QueueDependencies::submit(id<MTLCommandBuffer> command, const MemoryPoint* 
     enqueue(command.commandQueue, {command, {}});
     // Do not put an unresolved value wait on Metal. Its producer may still
     // be compiling a pipeline when the five-second GPU watchdog fires.
-    enqueue(command.commandQueue, {nil, [this, command, event, point = *waitAfter] {
-                                       bool done = event ? event.signaledValue != 0
-                                                         : command.status ==
-                                                               MTLCommandBufferStatusCompleted;
-                                       return done && test(point);
-                                   }});
+    pumped_.unknown += std::ranges::count_if(
+        waitAfter, [](const MemoryPoint& p) { return p.comparison < 1 || p.comparison > 8; });
+    auto ready = [this, command, event] {
+        if (command.status == MTLCommandBufferStatusError) {
+            failed_ = true;
+            return true;
+        }
+        return event ? event.signaledValue != 0 : command.status == MTLCommandBufferStatusCompleted;
+    };
+    enqueue(command.commandQueue, {nil,
+                                   std::move(ready),
+                                   0,
+                                   Kind::memory,
+                                   waitAfter.front().address,
+                                   waitAfter.front().value,
+                                   {waitAfter.begin(), waitAfter.end()}});
 }
 void QueueDependencies::wait(id<MTLCommandBuffer> command, id<MTLSharedEvent> event,
                              uint64_t value) {
     std::scoped_lock lock(lock_);
     enqueue(command.commandQueue,
-            {command, [event, value] { return event.signaledValue >= value; }});
+            {command, [event, value] { return event.signaledValue >= value; }, 0, Kind::fence,
+             reinterpret_cast<uintptr_t>((__bridge void*)event), value});
 }
 void QueueDependencies::advance() {
-    std::erase_if(held_, [](Held& queue) {
-        while (!queue.work.empty()) {
-            auto& step = queue.work.front();
-            if (step.ready && !step.ready()) {
-                return false;
+    // Once another queue has run, a previously blocked head may be ready.
+    bool moved;
+    do {
+        moved = false;
+        std::erase_if(held_, [this, &moved](Held& queue) {
+            while (!queue.work.empty()) {
+                auto& step = queue.work.front();
+                if (!runnable(step, queue.work.size())) {
+                    return false;
+                }
+                issue(step);
+                queue.work.pop_front();
+                moved = true;
             }
-            [step.command commit];
-            queue.work.pop_front();
-        }
-        return true;
+            return true;
+        });
+    } while (moved && !held_.empty());
+}
+bool QueueDependencies::fastPoll() const {
+    return !pending_.empty() || std::ranges::any_of(held_, [](const Held& queue) {
+        return queue.work.front().kind != Kind::fence;
     });
 }
 void QueueDependencies::run() {
@@ -131,7 +277,7 @@ void QueueDependencies::run() {
             });
         }
         if (!closed_ && (!pending_.empty() || !held_.empty())) {
-            changed_.wait_for(lock, std::chrono::microseconds(20));
+            changed_.wait_for(lock, std::chrono::microseconds(fastPoll() ? 20 : 500));
         }
     }
 }

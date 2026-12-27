@@ -144,6 +144,8 @@ MTLPixelFormat pixelFormat(uint32_t format) {
         return MTLPixelFormatBC5_RGUnorm;
     case 84:
         return MTLPixelFormatBC5_RGSnorm;
+    case 86:
+        return MTLPixelFormatBGR5A1Unorm;
     case 87:
     case 88:
     case 90:
@@ -162,6 +164,8 @@ MTLPixelFormat pixelFormat(uint32_t format) {
         return MTLPixelFormatBC7_RGBAUnorm;
     case 99:
         return MTLPixelFormatBC7_RGBAUnorm_sRGB;
+    case 115:
+        return MTLPixelFormatABGR4Unorm;
     default:
         return MTLPixelFormatInvalid;
     }
@@ -180,10 +184,12 @@ MTLTextureType textureType(const ResourceDesc& desc) {
     }
     return array ? MTLTextureType2DArray : MTLTextureType2D;
 }
+} // namespace
 bool depthFormat(MTLPixelFormat f) {
     return f == MTLPixelFormatDepth32Float || f == MTLPixelFormatDepth32Float_Stencil8 ||
            f == MTLPixelFormatDepth16Unorm;
 }
+namespace {
 // A float or signed UAV can acquire a UINT alias after a clear or copy.
 // Metal fixes atomic support on the parent. Keep the guest format on views.
 MTLPixelFormat allocationFormat(const ResourceDesc& desc, uint32_t format) {
@@ -202,14 +208,14 @@ MTLPixelFormat allocationFormat(const ResourceDesc& desc, uint32_t format) {
 } // namespace
 id<MTLTexture> newTexture(id<MTLDevice> device, const ResourceDesc& desc, uint32_t format) {
     auto kind = allocationFormat(desc, format);
-    if (!kind || desc.dimension < 2 || desc.dimension > 4) {
+    if (!kind || kind == MTLPixelFormatX32_Stencil8 || desc.dimension < 2 || desc.dimension > 4) {
         return nil;
     }
     auto texture = [MTLTextureDescriptor new];
     texture.textureType = textureType(desc);
     texture.pixelFormat = kind;
     texture.width = desc.width;
-    texture.height = desc.height;
+    texture.height = std::max(desc.height, 1u);
     texture.depth = desc.dimension == 4 ? desc.depth : 1;
     texture.arrayLength = desc.dimension == 4 ? 1 : desc.depth;
     texture.mipmapLevelCount = mipCount(desc);
@@ -220,17 +226,50 @@ id<MTLTexture> newTexture(id<MTLDevice> device, const ResourceDesc& desc, uint32
     if (desc.flags & 3) {
         usage |= MTLTextureUsageRenderTarget;
     }
-    if (desc.flags & 4) {
+    if ((desc.flags & 4) && !depthFormat(kind)) {
         usage |= MTLTextureUsageShaderWrite;
         if (kind == MTLPixelFormatR32Uint || kind == MTLPixelFormatRG32Uint) {
             usage |= MTLTextureUsageShaderAtomic;
         }
     }
     texture.usage = usage;
-    bool upload = !(desc.flags & 7) && !depthFormat(kind);
-    bool shared = texture.sampleCount == 1 && (upload || (usage & MTLTextureUsageShaderAtomic));
-    texture.storageMode = shared ? MTLStorageModeShared : MTLStorageModePrivate;
+    texture.storageMode = texture.sampleCount == 1 ? MTLStorageModeShared : MTLStorageModePrivate;
     return [device newTextureWithDescriptor:texture];
+}
+NSUInteger linearAlignment(id<MTLDevice> device, MTLPixelFormat format) {
+    auto block = textureBlock(format);
+    if (!block.bytes || block.block != 1 || depthFormat(format) ||
+        format == MTLPixelFormatX32_Stencil8) {
+        return 0;
+    }
+    return [device minimumLinearTextureAlignmentForPixelFormat:format];
+}
+id<MTLTexture> textureOverMemory(id<MTLBuffer> buffer, size_t offset, const ResourceDesc& desc,
+                                 size_t rowPitch) {
+    if (desc.dimension != 3 || desc.depth != 1 || desc.samples != 1 || mipCount(desc) != 1 ||
+        !desc.width || !desc.height || (desc.flags & 3)) {
+        return nil;
+    }
+    auto format = pixelFormat(desc.format);
+    auto alignment = linearAlignment(buffer.device, format);
+    if (!alignment || offset % alignment || rowPitch % alignment || offset > buffer.length) {
+        return nil;
+    }
+    auto bytes = textureBlock(format).bytes;
+    if (!bytes || rowPitch / bytes < desc.width ||
+        rowPitch > (buffer.length - offset) / desc.height) {
+        return nil;
+    }
+    auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                width:desc.width
+                                                               height:desc.height
+                                                            mipmapped:NO];
+    d.storageMode = buffer.storageMode;
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    if (desc.flags & 4) {
+        d.usage |= MTLTextureUsageShaderWrite;
+    }
+    return [buffer newTextureWithDescriptor:d offset:offset bytesPerRow:rowPitch];
 }
 namespace {
 unsigned family(unsigned format) {
@@ -263,8 +302,7 @@ bool colorView(unsigned own, unsigned requested) {
         family(own) == 92) {
         return true;
     }
-    return extendedTargetViews() && copyElement(own).block == 1 &&
-           copyElement(own).bytes == copyElement(requested).bytes;
+    return extendedTargetViews() && colorCastable(f, to);
 }
 } // namespace
 bool extendedTargetViews() {
@@ -324,19 +362,70 @@ bool sharesPlacedTexture(const ResourceDesc& owner, const ResourceDesc& placed, 
     };
     return storage && linear(owner.format) == linear(placed.format);
 }
+// resources.rs::Format describes physical texels. Guest footprints for the
+// console's packed depth/stencil representations are deliberately different.
+Element textureBlock(MTLPixelFormat format) {
+    static const auto blocks = [] {
+        std::array<Element, 512> values{};
+        for (unsigned i = 1; i <= 120; ++i) {
+            auto f = pixelFormat(i);
+            if (f && f < values.size() && !values[f].bytes) {
+                values[f] = copyElement(i);
+            }
+        }
+        values[MTLPixelFormatR32Float] = {4};
+        values[MTLPixelFormatDepth32Float_Stencil8] = {8};
+        values[MTLPixelFormatX32_Stencil8] = {8};
+        return values;
+    }();
+    return format < blocks.size() ? blocks[format] : Element{};
+}
+bool integerFormat(MTLPixelFormat format) {
+    constexpr MTLPixelFormat integers[] = {
+        MTLPixelFormatR8Uint,      MTLPixelFormatR8Sint,      MTLPixelFormatRG8Uint,
+        MTLPixelFormatRG8Sint,     MTLPixelFormatRGBA8Uint,   MTLPixelFormatRGBA8Sint,
+        MTLPixelFormatR16Uint,     MTLPixelFormatR16Sint,     MTLPixelFormatRG16Uint,
+        MTLPixelFormatRG16Sint,    MTLPixelFormatRGBA16Uint,  MTLPixelFormatRGBA16Sint,
+        MTLPixelFormatR32Uint,     MTLPixelFormatR32Sint,     MTLPixelFormatRG32Uint,
+        MTLPixelFormatRG32Sint,    MTLPixelFormatRGBA32Uint,  MTLPixelFormatRGBA32Sint,
+        MTLPixelFormatRGB10A2Uint, MTLPixelFormatX32_Stencil8};
+    return std::ranges::contains(integers, format);
+}
+bool colorCastable(MTLPixelFormat source, MTLPixelFormat requested) {
+    auto width = [](MTLPixelFormat f) {
+        auto element = textureBlock(f);
+        return !depthFormat(f) && f != MTLPixelFormatX32_Stencil8 && element.block == 1
+                   ? element.bytes
+                   : 0u;
+    };
+    auto bytes = width(source);
+    return bytes && bytes == width(requested);
+}
 // gfx.rs::castable. Metal validation asserts on an incompatible cast before
 // newTextureView can return nil. Check both the block family and texel size.
-static bool castable(uint32_t source, uint32_t view) {
-    auto f = pixelFormat(source), to = pixelFormat(view);
-    if (!f || !to || depthFormat(to) || to == MTLPixelFormatX32_Stencil8) {
+bool canView(MTLPixelFormat source, MTLPixelFormat requested) {
+    if (!source || !requested) {
         return false;
     }
-    auto from = copyElement(source), dest = copyElement(view);
-    if (from.block == 1) {
-        return dest.block == 1 && from.bytes == dest.bytes;
+    if (source == requested || (source == MTLPixelFormatDepth32Float_Stencil8 &&
+                                requested == MTLPixelFormatX32_Stencil8)) {
+        return true;
     }
-    return family(source) == family(view) &&
-           (family(source) < 79 || family(source) >= 94 || f == to);
+    if (colorCastable(source, requested)) {
+        return true;
+    }
+    // sRGB reinterpretation of a compressed texture is not a colour cast.
+    constexpr std::pair<MTLPixelFormat, MTLPixelFormat> pairs[] = {
+        {MTLPixelFormatBC1_RGBA, MTLPixelFormatBC1_RGBA_sRGB},
+        {MTLPixelFormatBC2_RGBA, MTLPixelFormatBC2_RGBA_sRGB},
+        {MTLPixelFormatBC3_RGBA, MTLPixelFormatBC3_RGBA_sRGB},
+        {MTLPixelFormatBC7_RGBAUnorm, MTLPixelFormatBC7_RGBAUnorm_sRGB}};
+    for (auto [linear, srgb] : pairs) {
+        if ((source == linear && requested == srgb) || (source == srgb && requested == linear)) {
+            return true;
+        }
+    }
+    return false;
 }
 // gfx.rs::create_texture_view: an indexed SRV keeps the backing depth
 // format, except for an explicit view of the stencil plane. The heap
@@ -360,9 +449,9 @@ uint32_t imageViewFormat(const ResourceDesc& desc, uint32_t requested, bool comp
     }
     auto format = pixelFormat(view);
     if (!comparison) {
-        return castable(own, view) ? view : 0;
+        return canView(pixelFormat(own), format) ? view : 0;
     }
-    if (indexed) {
+    if (indexed || !canView(pixelFormat(own), format)) {
         return 0;
     }
     if (format == MTLPixelFormatR32Float) {
@@ -735,6 +824,136 @@ MTLBlitOption depthPlane(id<MTLTexture> texture) {
                ? MTLBlitOptionDepthFromDepthStencil
                : MTLBlitOptionNone;
 }
+// native/twin.rs: physical planes use the host's texel width. The console's
+// 16-bit depth + stencil format is held in a floating-point depth plane.
+uint32_t DepthTwin::planeFormat(MTLPixelFormat format, unsigned plane) {
+    if (plane) {
+        return plane == 1 && format == MTLPixelFormatDepth32Float_Stencil8 ? 62 : 0;
+    }
+    if (format == MTLPixelFormatDepth16Unorm) {
+        return 56;
+    }
+    return depthFormat(format) ? 41 : 0;
+}
+uint32_t DepthTwin::viewFormat(MTLPixelFormat format, unsigned plane, unsigned requested) {
+    auto physical = planeFormat(format, plane);
+    auto view = pixelFormat(requested);
+    if (!physical) {
+        return 0;
+    }
+    if (view == pixelFormat(physical) || (physical == 41 && view == MTLPixelFormatR32Uint) ||
+        (physical == 56 && view == MTLPixelFormatR16Uint)) {
+        return requested;
+    }
+    return physical == 41 && view == MTLPixelFormatR16Unorm ? physical : 0;
+}
+bool DepthTwin::preserveView() {
+    auto* setting = std::getenv("BAREMETAL_DEPTH_TWIN_VIEWS");
+    return !setting || std::string_view(setting) != "0";
+}
+static id<MTLTexture> counterpart(id<MTLTexture> base, MTLPixelFormat format, bool comparison) {
+    auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                width:base.width
+                                                               height:base.height
+                                                            mipmapped:NO];
+    d.mipmapLevelCount = comparison || DepthTwin::preserveView() ? base.mipmapLevelCount : 1;
+    d.storageMode = MTLStorageModeShared;
+    d.usage =
+        MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    if (comparison) {
+        d.textureType = base.textureType;
+        d.arrayLength = base.arrayLength;
+    } else {
+        d.usage |= MTLTextureUsageShaderWrite;
+    }
+    return [base.device newTextureWithDescriptor:d];
+}
+bool DepthTwin::create(id<MTLTexture> texture, MTLPixelFormat comparison) {
+    if (texture.textureType != MTLTextureType2D && texture.textureType != MTLTextureType2DArray) {
+        return false;
+    }
+    if (!depthFormat(texture.pixelFormat)) {
+        auto plane = pixelFormat(planeFormat(comparison, 0));
+        if (!canView(texture.pixelFormat, plane)) {
+            return false;
+        }
+        primary = newer = color;
+        planes[0] =
+            texture.pixelFormat == plane ? texture : [texture newTextureViewWithPixelFormat:plane];
+        target = counterpart(texture, comparison, true);
+        bytes = target.allocatedSize;
+        return target && planes[0];
+    }
+    target = texture;
+    for (unsigned i = 0; i < planes.size(); ++i) {
+        auto format = planeFormat(texture.pixelFormat, i);
+        if (!format) {
+            break;
+        }
+        planes[i] = counterpart(texture, pixelFormat(format), false);
+        if (!planes[i]) {
+            return false;
+        }
+        bytes += planes[i].allocatedSize;
+    }
+    return true;
+}
+MTLSize DepthTwin::size(NSUInteger mip) const {
+    return MTLSizeMake(std::max(target.width >> mip, 1UL), std::max(target.height >> mip, 1UL), 1);
+}
+void DepthTwin::copyPlane(id<MTLBlitCommandEncoder> blit, id<MTLBuffer> scratch, Side side,
+                          NSUInteger mip, NSUInteger slice, unsigned plane) const {
+    auto src = side == depth ? planes[plane] : target;
+    auto dst = side == depth ? target : planes[plane];
+    auto options = plane ? MTLBlitOptionStencilFromDepthStencil : depthPlane(target);
+    auto extent = size(mip);
+    auto pitch = textureBlock(planes[plane].pixelFormat).rowBytes(extent.width);
+    auto length = pitch * extent.height;
+    [blit copyFromTexture:src
+                     sourceSlice:slice
+                     sourceLevel:mip
+                    sourceOrigin:MTLOriginMake(0, 0, 0)
+                      sourceSize:extent
+                        toBuffer:scratch
+               destinationOffset:0
+          destinationBytesPerRow:pitch
+        destinationBytesPerImage:length
+                         options:side == depth ? MTLBlitOptionNone : options];
+    [blit copyFromBuffer:scratch
+               sourceOffset:0
+          sourceBytesPerRow:pitch
+        sourceBytesPerImage:length
+                 sourceSize:extent
+                  toTexture:dst
+           destinationSlice:slice
+           destinationLevel:mip
+          destinationOrigin:MTLOriginMake(0, 0, 0)
+                    options:side == depth ? options : MTLBlitOptionNone];
+}
+bool DepthTwin::synchronize(id<MTLBlitCommandEncoder> blit, Side side,
+                            id<MTLBuffer> __strong& scratch) {
+    if (!needsCopy(side)) {
+        return true;
+    }
+    auto pitch = textureBlock(planes[0].pixelFormat).rowBytes(size().width);
+    auto length = std::max<NSUInteger>(256, pitch * size().height);
+    if (scratch.length < length) {
+        scratch = [target.device newBufferWithLength:length options:MTLResourceStorageModePrivate];
+    }
+    if (!scratch || !blit) {
+        return false;
+    }
+    auto count = planes[1] ? 2u : 1u;
+    for (NSUInteger mip = 0; mip < planes[0].mipmapLevelCount; ++mip) {
+        for (NSUInteger slice = 0; slice < planes[0].arrayLength; ++slice) {
+            for (unsigned plane = 0; plane < count; ++plane) {
+                copyPlane(blit, scratch, side, mip, slice, plane);
+            }
+        }
+    }
+    newer = both;
+    return true;
+}
 bool TextureCopy::encode(id<MTLBlitCommandEncoder> blit, id<MTLTexture> src, id<MTLTexture> dst,
                          id<MTLBuffer> __strong& scratch) const {
     auto from = MTLOriginMake(source.origin[0], source.origin[1], source.origin[2]);
@@ -756,7 +975,7 @@ bool TextureCopy::encode(id<MTLBlitCommandEncoder> blit, id<MTLTexture> src, id<
     // plain texel are one BC block. A depth plane is also copied as bits.
     // Metal forbids directly viewing either as an ordinary color texture.
     auto element = source.element();
-    auto row = ((size.width + element.block - 1) / element.block) * element.bytes;
+    auto row = element.rowBytes(size.width);
     auto image = row * ((size.height + element.block - 1) / element.block);
     scratch = [src.device newBufferWithLength:std::max<NSUInteger>(16, image * size.depth)
                                       options:MTLResourceStorageModePrivate];

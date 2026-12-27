@@ -4,12 +4,86 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <vector>
 
 namespace martini::xbox {
+struct GraphicsObject;
+// One native/twin.rs index per resource-heap snapshot. A descriptor can be
+// mirrored before its first writable view creates a twin. The source lists
+// therefore outlive the filtered lists, even if a refresh found no twins.
+class CachedTwinIndex {
+  public:
+    enum Kind { depthSrv, colorSrv, colorUav };
+    struct Entry {
+        uint32_t slot;
+        std::shared_ptr<GraphicsObject> resource;
+    };
+    using Resource = std::shared_ptr<GraphicsObject>;
+
+    void record(Kind kind, uint32_t slot, const Resource& resource) {
+        for (auto k : {depthSrv, colorSrv, colorUav}) {
+            if (k != kind || !resource) {
+                versions_[k] += sources_[k].erase(slot);
+            }
+        }
+        if (resource && sources_[kind][slot] != resource) {
+            sources_[kind][slot] = resource;
+            ++versions_[kind];
+        }
+    }
+    bool isCurrent(uint64_t generation) const {
+        return valid_ && generation == generation_ && versions_ == mirrored_;
+    }
+    void refresh(uint64_t generation, const auto& hasTwin) {
+        if (isCurrent(generation)) {
+            return;
+        }
+        low_ = UINT32_MAX;
+        high_ = 0;
+        for (size_t i = 0; i < active_.size(); ++i) {
+            auto& out = active_[i];
+            if (!valid_ || generation != generation_ || mirrored_[i] != versions_[i]) {
+                out.clear();
+                for (auto& [slot, resource] : sources_[i]) {
+                    if (hasTwin(resource)) {
+                        out.push_back({slot, resource});
+                    }
+                }
+                mirrored_[i] = versions_[i];
+            }
+            if (!out.empty()) {
+                low_ = std::min(low_, out.front().slot);
+                high_ = std::max(high_, out.back().slot + 1);
+            }
+        }
+        generation_ = generation;
+        valid_ = true;
+    }
+    void visit(uint32_t first, uint32_t end, const auto& use) const {
+        if (first >= high_ || end <= low_) {
+            return;
+        }
+        for (auto kind : {depthSrv, colorSrv, colorUav}) {
+            const auto& entries = active_[kind];
+            auto i = std::ranges::lower_bound(entries, first, {}, &Entry::slot);
+            for (; i != entries.end() && i->slot < end; ++i) {
+                use(i->resource, kind);
+            }
+        }
+    }
+
+  private:
+    std::array<std::map<uint32_t, Resource>, 3> sources_;
+    std::array<std::vector<Entry>, 3> active_;
+    std::array<uint64_t, 3> versions_{}, mirrored_{};
+    uint64_t generation_ = 0;
+    uint32_t low_ = UINT32_MAX, high_ = 0;
+    bool valid_ = false;
+};
 // Descriptors can be copied by the guest with ordinary memory instructions.
 // A slot identifies the immutable view, not the location where it was created.
 class DescriptorViews {

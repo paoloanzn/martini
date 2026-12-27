@@ -140,6 +140,30 @@ void testDescriptorPaths() {
     check(ix.evaluate(28, read) == 37 * 32);
     check(ix.evaluate(0xfffffffcu, read) == 5 * 32);
 }
+void testDescriptorData() {
+    // A numeric use of a descriptor word must expose guest metadata alongside
+    // its binding. The query consumes a mip field, not a Metal texture ID.
+    auto translated = [](std::initializer_list<uint32_t> words) {
+        Program p{};
+        p.stage = Program::cs;
+        p.waveSize = 32;
+        p.vectorRegisters = 8;
+        p.threads = {8, 1, 1};
+        p.roots = {{3, 0, 1, 0, 8, 0}, {6, 0, 1, 0, 14, 254}};
+        p.code.resize(words.size() * 4);
+        std::memcpy(p.code.data(), words.begin(), p.code.size());
+        return computeProgram(p, buildValues(p.code, false, 8));
+    };
+    auto image = translated({0xf40c0404, 0xfa000000, 0x87018315, 0xbf810000});
+    check(image.imageWords && !image.samplerWords && image.images.size() == 1);
+    check(image.source.contains("imageWords [[buffer(23)]]") && image.source.contains("0x400000u"));
+    auto sampler = translated({0xf4080407, 0xfa000030, 0x87018311, 0xbf810000});
+    check(sampler.samplerWords && sampler.heapSamplers && !sampler.imageWords);
+    check(sampler.source.contains("samplerHeap [[buffer(25)]]") &&
+          sampler.source.contains("header.y>>4u"));
+    auto plain = translated({0xf40c0404, 0xfa000000, 0xbf810000});
+    check(!plain.imageWords && !plain.samplerWords && plain.images.empty());
+}
 void testDecoder() {
     constexpr uint32_t stop = 0xbf810000, branch = 0xbf820001, conditional = 0xbf840001;
     auto reached = decodeWords({branch, 0xffffffff, stop, 0xffffffff});
@@ -435,6 +459,7 @@ int main() {
         testGraphicsLayout();
         testDecoder();
         testDescriptorPaths();
+        testDescriptorData();
         testLoopBindings();
         testNextRecordBindings();
         testRootAddressPair();

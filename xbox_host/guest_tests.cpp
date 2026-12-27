@@ -1,5 +1,6 @@
 #include "cpu_translation/lift_to_c.hpp"
 #include "metal_graphics/descriptor_views.hpp"
+#include "metal_graphics/pipeline_shaders.hpp"
 #include "metal_graphics/render_targets.hpp"
 #include "metal_graphics/resource_footprints.hpp"
 #include "metal_graphics/root_signature.hpp"
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <barrier>
 #include <bit>
+#include <format>
 #include <fstream>
 #include <iostream>
 #include <opus/opus.h>
@@ -1253,9 +1255,12 @@ void testCopies(GuestObject root, GuestObject queue, GuestObject fence, unsigned
     auto source = src(11), destination = dst(11);
     guest_store(source + 8, 64, 0x76543210abcdefff);
     guest_store(destination + 126, 64, 0xa500000000000000ull);
-    uint64_t gate = 0, done = 0;
+    uint64_t gate = 0, other = 0, done = 0;
+    uint64_t gpuStart = 0, cpuStart = 0, gpuDone = 0, cpuDone = 0;
+    check(!queue(17 + n, {pointer(&gpuStart), pointer(&cpuStart)}), "initial calibration");
     l(15, {mid.object, 12, src.object, 8, 64});
     l(71 + n, {pointer(&gate), 3, 5, 7, 0});
+    l(72 + n, {pointer(&other), 7, 3, 0});
     l(15, {dst.object, 48, mid.object, 12, 64});
     l(60 + n, {destination + 126, destination + 49, 7, 0});
     l(30, {0, 1, 0, 2, dst.object, 144});
@@ -1264,6 +1269,8 @@ void testCopies(GuestObject root, GuestObject queue, GuestObject fence, unsigned
     CopyImages images{testBuffer(root, 3, 4096)};
     images.record(root, l);
     l(70 + n, {pointer(&done), 0x123456789abcdef0, 0, 0});
+    l(70 + n, {pointer(&gpuDone), 0, 0, 1});
+    l(70 + n, {pointer(&cpuDone), 0, 0, 2});
     check(!l(9), "close copy list");
     queue(33 + n, {1, pointer(&list), 3, 0});
     check(!queue(14 + n, {fence.object, 43}), "signal after ordered writes");
@@ -1271,6 +1278,12 @@ void testCopies(GuestObject root, GuestObject queue, GuestObject fence, unsigned
     check(fence(8) == 42 && guest_load(destination + 48, 64) == 0,
           "memory gate holds later GPU writes");
     check(!guest_load(destination + 144, 64), "query waits for prior commands");
+    std::atomic_ref(gate).store(13);
+    std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    std::atomic_ref(gate).store(0);
+    std::atomic_ref(other).store(3);
+    std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    check(fence(8) == 42 && done == 0, "all predicates must hold together");
     std::atomic_ref(gate).store(13);
     auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (fence(8) != 43 && std::chrono::steady_clock::now() < limit) {
@@ -1284,6 +1297,11 @@ void testCopies(GuestObject root, GuestObject queue, GuestObject fence, unsigned
           "ordered query resolution");
     check(guest_load(destination + 126, 64) == 0xa576543210abcdefull,
           "unaligned seven-byte memory blit");
+    uint64_t gpuEnd = 0, cpuEnd = 0;
+    check(!queue(17 + n, {pointer(&gpuEnd), pointer(&cpuEnd)}) && gpuStart <= gpuDone &&
+              gpuDone <= gpuEnd && cpuStart <= cpuDone && cpuDone <= cpuEnd &&
+              gpuDone <= cpuDone / 10,
+          "ordered CPU and GPU timestamps between calibrations");
     images.verify();
     check(!l(2) && !a(2) && !src(2) && !mid(2) && !dst(2), "copy objects release");
 }
@@ -1570,9 +1588,22 @@ struct LoopSamples {
         srv[4] = 0;
         root(70, {pointer(&image), pointer(srv), at + 32});
     }
-    std::array<std::array<uint64_t, 4>, 2> table{};
+    std::array<std::array<uint64_t, 4>, 5> table{};
     // Pair zero is intentionally invalid. Both arrays must start at one.
     std::array<uint32_t, 8> indices{1, 3, 99, 99, 0, 0, 1, 1};
+    void bindBounds(GuestObject root) {
+        uint64_t first[] = {pointer(indices.data()), sizeof(indices)};
+        uint64_t empty[] = {pointer(indices.data() + 2), 8}; // first == end == 99
+        uint64_t nullConstant[] = {0, 256};
+        uint32_t srv[] = {39, 1, 5768, 0, 0, 0, 8, 0, 1, 0};
+        uint32_t uav[] = {39, 1, 0, 0, 8, 0, 0, 0, 1, 0};
+        root(17, {pointer(first), pointer(table[0].data())});
+        root(17, {pointer(empty), pointer(table[1].data())});
+        // Both CPU index evaluation and GPU loads see [0,0) on null views.
+        root(17, {pointer(nullConstant), pointer(table[2].data())});
+        root(18, {0, pointer(srv), pointer(table[3].data())});
+        root(19, {0, 0, pointer(uav), pointer(table[4].data())});
+    }
     void record(GuestObject root, GuestObject l, uint64_t handle, const auto& source, auto dest) {
         auto pipeline = testRasterPipeline(root, 8);
         auto sampler = testSamplerHeap(root, l, 2);
@@ -1581,18 +1612,16 @@ struct LoopSamples {
         check(!root(14, {pointer(desc), pointer(&iid), pointer(heaps)}), "loop resource heap");
         GuestObject views{root.host, heaps[0]};
         bindMips(root, views(9));
+        bindBounds(root);
         l(32, {2, pointer(heaps)});
         l(25, {pipeline.object});
         // Force a visible distinction between an empty draw and an empty loop.
         float blue[] = {0, 0, 1, 1};
         int32_t scissor[] = {1, 2, 7, 5};
         for (size_t i = 0; i < table.size(); ++i) {
-            // The second buffer starts at pair zero, so first == end == 99.
-            uint64_t cbv[] = {pointer(indices.data() + 2 * i), sizeof(indices) - i * 8};
             if (i) {
                 l(52, {handle, pointer(blue), 1, pointer(scissor)});
             }
-            root(17, {pointer(cbv), pointer(table[i].data())});
             l(36, {0, pointer(table[i].data())});
             l(12, {3, 1, 0, 0});
             dest.footprint.offset = 2048 * (i + 1);
@@ -1601,9 +1630,23 @@ struct LoopSamples {
         check(!sampler(2) && !views(2) && !pipeline(2), "release recorded loop resources");
     }
 };
+void testPresentQueue(GuestObject queue, unsigned offset, uint64_t texture) {
+    struct Plane {
+        uint64_t token, count, resources, padding[5];
+    };
+    uint64_t resources[]{texture, texture};
+    Plane planes[] = {{11, 2, pointer(resources), {}}, {11, 1, pointer(resources), {}},
+                      {11, 1, 0, {}}};
+    auto [presents, draws] = queue.host.drawn();
+    check(draws && !queue(30 + offset, {3, pointer(planes), 0}), "present valid plane prefix");
+    resources[1] = 0;
+    check(!queue(30 + offset, {1, pointer(planes), 0}), "invalid secondary plane resource");
+    auto [updated, recorded] = queue.host.drawn();
+    check(updated == presents + 2 && recorded == draws, "PresentX counters with tracing off");
+}
 void testRectangle(GuestObject root, GuestObject queue, GuestObject fence, unsigned n,
                    unsigned sampled) {
-    auto dst = testBuffer(root, 3, sampled == 7 ? 8192 : 2048), vertices = testBuffer(root, 2),
+    auto dst = testBuffer(root, 3, sampled == 7 ? 14336 : 2048), vertices = testBuffer(root, 2),
          pipeline = testRasterPipeline(root, sampled);
     uint64_t texture = 0, allocator = 0, list = 0;
     uint32_t heap[] = {1, 0, 0, 1, 1};
@@ -1657,7 +1700,7 @@ void testRectangle(GuestObject root, GuestObject queue, GuestObject fence, unsig
         loops.record(root, l, handle, source, dest);
         l(52, {handle, pointer(black), 0, 0});
         meshRectangle(root, l, vertices, n);
-        dest.footprint.offset = 6144;
+        dest.footprint.offset = 12288;
         l(16, {pointer(&dest), 0, 0, 0, pointer(&source), 0});
     }
     check(!l(9), "draw recorded");
@@ -1676,8 +1719,13 @@ void testRectangle(GuestObject root, GuestObject queue, GuestObject fence, unsig
     verifyRectangle(out, expected, masked);
     if (sampled == 7) {
         verifyRectangle(out + 512, 0xff7f007f, masked);
-        verifyRectangle(out + 1024, 0, masked, 0xffff0000);
-        verifyRectangle(out + 1536, 0xff0000ff, masked);
+        for (size_t i = 1; i < loops.table.size(); ++i) {
+            verifyRectangle(out + 512 * (i + 1), 0, masked, 0xffff0000);
+        }
+        verifyRectangle(out + 3072, 0xff0000ff, masked);
+    }
+    if (!sampled) {
+        testPresentQueue(queue, n, texture);
     }
     check(!l(2) && !a(2) && !t(2) && !dst(2) && !vertices(2) && !pipeline(2), "raster lifetime");
 }
@@ -2001,6 +2049,34 @@ void testDispatch(GuestObject root, GuestObject queue, GuestObject fence, unsign
           "updated CPU texture and component mapping through aliased UAV");
     check(!arguments(2) && !l(2) && !a(2) && !t(2) && !dst(2) && !pipeline(2), "compute lifetime");
 }
+void testFirstBindBudget() {
+    using namespace std::chrono_literals;
+    xbox::FrameBudget budget;
+    check(budget.left(5, 0) == 10s && budget.left(5, 8'000'000'000) == 2s,
+          "time since first bind");
+    check(budget.left(5, 11'000'000'000) == 0s && !budget.crashed(), "spent frame");
+    check(budget.left(6, 12'000'000'000) == 10s, "next frame budget");
+    budget.spend(6, 12'100'000'000);
+    check(budget.crashed() && budget.left(6, 12'100'000'001) == 0s, "compiler crash budget");
+    check(budget.left(7, 13'000'000'000, 20ms) == 20ms && !budget.crashed(),
+          "compiler recovery");
+    xbox::FirstBinds entries;
+    entries.parse(" abcdef0123456789 \nabcdef0123456789\nnone\nnot-a-short-hash\n");
+    check(entries.size() == 1 && entries.contains("abcdef0123456789"), "first bind parse");
+    for (unsigned i = 0; i < 63; ++i) {
+        entries.add(std::format("{:016x}", i));
+    }
+    check(!entries.due(), "only new binds count toward checkpoint");
+    entries.add("ffffffffffffffff");
+    auto checkpoint = entries.due();
+    check(checkpoint && checkpoint->starts_with("abcdef0123456789\n0000000000000000\n") &&
+              checkpoint->ends_with("ffffffffffffffff\n") && !entries.due(),
+          "first bind checkpoint order");
+    for (unsigned i = 63; i < 16384; ++i) {
+        entries.add(std::format("{:016x}", i));
+    }
+    check(entries.size() == 16384 && !entries.add("000000000000ffff"), "bounded first binds");
+}
 void testPipeline(GuestObject device, uint64_t signature) {
     constexpr GuestIid pipelineId{0x4c6ff624765a30f3, 0x45246248e9ac28a8};
     uint32_t registers[] = {1, 1, 1, 0, 16 << 16, 3}, code = 0xbf810000, metadata[] = {0, 0, 1};
@@ -2099,6 +2175,34 @@ void testStoppedFence(GuestObject queue, GuestObject fence, unsigned offset) {
     interrupt.join();
     check(fence(8) == before, "shutdown never completes guest work");
 }
+void testConsoleQueue(GuestObject root, uint64_t iid, unsigned offset) {
+    uint32_t desc[] = {2, 4, 1, 0};
+    uint64_t object = 0;
+    check(root(48, {0, iid, pointer(&object)}) == 0x80070057 &&
+              !root(48, {pointer(desc), iid, pointer(&object)}) && object,
+          "console compute queue creation");
+    GuestObject queue{root.host, object};
+    uint32_t result[4] = {};
+    queue(26 + offset, {pointer(result)});
+    check(guest_load(object + 16, 32) == 2 && result[0] == 2 && !result[1] && result[2] == 4 &&
+              result[3] == 1,
+          "queue layout and console description");
+    queue(10, {1, 0});
+    queue(33 + offset, {1, 0, 0, 0});
+    check(!queue(30 + offset, {0, 0, 0}) && !queue(30 + offset, {1, 1, 0}),
+          "empty and unreadable present planes");
+    check(!queue(2), "release console queue");
+}
+void testQueueClock(GuestObject queue, unsigned offset) {
+    uint64_t frequency = 0, cpu = 0, gpu = 0;
+    check(!queue(16 + offset, {pointer(&frequency)}) && frequency == 100'000'000,
+          "GPU timestamp frequency");
+    check(!queue(17 + offset, {pointer(&gpu), pointer(&cpu)}) && cpu && gpu == cpu / 10,
+          "calibration uses one guest clock sample");
+    check(queue(16 + offset, {0}) == 0x80070057 &&
+              queue(17 + offset, {pointer(&gpu), 0}) == 0x80070057,
+          "invalid calibration pointers");
+}
 void testMetalQueue(bool newer) {
     xbox::Image main;
     main.size = 0x3000;
@@ -2144,6 +2248,8 @@ void testMetalQueue(bool newer) {
           "GPU wait and signal");
     check(!call(2, {wake, 5000}) && f(8) == 42 && guest_load(f(12), 64) == 42,
           "GPU completion and guest wake");
+    testConsoleQueue(root, ptr(ids[2]), offset);
+    testQueueClock(q, offset);
     testCopies(root, q, f, offset);
     testClear(root, q, f, offset);
     testRectangle(root, q, f, offset, 0);
@@ -3514,6 +3620,12 @@ void testImage(const char* exportFixture) {
 } // namespace
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--metal-queue") {
+            testFirstBindBudget();
+            testMetalQueue(false);
+            testMetalQueue(true);
+            return 0;
+        }
         testEnvironment();
         testCRuntime();
         testLibraries();
@@ -3544,6 +3656,7 @@ int main(int argc, char** argv) {
         testTexture(false);
         testTexture(true);
         validateFootprints();
+        testFirstBindBudget();
         testMetalQueue(false);
         testMetalQueue(true);
         testFormatting();

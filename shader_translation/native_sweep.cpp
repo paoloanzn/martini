@@ -194,7 +194,8 @@ std::string emitStage(const shader::Program& program, id<MTLDevice> device) {
             ? shader::computeProgram(program, values)
             : shader::metalProgram(program.stage, values, program.roots, program.pixelAddress,
                                    program.attributes, program.pixelInputs, program.depthControl,
-                                   shader::earlyDepthEnabled());
+                                   shader::earlyDepthEnabled(), shader::quadMaskEnabled(),
+                                   program.outputs, nullptr, program.code);
     if (metal.source.empty()) {
         throw shader::Error("empty Metal output");
     }

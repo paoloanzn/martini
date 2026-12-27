@@ -1,5 +1,7 @@
 #pragma once
+#include <array>
 #include <cstdint>
+#include <optional>
 
 namespace martini::xbox {
 struct ResourceDesc {
@@ -8,10 +10,19 @@ struct ResourceDesc {
     uint32_t height;
     uint16_t depth, mips;
     uint32_t format, samples, quality, layout, flags;
+    static constexpr ResourceDesc d2(uint32_t format, uint64_t width, uint32_t height) {
+        return {3, 0, width, height, 1, 1, format, 1, 0, 0, 0};
+    }
+};
+struct CopySpan {
+    uint64_t begin, end;
 };
 struct PlacedFootprint {
     uint64_t offset = UINT64_MAX;
     uint32_t format = 0, width = 0, height = 0, depth = 0, rowPitch = 0;
+
+    // Half-open byte range relative to offset, including padding between rows.
+    std::optional<CopySpan> span(std::array<uint32_t, 3> at, std::array<uint32_t, 3> size) const;
 };
 static_assert(sizeof(PlacedFootprint) == 32);
 void copyableFootprints(const ResourceDesc* desc, uint32_t first, uint32_t count, uint64_t base,
@@ -81,6 +92,9 @@ struct ResourceOffset {
 struct Element {
     uint32_t bytes = 0, block = 1;
     bool stencil = false;
+    constexpr uint64_t rowBytes(uint64_t width) const {
+        return (width / block + (width % block != 0)) * bytes;
+    }
 };
 static_assert(sizeof(ResourceDesc1) == 72 && sizeof(ResourceDesc) == 56);
 uint32_t suggestSwizzle(const ResourceDesc& desc);

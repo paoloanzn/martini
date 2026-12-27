@@ -141,9 +141,17 @@ std::array<float, Width> wavePixels(const uint32_t (&words)[N], unsigned localGr
                                                                    width:Width
                                                                   height:1
                                                                mipmapped:NO];
-    spec.usage = MTLTextureUsageShaderWrite;
+    spec.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
     spec.storageMode = MTLStorageModeShared;
     auto target = [device newTextureWithDescriptor:spec];
+    std::array<float, Width> initial;
+    for (unsigned i = 0; i < Width; i++) {
+        initial[i] = float(i) * .125f;
+    }
+    [target replaceRegion:MTLRegionMake2D(0, 0, Width, 1)
+              mipmapLevel:0
+                withBytes:initial.data()
+              bytesPerRow:sizeof(initial)];
     auto queue = [device newCommandQueue];
     auto command = [queue commandBuffer];
     auto encoder = [command computeCommandEncoder];
@@ -255,6 +263,65 @@ void testMeshTriangle(bool allocated, bool paired = false) {
     expect(std::ranges::all_of(
                pixels, [allocated](auto pixel) { return pixel == (allocated ? 0xff0000ffu : 0u); }),
            "mesh raster coverage");
+}
+void testPlacedConversion() {
+    // Swap 2 and 1, convert them into a padded high word and top byte,
+    // then combine the raw bits. Both conversions discard the old low bits.
+    const uint32_t words[] = {0xf40c0200, 0xfa000000, 0x7e0402f4, 0x7e0602f2, 0x7e04cb03,
+                              0x7e040ef9, 0x00060302, 0x7e0610f9, 0x00060503, 0x38040702,
+                              0xf0201108, 0x00020200, 0xbf810000};
+    auto pixels = wavePixels(words);
+    for (auto x : pixels) {
+        expect(std::bit_cast<uint32_t>(x) == 0x01020000u, "swap and padded subword conversions");
+    }
+}
+void testSubwordCarry() {
+    // Compare 37 with the high half of lane<<16. Adding the resulting
+    // mask to UINT_MAX tests both placement and carry on the 32-bit sum.
+    const uint32_t words[] = {0xf40c0200, 0xfa000000, 0x34040090, 0x7d0804f9, 0x058600a5,
+                              0x7e0402c1, 0x500404f9, 0x06860580, 0xd5010003, 0x01a9e480,
+                              0x7e040d02, 0x06040702, 0xf0201108, 0x00020200, 0xbf810000};
+    auto pixels = wavePixels(words);
+    for (unsigned i = 0; i < pixels.size(); i++) {
+        expect(pixels[i] == (i < 37 ? 1.f : float(0xffff0000u)),
+               "full carry before high-half placement");
+    }
+}
+void testRowPermutations() {
+    // Identity nibble table, with and without the adjacent-row bit.
+    // DPP add uses a zero source across the end of the row.
+    for (bool cross : {false, true}) {
+        uint32_t words[] = {0xf40c0200,
+                            0xfa000000,
+                            0xbe8203ff,
+                            0x76543210,
+                            0xbe8303ff,
+                            0xfedcba98,
+                            cross ? 0xd7781002u : 0xd7771002u,
+                            0x000c0500,
+                            0x7e040d02,
+                            0x060404fa,
+                            0xff090102,
+                            0xf0201108,
+                            0x00020200,
+                            0xbf810000};
+        auto pixels = wavePixels(words);
+        for (unsigned i = 0; i < pixels.size(); i++) {
+            auto v = i ^ (cross ? 16u : 0u);
+            expect(pixels[i] == float(v + ((v & 15) == 15 ? 0 : v + 1)),
+                   "row exchange and DPP add");
+        }
+    }
+}
+void testReadWriteImage() {
+    // Two descriptor loads at the same offset refer to a single UAV.
+    // Read the original texel, invert it and store it back in place.
+    uint32_t words[] = {0xf40c0200, 0xfa000000, 0xf0001108, 0x00020400, 0x080808f2,
+                        0xf40c0200, 0xfa000000, 0xf0201108, 0x00020400, 0xbf810000};
+    auto pixels = wavePixels(words);
+    for (unsigned i = 0; i < pixels.size(); i++) {
+        expect(pixels[i] == 1.f - float(i) * .125f, "in-place image read and write");
+    }
 }
 void testWaveBranch() {
     // Lane x tests 31 < x. Only the upper SIMD group votes true. The wave
@@ -681,13 +748,14 @@ void testPixelProgram(bool position, bool attributed = false, bool array = false
     }
     if (array) {
         // v2 contains the screen position packed as two unsigned halfwords.
-        // Mask X and Y independently. Select slice one via a uniform conversion.
-        descriptor.fragmentFunction =
-            translateStage(device, shader::Program::ps,
-                           {0xf40c0604, 0xfa000000, 0x7e0602bf, 0x361006f9, 0x06040602, 0x361206f9,
-                            0x06050602, 0x7e140ef2, 0x7e16050a, 0x7e14020b, 0xf0000f28, 0x00060408,
-                            0xf800080f, 0x07060504, 0xbf810000},
-                           0x8002);
+        // Extract the low and high words independently via unsigned float
+        // conversion, then mask both coordinates before reading slice one.
+        descriptor.fragmentFunction = translateStage(
+            device, shader::Program::ps,
+            {0xf40c0604, 0xfa000000, 0x7e0602bf, 0x7e100cf9, 0x00040602, 0x7e120cf9, 0x00050602,
+             0x7e100f08, 0x7e120f09, 0x361006f9, 0x06040608, 0x361206f9, 0x06040609, 0x7e140281,
+             0x7e16050a, 0x7e14020b, 0xf0000f28, 0x00060408, 0xf800080f, 0x07060504, 0xbf810000},
+            0x8002);
     }
     if (gather) {
         descriptor.fragmentFunction = gatherStage(device, gather);
@@ -800,6 +868,10 @@ int main() {
             testPixelProgram(false, false, false, 0, 5);
             testPixelProgram(false, false, false, 0, 10);
             testPixelProgram(false, false, false, 0, 6);
+            testReadWriteImage();
+            testRowPermutations();
+            testSubwordCarry();
+            testPlacedConversion();
             testWaveBranch();
             testHalfModes();
             testPlacedHalf();

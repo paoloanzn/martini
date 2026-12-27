@@ -74,7 +74,31 @@ string bits(string x) {
 string real(string x) {
     return "as_type<float>(" + x + ")";
 }
+string outputScale(string x, unsigned modifier) {
+    static constexpr const char* scale[] = {"1.0f", "2.0f", "4.0f", "0.5f"};
+    if (modifier > 3) {
+        throw Error("output scale");
+    }
+    return modifier ? format("scaleOutput({},{})", x, scale[modifier]) : x;
+}
+bool hasCarry(Name n, const VectorAlu& f) {
+    return f.carry && (n.ends_with("_co_u32") || n.ends_with("_co_ci_u32"));
+}
+string carryWords(Name n, const VectorAlu& f, string x, string y, const string& carry) {
+    if (n.starts_with("v_subrev")) {
+        std::swap(x, y);
+    }
+    return format("carryWords({},{},{},{},{})", x, y, carry, n.starts_with("v_add"), f.clamp);
+}
+string insertByte(const string& value, const string& index, const string& word) {
+    auto byte = format("uint(fmin(fmax(rint({}),0.0f),255.0f))", value);
+    auto shift = format("(({}&3u)<<3u)", index);
+    return format("(({0}&~(255u<<{1}))|({2}<<{1}))", word, shift, byte);
+}
 string packedMath(Name n, const string& x, const string& y, const string& z) {
+    if (n == "v_mul_u32_u24") {
+        return format("(({}&16777215u)*({}&16777215u))", x, y);
+    }
     if (n == "v_perm_b32") {
         return format("permBytes({},{},{})", x, y, z);
     }
@@ -108,7 +132,16 @@ string packedMath(Name n, const string& x, const string& y, const string& z) {
     return {};
 }
 string bitAndExtrema(Name n, const string& x, const string& y, const string& z) {
-    if (n == "s_not_b32") {
+    if (n == "v_alignbit_b32") {
+        return format("uint(((ulong({})<<32u)|{})>>({}&31u))", x, y, z);
+    }
+    if (n == "v_alignbyte_b32") {
+        return format("uint(((ulong({})<<32u)|{})>>(({}&3u)<<3u))", x, y, z);
+    }
+    if (n == "v_bfm_b32") {
+        return format("(((1u<<({}&31u))-1u)<<({}&31u))", x, y);
+    }
+    if (n == "s_not_b32" || n == "v_not_b32") {
         return "(~" + x + ")";
     }
     if (n == "v_bcnt_u32_b32") {
@@ -124,6 +157,19 @@ string bitAndExtrema(Name n, const string& x, const string& y, const string& z) 
         return format("{0}({0}({1},{2}),{3})", n == "v_max3_f32" ? "fmax" : "fmin", x, y, z);
     }
     return {};
+}
+bool dppInteger(Name n) {
+    return n == "v_add_nc_u32" || n == "v_or_b32" || n == "v_xor_b32" || n == "v_and_b32" ||
+           n == "v_min_u32" || n == "v_max_u32";
+}
+bool scalarExtremum(Name n) {
+    return n == "s_min_i32" || n == "s_max_i32" || n == "s_min_u32" || n == "s_max_u32";
+}
+// SOP2 sets SCC if it selected the first operand. A tie uses the second.
+string preferFirst(Name n, const string& x, const string& y) {
+    auto type = n.ends_with("_i32") ? "int" : "uint";
+    return format("(as_type<{0}>({1}){2}as_type<{0}>({3}))", type, x,
+                  n.starts_with("s_min_") ? "<" : ">", y);
 }
 string integerOperation(Name n, const string& x, const string& y, const string& z) {
     if (auto expr = bitAndExtrema(n, x, y, z); !expr.empty()) {
@@ -181,14 +227,21 @@ string specialMath(Name op, const string& x, const string& y, const string& z) {
     if (op == "v_mul_legacy_f32") {
         return format("(({0}==0.0f||{1}==0.0f)?0.0f:({0}*{1}))", x, y);
     }
+    if (op == "v_min_i32" || op == "v_max_i32") {
+        return format("as_type<uint>({}(as_type<int>({}),as_type<int>({})))",
+                      op == "v_min_i32" ? "min" : "max", x, y);
+    }
     if (op == "v_mul_hi_u32") {
         return format("mulhi({},{})", x, y);
+    }
+    if (op == "v_mul_hi_i32") {
+        return format("as_type<uint>(mulhi(as_type<int>({}),as_type<int>({})))", x, y);
     }
     if (op == "v_med3_f32") {
         return format("fmax(fmin({0},{1}),fmin(fmax({0},{1}),{2}))", x, y, z);
     }
     if (op.starts_with("v_cvt_f32_ubyte")) {
-        return bits(format("float(({}>>{}u)&255u)", x, 8 * (op.back() - '0')));
+        return format("float(({}>>{}u)&255u)", x, 8 * (op.back() - '0'));
     }
     return shiftsAndConversions(op, x, y);
 }
@@ -355,7 +408,11 @@ string fieldMask64(const string& width, const string& offset) {
     return format("(((1ul<<({}&63u))-1ul)<<({}&63u))", width, offset);
 }
 bool scalarTest(Name n) {
-    return n.starts_with("s_cmp_") || n.starts_with("s_bitcmp");
+    return n.starts_with("s_cmp_") || n.starts_with("s_cmpk_") || n.starts_with("s_bitcmp");
+}
+string compareImmediate(Name n, const ScalarAlu& f) {
+    return format("{}u",
+                  n.ends_with("_i32") ? uint32_t(int16_t(f.immediate)) : uint32_t(f.immediate));
 }
 string testBit(Name n, const string& low, const string& bit, const auto& high) {
     auto word = n.ends_with("_b64") ? format("(({}&32u)?{}:{})", bit, high(), low) : low;
@@ -365,7 +422,7 @@ string comparison(Name n, string x, string y) {
     static const std::unordered_map<Name, Name> checks = {{"eq", "=="}, {"lg", "!="}, {"ne", "!="},
                                                           {"lt", "<"},  {"gt", ">"},  {"ge", ">="},
                                                           {"le", "<="}};
-    auto pred = checks.find(n.substr(6, 2));
+    auto pred = checks.find(n.substr(n.starts_with("s_cmpk_") ? 7 : 6, 2));
     if (pred == checks.end()) {
         throw Error(string(n));
     }
@@ -419,11 +476,18 @@ struct HardwareField {
                       source, bits, offset);
     }
 };
-template <typename Read> string bufferOffset(const BufferAccess& f, unsigned at, Read read) {
+template <typename Read>
+string bufferOffset(const BufferAccess& f, unsigned at, Read read, bool rootView = false) {
     auto offset = format("(ulong({})+{}u", read(f.soffset), f.offset);
     auto addr = f.addr;
     if (f.idxen) {
-        offset += format("+ulong({})*ranges[2*{}].z", read(addr), at);
+        // A raw root view has no host stride. Its shader-built descriptor
+        // supplies the byte stride in bits 16-29 of the high address word.
+        auto high = f.resource;
+        ++high.value;
+        auto stride =
+            rootView ? format("(({}>>16u)&16383u)", read(high)) : format("ranges[2*{}].z", at);
+        offset += format("+ulong({})*{}", read(addr), stride);
         ++addr.value;
     }
     if (f.offen) {
@@ -477,6 +541,25 @@ uint signedField(uint x,uint control){
     uint offset=control&31u, width=min(32u-offset,(control>>16u)&127u);
     return width==0u?0u:as_type<uint>(extract_bits(as_type<int>(x),offset,width));
 }
+uint2 carryWords(uint x,uint y,uint ci,bool add,bool sat){
+    uint part=add?x+y:x-y;
+    uint total=add?part+ci:part-ci;
+    bool carry=add?(part<x||total<part):(x<y||part<ci);
+    if(sat&&carry)total=add?0xffffffffu:0u;
+    return uint2(total,uint(carry));
+}
+float scaleOutput(float x,float factor){
+    if((as_type<uint>(x)&0x7f800000u)==0u)return 0.0f;
+    float r=x*factor;
+    return (as_type<uint>(r)&0x7f800000u)==0u?0.0f:r;
+}
+float halfTurns(float turns,bool sine){
+    float part=turns-rint(turns);
+    if(isnan(part))return part;
+    if(sine&&turns==0.0f)return turns;
+    if(fabs(part)==(sine?0.5f:0.25f))return 0.0f;
+    return sine?precise::sin(6.283185307179586f*part):precise::cos(6.283185307179586f*part);
+}
 uint narrow16(float x,uint mode){
     half rounded=half(x);
     uint halfBits=uint(as_type<ushort>(rounded));
@@ -521,7 +604,78 @@ uint4 fetch(device const uchar* p,uint4 r,ulong a){
     }
     return result;
 }
+uint storeChannel(uint word,uint bytes,uint kind,bool d16){
+    // D16 supplies an unpacked integer for integer views, FP16 otherwise.
+    if(kind==1u)return d16?word&65535u:word;
+    if(kind==2u)return d16?uint(int(as_type<short>(ushort(word)))):word;
+    if(kind==0u&&bytes==(d16?2u:4u))return word;
+    float x=d16?float(as_type<half>(ushort(word))):as_type<float>(word);
+    if(kind==0u)return bytes==4u?as_type<uint>(x):uint(as_type<ushort>(half(x)));
+    if(isnan(x))x=0.0f;
+    if(kind==3u)return uint(rint(saturate(x)*(bytes==1u?255.0f:65535.0f)));
+    return uint(int(rint(clamp(x,-1.0f,1.0f)*(bytes==1u?127.0f:32767.0f))));
+}
+void storeFormat(device uchar* b, uint4 range, ulong offset, uint4 value, bool d16){
+    uint bytes=range.w&255u,channels=(range.w>>8)&255u,kind=range.w>>16;
+    uint size=bytes*channels;
+    if(!size||offset>range.y||size>range.y-offset)return;
+    // GFX10 writes the whole element. The emitter supplies zero for omitted channels.
+    device uchar* dst=b+range.x+offset;
+    for(uint i=0;i<channels;i++){
+        uint word=storeChannel(value[i],bytes,kind,d16);
+        for(uint k=0;k<bytes;k++)dst[i*bytes+k]=uchar(word>>(8u*k));
+    }
+}
 )";
+constexpr auto bufferWrites = R"(
+uint atomic32(device uchar* p, uint4 range, ulong offset, uint word, uint compare, uint op){
+    if(offset+4>range.y||((range.x+offset)&3ul))return 0u;
+    auto dst=reinterpret_cast<device atomic_uint*>(p+range.x+offset);
+    switch(op){
+        case 0u:return atomic_fetch_add_explicit(dst,word,memory_order_relaxed);
+        case 2u:return atomic_fetch_or_explicit(dst,word,memory_order_relaxed);
+        case 4u:return as_type<uint>(atomic_fetch_min_explicit(
+            reinterpret_cast<device atomic_int*>(dst),as_type<int>(word),memory_order_relaxed));
+        case 5u:return as_type<uint>(atomic_fetch_max_explicit(
+            reinterpret_cast<device atomic_int*>(dst),as_type<int>(word),memory_order_relaxed));
+        case 6u:return atomic_fetch_min_explicit(dst,word,memory_order_relaxed);
+        case 7u:return atomic_fetch_max_explicit(dst,word,memory_order_relaxed);
+        case 8u:return atomic_exchange_explicit(dst,word,memory_order_relaxed);
+    }
+    uint old=compare;
+    while(!atomic_compare_exchange_weak_explicit(dst,&old,word,memory_order_relaxed,memory_order_relaxed)&&old==compare){}
+    return old;
+}
+void writeField(device atomic_uint* dst,uint field,uint value){
+    atomic_fetch_and_explicit(dst,~field,memory_order_relaxed);
+    atomic_fetch_or_explicit(dst,value,memory_order_relaxed);
+}
+void writeSubword(device uchar* p,uint4 range,ulong offset,uint word,uint bytes){
+    if(offset+bytes>range.y)return;
+    ulong at=range.x+offset;
+    auto dst=reinterpret_cast<device atomic_uint*>(p+(at&~3ul));
+    uint shift=uint(at&3ul)*8u;
+    uint mask=bytes==1u?255u:65535u;
+    writeField(dst,mask<<shift,(word&mask)<<shift);
+    if(bytes==2u&&shift==24u)writeField(dst+1,255u,(word>>8u)&255u);
+}
+void write32(device uchar* p, uint4 range, ulong offset, uint word){
+    if(offset+4>range.y)return;
+    *reinterpret_cast<device packed_uchar4*>(p+range.x+offset)=as_type<packed_uchar4>(word);
+}
+)";
+string widePredicate(Name n, const VectorAlu& f, const auto& read) {
+    auto asPair = [&](Operand a) {
+        return format("((ulong({})<<32u)|ulong({}))", highWord(a, read), read(a));
+    };
+    auto x = asPair(f.src[0]), y = asPair(f.src[1]);
+    if (n.ends_with("_i64")) {
+        x = "as_type<long>(" + x + ")";
+        y = "as_type<long>(" + y + ")";
+    }
+    auto test = n.substr(n.starts_with("v_cmpx_") ? 7 : 6, 2);
+    return comparison("v_cmp_" + string(test) + "_u32", x, y);
+}
 template <typename Source> string predicate(Name n, Source arg) {
     if (n.starts_with("v_cmpx_")) {
         n.remove_prefix(7);
@@ -553,6 +707,53 @@ template <typename Source> string predicate(Name n, Source arg) {
     }
     return x + string(it->second) + y;
 }
+string halfOperand(const VectorAlu& f, unsigned k, const auto& read) {
+    auto op = f.src[k];
+    auto sel = k == 0 ? f.srcSelect0 : f.srcSelect1;
+    if (f.mode == VectorAlu::sdwa && sel < 4) {
+        throw Error("half comparison byte selector");
+    }
+    bool high = (f.select >> k & 1) || (f.mode == VectorAlu::sdwa && sel == 5);
+    string x;
+    if (op.kind == Operand::constant && op.value >= 240 && op.value <= 248) {
+        static constexpr unsigned constants[] = {0x3800, 0xb800, 0x3c00, 0xbc00, 0x4000,
+                                                 0xc000, 0x4400, 0xc400, 0x3118};
+        x = format("{}u", constants[op.value - 240]);
+    } else {
+        x = read(op);
+    }
+    return format("(({}>>{}u)&65535u)", x, high ? 16 : 0);
+}
+string narrowPredicate(Name n, const VectorAlu& f, const auto& read) {
+    auto source = [&](unsigned k, bool fp) {
+        auto x = halfOperand(f, k, read);
+        if (!fp) {
+            return n.ends_with("_i16") ? format("uint(int({}<<16u)>>16u)", x) : x;
+        }
+        x = format("float(as_type<half2>({}).x)", x);
+        if (f.absolute >> k & 1) {
+            x = "fabs(" + x + ")";
+        }
+        if (f.neg >> k & 1) {
+            x = "(-" + x + ")";
+        }
+        return x;
+    };
+    return predicate(string(n.substr(0, n.size() - 2)) + "32", source);
+}
+bool narrowComparison(Name n) {
+    return n.starts_with("v_cmp") && n.ends_with("16") && !n.contains("class");
+}
+string firstBit(Name n, const string& x) {
+    if (n == "s_ff1_i32_b32" || n == "s_ff0_i32_b32") {
+        return format("({0}!=0u?ctz({0}):~0u)", n == "s_ff1_i32_b32" ? x : "~(" + x + ")");
+    }
+    if (n == "s_flbit_i32_b32" || n == "s_flbit_i32") {
+        auto bits = n == "s_flbit_i32_b32" ? x : format("({0}^uint(int({0})>>31))", x);
+        return format("({0}==0u?~0u:clz({0}))", bits);
+    }
+    return {};
+}
 // emit/lower.rs: bitset reads the old destination, and FFx returns
 // 0xffffffff when no qualifying bit exists (Metal ctz(0) returns 32).
 string scalarBits(Name n, const string& x, const string& y, const auto& previous) {
@@ -562,13 +763,10 @@ string scalarBits(Name n, const string& x, const string& y, const auto& previous
     if (n == "s_bfm_b32") {
         return format("(((1u<<({}&31u))-1u)<<({}&31u))", x, y);
     }
-    if (n == "s_ff1_i32_b32" || n == "s_ff0_i32_b32") {
-        return format("({0}!=0u?ctz({0}):~0u)", n == "s_ff1_i32_b32" ? x : "~(" + x + ")");
-    }
     if (n == "s_bcnt1_i32_b32" || n == "s_bcnt0_i32_b32") {
         return format("popcount({}{})", n == "s_bcnt1_i32_b32" ? "" : "~", x);
     }
-    return {};
+    return firstBit(n, x);
 }
 static string aluExpression(Name op, const std::array<string, 3>& v) {
     const auto& [x, y, z] = v;
@@ -775,13 +973,19 @@ unsigned staticSampler(MetalProgram& result, const std::unordered_map<Value, uin
     result.samplers.push_back(words);
     return result.samplers.size() - 1;
 }
-string samplerArguments(const MetalProgram& result) {
+string samplerArguments(const MetalProgram& result, bool annotated = true, bool namesOnly = false) {
     string signature;
+    auto append = [&](size_t i) {
+        signature += format(",{}smp{}", namesOnly ? "" : "sampler ", i);
+        if (annotated) {
+            signature += format(" [[sampler({})]]", i);
+        }
+    };
     for (size_t i = 0; i < result.samplerIndices.size(); i++) {
-        signature += format(",sampler smp{0} [[sampler({0})]]", 15 - i);
+        append(15 - i);
     }
     for (size_t i = 0; i < result.samplers.size(); i++) {
-        signature += format(",sampler smp{} [[sampler({})]]", i, i);
+        append(i);
     }
     return signature;
 }
@@ -888,7 +1092,25 @@ string cubeCoords(unsigned dimension, const auto& read) {
 string textureDeclaration(const ImageBinding& binding) {
     return (binding.comparison ? "depth" : "texture") + textureKind(binding.dimension);
 }
-string compareDepth(const Operation& op, const ImageAccess& f, unsigned tex, unsigned slot,
+Name heapAccess(const ImageBinding& image) {
+    if (image.atomic) {
+        return image.wideAtomic ? "ulong,access::read_write" : "uint,access::read_write";
+    }
+    if (image.writable) {
+        return "float,access::write";
+    }
+    return image.sampled ? "float,access::sample" : "float,access::read";
+}
+string heapTexture(const ImageBinding& image, const string& slot) {
+    // The heap array is made of GPUResourceIDs, independent of the view type.
+    string heap = "textureHeap";
+    if (image.dimension != 1 || image.comparison || !image.sampled) {
+        heap = format("reinterpret_cast<device const TypedTextureHeap<{}<{}>>*>(textureHeap)",
+                      textureDeclaration(image), heapAccess(image));
+    }
+    return format("{}->entries[min({},textureHeap->header.x)].value", heap, slot);
+}
+string compareDepth(const Operation& op, const ImageAccess& f, const string& tex, const string& smp,
                     unsigned kind, const auto& read) {
     if (f.a16 || f.unorm || !std::has_single_bit(f.dmask)) {
         throw Error("depth comparison mode");
@@ -912,10 +1134,20 @@ string compareDepth(const Operation& op, const ImageAccess& f, unsigned tex, uns
     }
     auto n = op.machine.name();
     if (n == "image_gather4_c_lz") {
-        return format("tex{}.gather_compare(smp{},{},{})", tex, slot, args, coord(0));
+        return format("{}.gather_compare({},{},{})", tex, smp, args, coord(0));
     }
-    return format("float4(tex{}.sample_compare(smp{},{},{}{}))", tex, slot, args, coord(0),
+    return format("float4({}.sample_compare({},{},{}{}))", tex, smp, args, coord(0),
                   n.ends_with("_lz") ? ",level(0.0f)" : "");
+}
+Name imageAtomicFunction(Name n) {
+    static const std::unordered_map<Name, Name> names = {
+        {"image_atomic_or", "or"},   {"image_atomic_and", "and"},  {"image_atomic_xor", "xor"},
+        {"image_atomic_add", "add"}, {"image_atomic_umin", "min"}, {"image_atomic_umax", "max"}};
+    auto it = names.find(n);
+    if (it == names.end()) {
+        throw Error(string(n));
+    }
+    return it->second;
 }
 // Bias precedes coordinates. Gradients are full-precision X then Y
 // regardless of the coordinate packing. Array layers are not differentiated.
@@ -1046,6 +1278,128 @@ struct HeapRoles {
     }
 };
 struct DescriptorIndices {
+    // BMVI valu16_op and packed16 widen operands exactly, then round each result once.
+    static inline const std::unordered_map<Name, Name> halfOperations = {
+        {"v_med3_f16", "v_med3_f32"},   {"v_subrev_f16", "v_subrev_f32"},
+        {"v_add_f16", "v_add_f32"},     {"v_sub_f16", "v_sub_f32"},
+        {"v_mul_f16", "v_mul_f32"},     {"v_rcp_f16", "v_rcp_f32"},
+        {"v_min_f16", "v_min_f32"},     {"v_max_f16", "v_max_f32"},
+        {"v_min3_f16", "v_min3_f32"},   {"v_max3_f16", "v_max3_f32"},
+        {"v_rsq_f16", "v_rsq_f32"},     {"v_fmac_f16", "v_fmac_f32"},
+        {"v_trunc_f16", "v_trunc_f32"}, {"v_fma_f16", "v_fma_f32"},
+        {"v_sin_f16", "v_sin_f32"},     {"v_cos_f16", "v_cos_f32"},
+        {"v_sqrt_f16", "v_sqrt_f32"},   {"v_pk_add_f16", "v_add_f32"},
+        {"v_pk_mul_f16", "v_mul_f32"},  {"v_pk_fma_f16", "v_fma_f32"},
+        {"v_pk_min_f16", "v_min_f32"},  {"v_pk_max_f16", "v_max_f32"}};
+    // lower.rs::valu16_op: the low four bits of a shift count select a bit
+    // within the selected half. Arithmetic operations widen before saturation.
+    static inline const std::unordered_map<Name, Name> halfIntegers = {
+        {"v_add_nc_u16", "+"},   {"v_add_nc_i16", "+"},    {"v_sub_nc_u16", "-"},
+        {"v_sub_nc_i16", "-"},   {"v_subrev_nc_u16", "-"}, {"v_mul_lo_u16", "*"},
+        {"v_lshlrev_b16", "<<"}, {"v_lshrrev_b16", ">>"},  {"v_ashrrev_i16", ">>"},
+        {"v_min_i16", "min"},    {"v_max_i16", "max"},     {"v_min_u16", "min"},
+        {"v_max_u16", "max"}};
+    static string halfInteger(Name n, const VectorAlu& f, const auto& read) {
+        if (f.modifier || f.neg || f.absolute) {
+            throw Error("16-bit integer modifiers");
+        }
+        auto x = halfOperand(f, 0, read), y = halfOperand(f, 1, read);
+        auto op = halfIntegers.at(n);
+        bool sign = n.ends_with("_i16");
+        if (op == ">>" || op == "<<") {
+            auto value = sign ? format("int({}<<16u)>>16u", y) : y;
+            return format("uint(({}){}({}&15u))", value, op, x);
+        }
+        if (sign) {
+            x = format("(int({}<<16u)>>16u)", x);
+            y = format("(int({}<<16u)>>16u)", y);
+        }
+        if (op == "min" || op == "max") {
+            return format("uint({}({},{}))", op, x, y);
+        }
+        if (n == "v_subrev_nc_u16") {
+            std::swap(x, y);
+        }
+        auto value = format("({}{}{})", x, op, y);
+        if (!f.clamp) {
+            return "uint(" + value + ")";
+        }
+        if (sign) {
+            return format("uint(clamp({},-32768,32767))", value);
+        }
+        return op == "-" ? format("uint(max(int({}),0))", value) : format("min({},65535u)", value);
+    }
+    static string place16(const VectorAlu& f, const string& value, const auto& old) {
+        bool high = f.select & 8, keep = true;
+        if (f.mode == VectorAlu::sdwa) {
+            if (f.dstSelect < 4 || f.dstSelect > 6) {
+                throw Error("16-bit destination selector");
+            }
+            high = f.dstSelect == 5;
+            keep = f.dstSelect != 6 && f.unused == 2;
+        }
+        auto placed = format("(({}&65535u)<<{}u)", value, high ? 16 : 0);
+        return keep ? format("(({}&{}u)|{})", old(), high ? 65535u : 0xffff0000u, placed) : placed;
+    }
+    static string halfArgument(const VectorAlu& f, unsigned i, const auto& read) {
+        auto word = halfOperand(f, i, read);
+        auto x = format("float(as_type<half2>({}).x)", word);
+        if (f.absolute >> i & 1) {
+            x = "fabs(" + x + ")";
+        }
+        return f.neg >> i & 1 ? "(-" + x + ")" : x;
+    }
+    static string halfResult(Name op, VectorAlu f, bool high, const auto& read) {
+        if (high) {
+            f.select = f.selectHigh;
+            f.neg = f.negHigh;
+        }
+        std::array<string, 3> args;
+        for (unsigned i = 0; i < args.size() && f.src[i]; ++i) {
+            args[i] = halfArgument(f, i, [&](Operand a) { return read(a, i); });
+        }
+        if (op == "v_fmac_f32") {
+            args[2] =
+                format("float(as_type<half2>({}).{})", read(f.dst, 3), f.select & 8 ? 'y' : 'x');
+        }
+        auto x = aluExpression(op, args);
+        if (op == "v_sin_f32" || op == "v_cos_f32") {
+            x = format("halfTurns({}, {})", args[0], op == "v_sin_f32" ? "true" : "false");
+        }
+        x = outputScale(x, f.modifier);
+        return format("narrow16({},hw[1])", f.clamp ? "saturate(" + x + ")" : x);
+    }
+
+    static constexpr auto textureTable = R"(
+template<typename T> struct TextureEntry {T value;};
+template<typename T> struct TypedTextureHeap {uint4 header;TextureEntry<T> entries[1];};
+using TextureHeap=TypedTextureHeap<texture2d<float>>;
+)";
+    static string bufferAliases(const MetalProgram& result) {
+        if (!result.bufferTable) {
+            return {};
+        }
+        // All indices are literal. Keep the range and the four guest descriptor
+        // words paired exactly as in the direct buffer(30) layout.
+        string aliases;
+        string ranges = "const uint4 ranges[]={";
+        for (size_t i = 0; i < result.buffers.size(); ++i) {
+            auto access = (result.writableBuffers >> i) & 1u ? "" : "const ";
+            aliases += format("device {1}uchar* b{0}=views[{0}].bytes;\n", i, access);
+            ranges += format("views[{0}].range,views[{0}].descriptor,", i);
+        }
+        return aliases + ranges + "};\n";
+    }
+    static constexpr auto bufferTypes = R"(
+struct BufferEntry {device uchar* bytes;ulong padding;uint4 range;uint4 descriptor;};
+static_assert(sizeof(BufferEntry)==48,"buffer entry layout");
+struct BufferHeap {uint4 header;BufferEntry entries[1];};
+)";
+    static constexpr auto samplerTypes =
+        "struct SamplerEntry {sampler value;};\n"
+        "struct SamplerHeap {uint4 header;SamplerEntry entries[1];};\n";
+    static constexpr auto textureParameter =
+        ",device const TextureHeap* textureHeap [[buffer(27)]]";
     CubeAddress cube;
     unsigned dimension(const RegisterValues& values, const Operation& op, const ImageAccess& f) {
         auto n = op.machine.name();
@@ -1067,10 +1421,187 @@ struct DescriptorIndices {
         if (rhs.kind == Operand::literal) {
             return rhs.value;
         }
-        if (rhs.kind == Operand::constant && rhs.value >= 128 && rhs.value <= 192) {
-            return rhs.value - 128;
+        if (rhs.kind == Operand::constant && rhs.value >= 128 && rhs.value <= 208) {
+            return literal(rhs.value);
         }
         return std::nullopt;
+    }
+    // resource.rs::spilled: a VGPR can hold different SGPRs in its lanes.
+    // Walk only writes to the selected lane, meeting equal origins at joins.
+    struct LaneSave {
+        Value previous, source;
+        unsigned index;
+    };
+    std::unordered_map<Value, LaneSave> laneSaves;
+    std::unordered_map<Value, const Merge*> joins;
+    void saveLane(const Operation& op, const VectorAlu& f) {
+        auto lane = literalMask(f.src[1]);
+        if (!lane || f.src[0].kind != Operand::scalar || f.src[0].value == 125) {
+            return;
+        }
+        auto dst = reg(f.dst);
+        laneSaves[lookup(op.writes, dst)] = {lookup(op.reads, dst), lookup(op.reads, reg(f.src[0])),
+                                             *lane};
+    }
+    static bool equalOrigins(const auto& origins, Value a, Value b) {
+        return a == b ||
+               (origins.contains(a) && origins.contains(b) && origins.at(a) == origins.at(b));
+    }
+    std::optional<Value> savedSource(Value id, unsigned lane, unsigned mask) const {
+        while (laneSaves.contains(id)) {
+            const auto& save = laneSaves.at(id);
+            if (((lane ^ save.index) & mask) == 0) {
+                return save.source;
+            }
+            id = save.previous;
+        }
+        return {};
+    }
+    std::optional<Value> restored(const RegisterValues& graph, const Operation& op,
+                                  const VectorAlu& f, const auto& origins) const {
+        auto lane = literalMask(f.src[1]);
+        if (!lane || f.src[0].kind != Operand::vector) {
+            return {};
+        }
+        unsigned mask = graph.wave64 ? 63u : 31u;
+        auto id = lookup(op.reads, reg(f.src[0]));
+        if (auto src = savedSource(id, *lane, mask)) {
+            return src;
+        }
+        return spilledJoin(id, *lane, mask, origins);
+    }
+    std::optional<Value> spilledJoin(Value id, unsigned lane, unsigned mask,
+                                     const auto& origins) const {
+        std::optional<Value> source;
+        std::vector<Value> work{id};
+        std::unordered_set<Value> seen;
+        while (!work.empty()) {
+            auto v = work.back();
+            work.pop_back();
+            if (!seen.insert(v).second) {
+                continue;
+            }
+            if (auto it = joins.find(v); it != joins.end()) {
+                work.append_range(it->second->arguments);
+                continue;
+            }
+            auto save = laneSaves.find(v);
+            if (save == laneSaves.end()) {
+                return {};
+            }
+            const auto& entry = save->second;
+            if (((entry.index ^ lane) & mask) != 0) {
+                work.push_back(entry.previous);
+            } else if (source && !equalOrigins(origins, *source, entry.source)) {
+                return {};
+            } else {
+                source = entry.source;
+            }
+        }
+        return source;
+    }
+    static void inherit(Value dst, Value src, auto&... maps) {
+        auto move = [&](auto& map) {
+            if (auto found = map.find(src); found != map.end()) {
+                map.emplace(dst, found->second);
+            }
+        };
+        (move(maps), ...);
+    }
+    // BMVI gives the code a virtual base of zero. Track the static part of
+    // each PC-derived SSA value; the running shader adds the dynamic part.
+    std::unordered_map<Value, uint32_t> codeOffsets;
+    uint32_t firstCodeByte = UINT32_MAX;
+    std::optional<uint32_t> codeOffset(const Operation& op, Operand src) const {
+        if (codeOffsets.empty() || (src.kind != Operand::scalar && src.kind != Operand::vector)) {
+            return {};
+        }
+        auto input = std::ranges::find(op.reads, reg(src), &Binding::reg);
+        if (input != op.reads.end() && codeOffsets.contains(input->value)) {
+            return codeOffsets.at(input->value);
+        }
+        return {};
+    }
+    void codeSum(const Operation& op, Name n, Operand dst, Operand x, Operand y) {
+        if (codeOffsets.empty() ||
+            (n != "s_add_u32" && n != "s_add_i32" && n != "v_add_co_u32" && n != "v_add_nc_u32")) {
+            return;
+        }
+        auto base = codeOffset(op, x);
+        if (!base) {
+            std::swap(x, y);
+            base = codeOffset(op, x);
+        }
+        if (base && dst && (dst.kind != Operand::scalar || dst.value != 125)) {
+            codeOffsets[lookup(op.writes, reg(dst))] = *base + literalMask(y).value_or(0);
+        }
+    }
+    void codeDefinition(const Operation& op) {
+        auto n = op.machine.name();
+        if (auto* f = std::get_if<ScalarAlu>(&op.fields)) {
+            if (n == "s_getpc_b64") {
+                codeOffsets[lookup(op.writes, reg(f->dst))] = op.machine.end();
+            } else {
+                codeSum(op, n, f->dst, f->src[0], f->src[1]);
+            }
+        } else if (auto* v = std::get_if<VectorAlu>(&op.fields)) {
+            if (n == "v_readfirstlane_b32") {
+                // The selected lane supplies the dynamic offset, but all lanes
+                // still address the same embedded code table.
+                if (auto base = codeOffset(op, v->src[0])) {
+                    codeOffsets[lookup(op.writes, reg(v->dst))] = *base;
+                }
+                return;
+            }
+            codeSum(op, n, v->dst, v->src[0], v->src[1]);
+        }
+    }
+    void codeJoin(const Merge& phi) {
+        uint32_t first = UINT32_MAX;
+        for (auto v : phi.arguments) {
+            auto offset = codeOffsets.find(v);
+            if (offset == codeOffsets.end()) {
+                return;
+            }
+            first = std::min(first, offset->second);
+        }
+        codeOffsets[phi.result.value] = first;
+    }
+    void findCodeAddresses(const RegisterValues& values) {
+        // A loop may load through a VGPR defined on both the entry and the
+        // back edge. Resolve both before emitting the loop header. The VGPR
+        // itself already contains the address from the actual predecessor.
+        for (auto index : values.flow.order) {
+            for (const auto& op : values.bodies[index].operations) {
+                codeDefinition(op);
+            }
+        }
+        for (const auto& body : values.bodies) {
+            for (const auto& phi : body.merges) {
+                codeJoin(phi);
+            }
+        }
+    }
+    string codeTable(Bytes code) const {
+        if (firstCodeByte == UINT32_MAX) {
+            return {};
+        }
+        if (firstCodeByte >= code.size()) {
+            throw Error("code table past the code");
+        }
+        string table = "constant uint codeWords[]={";
+        for (size_t i = firstCodeByte; i < code.size(); i += 4) {
+            uint32_t word = 0;
+            for (size_t k = 0; k < 4 && i + k < code.size(); ++k) {
+                word |= uint32_t(code[i + k]) << (8 * k);
+            }
+            table += format("{}u,", word);
+        }
+        // emit/lower.rs::code_dword clamps even a wrapped index to the last word.
+        auto last = (code.size() - firstCodeByte - 1) / 4;
+        return table +
+               format("}};\nuint codeDword(uint at){{return codeWords[min((at-{}u)>>2u,{}u)];}}\n",
+                      firstCodeByte, last);
     }
     std::unordered_map<Value, DescriptorPath> indices;
     std::optional<DescriptorPath> uniformIndex(const Operation& op, Operand src) const {
@@ -1089,6 +1620,14 @@ struct DescriptorIndices {
         }
         return it->second;
     }
+    std::optional<unsigned> indexConstant(const Operation& op, Operand src) const {
+        auto path = uniformIndex(op, src);
+        if (!path || path->user != 128 || path->steps.size() != 1 ||
+            path->steps[0].code != DescriptorStep::add) {
+            return {};
+        }
+        return path->steps[0].value;
+    }
     void propagateIndex(const Operation& op, const ScalarAlu& f) {
         using enum DescriptorStep::Code;
         static const std::unordered_map<Name, DescriptorStep::Code> actions = {
@@ -1096,12 +1635,17 @@ struct DescriptorIndices {
             {"s_lshl_b32", left}, {"s_lshr_b32", right}, {"s_and_b32", mask},
             {"s_or_b32", combine}};
         auto n = op.machine.name();
+        if (n == "s_movk_i32" && f.dst.value != 125) {
+            indices[lookup(op.writes, reg(f.dst))] = {128, {{add, uint32_t(int16_t(f.immediate))}}};
+            return;
+        }
         auto action = actions.find(n);
         if ((n != "s_mov_b32" && action == actions.end()) || !f.dst || f.dst.value == 125) {
             return;
         }
         unsigned first = 0;
-        if ((n == "s_add_u32" || n == "s_add_i32" || n == "s_mul_i32") && literalMask(f.src[0])) {
+        if ((n == "s_add_u32" || n == "s_add_i32" || n == "s_mul_i32") &&
+            indexConstant(op, f.src[0])) {
             first = 1;
         }
         auto ix = uniformIndex(op, f.src[first]);
@@ -1109,7 +1653,7 @@ struct DescriptorIndices {
             return;
         }
         if (action != actions.end()) {
-            auto word = literalMask(f.src[1 - first]);
+            auto word = indexConstant(op, f.src[1 - first]);
             if (!word) {
                 return;
             }
@@ -1139,14 +1683,348 @@ struct DescriptorIndices {
         return {unsigned(f.offset), std::move(*ix)};
     }
     std::unordered_map<Value, SamplerIndex> dynamicSamplers;
-    void samplerLoad(const Operation& op, const ScalarLoad& f) {
+    // Descriptor operands and data operands are distinct even when they
+    // name the same SGPR. Propagate numeric demand backwards across joins;
+    // only those loads need guest words alongside the resource binding.
+    std::unordered_set<Value> wordReads;
+    // resource.rs::fold_scalar, fold_scalar_pair. Keep the provenance of
+    // exact identities without changing the emitted instruction or its SCC.
+    std::unordered_map<Value, uint32_t> literals;
+    std::unordered_map<Value, Value> aliases;
+    std::unordered_map<Value, std::array<Value, 2>> xors;
+    static uint32_t extractField(uint32_t x, uint32_t y) {
+        auto count = std::min(32u, (y >> 16) & 127u);
+        return (x >> (y & 31u)) & uint32_t((1ull << count) - 1);
+    }
+    using Fold = uint32_t (*)(uint32_t, uint32_t);
+    static std::optional<uint32_t> folded(Name n, uint32_t x, uint32_t y) {
+        static const std::unordered_map<Name, Fold> fold = {
+            {"s_min_u32", [](unsigned a, unsigned b) { return std::min(a, b); }},
+            {"s_max_u32", [](unsigned a, unsigned b) { return std::max(a, b); }},
+            {"s_min_i32",
+             [](unsigned a, unsigned b) { return unsigned(std::min(int(a), int(b))); }},
+            {"s_max_i32",
+             [](unsigned a, unsigned b) { return unsigned(std::max(int(a), int(b))); }},
+            {"s_mul_i32", [](unsigned a, unsigned b) { return a * b; }},
+            {"s_add_i32", [](unsigned a, unsigned b) { return a + b; }},
+            {"s_add_u32", [](unsigned a, unsigned b) { return a + b; }},
+            {"s_sub_i32", [](unsigned a, unsigned b) { return a - b; }},
+            {"s_sub_u32", [](unsigned a, unsigned b) { return a - b; }},
+            {"s_ashr_i32", [](unsigned a, unsigned b) { return unsigned(int(a) >> (b & 31)); }},
+            {"s_lshl_b32", [](unsigned a, unsigned b) { return a << (b & 31); }},
+            {"s_lshr_b32", [](unsigned a, unsigned b) { return a >> (b & 31); }},
+            {"s_and_b32", [](unsigned a, unsigned b) { return a & b; }},
+            {"s_or_b32", [](unsigned a, unsigned b) { return a | b; }},
+            {"s_xor_b32", [](unsigned a, unsigned b) { return a ^ b; }},
+            {"s_andn2_b32", [](unsigned a, unsigned b) { return a & ~b; }},
+            {"s_orn2_b32", [](unsigned a, unsigned b) { return a | ~b; }},
+            {"s_nand_b32", [](unsigned a, unsigned b) { return ~(a & b); }},
+            {"s_nor_b32", [](unsigned a, unsigned b) { return ~(a | b); }},
+            {"s_xnor_b32", [](unsigned a, unsigned b) { return ~(a ^ b); }},
+            {"s_bfe_u32", extractField}};
+        auto fn = fold.find(n);
+        if (fn == fold.end()) {
+            return {};
+        }
+        return fn->second(x, y);
+    }
+    struct Term {
+        std::optional<uint32_t> bits;
+        std::optional<Value> source;
+    };
+    static Term immediateWord(Operand src, unsigned part) {
+        if (src.kind == Operand::literal) {
+            if (part && src.value >= 0x80000000u) {
+                return {};
+            }
+            return {part ? 0u : src.value, {}};
+        }
+        if (src.kind == Operand::constant &&
+            (src.value <= 208 || (src.value >= 240 && src.value <= 248))) {
+            auto value = literal(src.value);
+            return {part ? uint32_t(int32_t(value) >> 31) : value, {}};
+        }
+        return {};
+    }
+    Term scalarWordOf(const Operation& op, Operand src, unsigned part) const {
+        if (src.kind != Operand::scalar) {
+            return immediateWord(src, part);
+        }
+        if (part >= src.words) {
+            return {};
+        }
+        if (src.value == 125) {
+            return {0u, {}};
+        }
+        auto it = std::ranges::find(op.reads, reg(src) + part, &Binding::reg);
+        if (it == op.reads.end()) {
+            return {};
+        }
+        return termOf(it->value);
+    }
+    Term termOf(Value id) const {
+        if (aliases.contains(id)) {
+            id = aliases.at(id);
+        }
+        if (literals.contains(id)) {
+            return {literals.at(id), id};
+        }
+        return {{}, id};
+    }
+    void recordWord(Value dest, Term t) {
+        if (t.bits) {
+            literals[dest] = *t.bits;
+        }
+        if (t.source && *t.source != dest) {
+            aliases[dest] = *t.source;
+        }
+    }
+    bool undoXor(Value dest, Value a, Value b) {
+        auto found = xors.find(a);
+        if (found == xors.end()) {
+            return false;
+        }
+        auto [x, y] = found->second;
+        if (b != x && b != y) {
+            return false;
+        }
+        recordWord(dest, termOf(b == x ? y : x));
+        return true;
+    }
+    void foldXor(Value dest, Value a, Value b) {
+        if (a == b) {
+            literals[dest] = 0;
+        } else if (!undoXor(dest, a, b) && !undoXor(dest, b, a)) {
+            xors[dest] = {a, b};
+        }
+    }
+    void identity(Value dest, Name n, Term x, Term y) {
+        if (x.bits && !y.bits && (n == "s_or_b32" || n == "s_and_b32" || n == "s_xor_b32")) {
+            std::swap(x, y);
+        }
+        if (n == "s_xor_b32" && x.source && y.source) {
+            foldXor(dest, *x.source, *y.source);
+        }
+        if (!y.bits) {
+            return;
+        }
+        if (n == "s_andn2_b32" || n == "s_orn2_b32") {
+            n = n == "s_andn2_b32" ? "s_and_b32" : "s_or_b32";
+            y.bits = ~*y.bits;
+        }
+        applyMask(dest, n, x, y.bits.value());
+    }
+    void applyMask(Value dest, Name n, Term x, uint32_t y) {
+        if (n == "s_and_b32" && y == UINT32_MAX) {
+            recordWord(dest, x);
+        }
+        if ((n == "s_or_b32" || n == "s_xor_b32") && y == 0) {
+            recordWord(dest, x);
+        }
+        if (n == "s_and_b32" && y == 0) {
+            literals[dest] = 0;
+        }
+        if (n == "s_or_b32" && y == UINT32_MAX) {
+            literals[dest] = UINT32_MAX;
+        }
+    }
+    void foldOperation(Value dest, Name n, Term x, Term y) {
+        if (n == "s_mov_b32") {
+            return recordWord(dest, x);
+        }
+        if (n == "s_not_b32" && x.bits) {
+            literals[dest] = ~*x.bits;
+        }
+        if (n == "s_brev_b32" && x.bits) {
+            literals[dest] = __builtin_bitreverse32(*x.bits);
+        }
+        if (x.bits && y.bits) {
+            if (auto v = folded(n, *x.bits, *y.bits)) {
+                literals[dest] = *v;
+            }
+        } else {
+            identity(dest, n, x, y);
+        }
+    }
+    void foldBfm(const Operation& op, const ScalarAlu& f, Value id) {
+        auto x = scalarWordOf(op, f.src[0], 0), y = scalarWordOf(op, f.src[1], 0);
+        if (!x.bits || !y.bits) {
+            return;
+        }
+        auto mask = f.dst.words == 2 ? 63u : 31u;
+        uint64_t bits = ((1ull << (*x.bits & mask)) - 1) << (*y.bits & mask);
+        literals[id] = uint32_t(bits);
+        if (mask == 63) {
+            literals[lookup(op.writes, reg(f.dst) + 1)] = uint32_t(bits >> 32);
+        }
+    }
+    void foldWords(const Operation& op, const ScalarAlu& f) {
+        if (!f.dst || f.dst.kind != Operand::scalar || f.dst.value >= 106) {
+            return;
+        }
+        auto n = op.machine.name();
+        auto id = lookup(op.writes, reg(f.dst));
+        if (n == "s_movk_i32") {
+            literals[id] = uint32_t(int16_t(f.immediate));
+            return;
+        }
+        if (n == "s_bfm_b32" || n == "s_bfm_b64") {
+            foldBfm(op, f, id);
+            return;
+        }
+        if (f.dst.words == 2 && n.ends_with("_b64")) {
+            string pair = string(n.substr(0, n.size() - 2)) + "32";
+            for (unsigned k = 0; k < 2; ++k) {
+                foldOperation(lookup(op.writes, reg(f.dst) + k), pair,
+                              scalarWordOf(op, f.src[0], k), scalarWordOf(op, f.src[1], k));
+            }
+        } else if (f.dst.words == 1) {
+            foldOperation(id, n, scalarWordOf(op, f.src[0], 0), scalarWordOf(op, f.src[1], 0));
+        }
+    }
+    void propagateCopies(const RegisterValues& graph) {
+        for (auto block : graph.flow.order) {
+            auto& body = graph.bodies[block];
+            for (auto& phi : body.merges) {
+                constantJoin(phi, literals);
+            }
+            for (auto& op : body.operations) {
+                if (auto f = std::get_if<ScalarAlu>(&op.fields)) {
+                    foldWords(op, *f);
+                }
+                if (auto v = std::get_if<VectorAlu>(&op.fields);
+                    v && op.machine.name() == "v_writelane_b32") {
+                    saveLane(op, *v);
+                }
+            }
+        }
+    }
+    void copyOrigins(const Operation& op, auto&... maps) const {
+        for (auto w : op.writes) {
+            if (auto src = aliases.find(w.value); src != aliases.end()) {
+                inherit(w.value, src->second, maps...);
+            }
+        }
+    }
+    static bool readsWord(const Operation& op, Register r) {
+        if (std::holds_alternative<ImageAccess>(op.fields)) {
+            return false;
+        }
+        if (auto* load = std::get_if<ScalarLoad>(&op.fields)) {
+            return load->soffset.kind == Operand::scalar && r == load->soffset.value;
+        }
+        if (auto* buffer = std::get_if<BufferAccess>(&op.fields)) {
+            return buffer->soffset.kind == Operand::scalar && r == buffer->soffset.value;
+        }
+        return true;
+    }
+    static void constantJoin(const Merge& phi, std::unordered_map<Value, uint32_t>& literals) {
+        if (phi.arguments.empty() || !literals.contains(phi.arguments.front())) {
+            return;
+        }
+        auto first = literals.at(phi.arguments.front());
+        if (std::ranges::all_of(phi.arguments, [&](Value v) {
+                return literals.contains(v) && literals.at(v) == first;
+            })) {
+            literals[phi.result.value] = first;
+        }
+    }
+    void inspectWords(const Operation& op) {
+        for (auto src : op.reads) {
+            if (src.reg < 106 && readsWord(op, src.reg)) {
+                wordReads.insert(src.value);
+            }
+        }
+    }
+    void trackWords(const RegisterValues& graph) {
+        for (auto& block : graph.bodies) {
+            for (auto& phi : block.merges) {
+                joins[phi.result.value] = &phi;
+            }
+            for (auto& op : block.operations) {
+                inspectWords(op);
+            }
+        }
+        propagateCopies(graph);
+        std::vector<Value> work(wordReads.begin(), wordReads.end());
+        while (!work.empty()) {
+            auto id = work.back();
+            work.pop_back();
+            if (!joins.contains(id)) {
+                continue;
+            }
+            for (auto arg : joins.at(id)->arguments) {
+                if (wordReads.insert(arg).second) {
+                    work.push_back(arg);
+                }
+            }
+        }
+    }
+    static string metadataExpr(const string& record, unsigned word) {
+        if (word == 5) {
+            return format("(0x400000u|(({0}.w>>20u)&1u)|(((({0}.w>>16u)-({0}.w>>12u))&15u)<<4u))",
+                          record);
+        }
+        if (word == 3) {
+            return format("({}.w&~0x100000u)", record);
+        }
+        if (word >= 4) {
+            return "0u";
+        }
+        return format("{}[{}]", record, word);
+    }
+    static string heapWords(Name table, const string& slot) {
+        return format("reinterpret_cast<device const "
+                      "uint4*>({0})[({0}->header.y>>4u)+min({1},{0}->header.x)]",
+                      table, slot);
+    }
+    bool samplerData(const Operation& op, const ScalarLoad& f, MetalProgram& result,
+                     const auto& write) {
+        auto base = lookup(op.writes, reg(f.data));
+        if (!std::ranges::any_of(op.writes,
+                                 [&](Binding b) { return wordReads.contains(b.value); })) {
+            return false;
+        }
+        result.samplerWords = result.heapSamplers = true;
+        auto record = heapWords("samplerHeap", samplerSlots.at(base));
+        for (unsigned k = 0; k < 4; ++k) {
+            write(k, format("{}[{}]", record, k));
+        }
+        return true;
+    }
+    std::unordered_map<Value, string> samplerSlots;
+    void samplerLoad(const Operation& op, const ScalarLoad& f, const string& offset) {
         if (f.data.words != 4 || f.offset < 0) {
             throw Error("sampler descriptor size");
         }
-        auto slot = heapIndex(op, f);
-        dynamicSamplers[lookup(op.writes, reg(f.data))] = slot;
+        auto id = lookup(op.writes, reg(f.data));
+        samplerSlots[id] = format("(({}+{}u)>>4u)", offset, f.offset);
+        if (auto ix = uniformIndex(op, f.soffset)) {
+            dynamicSamplers[id] = {unsigned(f.offset), std::move(*ix)};
+        }
     }
-    unsigned sampler(MetalProgram& result, const std::unordered_map<Value, uint32_t>& literals,
+    std::unordered_set<unsigned> issuedSamplers;
+    unsigned imageSampler(const Operation& op, const ImageAccess& f, MetalProgram& result,
+                          const std::unordered_map<Value, uint32_t>& knownWords, string& lines) {
+        auto id = lookup(op.reads, reg(f.sampler));
+        auto slot = samplerSlots.find(id);
+        if (slot == samplerSlots.end() || dynamicSamplers.contains(id)) {
+            return sampler(result, knownWords, op, f.sampler);
+        }
+        if (comparisonSample(op.machine.name())) {
+            throw Error("indexed comparison sampler");
+        }
+        result.heapSamplers = true;
+        auto number = 16u + op.machine.offset;
+        // The same lookup can be used by both arms of a descriptor choice.
+        if (issuedSamplers.insert(number).second) {
+            lines +=
+                format("auto smp{}=samplerHeap->entries[min({},samplerHeap->header.x)].value;\n",
+                       number, slot->second);
+        }
+        return number;
+    }
+    unsigned sampler(MetalProgram& result, const std::unordered_map<Value, uint32_t>& knownWords,
                      const Operation& op, Operand src) {
         auto firstId = lookup(op.reads, reg(src));
         if (dynamicSamplers.contains(firstId)) {
@@ -1167,13 +2045,14 @@ struct DescriptorIndices {
             usedSamplers.push_back(index);
             return 16 - usedSamplers.size();
         }
-        return staticSampler(result, literals, op, src);
+        return staticSampler(result, knownWords, op, src);
     }
 };
 struct Emitter : DescriptorIndices {
     Program::Stage stage;
     const RegisterValues& values;
     MetalProgram result{};
+    Bytes stageCode{};
     string lines, declarations;
     uint8_t position = 0;
     uint32_t flat = 0;
@@ -1246,7 +2125,9 @@ struct Emitter : DescriptorIndices {
                 return "instanceId";
             }
         }
-        if (r == 125) {
+        // lower.rs::inputs: a VGPR with no stage input is undefined on
+        // entry, including edges which skip its first predicated write.
+        if (r == 125 || r >= firstVector) {
             return "0u";
         }
         throw Error(format("unbound stage input {}", r));
@@ -1277,7 +2158,7 @@ struct Emitter : DescriptorIndices {
         if (it != inputs.end()) {
             return input(it->second);
         }
-        if (pointers.contains(id)) {
+        if (pointers.contains(id) && !numericWords.contains(id)) {
             throw Error("descriptor pointer used as data");
         }
         return name(id);
@@ -1295,7 +2176,6 @@ struct Emitter : DescriptorIndices {
     };
     std::unordered_map<Value, Counter> counters;
     std::unordered_map<Value, Value> limits, increments;
-    std::unordered_map<Value, const Merge*> joins;
     std::unordered_map<Value, Value> copies;
     bool advances(Value arg, Value counter, unsigned remaining = 6) const {
         if (arg == counter) {
@@ -1316,9 +2196,35 @@ struct Emitter : DescriptorIndices {
         return std::ranges::all_of(joins.at(arg)->arguments,
                                    [&](Value v) { return advances(v, counter, remaining - 1); });
     }
-    void inspectCounter(const Operation& op) {
+    void vectorCounter(const Operation& op, const VectorAlu& f) {
         auto n = op.machine.name();
-        if (n != "s_cmp_lt_u32" && n != "s_add_u32" && n != "s_mov_b32") {
+        if (f.mode != VectorAlu::plain || f.neg || f.absolute || f.clamp || op.writes.empty()) {
+            return;
+        }
+        unsigned src = 0;
+        bool increment = n == "v_add_nc_u32";
+        if (increment) {
+            src = literalMask(f.src[0]) == 1u ? 1 : 0;
+            if (literalMask(f.src[1 - src]) != 1u) {
+                return;
+            }
+        } else if (n != "v_readfirstlane_b32" && n != "v_mov_b32") {
+            return;
+        }
+        Operand a = f.src[src];
+        if (a.kind != Operand::vector && (a.kind != Operand::scalar || a.value == 125)) {
+            return;
+        }
+        auto& table = increment ? increments : copies;
+        table[lookup(op.writes, reg(f.dst))] = lookup(op.reads, reg(a));
+    }
+    void inspectCounter(const Operation& op) {
+        if (auto* f = std::get_if<VectorAlu>(&op.fields)) {
+            return vectorCounter(op, *f);
+        }
+        auto n = op.machine.name();
+        bool compare = n == "s_cmp_lt_u32" || n == "s_cmp_ge_u32";
+        if (!compare && n != "s_add_u32" && n != "s_add_i32" && n != "s_mov_b32") {
             return;
         }
         auto& f = std::get<ScalarAlu>(op.fields);
@@ -1326,26 +2232,28 @@ struct Emitter : DescriptorIndices {
             return;
         }
         auto x = lookup(op.reads, reg(f.src[0]));
-        if (n == "s_mov_b32") {
-            if (!op.writes.empty()) {
-                copies[op.writes.front().value] = x;
-            }
-            return;
-        }
-        if (n == "s_cmp_lt_u32") {
+        if (compare) {
             if (f.src[1].kind == Operand::scalar && f.src[1].value != 125) {
                 limits[x] = lookup(op.reads, reg(f.src[1]));
-                checks[lookup(op.writes, condition)] = {x, limits.at(x)};
+                checks[lookup(op.writes, condition)] = {x, limits.at(x), n == "s_cmp_ge_u32"};
             }
+        } else if (n == "s_mov_b32" && !op.writes.empty()) {
+            copies[op.writes.front().value] = x;
         } else if (literalMask(f.src[1]) == 1u && f.dst.value != 125) {
             increments[lookup(op.writes, reg(f.dst))] = x;
         }
+    }
+    Value copySource(Value x) const {
+        while (copies.contains(x)) {
+            x = copies.at(x);
+        }
+        return x;
     }
     void loopCounter(const Merge& phi) {
         if (phi.arguments.size() != 2 || phi.result.reg >= 106) {
             return;
         }
-        auto x = phi.arguments[0], y = phi.arguments[1];
+        auto x = copySource(phi.arguments[0]), y = copySource(phi.arguments[1]);
         if (increments.contains(x) || !limits.contains(x)) {
             std::swap(x, y);
         }
@@ -1383,7 +2291,8 @@ struct Emitter : DescriptorIndices {
         // Read all sources first: two loop-carried values may exchange registers.
         for (auto& phi : values.bodies.at(to).merges) {
             auto v = phi.arguments.at(index);
-            lines += format("uint edge{}={};\n", phi.result.value, carried(v));
+            lines +=
+                format("uint edge{}={};\n", phi.result.value, descriptorEdge(phi.result.value, v));
             if (laneMask(v)) {
                 predicates[phi.result.value] = "(" + name(phi.result.value) + "!=0u)";
             }
@@ -1391,7 +2300,7 @@ struct Emitter : DescriptorIndices {
         for (auto& phi : values.bodies.at(to).merges) {
             lines += format("t{0}=edge{0};\n", phi.result.value);
         }
-        lines += format("pc={}u;break;\n", to);
+        lines += format("pc={}u;continue;\n", to);
     }
     string branchTest(const Operation& op) const {
         Name m = op.machine.name();
@@ -1414,6 +2323,7 @@ struct Emitter : DescriptorIndices {
         const auto& body = values.bodies.at(index);
         lines += format("case {}u:{{\n", index);
         for (auto& merge : body.merges) {
+            constantJoin(merge, literals);
             declarations += format("uint {};\n", name(merge.result.value));
         }
         for (auto& op : body.operations) {
@@ -1421,7 +2331,7 @@ struct Emitter : DescriptorIndices {
         }
         switch (block.exit) {
         case Block::end:
-            lines += "return out;\n";
+            lines += "break;\n";
             break;
         case Block::jump:
             transition(index, block.targets[0]);
@@ -1450,6 +2360,9 @@ struct Emitter : DescriptorIndices {
     }
     string argument(const Operation& op, const VectorAlu& f, unsigned i, bool floating) const {
         auto arg = read(op, f.src[i]);
+        if (f.mode == VectorAlu::sdwa && i < 2) {
+            arg = subword(arg, i == 0 ? f.srcSelect0 : f.srcSelect1, f.signExtend & (1 << i));
+        }
         if (!floating) {
             return arg;
         }
@@ -1507,7 +2420,28 @@ struct Emitter : DescriptorIndices {
     };
     std::unordered_map<Value, HalfInput> partial;
     unsigned halfRows = 0;
+    std::span<const ParameterOutput> outputLayout;
     std::span<const PixelInput> pixelLayout;
+    RasterWidths* link = nullptr;
+    void inputChannel(unsigned row, unsigned channel) {
+        result.attributes |= 1u << row;
+        if (link) {
+            // Keep component numbers unchanged, including a hole preceding
+            // a read. Vector indexing works for widths 2 through 4 in MSL.
+            auto& width = (*link)[row];
+            width = std::max<unsigned>({width, channel + 1, 2});
+        }
+    }
+    // Console PARAM and ATTR indices are local to the hardware stage. The
+    // signature row is shared across the link and includes system values.
+    static unsigned signatureRow(unsigned index, const auto& layout, auto member) {
+        auto it = std::ranges::find(layout, index, member);
+        auto row = it == layout.end() ? index : it->row;
+        if (row >= 32) {
+            throw Error("invalid raster signature row");
+        }
+        return row;
+    }
     std::pair<unsigned, unsigned> halfChannel(uint32_t value) const {
         auto index = value & 63u;
         auto channel = (value >> 6) & 3u;
@@ -1572,7 +2506,7 @@ struct Emitter : DescriptorIndices {
         }
         auto [row, channel] = halfChannel(attr);
         halfRows |= 1u << row;
-        result.attributes |= 1u << row;
+        inputChannel(row, channel);
         auto expr = format("in.p{}[{}]", row, channel);
         if (f.modifier) {
             throw Error("half interpolation modifier");
@@ -1587,14 +2521,23 @@ struct Emitter : DescriptorIndices {
         if (stage != Program::ps || n >= 32 || f.attr.value >= 256) {
             throw Error("bad fragment input");
         }
+        n = signatureRow(n, pixelLayout, &PixelInput::index);
         if (op.machine.name() == "v_interp_mov_f32" && f.src.value == 2) {
             flat |= 1u << n;
         } else if (op.machine.name() != "v_interp_p1_f32" &&
                    op.machine.name() != "v_interp_p2_f32") {
             throw Error("unsupported interpolation");
         }
-        result.attributes |= 1u << n;
+        inputChannel(n, f.attr.value >> 6);
         assign(op, f.dst, bits(format("in.p{}[{}]", n, f.attr.value >> 6)));
+    }
+    string packUnormPair(const Operation& op, const VectorAlu& f) const {
+        auto word = [&](unsigned k) {
+            // Round the f32 product to nearest even; a NaN maps to zero.
+            return format("uint(rint(saturate(isnan({0})?0.0f:{0})*65535.0f))",
+                          argument(op, f, k, true));
+        };
+        return format("({}|({}<<16u))", word(0), word(1));
     }
     static string packHalfPair(const VectorAlu& f, const auto& read) {
         auto half = [&](unsigned k) {
@@ -1609,13 +2552,115 @@ struct Emitter : DescriptorIndices {
         };
         return format("({}|({}<<16u))", half(0), half(1));
     }
+    bool simdLane = false;
+    string rasterShuffle(const Operation& op, const VectorAlu& f) {
+        auto x = read(op, f.src[0]);
+        if (f.mode == VectorAlu::row && f.control <= 255 && f.fi) {
+            // Quad reads include helper pixels even when EXEC masks their output.
+            quadLane = true;
+            return format("quad_shuffle({},ushort(({}u>>(2u*lane))&3u))", x, f.control);
+        }
+        simdLane = true;
+        string source;
+        if (f.mode == VectorAlu::lanes) {
+            source = format("((pixelLane&24u)|(({}u>>(3u*(pixelLane&7u)))&7u))", f.control);
+        } else if (f.control == 0x140 && f.bound) {
+            source = "(pixelLane^15u)";
+        } else {
+            throw Error("pixel DPP control");
+        }
+        auto value = format("simd_shuffle({},ushort({}))", x, source);
+        if (f.fi) {
+            return value;
+        }
+        // DPP8 and BOUND_CTRL return zero for an inactive source lane.
+        auto active = laneMask(lookup(op.reads, 126)).value_or("true");
+        return format("((uint((simd_vote::vote_t)simd_ballot({}))&(1u<<{}))?{}:0u)", active, source,
+                      value);
+    }
+    void rasterDpp(const Operation& op, const VectorAlu& f, Name n) {
+        if (stage != Program::ps || f.neg || f.absolute || f.clamp || f.modifier ||
+            (f.mode == VectorAlu::row && (f.rowMask != 15 || f.bankMask != 15))) {
+            throw Error("pixel DPP modifiers");
+        }
+        auto x = rasterShuffle(op, f);
+        if (n == "v_mov_b32") {
+            return assign(op, f.dst, x);
+        }
+        if (!dppInteger(n)) {
+            throw Error("pixel DPP " + string(n));
+        }
+        assign(op, f.dst, aluExpression(n, {x, read(op, f.src[1]), {}}));
+    }
+    void rasterPermute(const Operation& op, const VectorAlu& f) {
+        simdLane = true;
+        auto word = format("((pixelLane&8u)?{}:{})", read(op, f.src[2]), read(op, f.src[1]));
+        auto src = format("(((pixelLane&16u)^16u)|(({}>>(4u*(pixelLane&7u)))&15u))", word);
+        auto value = format("simd_shuffle({},ushort({}))", read(op, f.src[0]), src);
+        auto guard = laneMask(lookup(op.reads, 126));
+        if (!(f.select & 1) && guard && *guard != "true") {
+            auto fallback = f.select & 2 ? "0u" : read(op, f.dst);
+            value = format("((uint((simd_vote::vote_t)simd_ballot({}))&(1u<<{}))?{}:{})", *guard,
+                           src, value, fallback);
+        }
+        assign(op, f.dst, value);
+    }
+    void readLane(const Operation& op, const VectorAlu& f) {
+        auto source = restored(values, op, f, pointers);
+        if (source) {
+            auto dest = lookup(op.writes, reg(f.dst));
+            inherit(dest, *source, indices, dynamicSamplers, samplerSlots, literals);
+            if (pointers.contains(*source)) {
+                return note(op, f.dst, pointers.at(*source));
+            }
+            if (auto mask = laneMask(*source)) {
+                return defineMask(op, f.dst, *mask);
+            }
+            return assign(op, f.dst, fromValue(*source));
+        }
+        auto id = lookup(op.reads, reg(f.src[0]));
+        assign(op, f.dst,
+               format("simd_shuffle({},ushort({}&31u))", fromValue(id), read(op, f.src[1])));
+    }
+    void rasterCarry(const Operation& op, const VectorAlu& f, Name n) {
+        if (!scalarSelection(f)) {
+            throw Error("raster carry modifiers");
+        }
+        string cin = "0u";
+        if (n.ends_with("_ci_u32")) {
+            auto input = laneMask(op, f.src[2]);
+            if (!input) {
+                throw Error("untracked carry mask");
+            }
+            cin = "uint(" + *input + ")";
+        }
+        auto parts = format("carry{}", lookup(op.writes, reg(f.dst)));
+        lines +=
+            format("uint2 {}={};\n", parts,
+                   carryWords(n, f, argument(op, f, 0, false), argument(op, f, 1, false), cin));
+        assign(op, f.dst, parts + ".x");
+        if (f.carry.value == 125) {
+            return;
+        }
+        auto active = laneMask(lookup(op.reads, 126));
+        defineMask(op, f.carry, format("({}&&{}.y!=0u)", active.value_or("true"), parts));
+    }
     void emit(const Operation& op, const VectorAlu& f) {
         Name mnemonic = op.machine.name();
+        if (f.mode == VectorAlu::row || f.mode == VectorAlu::lanes) {
+            return rasterDpp(op, f, mnemonic);
+        }
+        if (hasCarry(mnemonic, f)) {
+            return rasterCarry(op, f, mnemonic);
+        }
         if (mnemonic == "v_nop") {
             return;
         }
         if (wideShift(mnemonic)) {
             return split64(op, f.dst, shift64(mnemonic, f, [&](Operand a) { return read(op, a); }));
+        }
+        if (mnemonic == "v_cvt_pknorm_u16_f32") {
+            return assign(op, f.dst, packUnormPair(op, f));
         }
         if (mnemonic == "v_pack_b32_f16") {
             return assign(op, f.dst, packHalfPair(f, [&](Operand a) { return read(op, a); }));
@@ -1686,12 +2731,33 @@ struct Emitter : DescriptorIndices {
         }
         throw Error("unsupported lane mask operator");
     }
+    std::optional<string> maskSource(const Operation& op, const ScalarAlu& f) const {
+        auto src = f.src[0];
+        auto mask = laneMask(op, src);
+        if (mask || !op.machine.name().contains("_saveexec_") || src.kind != Operand::scalar ||
+            src.value == 125) {
+            return mask;
+        }
+        // A saved numeric zero or -1 is a uniform mask only if every word agrees.
+        // Keep the original SSA values numeric for their other uses.
+        auto low = literals.find(lookup(op.reads, reg(src)));
+        if (low == literals.end() || (low->second != 0 && low->second != ~0u)) {
+            return std::nullopt;
+        }
+        if (f.dst.words == 2) {
+            auto high = literals.find(lookup(op.reads, reg(src) + 1));
+            if (high == literals.end() || high->second != low->second) {
+                return std::nullopt;
+            }
+        }
+        return low->second ? "true" : "false";
+    }
     bool scalarMask(const Operation& op, const ScalarAlu& f) {
         auto n = op.machine.name();
         if (!f.dst || !f.src[0]) {
             return false;
         }
-        auto x = laneMask(op, f.src[0]);
+        auto x = maskSource(op, f);
         if (!x) {
             return false;
         }
@@ -1736,12 +2802,18 @@ struct Emitter : DescriptorIndices {
         }
     }
     bool maskControl(const Operation& op, const ScalarAlu& f, Name n, const string& x) {
+        if (n.starts_with("s_not_") && f.src[0].kind == Operand::scalar) {
+            defineMask(op, f.dst, "!(" + x + ")");
+            maskScc(op, f.dst);
+            return true;
+        }
         if (n.starts_with("s_wqm_")) {
             defineMask(op, f.dst, format("quad_any({})", x));
             maskScc(op, f.dst);
             return true;
         }
-        if (!n.contains("saveexec")) {
+        bool retry = n == "s_andn2_wrexec_b64" || n == "s_andn2_wrexec_b32";
+        if (!retry && !n.contains("saveexec")) {
             return false;
         }
         Operand exec{Operand::scalar, f.dst.words, 126};
@@ -1749,8 +2821,11 @@ struct Emitter : DescriptorIndices {
         if (!old) {
             throw Error("missing saved exec");
         }
-        defineMask(op, f.dst, *old);
-        defineMask(op, exec, combineMasks(n, *old, x));
+        // WREXEC resumes only the lanes not served by this iteration. Both
+        // destinations receive the new mask, unlike SAVEEXEC.
+        auto next = retry ? combineMasks(n, x, *old) : combineMasks(n, *old, x);
+        defineMask(op, f.dst, retry ? next : *old);
+        defineMask(op, exec, next);
         maskScc(op, exec);
         return true;
     }
@@ -1764,11 +2839,6 @@ struct Emitter : DescriptorIndices {
                 throw Error("missing previous interpolation lane");
             }
             previous = *old;
-        }
-        auto initial = inputs.find(previous);
-        if (initial != inputs.end() && stage == Program::ps && initial->second >= firstVector &&
-            !hostInputs.contains(initial->second)) {
-            return "0u";
         }
         return fromValue(previous);
     }
@@ -1788,8 +2858,19 @@ struct Emitter : DescriptorIndices {
         auto old = previousLane(prior);
         define(id, format("({}?{}:{})", it->second, expr, old));
     }
+    static bool scalarSelection(const VectorAlu& f) {
+        return f.mode == VectorAlu::plain || (f.mode == VectorAlu::sdwa && f.dstSelect == 6);
+    }
+    string rasterPredicate(const Operation& op, const VectorAlu& f, Name n) const {
+        if (narrowComparison(n)) {
+            return narrowPredicate(n, f, [&](Operand a) { return read(op, a); });
+        }
+        return (n.ends_with("_u64") || n.ends_with("_i64"))
+                   ? widePredicate(n, f, [&](Operand a) { return read(op, a); })
+                   : predicate(n, [&](unsigned k, bool fp) { return argument(op, f, k, fp); });
+    }
     void vectorCondition(const Operation& op, const VectorAlu& f, Name n) {
-        if (f.mode != VectorAlu::plain || f.clamp || f.select || f.modifier) {
+        if (!scalarSelection(f) || f.clamp || (f.select && !narrowComparison(n)) || f.modifier) {
             throw Error("comparison modifiers");
         }
         if (n == "v_cndmask_b32") {
@@ -1799,11 +2880,12 @@ struct Emitter : DescriptorIndices {
                 throw Error("unresolved vector predicate");
             }
             auto alt = [&](unsigned k) {
-                return (f.neg || f.absolute) ? bits(argument(op, f, k, true)) : read(op, f.src[k]);
+                return (f.neg || f.absolute) ? bits(argument(op, f, k, true))
+                                             : argument(op, f, k, false);
             };
             return assign(op, f.dst, format("({}?{}:{})", it->second, alt(1), alt(0)));
         }
-        auto value = predicate(n, [&](unsigned k, bool fp) { return argument(op, f, k, fp); });
+        auto value = rasterPredicate(op, f, n);
         if (auto prior = laneMask(lookup(op.reads, 126)); prior && *prior != "true") {
             value = format("({}&&({}))", *prior, value);
         }
@@ -1827,24 +2909,30 @@ struct Emitter : DescriptorIndices {
         }
         return format("extract_bits({},{}u,{}u)", x, offset, width);
     }
-    void subwordLogic(const Operation& op, const VectorAlu& f, Name n) {
-        if (f.dstSelect != 6 || f.neg || f.absolute || f.clamp || f.modifier || f.carry) {
-            throw Error("SDWA modifiers");
-        }
-        if (n != "v_and_b32" && n != "v_or_b32" && n != "v_xor_b32") {
-            throw Error("SDWA " + string(n));
-        }
-        auto x = subword(read(op, f.src[0]), f.srcSelect0, f.signExtend & 1);
-        auto y = subword(read(op, f.src[1]), f.srcSelect1, f.signExtend & 2);
-        assign(op, f.dst, arithmetic(n, {x, y, {}}));
-    }
     std::unordered_set<Value> uniform;
     void readFirstLane(const Operation& op, const VectorAlu& f) {
         auto id = lookup(op.reads, reg(f.src[0]));
-        if (!uniform.contains(id)) {
-            throw Error("nonuniform readfirstlane");
+        auto x = fromValue(id);
+        if (uniform.contains(id)) {
+            return assign(op, f.dst, x);
         }
-        assign(op, f.dst, fromValue(id));
+        auto guard = laneMask(lookup(op.reads, 126));
+        if (!guard) {
+            throw Error("readfirstlane execution mask");
+        }
+        // Fragment lanes outside the rasterized primitive may evaluate derivatives.
+        // Match helper_reads_own: an active helper reads itself, not another pixel.
+        string broadcast;
+        if (*guard == "true") {
+            broadcast = format("simd_broadcast_first({})", x);
+        } else {
+            auto selected = format("uint((simd_vote::vote_t)simd_ballot({}))", *guard);
+            broadcast = format("simd_shuffle({},ushort(ctz({})&31u))", x, selected);
+        }
+        if (stage == Program::ps) {
+            broadcast = format("((simd_is_helper_thread()&&{})?{}:{})", *guard, x, broadcast);
+        }
+        assign(op, f.dst, broadcast);
     }
     void widenHalf(const Operation& op, const VectorAlu& f) {
         bool upper = f.mode == VectorAlu::sdwa ? f.srcSelect0 == 5 : (f.select & 1) != 0;
@@ -1862,32 +2950,101 @@ struct Emitter : DescriptorIndices {
         if (f.neg & 1) {
             x = "(-" + x + ")";
         }
-        if (f.modifier) {
-            throw Error("half conversion scaling");
-        }
+        x = outputScale(x, f.modifier);
         assign(op, f.dst, bits(f.clamp ? "saturate(" + x + ")" : x));
     }
+    void rasterHalf(const Operation& op, const VectorAlu& f, Name n) {
+        auto old = [&] { return read(op, f.dst); };
+        if (halfIntegers.contains(n)) {
+            auto word = halfInteger(n, f, [&](Operand a) { return read(op, a); });
+            return assign(op, f.dst, place16(f, word, old));
+        }
+        ensureHardware();
+        auto get = [&](Operand a, unsigned) { return read(op, a); };
+        auto math = halfOperations.at(n);
+        auto low = halfResult(math, f, false, get);
+        if (n.starts_with("v_pk_")) {
+            return assign(op, f.dst, format("({}|({}<<16u))", low, halfResult(math, f, true, get)));
+        }
+        assign(op, f.dst, place16(f, low, old));
+    }
+    void relativeMove(const Operation& op, const VectorAlu& f, bool write) {
+        auto m0 = fromValue(lookup(op.reads, 124));
+        auto base = write ? reg(f.dst) : reg(f.src[0]);
+        auto& regs = write ? op.writes : op.reads;
+        string next = write ? read(op, f.src[0]) : "0u";
+        for (auto r = base; r < registerCount && std::ranges::contains(regs, r, &Binding::reg);
+             ++r) {
+            auto prev = fromValue(lookup(op.reads, r));
+            auto test = format("({}=={}u)", m0, r - base);
+            if (write) {
+                auto dst = f.dst;
+                dst.value += r - base;
+                assign(op, dst, format("({}?{}:{})", test, next, prev));
+            } else {
+                next = format("({}?{}:{})", test, prev, next);
+            }
+        }
+        if (!write) {
+            assign(op, f.dst, next);
+        }
+    }
     void vectorData(const Operation& op, const VectorAlu& f, Name n) {
+        if (halfOperations.contains(n) || halfIntegers.contains(n)) {
+            return rasterHalf(op, f, n);
+        }
+        rasterLane(op, f, n);
+    }
+    void rasterLane(const Operation& op, const VectorAlu& f, Name n) {
+        if (n == "v_movrels_b32" || n == "v_movreld_b32") {
+            return relativeMove(op, f, n == "v_movreld_b32");
+        }
+        if (n == "v_mbcnt_lo_u32_b32" || n == "v_mbcnt_hi_u32_b32") {
+            simdLane = true;
+            auto mask = laneMask(op, f.src[0]);
+            auto x = mask ? format("uint((simd_vote::vote_t)simd_ballot({}))", *mask)
+                          : read(op, f.src[0]);
+            auto shift = n == "v_mbcnt_lo_u32_b32" ? "pixelLane" : "0u";
+            return assign(op, f.dst,
+                          format("({}+popcount({}&((1u<<{})-1u)))", read(op, f.src[1]), x, shift));
+        }
+        if (stage == Program::ps && n == "v_permlanex16_b32") {
+            return rasterPermute(op, f);
+        }
+        if (stage == Program::ps && n == "v_writelane_b32") {
+            return saveLane(op, f);
+        }
+        if (stage == Program::ps && n == "v_readlane_b32") {
+            return readLane(op, f);
+        }
+        rasterConversion(op, f, n);
+    }
+    void rasterConversion(const Operation& op, const VectorAlu& f, Name n) {
+        if (n == "v_cvt_pk_u8_f32") {
+            return assign(
+                op, f.dst,
+                insertByte(argument(op, f, 0, true), read(op, f.src[1]), read(op, f.src[2])));
+        }
         if (n == "v_cvt_f32_f16") {
             return widenHalf(op, f);
         }
         if (n == "v_interp_p2_f16" || n == "v_interp_p1ll_f16") {
             return halfInterpolation(op, f, n);
         }
-        if (f.mode == VectorAlu::sdwa) {
-            return subwordLogic(op, f, n);
-        }
         if (n == "v_readfirstlane_b32") {
             return readFirstLane(op, f);
         }
         if (n == "v_cvt_i32_f32" || n == "v_cvt_u32_f32") {
-            auto fn = n == "v_cvt_i32_f32" ? "toSigned" : "toUnsigned";
-            if (f.src[0].kind != Operand::vector) {
-                uniform.insert(lookup(op.writes, reg(f.dst)));
-            }
-            return assign(op, f.dst, format("{}({})", fn, argument(op, f, 0, true)));
+            return floatToInteger(op, f, n);
         }
         ordinaryVector(op, f, n);
+    }
+    void floatToInteger(const Operation& op, const VectorAlu& f, Name n) {
+        auto fn = n == "v_cvt_i32_f32" ? "toSigned" : "toUnsigned";
+        if (f.src[0].kind != Operand::vector) {
+            uniform.insert(lookup(op.writes, reg(f.dst)));
+        }
+        assign(op, f.dst, format("{}({})", fn, argument(op, f, 0, true)));
     }
     std::array<string, 3> vectorArguments(const Operation& op, const VectorAlu& f, Name mnemonic,
                                           bool floating) const {
@@ -1902,22 +3059,24 @@ struct Emitter : DescriptorIndices {
         }
         return args;
     }
+    static string signedMedian(const std::array<string, 3>& args) {
+        return format("as_type<uint>(clamp(as_type<int>({0}),min(as_type<int>({1}),"
+                      "as_type<int>({2})),max(as_type<int>({1}),as_type<int>({2}))))",
+                      args[0], args[1], args[2]);
+    }
     void ordinaryVector(const Operation& op, const VectorAlu& f, Name mnemonic) {
         bool floating = mnemonic.ends_with("_f32");
-        bool converts = mnemonic == "v_cvt_f32_u32" || mnemonic == "v_cvt_f32_i32";
-        if (f.mode != VectorAlu::plain || f.carry || f.select || f.modifier > 3) {
+        bool converts = mnemonic == "v_cvt_f32_u32" || mnemonic == "v_cvt_f32_i32" ||
+                        mnemonic.starts_with("v_cvt_f32_ubyte");
+        if (!scalarSelection(f) || f.carry || f.select || f.modifier > 3) {
             throw Error("vector modifiers");
         }
         auto args = vectorArguments(op, f, mnemonic, floating);
-        auto expression = aluExpression(mnemonic, args);
-        if (converts) {
-            expression = bits(expression);
-        }
-        if (floating) {
-            constexpr const char* scale[] = {"1.0f", "2.0f", "4.0f", "0.5f"};
-            if (f.modifier) {
-                expression = format("({}*{})", expression, scale[f.modifier]);
-            }
+        auto expression =
+            mnemonic == "v_med3_i32" ? signedMedian(args) : aluExpression(mnemonic, args);
+        // The input of a conversion is integer, but omod and clamp act on its float result.
+        if (floating || converts) {
+            expression = outputScale(expression, f.modifier);
             if (f.clamp) {
                 expression = "saturate(" + expression + ")";
             }
@@ -1934,8 +3093,42 @@ struct Emitter : DescriptorIndices {
         bool direct = false;
         bool heap = false;
         DescriptorPath index{};
+        bool operator==(const Descriptor&) const = default;
     };
     std::unordered_map<Value, Descriptor> pointers;
+    // A table record cannot be a uint in a phi. Carry its source number on
+    // each incoming edge, and use that tag at the access. The tag is local
+    // to the join, never an address or a guest descriptor dword.
+    std::unordered_map<Value, std::vector<Descriptor>> pointerChoices;
+    std::unordered_map<Value, Value> samplerWords;
+    string descriptorEdge(Value dest, Value src) {
+        if (wordReads.contains(dest) && (!pointers.contains(src) || numericWords.contains(src))) {
+            return carried(src);
+        }
+        if (auto slot = samplerSlots.find(src); slot != samplerSlots.end()) {
+            samplerSlots[dest] = name(dest);
+            return slot->second;
+        }
+        if (samplerWords.contains(src)) {
+            samplerWords[dest] = dest;
+            samplerSlots[dest] = name(dest);
+            // Every word refers to the same sampler record. Only the first
+            // word is a selector; the other words are not the record's bits.
+            return samplerSlots.at(samplerWords.at(src));
+        }
+        auto source = pointers.find(src);
+        if (source == pointers.end()) {
+            return carried(src);
+        }
+        auto& choices = pointerChoices[dest];
+        auto found = std::ranges::find(choices, source->second);
+        auto index = found - choices.begin();
+        if (found == choices.end()) {
+            choices.push_back(source->second);
+        }
+        pointers.emplace(dest, source->second);
+        return format("{}u", index);
+    }
     Descriptor origin(const Operation& op, Operand base) const {
         auto value = lookup(op.reads, reg(base));
         if (auto it = pointers.find(value); it != pointers.end()) {
@@ -1961,7 +3154,7 @@ struct Emitter : DescriptorIndices {
         if (it != result.buffers.end()) {
             return it - result.buffers.begin();
         }
-        if (result.buffers.size() >= (result.constants.empty() ? 29 : 28)) {
+        if (result.buffers.size() >= 64) {
             throw Error("Metal buffer limit");
         }
         result.buffers.push_back(binding);
@@ -1985,7 +3178,7 @@ struct Emitter : DescriptorIndices {
                 throw Error("unsupported vertex attribute");
             }
             auto at = slot({Descriptor::vertices, 0, a.row, false}, true);
-            result.formatted |= 1u << at;
+            result.formatted |= uint64_t{1} << at;
             // The input layout, including the step rate, is selected by the PSO.
             declarations += format("uint4 "
                                    "attr{0}=fetch(b{0},ranges[2*{0}],attributeOffset(vertexId,"
@@ -2012,7 +3205,6 @@ struct Emitter : DescriptorIndices {
     string load(unsigned at, const string& offset) const {
         return format("read32(b{0},ranges[2*{0}],{1})", at, offset);
     }
-    std::unordered_map<Value, uint32_t> literals;
     std::unordered_map<Value, bool> coverage;
     void split64(const Operation& op, Operand dst, const string& expr) {
         lane(op, dst, 0, format("uint({})", expr));
@@ -2106,7 +3298,46 @@ struct Emitter : DescriptorIndices {
         maskScc(op, f.dst);
         return true;
     }
+    std::unordered_map<unsigned, string> textureOffsets;
+    void textureWord(Value id, const Descriptor& d, unsigned k) {
+        auto word = k % 8;
+        if (!wordReads.contains(id)) {
+            return;
+        }
+        if (word >= 4 && word != 5) {
+            // descriptor.rs::image_words reserves words 4, 6 and 7.
+            define(id, "0u");
+            numericWords.insert(id);
+            return;
+        }
+        auto base = d.offset - word * 4;
+        ImageBinding binding{
+            {false, base, d.slot, d.direct, false, d.heap, d.index}, 1, false, true};
+        auto ix = textureOffsets.find(d.index.user);
+        string expr;
+        if (d.heap && ix != textureOffsets.end()) {
+            binding.origin.index = {};
+            if (!std::ranges::contains(result.heapTextures, binding)) {
+                result.heapTextures.push_back(binding);
+            }
+            auto at = format("(({}+{}u)>>5u)", ix->second, base);
+            expr = heapWords("textureHeap", at);
+        } else {
+            result.imageWords = true;
+            expr = format("imageWords[{}]", bindImage(binding));
+        }
+        define(id, metadataExpr(expr, word));
+        numericWords.insert(id);
+    }
+    std::unordered_set<Value> numericWords;
     void resourceLoad(const Operation& op, const ScalarLoad& f) {
+        if (f.data.words >= 8 && !uniformIndex(op, f.soffset)) {
+            // Preserve a first-active-lane selection and its retry loop. A
+            // scalar load alone is not proof of a per-lane waterfall.
+            auto key = 129 + lookup(op.writes, reg(f.data));
+            textureOffsets[key] = read(op, f.soffset);
+            return descriptorLoad(op, f, {Descriptor::table, 0, 0, false, true, {key}});
+        }
         auto index = heapIndex(op, f);
         descriptorLoad(op, f, {Descriptor::table, 0, 0, false, true, index.index});
     }
@@ -2119,7 +3350,9 @@ struct Emitter : DescriptorIndices {
             for (unsigned k = 0; k < f.data.words; ++k) {
                 auto value = d;
                 value.offset += k * 4;
-                pointers[lookup(op.writes, reg(f.data) + k)] = value;
+                auto id = lookup(op.writes, reg(f.data) + k);
+                pointers[id] = value;
+                textureWord(id, value, k);
             }
             return;
         }
@@ -2131,20 +3364,34 @@ struct Emitter : DescriptorIndices {
         }
         note(op, f.data, d);
         auto index = slot(d);
+        auto base = lookup(op.writes, reg(f.data));
+        if (wordReads.contains(base)) {
+            numericWords.insert(base);
+            lane(op, f.data, 0, format("ranges[{}][0]", index * 2 + 1));
+        }
         for (unsigned k = 1; k < 4; k++) {
             lane(op, f.data, k, format("ranges[{}][{}]", index * 2 + 1, k));
         }
     }
-    unsigned image(const Operation& op, const ImageAccess& f) {
-        auto d = origin(op, f.resource);
+    unsigned image(const Operation& op, const ImageAccess& f, const Descriptor& d) {
         if (d.kind != Descriptor::table) {
             throw Error("texture descriptor");
         }
+        bool atomic = op.machine.name().starts_with("image_atomic_");
+        bool write = atomic || op.machine.name() == "image_store";
+        if (write && d.index.user > 128) {
+            throw Error("image write in descriptor loop");
+        }
         ImageBinding binding{{false, d.offset, d.slot, d.direct, false, d.heap, d.index},
                              dimension(values, op, f),
-                             false,
-                             true,
-                             comparisonSample(op.machine.name())};
+                             write,
+                             !write,
+                             comparisonSample(op.machine.name()),
+                             atomic,
+                             atomic && std::popcount(f.dmask) == 2};
+        return bindImage(binding);
+    }
+    unsigned bindImage(const ImageBinding& binding) {
         auto it = std::ranges::find(result.images, binding);
         if (it != result.images.end()) {
             return it - result.images.begin();
@@ -2160,6 +3407,9 @@ struct Emitter : DescriptorIndices {
         auto coord = [&](unsigned i) {
             return address.coord(i, [&](Operand a) { return read(op, a); });
         };
+        if (kind == 0) {
+            return coord(0);
+        }
         if (kind == ImageBinding::cube || kind == ImageBinding::cubeArray) {
             return cubeCoords(kind, coord);
         }
@@ -2172,7 +3422,7 @@ struct Emitter : DescriptorIndices {
         }
         return uv;
     }
-    string rasterRead(const Operation& op, const ImageAccess& f, unsigned tex) const {
+    string rasterTexel(const Operation& op, const ImageAccess& f) const {
         auto component = [&](unsigned i) {
             auto src = f.addr[0];
             auto index = f.a16 ? i / 2 : i;
@@ -2185,17 +3435,20 @@ struct Emitter : DescriptorIndices {
             return f.a16 ? subword(word, 4 + i % 2, false) : word;
         };
         if (f.dim == 1) {
-            return format("tex{}.read(uint2({},{}))", tex, component(0), component(1));
+            return format("uint2({},{})", component(0), component(1));
+        }
+        if (f.dim == 2) {
+            return format("uint3({},{},{})", component(0), component(1), component(2));
         }
         if (f.dim == 5) {
-            return format("tex{}.read(uint2({},{}),{})", tex, component(0), component(1),
-                          component(2));
+            return format("uint2({},{}),{}", component(0), component(1), component(2));
         }
         throw Error("raster image load dimension");
     }
     size_t currentRaster = 0;
     struct LimitCheck {
         Value arg, bound;
+        bool inverted;
     };
     std::unordered_map<Value, LimitCheck> checks;
     std::optional<DescriptorPath> nextGuard(size_t parent, size_t child, Value phi) const {
@@ -2208,14 +3461,14 @@ struct Emitter : DescriptorIndices {
         if (n != "s_cbranch_scc0" && n != "s_cbranch_scc1") {
             return {};
         }
-        if (block.targets[n == "s_cbranch_scc0"] != child) {
-            return {};
-        }
         auto scc = lookup(op.reads, condition);
         if (!checks.contains(scc)) {
             return {};
         }
-        auto [x, y] = checks.at(scc);
+        auto [x, y, inverted] = checks.at(scc);
+        if (block.targets[(n == "s_cbranch_scc0") != inverted] != child) {
+            return {};
+        }
         if (!increments.contains(x) || increments.at(x) != phi || !indices.contains(y)) {
             return {};
         }
@@ -2239,6 +3492,16 @@ struct Emitter : DescriptorIndices {
         auto& user = binding.origin.index.user;
         auto phi = user - 129;
         user = 128;
+        if (auto ix = textureOffsets.find(129 + phi); ix != textureOffsets.end()) {
+            if (sample) {
+                throw Error("unsupported raster heap sampler");
+            }
+            if (!std::ranges::contains(result.heapTextures, binding)) {
+                result.heapTextures.push_back(binding);
+            }
+            return heapTexture(binding,
+                               format("(({}+{}u)>>5u)", ix->second, binding.origin.offset));
+        }
         const auto [first, last] = counters.at(phi);
         if (!indices.contains(first) || !indices.contains(last)) {
             throw Error("nonuniform descriptor loop bounds");
@@ -2254,21 +3517,26 @@ struct Emitter : DescriptorIndices {
         loopArgs += format(",constant Item{0}* items{0} [[buffer({0})]]", slot);
         return format("items{}[{}-{}].value", slot, name(phi), name(first));
     }
-    std::optional<string> loopImage(const Operation& op, const ImageAccess& f) {
-        auto d = origin(op, f.resource);
+    std::optional<string> loopImage(const Operation& op, const ImageAccess& f,
+                                    const Descriptor& d) {
         if (d.index.user <= 128) {
             return std::nullopt;
         }
         auto n = op.machine.name();
-        if (n != "image_sample" && n != "image_sample_lz") {
+        if (n != "image_sample" && n != "image_sample_lz" && n != "image_sample_l" &&
+            n != "image_sample_b" && !comparisonSample(n)) {
             throw Error("descriptor loop " + string(n));
         }
         unsigned kind = dimension(values, op, f);
-        auto tex = argumentArray(
-            {{false, d.offset, d.slot, false, false, true, d.index}, kind, false, true, false},
-            false);
+        auto tex = argumentArray({{false, d.offset, d.slot, false, false, true, d.index},
+                                  kind,
+                                  false,
+                                  true,
+                                  comparisonSample(n)},
+                                 false);
         auto id = lookup(op.reads, reg(f.sampler));
         string smp;
+        float bias = 0;
         if (dynamicSamplers.contains(id) && dynamicSamplers.at(id).index.user > 128) {
             auto& desc = dynamicSamplers.at(id);
             smp = argumentArray({{false, desc.offset, 0, false, false, true, desc.index, true},
@@ -2278,15 +3546,45 @@ struct Emitter : DescriptorIndices {
                                  false},
                                 true);
         } else {
-            smp = format("smp{}", sampler(result, literals, op, f.sampler));
+            auto slot = imageSampler(op, f, result, literals, lines);
+            smp = format("smp{}", slot);
+            bias = samplerBias(slot);
+        }
+        if (comparisonSample(n)) {
+            return compareDepth(op, f, tex, smp, kind, [&](Operand src) { return read(op, src); });
         }
         return format("{}.sample({},{}{})", tex, smp, sampleCoords(op, f, kind),
-                      n == "image_sample_lz" ? ",level(0.0f)" : "");
+                      sampleLevel(op, f, kind, bias));
+    }
+    float samplerBias(unsigned slot) const {
+        return slot < result.samplers.size() ? StaticSampler::fromWords(result.samplers[slot]).bias
+                                             : 0.f;
+    }
+    string sampleLevel(const Operation& op, const ImageAccess& f, unsigned kind, float bias) const {
+        auto n = op.machine.name();
+        SampleAddress address{f, firstCoord(n, f)};
+        auto source = [&](Operand a) { return read(op, a); };
+        if (kind == 0) {
+            return {}; // Metal texture1d has a single level.
+        }
+        if (n == "image_sample_lz") {
+            return ",level(0.0f)";
+        }
+        if (n == "image_sample_l") {
+            return format(",level({})", address.coord(f.dim == 1 ? 2 : 3, source));
+        }
+        if (n == "image_sample_b") {
+            return format(",bias({}+({:.8f}f))", real(source(address.word(0))), bias);
+        }
+        if (n != "image_sample") {
+            throw Error(string(n));
+        }
+        return bias == 0 ? "" : format(",bias({:.8f}f)", bias);
     }
     string rasterSample(const Operation& op, const ImageAccess& f, unsigned tex) {
         auto n = op.machine.name();
         auto kind = result.images[tex].dimension;
-        auto slot = sampler(result, literals, op, f.sampler);
+        auto slot = imageSampler(op, f, result, literals, lines);
         SampleAddress address{f, firstCoord(n, f)};
         auto source = [&](Operand a) { return read(op, a); };
         auto coords = sampleCoords(op, f, kind);
@@ -2299,53 +3597,116 @@ struct Emitter : DescriptorIndices {
                           tex, slot, coords);
         }
         string modifier;
-        auto bias = slot < result.samplers.size()
-                        ? StaticSampler::fromWords(result.samplers[slot]).bias
-                        : 0.f;
-        if (n == "image_sample_d") {
+        if (n == "image_sample_d" || n == "image_sample_d_cl") {
             modifier = address.gradient(kind, tex, source);
-        } else if (n == "image_sample_lz") {
-            modifier = ",level(0.0f)";
-        } else if (n == "image_sample_l") {
-            modifier = format(",level({})", address.coord(f.dim == 1 ? 2 : 3, source));
-        } else if (n == "image_sample_b") {
-            modifier = format(",bias({}+({:.8f}f))", real(source(address.word(0))), bias);
-        } else if (n != "image_sample") {
-            throw Error(string(n));
-        } else if (bias != 0) {
-            modifier = format(",bias({:.8f}f)", bias);
+            if (n == "image_sample_d_cl") {
+                modifier += format(",min_lod_clamp({})", address.coord(f.dim == 1 ? 2 : 3, source));
+            }
+        } else {
+            modifier = sampleLevel(op, f, kind, samplerBias(slot));
         }
         return format("tex{}.sample(smp{},{}{})", tex, slot, coords, modifier);
     }
-    string rasterImage(const Operation& op, const ImageAccess& f) {
-        if (auto loop = loopImage(op, f)) {
+    string chosenImage(const Operation& op, const ImageAccess& f) {
+        auto id = lookup(op.reads, reg(f.resource));
+        auto it = pointerChoices.find(id);
+        if (it == pointerChoices.end()) {
+            return rasterImage(op, f, origin(op, f.resource));
+        }
+        string expression;
+        for (size_t i = 0; i < it->second.size(); ++i) {
+            if (i + 1 < it->second.size()) {
+                expression += format("{}=={}u?", name(id), i);
+            }
+            expression += rasterImage(op, f, it->second[i]);
+            if (i + 1 < it->second.size()) {
+                expression += ':';
+            }
+        }
+        return expression;
+    }
+    string rasterImage(const Operation& op, const ImageAccess& f, const Descriptor& d) {
+        if (auto loop = loopImage(op, f, d)) {
             return *loop;
         }
         auto n = op.machine.name();
-        auto tex = image(op, f);
+        auto tex = image(op, f, d);
         if (comparisonSample(n)) {
-            return compareDepth(op, f, tex, sampler(result, literals, op, f.sampler),
+            return compareDepth(op, f, format("tex{}", tex),
+                                format("smp{}", imageSampler(op, f, result, literals, lines)),
                                 result.images[tex].dimension,
                                 [&](Operand src) { return read(op, src); });
         }
         if (n == "image_load") {
-            return rasterRead(op, f, tex);
+            return format("tex{}.read({})", tex, rasterTexel(op, f));
         }
         if (gathers(n)) {
-            return gatherTexels(f, tex, sampler(result, literals, op, f.sampler), n.ends_with("_o"),
-                                [&](Operand src) { return read(op, src); });
+            return gatherTexels(f, tex, imageSampler(op, f, result, literals, lines),
+                                n.ends_with("_o"), [&](Operand src) { return read(op, src); });
         }
-        if (f.dim < 1 || (f.dim > 3 && f.dim != 5) || f.unorm) {
+        if ((f.dim > 3 && f.dim != 5) || f.unorm) {
             throw Error("image sampling mode");
         }
         return rasterSample(op, f, tex);
     }
+    void rasterImageAtomic(const Operation& op, const ImageAccess& f, unsigned tex) {
+        // Non-GLC atomics consume the data VGPRs without defining them.
+        auto n = op.machine.name();
+        if (f.cache.glc || std::popcount(f.dmask) > 2) {
+            throw Error(string(n));
+        }
+        auto low = read(op, f.data);
+        if (result.images[tex].wideAtomic) {
+            if (n != "image_atomic_umax") {
+                throw Error(string(n));
+            }
+            auto high = f.data;
+            ++high.value;
+            lines +=
+                format("tex{}.atomic_max(pos,ulong4(ulong({})|(ulong({})<<32u),0ul,0ul,0ul));}}\n",
+                       tex, low, read(op, high));
+            return;
+        }
+        auto fn = imageAtomicFunction(n);
+        lines += format("tex{}.atomic_fetch_{}(pos,uint4({},0u,0u,0u));}}\n", tex, fn, low);
+    }
+    void rasterImageWrite(const Operation& op, const ImageAccess& f) {
+        auto exec = laneMask(lookup(op.reads, 126));
+        if (!exec || (f.dim != 1 && f.dim != 2) || f.d16 || !f.dmask) {
+            throw Error(string(op.machine.name()));
+        }
+        auto tex = image(op, f, origin(op, f.resource));
+        auto depth = f.dim == 2 ? format(",tex{}.get_depth()", tex) : "";
+        lines += format("if(({0})&&!simd_is_helper_thread()){{auto pos={1};"
+                        "if(all(pos<uint{2}(tex{3}.get_width(),tex{3}.get_height(){4})))",
+                        *exec, rasterTexel(op, f), f.dim + 1, tex, depth);
+        if (result.images[tex].atomic) {
+            return rasterImageAtomic(op, f, tex);
+        }
+        // Image stores consume consecutive VGPRs for set bits, clearing omitted channels.
+        auto data = f.data;
+        std::array<string, 4> pixel{"0.0f", "0.0f", "0.0f", "0.0f"};
+        for (unsigned i = 0; i < pixel.size(); ++i) {
+            if (f.dmask & (1u << i)) {
+                pixel[i] = real(read(op, data));
+                ++data.value;
+            }
+        }
+        lines += format("tex{}.write(float4({},{},{},{}),pos);}}\n", tex, pixel[0], pixel[1],
+                        pixel[2], pixel[3]);
+    }
     void emit(const Operation& op, const ImageAccess& f) {
-        if (stage != Program::ps || f.tfe || f.lwe) {
+        auto n = op.machine.name();
+        bool vertexLoad = stage == Program::vs && (n == "image_load" || n == "image_sample_l" ||
+                                                   n == "image_sample_lz" || n == "image_sample_d");
+        if ((stage != Program::ps && !vertexLoad) || f.tfe || f.lwe) {
             throw Error("image sampling mode");
         }
+        if (n.starts_with("image_atomic_") || n == "image_store") {
+            return rasterImageWrite(op, f);
+        }
         auto sampled = format("sample{}", lookup(op.writes, reg(f.data)));
-        lines += format("float4 {}={};\n", sampled, rasterImage(op, f));
+        lines += format("float4 {}={};\n", sampled, chosenImage(op, f));
         imageResults(f, gathers(op.machine.name()), sampled,
                      [&](unsigned k, const string& x) { lane(op, f.data, k, x); });
     }
@@ -2362,7 +3723,28 @@ struct Emitter : DescriptorIndices {
             lane(op, f.data, i, load(at, format("({}+{}u)", base, delta)));
         }
     }
+    void codeRead(const Operation& op, Operand dst, uint32_t base, const string& address) {
+        firstCodeByte = std::min(firstCodeByte, base & ~3u);
+        for (unsigned k = 0; k < dst.words; ++k) {
+            lane(op, dst, k, format("codeDword({}+{}u)", address, 4 * k));
+        }
+    }
+    void emit(const Operation& op, const FlatAccess& f) {
+        auto base = codeOffset(op, f.addr);
+        auto n = op.machine.name();
+        if (!base || f.lds || f.saddr.value != 125 || !n.starts_with("global_load_dword")) {
+            throw Error(string(n));
+        }
+        auto offset = uint32_t(f.offset);
+        codeRead(op, f.dst, *base + offset, format("({}+{}u)", read(op, f.addr), offset));
+    }
     void emit(const Operation& op, const ScalarLoad& f) {
+        if (auto base = codeOffset(op, f.base);
+            base && op.machine.name().starts_with("s_load_dword")) {
+            auto offset = uint32_t(f.offset);
+            return codeRead(op, f.data, *base + offset,
+                            format("({}+{}+{}u)", read(op, f.base), read(op, f.soffset), offset));
+        }
         auto d = origin(op, f.base);
         if (f.soffset.kind != Operand::scalar) {
             throw Error("invalid SMEM register");
@@ -2378,12 +3760,65 @@ struct Emitter : DescriptorIndices {
             return resourceLoad(op, f);
         }
         if (d.kind == Descriptor::samplerHeap) {
-            return samplerLoad(op, f);
+            auto first = lookup(op.writes, reg(f.data));
+            for (unsigned k = 1; k < f.data.words; ++k) {
+                samplerWords[lookup(op.writes, reg(f.data) + k)] = first;
+            }
+            samplerLoad(op, f, read(op, f.soffset));
+            samplerData(op, f, result,
+                        [&](unsigned k, const string& expr) { lane(op, f.data, k, expr); });
+            return;
         }
         if (f.offset < 0 || f.soffset.value != 125) {
             throw Error("dynamic scalar offset");
         }
         descriptorLoad(op, f, d);
+    }
+    void rasterStore(const Operation& op, const BufferAccess& f, unsigned at,
+                     const string& offset) {
+        bool zero = (f.soffset.kind == Operand::constant && f.soffset.value == 128) ||
+                    (f.soffset.kind == Operand::scalar && f.soffset.value == 125);
+        if (f.offen || f.offset || !zero || f.data.words != 4) {
+            throw Error("unsupported raster format store");
+        }
+        auto data = f.data;
+        std::array<string, 4> words;
+        for (auto& word : words) {
+            word = read(op, data);
+            ++data.value;
+        }
+        result.formatted |= uint64_t{1} << at;
+        lines += format("storeFormat(b{0},ranges[2*{0}],{1},uint4({2},{3},{4},{5}),false);\n", at,
+                        offset, words[0], words[1], words[2], words[3]);
+    }
+    void rasterBufferWrite(const Operation& op, const BufferAccess& f, unsigned at,
+                           const string& offset) {
+        auto n = op.machine.name();
+        auto exec = laneMask(lookup(op.reads, 126));
+        if (!exec || stage != Program::ps) {
+            throw Error(string(n));
+        }
+        // Whole-quad execution includes helper lanes, but only covered pixels may update a UAV.
+        result.writableBuffers |= uint64_t{1} << at;
+        lines += format("if(({})&&!simd_is_helper_thread())", *exec);
+        if (n == "buffer_store_format_xyzw") {
+            return rasterStore(op, f, at, offset);
+        }
+        if (f.cache.glc) {
+            throw Error(string(n));
+        }
+        unsigned code;
+        if (n == "buffer_atomic_or") {
+            code = 2;
+        } else if (n == "buffer_atomic_smin") {
+            code = 4;
+        } else if (n == "buffer_atomic_smax") {
+            code = 5;
+        } else {
+            throw Error(string(n));
+        }
+        lines += format("atomic32(b{0},ranges[2*{0}],{1},{2},0u,{3}u);\n", at, offset,
+                        read(op, f.data), code);
     }
     void emit(const Operation& op, const BufferAccess& f) {
         if (f.lds || f.tfe) {
@@ -2391,10 +3826,23 @@ struct Emitter : DescriptorIndices {
         }
         auto at = slot(origin(op, f.resource));
         auto offset = bufferOffset(f, at, [&](Operand src) { return read(op, src); });
+        auto n = op.machine.name();
+        if (n.starts_with("buffer_atomic_") || n == "buffer_store_format_xyzw") {
+            return rasterBufferWrite(op, f, at, offset);
+        }
         if (op.machine.name().starts_with("buffer_load_dword")) {
             for (unsigned i = 0; i < f.data.words; ++i) {
                 lane(op, f.data, i, load(at, format("{}+{}u", offset, 4 * i)));
             }
+            return;
+        }
+        if (op.machine.name().starts_with("buffer_load_format_")) {
+            auto components = format("components{}", lookup(op.writes, reg(f.data)));
+            lines += format("uint4 {0}=fetch(b{1},ranges[2*{1}],{2});\n", components, at, offset);
+            for (unsigned k = 0; k < f.data.words; k++) {
+                lane(op, f.data, k, format("{}[{}]", components, k));
+            }
+            result.formatted |= uint64_t{1} << at;
             return;
         }
         if (!op.machine.name().starts_with("tbuffer_load_format_")) {
@@ -2415,6 +3863,11 @@ struct Emitter : DescriptorIndices {
         }
         auto source = lookup(op.reads, reg(f.src[0]));
         if (auto it = pointers.find(source); it != pointers.end()) {
+            if (numericWords.contains(source)) {
+                auto id = lookup(op.writes, reg(f.dst));
+                numericWords.insert(id);
+                define(id, fromValue(source));
+            }
             note(op, f.dst, it->second);
             return true;
         }
@@ -2432,9 +3885,11 @@ struct Emitter : DescriptorIndices {
     bool hasHardware = false;
     void pairMove(const Operation& op, const ScalarAlu& f) {
         auto low = f.src[0];
-        if (low.kind == Operand::literal) {
-            constantWord(op, f.dst, 0, low.value);
-            constantWord(op, f.dst, 1, 0);
+        if (low.kind == Operand::literal || low.kind == Operand::constant) {
+            auto word = low.kind == Operand::literal ? low.value : literal(low.value);
+            constantWord(op, f.dst, 0, word);
+            constantWord(op, f.dst, 1,
+                         low.kind == Operand::constant && int32_t(word) < 0 ? ~0u : 0u);
             return;
         }
         auto high = f.dst;
@@ -2453,9 +3908,7 @@ struct Emitter : DescriptorIndices {
             ++low.value;
             lane(op, f.dst, 1, read(op, low));
         } else {
-            lane(op, f.dst, 1,
-                 low.kind == Operand::constant && low.value >= 193 && low.value <= 208 ? "~0u"
-                                                                                       : "0u");
+            lane(op, f.dst, 1, "0u");
         }
     }
     bool isTable(Value value) const {
@@ -2476,9 +3929,26 @@ struct Emitter : DescriptorIndices {
         }
         lines += field.write(f, read(op, f.src[0]));
     }
+    void compareWaveMasks(const Operation& op, const ScalarAlu& f, Name n) {
+        auto x = laneMask(op, f.src[0]), y = laneMask(op, f.src[1]);
+        string different;
+        if (x && y) {
+            different = format("simd_any(({})!=({}))", *x, *y);
+        } else {
+            auto readPart = [&](Operand a) { return read(op, a); };
+            different = format("(({}!={})||({}!={}))", readPart(f.src[0]), readPart(f.src[1]),
+                               highWord(f.src[0], readPart), highWord(f.src[1], readPart));
+        }
+        define(lookup(op.writes, condition),
+               format("uint({}{})", n == "s_cmp_eq_u64" ? "!" : "", different));
+    }
     void rasterCompare(const Operation& op, const ScalarAlu& f) {
         auto n = op.machine.name();
-        auto x = read(op, f.src[0]), y = read(op, f.src[1]);
+        if (n == "s_cmp_eq_u64" || n == "s_cmp_lg_u64") {
+            return compareWaveMasks(op, f, n);
+        }
+        auto x = read(op, f.src[0]),
+             y = n.starts_with("s_cmpk_") ? compareImmediate(n, f) : read(op, f.src[1]);
         auto high = [&] { return highWord(f.src[0], [&](Operand a) { return read(op, a); }); };
         auto test = n.starts_with("s_bitcmp") ? testBit(n, x, y, high) : comparison(n, x, y);
         define(lookup(op.writes, condition), "uint(" + test + ")");
@@ -2495,6 +3965,8 @@ struct Emitter : DescriptorIndices {
         if (mnemonic == "s_branch" || mnemonic.starts_with("s_cbranch_")) {
             return;
         }
+        copyOrigins(op, pointers, indices, samplerSlots, dynamicSamplers);
+        propagateIndex(op, f);
         if (coverageMove(op, f) || specialWord(op, f) || scalarMask(op, f)) {
             return;
         }
@@ -2514,11 +3986,40 @@ struct Emitter : DescriptorIndices {
         if (f.dst.value == 124 && mnemonic == "s_mov_b32") {
             return;
         }
-        propagateIndex(op, f);
         if (moveAddress(op, f)) {
             return;
         }
-        scalarMath(op, f, mnemonic);
+        scalarArithmetic(op, f, mnemonic);
+    }
+    void scalarArithmetic(const Operation& op, const ScalarAlu& f, Name n) {
+        if (n == "s_getpc_b64") {
+            if (codeOffsets.empty()) {
+                findCodeAddresses(values);
+            }
+            lane(op, f.dst, 0, format("{}u", op.machine.end()));
+            return lane(op, f.dst, 1, "0u");
+        }
+        if (n == "s_addc_u32" || n == "s_subb_u32") {
+            auto a = read(op, f.src[0]), b = read(op, f.src[1]),
+                 carry = fromValue(lookup(op.reads, condition));
+            auto sign = n == "s_addc_u32" ? "+" : "-";
+            auto id = lookup(op.writes, reg(f.dst));
+            lines += format("ulong sum{0}=ulong({1}){2}ulong({3}){2}ulong({4});\n", id, a, sign, b,
+                            carry);
+            define(id, format("uint(sum{})", id));
+            return define(lookup(op.writes, condition), format("uint(sum{}>0xfffffffful)", id));
+        }
+        if (n == "s_lshl_b64" || n == "s_lshr_b64") {
+            auto lo = read(op, f.src[0]);
+            auto hi = highWord(f.src[0], [&](Operand a) { return read(op, a); });
+            auto id = lookup(op.writes, reg(f.dst));
+            lines += format("ulong shifted{}=((ulong({})<<32u)|{}){}({}&63u);\n", id, hi, lo,
+                            n == "s_lshl_b64" ? "<<" : ">>", read(op, f.src[1]));
+            lane(op, f.dst, 0, format("uint(shifted{})", id));
+            lane(op, f.dst, 1, format("uint(shifted{}>>32u)", id));
+            return define(lookup(op.writes, condition), format("uint(shifted{}!=0ul)", id));
+        }
+        scalarMath(op, f, n);
     }
     void pairSelect(const Operation& op, const ScalarAlu& f) {
         auto test = fromValue(lookup(op.reads, condition));
@@ -2536,7 +4037,7 @@ struct Emitter : DescriptorIndices {
         define(lookup(op.writes, condition), "uint(" + add.status(a, b, name(id)) + ")");
     }
     void scalarMath(const Operation& op, const ScalarAlu& f, Name mnemonic) {
-        if (!f.dst || f.dst.value >= 106) {
+        if (!f.dst || f.dst.value == 125) {
             throw Error(string(mnemonic));
         }
         std::array<string, 3> args;
@@ -2561,6 +4062,10 @@ struct Emitter : DescriptorIndices {
         if (addOperation(mnemonic)) {
             return emitAdd(op, f.dst, mnemonic, args[0], args[1]);
         }
+        if (mnemonic == "s_mulk_i32") {
+            return assign(op, f.dst,
+                          format("({}*{}u)", read(op, f.dst), uint32_t(int16_t(f.immediate))));
+        }
         if (mnemonic == "s_addk_i32") {
             return emitAdd(op, f.dst, mnemonic, read(op, f.dst),
                            format("{}u", uint32_t(int16_t(f.immediate))));
@@ -2568,15 +4073,30 @@ struct Emitter : DescriptorIndices {
         if (mnemonic == "s_cselect_b64") {
             return pairSelect(op, f);
         }
-        assign(op, f.dst, aluExpression(mnemonic, args));
+        scalarResult(op, f.dst, mnemonic, args);
+    }
+    void scalarResult(const Operation& op, Operand dst, Name n, const std::array<string, 3>& args) {
+        if (scalarExtremum(n)) {
+            auto test = lookup(op.writes, condition);
+            define(test, "uint(" + preferFirst(n, args[0], args[1]) + ")");
+            return assign(op, dst, format("({}?{}:{})", name(test), args[0], args[1]));
+        }
+        auto value = n == "s_ashr_i32" ? packedMath("v_ashrrev_i32", args[1], args[0], "")
+                                       : aluExpression(n, args);
+        assign(op, dst, value);
+        if (std::ranges::contains(op.writes, condition, &Binding::reg)) {
+            define(lookup(op.writes, condition),
+                   format("uint({}!=0u)", name(lookup(op.writes, reg(dst)))));
+        }
     }
     string target(const Export& e) {
         if (stage == Program::vs && e.target == 12) {
             return "out.position";
         }
         if (stage == Program::vs && e.target >= 32) {
-            result.parameters |= 1u << (e.target - 32);
-            return format("out.p{}", e.target - 32);
+            auto row = signatureRow(e.target - 32, outputLayout, &ParameterOutput::target);
+            result.parameters |= 1u << row;
+            return format("out.p{}", row);
         }
         if (stage == Program::ps && e.target < 8) {
             result.targets |= 1u << e.target;
@@ -2603,9 +4123,22 @@ struct Emitter : DescriptorIndices {
             lines += "out.coverage=" + read(op, f.src[2]) + ";\n";
         }
     }
+    void nullExport(const Operation& op, const Export& f) {
+        // A final null export still carries coverage for depth-only draws.
+        if (stage != Program::ps || !f.done) {
+            return;
+        }
+        auto active = laneMask(lookup(op.reads, 126));
+        if (!active) {
+            throw Error("unresolved null export mask");
+        }
+        if (*active != "true") {
+            lines += format("if(!({}))discard_fragment();\n", *active);
+        }
+    }
     void emit(const Operation& op, const Export& f) {
         if (f.target == 9) {
-            return;
+            return nullExport(op, f);
         }
         if (stage == Program::ps && f.target == 8) {
             return depthExport(op, f);
@@ -2627,13 +4160,26 @@ struct Emitter : DescriptorIndices {
     template <typename T> void emit(const Operation& op, const T&) {
         throw Error(string(op.machine.name()));
     }
-    string rectangle() const {
-        string signature = "vertex Raster guest_rectangle(uint vertexId [[vertex_id]],uint "
-                           "instanceId [[instance_id]],constant uint& start [[buffer(29)]]" +
-                           resources() + "){\n";
+    string vertexArguments() const {
         string args = ",instanceId";
+        for (size_t i = 0; i < result.images.size(); ++i) {
+            args += format(",tex{}", i);
+        }
+        args += samplerArguments(result, false, true);
+        if (!result.heapTextures.empty()) {
+            args += ",textureHeap";
+        }
+        if (result.imageWords) {
+            args += ",imageWords";
+        }
+        if (result.heapSamplers) {
+            args += ",samplerHeap";
+        }
         if (!result.constants.empty()) {
             args += ",roots";
+        }
+        if (result.bufferTable) {
+            return args + ",views";
         }
         if (!result.buffers.empty()) {
             args += ",ranges";
@@ -2641,6 +4187,13 @@ struct Emitter : DescriptorIndices {
         for (size_t i = 0; i < result.buffers.size(); ++i) {
             args += format(",b{}", i);
         }
+        return args;
+    }
+    string rectangle() const {
+        string signature = "vertex Raster guest_rectangle(uint vertexId [[vertex_id]],uint "
+                           "instanceId [[instance_id]],constant uint& start [[buffer(29)]]" +
+                           resources() + "){\n";
+        auto args = vertexArguments();
         signature += "uint first=start+3u*(vertexId/6u);Raster corner[3];\n";
         for (unsigned i = 0; i < 3; ++i) {
             signature += format("corner[{0}]=runVertex(first+{0}u{1});\n", i, args);
@@ -2660,16 +4213,48 @@ struct Emitter : DescriptorIndices {
         }
         return signature + "return r;}\n";
     }
-    string resources(bool annotations = true) const {
+    string textureArguments(bool annotations) const {
         string signature;
         for (size_t i = 0; i < result.images.size(); i++) {
-            signature += format(",{}<float> tex{} [[texture({})]]",
-                                textureDeclaration(result.images[i]), i, i);
+            auto type = result.images[i].wideAtomic ? "ulong,access::read_write"
+                        : result.images[i].atomic   ? "uint,access::read_write"
+                        : result.images[i].writable ? "float,access::write"
+                                                    : "float";
+            signature += format(",{}<{}> tex{}", textureDeclaration(result.images[i]), type, i);
+            if (annotations) {
+                signature += format(" [[texture({})]]", i);
+            }
         }
-        signature += samplerArguments(result);
+        signature += samplerArguments(result, annotations);
+        appendHeapArguments(signature, annotations);
+        return signature;
+    }
+    void appendHeapArguments(string& signature, bool annotations) const {
+        if (result.imageWords) {
+            signature += ",device const uint4* imageWords";
+            if (annotations) {
+                signature += " [[buffer(23)]]";
+            }
+        }
+        if (!result.heapTextures.empty()) {
+            signature += annotations ? textureParameter : ",device const TextureHeap* textureHeap";
+        }
+        if (result.heapSamplers) {
+            signature += ",device const SamplerHeap* samplerHeap";
+            if (annotations) {
+                signature += " [[buffer(25)]]";
+            }
+        }
+    }
+    string resources(bool annotations = true) const {
+        auto signature = textureArguments(annotations);
         if (!result.constants.empty()) {
             signature +=
                 annotations ? ",constant uint* roots [[buffer(28)]]" : ",constant uint* roots";
+        }
+        if (result.bufferTable) {
+            return signature + ",device const BufferEntry* views" +
+                   (annotations ? " [[buffer(24)]]" : "");
         }
         if (result.buffers.empty()) {
             return signature;
@@ -2677,8 +4262,11 @@ struct Emitter : DescriptorIndices {
         signature +=
             annotations ? ",constant uint4* ranges [[buffer(30)]]" : ",constant uint4* ranges";
         for (size_t i = 0; i < result.buffers.size(); ++i) {
-            signature += annotations ? format(",device const uchar* b{0} [[buffer({0})]]", i)
-                                     : format(",device const uchar* b{}", i);
+            auto qualifier = (result.writableBuffers >> i) & 1u ? "" : "const ";
+            signature += format(",device {}uchar* b{}", qualifier, i);
+            if (annotations) {
+                signature += format(" [[buffer({})]]", i);
+            }
         }
         return signature;
     }
@@ -2698,17 +4286,8 @@ struct Emitter : DescriptorIndices {
     string entryVertex() const {
         string signature = "vertex Raster guest_vertex(uint vertexId [[vertex_id]],uint instanceId "
                            "[[instance_id]]" +
-                           resources() + "){return runVertex(vertexId,instanceId";
-        if (!result.constants.empty()) {
-            signature += ",roots";
-        }
-        if (!result.buffers.empty()) {
-            signature += ",ranges";
-        }
-        for (size_t i = 0; i < result.buffers.size(); ++i) {
-            signature += format(",b{}", i);
-        }
-        return signature + ");}\n" + rectangle();
+                           resources() + "){return runVertex(vertexId";
+        return signature + vertexArguments() + ");}\n" + rectangle();
     }
     string fragmentColors() const {
         string signature = "struct Colors{\n";
@@ -2732,36 +4311,44 @@ struct Emitter : DescriptorIndices {
         return earlyDepth && !depthOutputs ? "[[early_fragment_tests]] " : "";
     }
     string positionGuard(bool empty) const {
+        string init = result.targets || depthOutputs ? "Colors out={};" : "";
         if (!result.quadSampleMask) {
-            return empty ? "){" : " ){Colors out={};\n";
+            return empty ? "){" : " ){" + init + "\n";
         }
         auto inputPosition = empty ? "position" : "in.position";
         auto begin = empty ? "float4 position [[position]]," : ",";
         return format("{}constant uint& pixels [[buffer(29)]]){{uint2 p=uint2({}.xy)&1u;"
                       "if(!((pixels>>(p.x+2u*p.y))&1u))discard_fragment();{}\n",
-                      begin, inputPosition, empty ? "" : "Colors out={};");
+                      begin, inputPosition, init);
+    }
+    string fragmentInputs() const {
+        string signature;
+        for (unsigned i = 0; i < 32; ++i) {
+            if ((result.attributes >> i) & 1) {
+                signature += format("{2}{3} p{0} [[user(locn{0}){1}]];\n", i,
+                                    (flat >> i) & 1 ? ", flat" : "",
+                                    halfRows & (1u << i) ? "half" : "float", link ? (*link)[i] : 4);
+            }
+        }
+        return signature;
     }
     string fragment() const {
         auto early = fragmentQualifier();
-        if (!result.targets && !depthOutputs) {
-            if (values.bodies.size() == 1 && lines.empty()) {
-                return early + "fragment void guest_fragment(" + positionGuard(true);
-            }
-            throw Error("no color export");
+        bool outputs = result.targets || depthOutputs;
+        if (!outputs && values.bodies.size() == 1 && lines.empty()) {
+            return early + "fragment void guest_fragment(" + positionGuard(true);
         }
-        auto signature = loopTypes + fragmentColors();
-        signature += "};\nstruct Raster{float4 position [[position]];\n";
-        for (unsigned i = 0; i < 32; ++i) {
-            if ((result.attributes >> i) & 1) {
-                signature +=
-                    format("{2}4 p{0} [[user(locn{0}){1}]];\n", i, (flat >> i) & 1 ? ", flat" : "",
-                           halfRows & (1u << i) ? "half" : "float");
-            }
+        auto signature = loopTypes;
+        if (outputs) {
+            signature += fragmentColors() + "};\n";
         }
-        return signature + "};\n" + early +
-               "fragment Colors guest_fragment(Raster in [[stage_in]],bool front "
+        signature += "struct Raster{float4 position [[position]];\n";
+        signature += fragmentInputs();
+        return signature + "};\n" + early + (outputs ? "fragment Colors" : "fragment void") +
+               " guest_fragment(Raster in [[stage_in]],bool front "
                "[[front_facing]]" +
-               (quadLane ? ",uint lane [[thread_index_in_quadgroup]]" : "") + resources() +
+               (quadLane ? ",uint lane [[thread_index_in_quadgroup]]" : "") +
+               (simdLane ? ",uint pixelLane [[thread_index_in_simdgroup]]" : "") + resources() +
                loopArgs + positionGuard(false);
     }
     void rootAddress(const RootParameter& param, Binding b) {
@@ -2815,10 +4402,12 @@ struct Emitter : DescriptorIndices {
             for (auto i : values.flow.order) {
                 rasterBlock(i);
             }
-            lines += "default:return out;}}\n";
+            // Only transitions continue the dispatch loop. End blocks share
+            // the epilogue, which also handles fragments with no return value.
+            lines += "default:break;}break;}\n";
         }
     }
-    MetalProgram run() {
+    void prepareRasterInputs() {
         collectConstants(result, values, roots);
         initialAddresses();
         for (auto b : values.inputs) {
@@ -2827,14 +4416,41 @@ struct Emitter : DescriptorIndices {
                 coverage[b.value] = false;
             }
         }
+    }
+    void finalizeTables() {
+        auto available = result.constants.empty() ? 29u : 28u;
+        if (!result.heapTextures.empty()) {
+            available = 27;
+        }
+        if (result.heapSamplers) {
+            available = 25;
+        }
+        if (result.imageWords) {
+            available = 23;
+        }
+        for (auto& table : result.loopBindings) {
+            if (table.buffer >= available) {
+                throw Error("raster heap and loop table collision");
+            }
+            available = table.buffer;
+        }
+        // Every compact record carries its own range and the guest descriptor.
+        result.bufferTable = result.buffers.size() > available;
+        if (result.bufferTable &&
+            std::ranges::any_of(result.loopBindings,
+                                [](const LoopBinding& b) { return b.buffer == 24; })) {
+            throw Error("raster buffer and loop table collision");
+        }
+    }
+    MetalProgram run() {
+        prepareRasterInputs();
+        trackWords(values);
         loopCounters();
         emitBlocks();
-        if (!result.loopBindings.empty() &&
-            result.buffers.size() + result.loopBindings.size() > 28) {
-            throw Error("fragment binding collision");
-        }
+        finalizeTables();
         result.source = "#include <metal_stdlib>\nusing namespace metal;\n";
         result.source += byteLoads;
+        result.source += codeTable(stageCode);
         result.source += R"(
 uint packRtz(float2 x){
     // Half conversion rounds to nearest. Move back one representable magnitude
@@ -2853,7 +4469,20 @@ ulong attributeOffset(uint vid,uint iid,uint4 r,uint4 layout){
 }
 )";
         }
+        if (result.writableBuffers) {
+            result.source += bufferWrites;
+        }
+        if (!result.heapTextures.empty()) {
+            result.source += textureTable;
+        }
+        if (result.bufferTable) {
+            result.source += bufferTypes;
+        }
+        if (result.heapSamplers) {
+            result.source += samplerTypes;
+        }
         result.source += stage == Program::vs ? vertex() : fragment();
+        result.source += bufferAliases(result);
         result.source +=
             declarations + lines +
             (stage == Program::ps && !result.targets && !depthOutputs ? "}\n" : "return out;}\n");
@@ -2907,6 +4536,9 @@ struct Compute : DescriptorIndices {
     }
     static string vArg(const VectorAlu& f, unsigned n, bool floating) {
         auto x = operand(f.src[n]);
+        if (f.mode == VectorAlu::sdwa) {
+            x = Emitter::subword(x, n == 0 ? f.srcSelect0 : f.srcSelect1, f.signExtend & (1 << n));
+        }
         if (!floating) {
             return x;
         }
@@ -2961,11 +4593,31 @@ struct Compute : DescriptorIndices {
         return ((stage.configuration >> 15) & 511u) * 512u;
     }
     bool atomicCounters = false;
+    static Name sharedAtomicOp(Name n) {
+        if (!n.starts_with("ds_")) {
+            return {};
+        }
+        static const std::unordered_map<Name, Name> operations = {
+            {"ds_add_u32", "fetch_add"},      {"ds_add_rtn_u32", "fetch_add"},
+            {"ds_sub_u32", "fetch_sub"},      {"ds_sub_rtn_u32", "fetch_sub"},
+            {"ds_and_b32", "fetch_and"},      {"ds_and_rtn_b32", "fetch_and"},
+            {"ds_or_b32", "fetch_or"},        {"ds_or_rtn_b32", "fetch_or"},
+            {"ds_xor_b32", "fetch_xor"},      {"ds_xor_rtn_b32", "fetch_xor"},
+            {"ds_min_i32", "fetch_min"},      {"ds_min_rtn_i32", "fetch_min"},
+            {"ds_max_i32", "fetch_max"},      {"ds_max_rtn_i32", "fetch_max"},
+            {"ds_min_u32", "fetch_min"},      {"ds_min_rtn_u32", "fetch_min"},
+            {"ds_max_u32", "fetch_max"},      {"ds_max_rtn_u32", "fetch_max"},
+            {"ds_wrxchg_rtn_b32", "exchange"}};
+        auto it = operations.find(n);
+        return it == operations.end() ? Name{} : it->second;
+    }
     bool needsCounters() const {
         for (auto& block : values.bodies) {
             for (auto& op : block.operations) {
                 auto n = op.machine.name();
-                if (n == "ds_append" || n == "ds_consume") {
+                if (n == "ds_append" || n == "ds_consume" || n.starts_with("ds_cmpst") ||
+                    !sharedAtomicOp(n).empty() || n.starts_with("ds_write_b16") ||
+                    n.starts_with("ds_write_b8")) {
                     return true;
                 }
             }
@@ -2994,6 +4646,92 @@ struct Compute : DescriptorIndices {
         store(f.dst, "broadcasts[wave]");
         exchangePoint();
     }
+    void compareStore(const DataShare& f) {
+        // lower.rs: compare data0, replace with data1, return the old word.
+        lines += format("if(active){{uint at=({}+{}u)>>2u;uint prior=0u;if(at<{}u){{",
+                        operand(f.addr), f.offset0 + 256u * f.offset1, (sharedBytes() + 3) / 4);
+        lines +=
+            format("uint "
+                   "expected={};prior=expected;while(!atomic_compare_exchange_weak_explicit(lds+at,"
+                   "&prior,{},memory_order_relaxed,memory_order_relaxed)&&prior==expected){{}}}}",
+                   operand(f.data[0]), operand(f.data[1]));
+        if (f.dst) {
+            store(f.dst, "prior");
+        }
+        lines += "}\n";
+    }
+    void sharedAtomic(Name operation, const DataShare& f, bool signedOrder) {
+        // lower.rs: only EXEC lanes update LDS. A returning instruction writes the
+        // pre-update word, or zero for an address outside the allocation.
+        auto data = operand(f.data[0]);
+        string address = "lds+at";
+        if (signedOrder) {
+            address = "reinterpret_cast<threadgroup atomic_int*>(lds+at)";
+            data = "as_type<int>(" + data + ")";
+        }
+        auto update =
+            format("atomic_{}_explicit({},{},memory_order_relaxed)", operation, address, data);
+        if (signedOrder) {
+            update = "as_type<uint>(" + update + ")";
+        }
+        lines += format("if(active){{uint at=({}+{}u)>>2u;", operand(f.addr),
+                        f.offset0 + 256u * f.offset1);
+        auto valid = format("at<{}u", (sharedBytes() + 3) / 4);
+        if (f.dst) {
+            store(f.dst, format("{}?{}:0u", valid, update));
+        } else {
+            lines += format("if({}){};", valid, update);
+        }
+        lines += "}\n";
+    }
+    string sharedLoad(Name at) const {
+        return atomicCounters ? format("atomic_load_explicit(lds+({}),memory_order_relaxed)", at)
+                              : format("lds[{}]", at);
+    }
+    void sharedNarrowRead(Name n, const DataShare& f, bool halfword) {
+        lines += format("uint word=at<count?({}>>shift):0u;", sharedLoad("at"));
+        if (halfword) {
+            lines += format("if(shift==24u&&at+1u<count)word|={}<<8u;", sharedLoad("at+1u"));
+        }
+        auto value = Emitter::subword("word", halfword ? 4 : 0, n.starts_with("ds_read_i"));
+        if (n.contains("_d16")) {
+            auto old = operand(f.dst);
+            value = n.ends_with("_hi") ? format("({}&65535u)|({}<<16u)", old, value)
+                                       : format("({}&0xffff0000u)|({}&65535u)", old, value);
+        }
+        store(f.dst, value);
+    }
+    void sharedNarrowWrite(Name n, const DataShare& f, bool halfword) {
+        // As in lds_next_dword, a half at byte three straddles the next word.
+        // Masked atomics preserve neighboring bytes written by other lanes.
+        lines += format("if(at<count){{uint mask={}u,data=({}>>{}u)&mask;", halfword ? 65535 : 255,
+                        operand(f.data[0]), n.ends_with("_hi") ? 16 : 0);
+        lines += "atomic_fetch_and_explicit(lds+at,~(mask<<shift),memory_order_relaxed);"
+                 "atomic_fetch_or_explicit(lds+at,data<<shift,memory_order_relaxed);";
+        if (halfword) {
+            lines += "if(shift==24u&&at+1u<count){"
+                     "atomic_fetch_and_explicit(lds+at+1u,~255u,memory_order_relaxed);"
+                     "atomic_fetch_or_explicit(lds+at+1u,data>>8u,memory_order_relaxed);}";
+        }
+        lines += "}";
+    }
+    void sharedNarrow(Name n, const DataShare& f, bool load) {
+        auto type = n.substr(load ? 8 : 9);
+        bool halfword =
+            type.starts_with("u16") || type.starts_with("i16") || type.starts_with("b16");
+        if (!halfword && !type.starts_with("u8") && !type.starts_with("i8") &&
+            !type.starts_with("b8")) {
+            throw Error(string(n));
+        }
+        lines += format("if(active){{uint addr={}+{}u,at=addr>>2u,shift=(addr&3u)*8u,count={}u;",
+                        operand(f.addr), f.offset0 + 256u * f.offset1, (sharedBytes() + 3) / 4);
+        if (load) {
+            sharedNarrowRead(n, f, halfword);
+        } else {
+            sharedNarrowWrite(n, f, halfword);
+        }
+        lines += "}\n";
+    }
     void sharedElement(const DataShare& f, bool load, unsigned element, unsigned words,
                        unsigned offset) {
         for (unsigned k = 0; k < words; ++k) {
@@ -3002,10 +4740,7 @@ struct Compute : DescriptorIndices {
             lines += format("{{uint addr=base+{}u;bool valid=(addr>>2u)<{}u;", offset + 4 * k,
                             (sharedBytes() + 3) / 4);
             if (load) {
-                auto read = atomicCounters
-                                ? "atomic_load_explicit(lds+(addr>>2),memory_order_relaxed)"
-                                : "lds[addr>>2]";
-                store(f.dst, format("valid?{}:0u", read), element * words + k);
+                store(f.dst, format("valid?{}:0u", sharedLoad("addr>>2")), element * words + k);
             } else {
                 auto data = operand(f.data[element], k);
                 lines += atomicCounters ? format("if(active&&valid)atomic_store_explicit(lds+(addr>"
@@ -3046,6 +4781,12 @@ struct Compute : DescriptorIndices {
         if (n == "ds_append" || n == "ds_consume") {
             return counter(f, n == "ds_consume");
         }
+        if (n == "ds_cmpst_rtn_b32" || n == "ds_cmpst_b32") {
+            return compareStore(f);
+        }
+        if (auto operation = sharedAtomicOp(n); !operation.empty()) {
+            return sharedAtomic(operation, f, n.ends_with("_i32"));
+        }
         sharedTransfer(n, f);
     }
     void sharedTransfer(Name n, const DataShare& f) {
@@ -3056,7 +4797,7 @@ struct Compute : DescriptorIndices {
         bool pair = n.starts_with("ds_read2") || n.starts_with("ds_write2");
         if (!n.ends_with("_b32") && !n.ends_with("_b64") && !n.ends_with("_b96") &&
             !n.ends_with("_b128")) {
-            throw Error(string(n));
+            return sharedNarrow(n, f, load);
         }
         unsigned words = load ? f.dst.words / (1 + pair) : f.data[0].words;
         auto address = n.contains("addtid") ? "(s[124]&65535u)+(tid%waveSize)*4u" : operand(f.addr);
@@ -3084,55 +4825,126 @@ struct Compute : DescriptorIndices {
             store(f.dst, "count>32u?votes[1]:0u", 1);
         }
     }
-    void broadcast(const VectorAlu& f) {
+    void broadcastWord(const string& dst, const string& src) {
         lines += "{uint first=s[126]?ctz(s[126]):(32u+ctz(s[127]));";
-        lines += format("if((tid%{}u)==first)broadcasts[wave]={};}}\n", stage.waveSize,
-                        operand(f.src[0]));
-        if (scheduled) {
-            pause(false);
-        } else {
-            synchronize();
-        }
-        store(f.dst, "broadcasts[wave]");
-        if (!scheduled) {
-            synchronize();
-        }
+        lines += format("if((tid%{}u)==first)broadcasts[wave]={};}}\n", stage.waveSize, src);
+        exchangePoint();
+        lines += format("{}=broadcasts[wave];\n", dst);
+        // Both SIMD halves must consume the scalar before the next lane
+        // write can reuse this wave's shared word.
+        exchangePoint();
+    }
+    void broadcast(const VectorAlu& f) {
+        broadcastWord(operand(f.dst), operand(f.src[0]));
     }
     void placeHalf(const VectorAlu& f, const string& value) {
-        if (f.dstSelect < 4 || f.dstSelect > 6) {
-            throw Error("16-bit destination selector");
+        store(f.dst, place16(f, value, [&] { return operand(f.dst); }));
+    }
+    void placeResult(const VectorAlu& f, string value) {
+        if (f.mode != VectorAlu::sdwa || f.dstSelect == 6) {
+            return store(f.dst, value);
         }
-        bool high = f.dstSelect == 5;
-        auto placed = format("(({}&65535u)<<{}u)", value, high ? 16 : 0);
-        if (f.dstSelect != 6 && f.unused == 2) {
-            placed = format("(({}&{}u)|{})", operand(f.dst), high ? 65535u : 0xffff0000u, placed);
+        if (f.dstSelect > 6) {
+            throw Error("invalid SDWA destination");
         }
-        store(f.dst, placed);
+        unsigned width = f.dstSelect < 4 ? 8 : 16;
+        unsigned at = f.dstSelect < 4 ? 8 * f.dstSelect : 16 * (f.dstSelect - 4);
+        auto field = ((1u << width) - 1u) << at;
+        if (f.unused == 1) {
+            return store(f.dst, format("as_type<uint>(int(({})<<{}u)>>{}u)", value, 32 - width,
+                                       32 - width - at));
+        }
+        value = format("((({})<<{}u)&{}u)", value, at, field);
+        if (f.unused == 2) {
+            value = format("(({}&{}u)|{})", operand(f.dst), ~field, value);
+        }
+        store(f.dst, value);
+    }
+    void multiplyAdd64(const VectorAlu& f) {
+        // Both result registers may overlap the inputs. The carry mask reflects
+        // overflow of the full 64-bit sum, before saturation.
+        lines += format("{{ulong addend=(ulong({})<<32u)|ulong({});"
+                        "ulong sum=ulong({})*ulong({})+addend;bool overflow=sum<addend;\n",
+                        word(f.src[2], 1), operand(f.src[2]), operand(f.src[0]), operand(f.src[1]));
+        split64(f.dst, f.clamp ? "overflow?~0ul:sum" : "sum");
+        if (!f.carry || f.carry.value == 125) {
+            lines += "}\n";
+            return;
+        }
+        auto flags = f;
+        flags.dst = f.carry;
+        finishVote(flags, "active&&overflow");
+    }
+    void carryMath(Name n, const VectorAlu& f) {
+        auto a = vArg(f, 0, false), b = vArg(f, 1, false);
+        auto cin = n.ends_with("_ci_u32") ? mask(f.src[2]) : "0u";
+        lines += "{uint2 parts=" + carryWords(n, f, a, b, cin) + ";";
+        placeResult(f, "parts.x");
+        auto flags = f;
+        flags.dst = f.carry;
+        finishVote(flags, "active&&parts.y!=0u");
     }
     void subwordSelect(Name n, const VectorAlu& f) {
+        if (n.starts_with("v_cmp")) {
+            return compare(f, n);
+        }
+        if (n == "v_cvt_f32_f16") {
+            auto val = outputScale(halfArgument(f, 0), f.modifier);
+            return placeResult(f, bits(f.clamp ? "saturate(" + val + ")" : val));
+        }
         if (f.neg || f.absolute || f.clamp || f.modifier) {
             throw Error("compute subword modifiers");
         }
-        auto x = Emitter::subword(operand(f.src[0]), f.srcSelect0, f.signExtend & 1);
+        subwordArithmetic(n, f);
+    }
+    void subwordArithmetic(Name n, const VectorAlu& f) {
+        if (n == "v_mul_i32_i24" || n == "v_mul_u32_u24") {
+            return placeResult(f, product24(n, f));
+        }
+        auto x = vArg(f, 0, false);
         if (n == "v_cvt_f16_f32") {
             return placeHalf(f, format("narrow16({},hw[1])", real(x)));
         }
-        if (f.dstSelect != 6) {
-            throw Error("partial compute destination");
+        if (n == "v_cvt_u32_f32" || n == "v_cvt_i32_f32") {
+            auto fn = n == "v_cvt_i32_f32" ? "toSigned" : "toUnsigned";
+            return placeResult(f, format("{}({})", fn, real(x)));
         }
         if (n == "v_cvt_f32_u32" || n == "v_cvt_f32_i32") {
-            return store(f.dst, bits(shiftsAndConversions(n, x, "")));
+            return placeResult(f, bits(shiftsAndConversions(n, x, "")));
         }
-        auto y = Emitter::subword(operand(f.src[1]), f.srcSelect1, f.signExtend & 2);
+        if (n.starts_with("v_cvt_f32_ubyte")) {
+            return placeResult(f, bits(aluExpression(n, {x, {}, {}})));
+        }
+        if (n == "v_not_b32") {
+            return placeResult(f, aluExpression(n, {x, {}, {}}));
+        }
+        auto y = vArg(f, 1, false);
         if (n == "v_cndmask_b32") {
-            return store(f.dst, format("({}?{}:{})", mask(f.src[2]), y, x));
+            return placeResult(f, format("({}?{}:{})", mask(f.src[2]), y, x));
         }
-        if (n == "v_and_b32" || n == "v_or_b32" || n == "v_xor_b32") {
-            return store(f.dst, arithmetic(n, {x, y, {}}));
+        if (n.ends_with("_f32")) {
+            throw Error("compute subword " + string(n));
         }
-        throw Error("compute subword " + string(n));
+        placeResult(f, aluExpression(n, {x, y, {}}));
+    }
+    static string halfArgument(const VectorAlu& f, unsigned i) {
+        return DescriptorIndices::halfArgument(f, i, [](Operand a) { return operand(a); });
+    }
+    void halfArithmetic(Name n, Name op, const VectorAlu& f) {
+        auto read = [&](Operand a, unsigned i) {
+            return !i && (f.mode == VectorAlu::row || f.mode == VectorAlu::lanes) ? string("value")
+                                                                                  : operand(a);
+        };
+        auto low = halfResult(op, f, false, read);
+        if (n.starts_with("v_pk_")) {
+            return store(f.dst, format("({}|({}<<16u))", low, halfResult(op, f, true, read)));
+        }
+        store(f.dst, place16(f, low, [&] { return operand(f.dst); }));
     }
     void packedLane(Name n, const VectorAlu& f) {
+        if (auto it = halfOperations.find(n); it != halfOperations.end()) {
+            return halfArithmetic(n, it->second, f);
+        }
         if (n == "v_pack_b32_f16") {
             return store(f.dst, Emitter::packHalfPair(f, [&](Operand a) { return operand(a); }));
         }
@@ -3151,16 +4963,31 @@ struct Compute : DescriptorIndices {
         }
         throw Error(string(n));
     }
+    static string computePredicate(const VectorAlu& f, Name op) {
+        if (narrowComparison(op)) {
+            return narrowPredicate(op, f, [](Operand a) { return operand(a); });
+        }
+        return (op.ends_with("_u64") || op.ends_with("_i64"))
+                   ? widePredicate(op, f, [](Operand a) { return operand(a); })
+                   : predicate(op, [&](unsigned k, bool fp) { return vArg(f, k, fp); });
+    }
     void compare(const VectorAlu& f, Name op) {
-        lines += format("{{bool test=active&&({});\n",
-                        predicate(op, [&](unsigned k, bool fp) { return vArg(f, k, fp); }));
-        lines += "uint vote=simd_or(test?(1u<<(tid&31u)):0u);\n";
+        lines += format("{{bool test=active&&({});\n", computePredicate(f, op));
+        finishVote(f, "test");
+    }
+    void finishVote(const VectorAlu& f, const string& condition) {
+        lines += "uint vote=simd_or((" + condition + ")?(1u<<(tid&31u)):0u);\n";
         if (stage.waveSize == 64) {
             vote(f);
         } else {
             store(f.dst, "vote");
         }
         lines += "}\n";
+        // A scheduled wave can reach a second comparison in the same case.
+        // Retire both reads of the old ballot before either half publishes again.
+        if (scheduled && stage.waveSize == 64) {
+            pause(false);
+        }
     }
     static string mask(Operand arg) {
         auto x = operand(arg);
@@ -3214,17 +5041,75 @@ struct Compute : DescriptorIndices {
             args[2] = real(operand(f.dst));
         }
         auto x = aluExpression(op, args);
-        if (f.modifier) {
-            constexpr const char* scale[] = {"1.0f", "2.0f", "4.0f", "0.5f"};
-            x = format("({}*{})", x, scale[f.modifier]);
-        }
+        x = outputScale(x, f.modifier);
         if (f.clamp) {
             x = "saturate(" + x + ")";
         }
-        if (fp || op == "v_cvt_f32_u32" || op == "v_cvt_f32_i32") {
+        if (fp || op == "v_cvt_f32_u32" || op == "v_cvt_f32_i32" ||
+            op.starts_with("v_cvt_f32_ubyte")) {
             x = bits(x);
         }
         store(f.dst, x);
+    }
+    // A VGPR may hold a different descriptor in each lane. Keep the
+    // selector separately from the numeric descriptor dword: an EXEC-masked
+    // move preserves the selectors of lanes which did not take that edge.
+    std::unordered_set<Value> sampleSources, imageSources;
+    std::unordered_set<unsigned> samplerLanes, imageLanes;
+    void inspectImageSources() {
+        for (auto& body : values.bodies) {
+            for (auto& op : body.operations) {
+                auto img = std::get_if<ImageAccess>(&op.fields);
+                if (!img) {
+                    continue;
+                }
+                imageSources.insert(lookup(op.reads, reg(img->resource)));
+                if (img->sampler) {
+                    sampleSources.insert(lookup(op.reads, reg(img->sampler)));
+                }
+            }
+        }
+    }
+    void moveSelector(const Operation& op, const VectorAlu& f) {
+        if (f.src[0].kind != Operand::scalar || f.src[0].value >= 106) {
+            return;
+        }
+        auto source = lookup(op.reads, reg(f.src[0]));
+        auto lane = f.dst.value;
+        if (samplerSlots.contains(source)) {
+            if (samplerLanes.insert(lane).second) {
+                heapLocals += format("uint laneSampler{}=~0u;\n", lane);
+            }
+            lines += format("if(active)laneSampler{}={};\n", lane, samplerSlots.at(source));
+        }
+        if (pointers.contains(source) && indexed(pointers.at(source))) {
+            auto& d = pointers.at(source);
+            if (imageLanes.insert(lane).second) {
+                heapLocals += format("uint laneImage{}=~0u;\n", lane);
+            }
+            lines +=
+                format("if(active)laneImage{}=heapOffset{}+{}u;\n", lane, d.index.user, d.offset);
+        }
+    }
+    void readSelector(const Operation& op, const VectorAlu& f) {
+        if (f.src[0].kind != Operand::vector || f.dst.value >= 106) {
+            return;
+        }
+        auto id = lookup(op.writes, reg(f.dst));
+        auto lane = f.src[0].value;
+        if (sampleSources.contains(id) && samplerLanes.contains(lane)) {
+            auto slot = format("firstSampler{}", id);
+            heapLocals += format("uint {}=0u;\n", slot);
+            broadcastWord(slot, format("laneSampler{}", lane));
+            samplerSlots[id] = slot;
+        }
+        if (imageSources.contains(id) && imageLanes.contains(lane)) {
+            auto key = 129 + id;
+            auto selector = format("heapOffset{}", key);
+            heapLocals += format("uint {}=0u;\n", selector);
+            broadcastWord(selector, format("laneImage{}", lane));
+            pointers[id] = {false, 0, 0, false, false, true, {key}};
+        }
     }
     void readFirstLane(const Operation& op, const VectorAlu& f) {
         if (stage.stage == Program::ms && f.src[0].kind == Operand::vector && f.src[0].value == 5) {
@@ -3233,25 +5118,220 @@ struct Compute : DescriptorIndices {
                 return store(f.dst, "v[5]");
             }
         }
+        readSelector(op, f);
         broadcast(f);
+    }
+    static string dppLane(const VectorAlu& f) {
+        auto c = f.control;
+        if (f.mode == VectorAlu::lanes) {
+            return format("((tid&24u)|(({}u>>(3u*(tid&7u)))&7u))", c);
+        }
+        if (c <= 255) {
+            return format("((tid&28u)|(({}u>>(2u*(tid&3u)))&3u))", c);
+        }
+        if (c >= 0x101 && c <= 0x12f) {
+            return format("((tid&16u)|((tid{}{}u)&15u))", c < 0x110 ? "+" : "-", c & 15);
+        }
+        if (c == 0x140 || c == 0x141) {
+            return format("((tid&31u)^{}u)", c == 0x140 ? 15 : 7);
+        }
+        if (c >= 0x150 && c <= 0x15f) {
+            return format("((tid&16u)|{}u)", c & 15);
+        }
+        if (c >= 0x160 && c <= 0x16f) {
+            return format("((tid&31u)^{}u)", c & 15);
+        }
+        throw Error("DPP control");
+    }
+    static std::pair<string, string> dppMasks(const VectorAlu& f) {
+        auto c = f.control;
+        string gate = "true", valid = "true";
+        if (f.mode == VectorAlu::row) {
+            gate = format("(({}u>>((tid>>4u)&3u))&({}u>>((tid>>2u)&3u))&1u)!=0u", f.rowMask,
+                          f.bankMask);
+            if (c >= 0x101 && c <= 0x10f) {
+                valid = format("(tid&15u)<{}u", 16 - (c & 15));
+            }
+            if (c >= 0x111 && c <= 0x11f) {
+                valid = format("(tid&15u)>={}u", c & 15);
+            }
+        }
+        return {gate, valid};
+    }
+    void dppResult(Name n, const VectorAlu& f) {
+        if (n == "v_add_f16") {
+            return halfArithmetic(n, "v_add_f32", f);
+        }
+        if (f.neg || f.absolute || f.clamp || f.modifier) {
+            throw Error("DPP modifiers " + string(n));
+        }
+        if (n == "v_mov_b32") {
+            return store(f.dst, "value");
+        }
+        if (dppInteger(n)) {
+            return store(f.dst, aluExpression(n, {"value", operand(f.src[1]), {}}));
+        }
+        if (n == "v_add_f32" || n == "v_max_f32" || n == "v_min_f32") {
+            return store(f.dst, bits(arithmetic(n, {real("value"), real(operand(f.src[1])), {}})));
+        }
+        throw Error("DPP " + string(n));
+    }
+    void dpp(Name n, const VectorAlu& f) {
+        auto [gate, valid] = dppMasks(f);
+        lines += format("{{ushort src=ushort({});uint value=simd_shuffle({},src);bool "
+                        "enabled=simd_shuffle(uint(active),src)!=0u;bool valid={};",
+                        dppLane(f), operand(f.src[0]), valid);
+        if (!f.fi) {
+            lines += "valid=valid&&enabled;";
+        }
+        // DPP8 always supplies zero for a disabled source. DPP16 uses BOUND_CTRL.
+        if (f.mode == VectorAlu::lanes || f.bound) {
+            lines += "if(!valid)value=0u;";
+        } else {
+            gate = "(" + gate + ")&&valid";
+        }
+        lines += "if(" + gate + "){";
+        dppResult(n, f);
+        lines += "}}\n";
+    }
+    void permuteRow(const VectorAlu& f, bool cross) {
+        auto x = operand(f.src[0]), lo = operand(f.src[1]), hi = operand(f.src[2]);
+        lines += format("{{uint pattern=(tid&8u)?{}:{};uint "
+                        "from=((tid&16u)^{}u)|((pattern>>(4u*(tid&7u)))&15u);uint "
+                        "exchanged=simd_shuffle({},ushort(from));",
+                        hi, lo, cross ? 16 : 0, x);
+        if (!(f.select & 1)) {
+            lines += format("if(!simd_shuffle(uint(active),ushort(from)))exchanged={};",
+                            f.select & 2 ? "0u" : operand(f.dst));
+        }
+        store(f.dst, "exchanged");
+        lines += "}\n";
+    }
+    static string product24(Name n, const VectorAlu& f) {
+        bool sign = n.ends_with("_i24");
+        auto factor = [&](unsigned i) {
+            auto value = vArg(f, i, false);
+            return sign ? format("(as_type<int>({}<<8u)>>8u)", value)
+                        : format("({}&0xffffffu)", value);
+        };
+        auto addend = n.starts_with("v_mad_") ? operand(f.src[2]) : "0u";
+        if (!f.clamp) {
+            return format("(uint({})*uint({})+{})", factor(0), factor(1), addend);
+        }
+        if (sign) {
+            return format("uint(clamp(long({})*long({})+long(as_type<int>({})),-2147483648l,"
+                          "2147483647l))",
+                          factor(0), factor(1), addend);
+        }
+        return format("uint(min(ulong({})*ulong({})+ulong({}),0xfffffffful))", factor(0), factor(1),
+                      addend);
+    }
+    static string laneBits(Name n, const VectorAlu& f) {
+        auto src = [&](unsigned i) { return operand(f.src[i]); };
+        if (n == "v_xnor_b32") {
+            return format("(~({}^{}))", src(0), src(1));
+        }
+        if (n == "v_cvt_pk_u8_f32") {
+            return insertByte(vArg(f, 0, true), src(1), src(2));
+        }
+        if (n == "v_bfe_i32") {
+            return format("signedField({},({}&31u)|(({}&31u)<<16u))", src(0), src(1), src(2));
+        }
+        return {};
+    }
+    static string integerLanes(Name n, const VectorAlu& f) {
+        auto src = [&](unsigned i) { return operand(f.src[i]); };
+        if (n == "v_mul_i32_i24" || n == "v_mad_i32_i24" || n == "v_mul_u32_u24" ||
+            n == "v_mad_u32_u24") {
+            return product24(n, f);
+        }
+        if (n == "v_mul_hi_i32") {
+            return format("as_type<uint>(mulhi(as_type<int>({}),as_type<int>({})))", src(0),
+                          src(1));
+        }
+        if (n == "v_med3_i32" || n == "v_med3_u32") {
+            auto word = [&](unsigned i) {
+                return n == "v_med3_i32" ? format("as_type<int>({})", src(i)) : src(i);
+            };
+            return format("uint(max(min({0},{1}),min(max({0},{1}),{2})))", word(0), word(1),
+                          word(2));
+        }
+        if (n == "v_ffbh_i32" || n == "v_ffbh_u32") {
+            auto bits = n == "v_ffbh_u32" ? src(0) : format("({0}^(0u-({0}>>31u)))", src(0));
+            return format("({0}==0u?~0u:clz({0}))", bits);
+        }
+        return laneBits(n, f);
+    }
+    void relativeMove(const Operation& op, const VectorAlu& f) {
+        if (f.src[0].kind != Operand::vector || f.dst.kind != Operand::vector) {
+            throw Error("an M0-relative move");
+        }
+        bool write = op.machine.name() == "v_movreld_b32";
+        auto base = write ? f.dst.value : f.src[0].value;
+        const auto& regs = write ? op.writes : op.reads;
+        unsigned count = 0;
+        while (base + count < 256 &&
+               std::ranges::contains(regs, firstVector + base + count, &Binding::reg)) {
+            ++count;
+        }
+        // BMVI ignores out-of-range destination indices and reads zero for missing sources.
+        if (write) {
+            lines +=
+                format("if(active&&s[124]<{}u)v[{}u+s[124]]={};\n", count, base, operand(f.src[0]));
+            return;
+        }
+        store(f.dst, format("(s[124]<{}u?v[{}u+s[124]]:0u)", count, base));
     }
     void emit(const Operation& op, const VectorAlu& f) {
         auto n = op.machine.name();
+        if (n == "v_mad_u64_u32") {
+            return multiplyAdd64(f);
+        }
+        if (hasCarry(n, f)) {
+            return carryMath(n, f);
+        }
+        if (n == "v_movrels_b32" || n == "v_movreld_b32") {
+            return relativeMove(op, f);
+        }
         if (n == "v_nop") {
             return;
         }
-        if (n.starts_with("v_fma_mix") || n == "v_pack_b32_f16") {
+        if (n == "v_permlane16_b32" || n == "v_permlanex16_b32") {
+            return permuteRow(f, n == "v_permlanex16_b32");
+        }
+        if (f.mode == VectorAlu::row || f.mode == VectorAlu::lanes) {
+            return dpp(n, f);
+        }
+        if (halfIntegers.contains(n)) {
+            return placeHalf(f, halfInteger(n, f, [](Operand a) { return operand(a); }));
+        }
+        if (n.starts_with("v_fma_mix") || n == "v_pack_b32_f16" || halfOperations.contains(n)) {
             return packedLane(n, f);
         }
         if (f.mode == VectorAlu::sdwa) {
             return subwordSelect(n, f);
         }
-        if (f.mode != VectorAlu::plain || f.carry || f.select || f.modifier > 3) {
-            throw Error("compute vector modifiers");
+        plainVector(op, f, n);
+    }
+    void plainVector(const Operation& op, const VectorAlu& f, Name n) {
+        if (f.mode != VectorAlu::plain || f.carry || (f.select && !narrowComparison(n)) ||
+            f.modifier > 3) {
+            throw Error(format("compute vector modifiers {} mode={} carry={} select={} mod={}", n,
+                               int(f.mode), bool(f.carry), unsigned(f.select),
+                               unsigned(f.modifier)));
+        }
+        if (auto expr = integerLanes(n, f); !expr.empty()) {
+            return store(f.dst, expr);
         }
         emitVector(op, f, n);
     }
-    void singleLane(const VectorAlu& f, bool write) {
+    void singleLane(const Operation& op, const VectorAlu& f, bool write) {
+        if (write) {
+            saveLane(op, f);
+        } else if (auto src = restored(values, op, f, pointers)) {
+            inherit(lookup(op.writes, reg(f.dst)), *src, pointers, indices, literals, samplerSlots,
+                    dynamicSamplers, spillAddress, codeOffsets);
+        }
         auto lane = format("({}&(waveSize-1u))", operand(f.src[1]));
         // Unlike ordinary VALU writes this updates the selected lane even
         // when it is outside EXEC (a common use is spilling an SGPR).
@@ -3266,11 +5346,21 @@ struct Compute : DescriptorIndices {
         exchangePoint();
     }
     void emitVector(const Operation& op, const VectorAlu& f, Name n) {
+        if (n == "v_mov_b32") {
+            moveSelector(op, f);
+        }
+        if (n == "v_swap_b32") {
+            lines += format("{{uint saved={};", operand(f.dst));
+            store(f.dst, operand(f.src[0]));
+            store(f.src[0], "saved");
+            lines += "}\n";
+            return;
+        }
         if (wideShift(n)) {
             return split64(f.dst, shift64(n, f, [](Operand a) { return operand(a); }));
         }
         if (n == "v_readlane_b32" || n == "v_writelane_b32") {
-            return singleLane(f, n == "v_writelane_b32");
+            return singleLane(op, f, n == "v_writelane_b32");
         }
         if (n.starts_with("v_cmp")) {
             return compare(f, n);
@@ -3296,6 +5386,60 @@ struct Compute : DescriptorIndices {
         return n == "s_endpgm" || n == "s_inst_prefetch" || n == "s_waitcnt" || n == "s_clause" ||
                n == "s_nop" || n == "s_branch" || n.starts_with("s_cbranch_");
     }
+    // resource.rs::spill_loads: compute user data starting at word 16 lives
+    // in memory. Follow both halves of the incoming pointer through copies;
+    // the high word may be masked down to the guest address width.
+    enum class SpillPart { low, high, maskedHigh };
+    std::unordered_map<Value, SpillPart> spillAddress;
+    bool spilledRoots() const {
+        unsigned users = (stage.configuration >> 1) & 31u;
+        if (stage.stage != Program::cs || users < 2) {
+            return false;
+        }
+        unsigned first = 128;
+        for (auto& root : stage.roots) {
+            if (root.words && root.user < 2) {
+                return false;
+            }
+            if (root.words && root.user >= users) {
+                first = std::min(first, unsigned(root.user));
+            }
+        }
+        return first == 16;
+    }
+    void prepareSpill() {
+        if (!spilledRoots()) {
+            return;
+        }
+        for (auto b : values.inputs) {
+            if (b.reg < 2) {
+                spillAddress.emplace(b.value, b.reg ? SpillPart::high : SpillPart::low);
+            }
+        }
+    }
+    void spillCopy(const Operation& op, const ScalarAlu& f, Name n) {
+        if (n == "s_and_b32") {
+            for (unsigned i = 0; i < 2; ++i) {
+                auto src = spillAddress.find(scalarInput(op, f.src[i]));
+                if (src != spillAddress.end() && src->second == SpillPart::high &&
+                    scalarWordOf(op, f.src[1 - i], 0).bits) {
+                    spillAddress.emplace(lookup(op.writes, reg(f.dst)), SpillPart::maskedHigh);
+                }
+            }
+            return;
+        }
+        if ((n != "s_mov_b32" && n != "s_mov_b64") || f.src[0].kind != Operand::scalar) {
+            return;
+        }
+        for (unsigned k = 0; k < f.dst.words; ++k) {
+            auto word = f.src[0];
+            word.value += k;
+            auto src = spillAddress.find(scalarInput(op, word));
+            if (src != spillAddress.end()) {
+                spillAddress.emplace(lookup(op.writes, reg(f.dst) + k), src->second);
+            }
+        }
+    }
     bool propagate(const Operation& op, const ScalarAlu& f) {
         if (f.src[0].kind != Operand::scalar || f.src[0].value == 125) {
             return false;
@@ -3316,6 +5460,14 @@ struct Compute : DescriptorIndices {
         lines += field.write(f, operand(f.src[0]));
     }
     void scalarCompare(Name n, const ScalarAlu& f, string x, string y) {
+        if (n == "s_cmp_eq_u64" || n == "s_cmp_lg_u64") {
+            lines += format("scc={}(({}=={})&&({}=={}));\n", n == "s_cmp_lg_u64" ? "!" : "", x, y,
+                            word(f.src[0], 1), word(f.src[1], 1));
+            return;
+        }
+        if (n.starts_with("s_cmpk_")) {
+            y = compareImmediate(n, f);
+        }
         auto high = [&] { return highWord(f.src[0], [](Operand a) { return operand(a); }); };
         auto test = n.starts_with("s_bitcmp") ? testBit(n, x, y, high) : comparison(n, x, y);
         lines += "scc=" + test + ";\n";
@@ -3336,29 +5488,37 @@ struct Compute : DescriptorIndices {
         }
         return operand(x, k);
     }
-    void logic(Name n, const ScalarAlu& f) {
+    static string logicWord(Name key, const ScalarAlu& f, unsigned k) {
+        auto x = word(f.src[0], k);
+        if (key == "not") {
+            return "~" + x;
+        }
         static const std::unordered_map<Name, Name> symbols = {
-            {"and", "&"},   {"or", "|"},    {"xor", "^"},  {"andn2", "&~"},
-            {"orn2", "|~"}, {"lshl", "<<"}, {"lshr", ">>"}};
-        auto key = n.substr(2, n.size() - 6);
+            {"and", "&"},   {"or", "|"},    {"xor", "^"},  {"andn2", "&~"}, {"orn2", "|~"},
+            {"lshl", "<<"}, {"lshr", ">>"}, {"nand", "&"}, {"nor", "|"},    {"xnor", "^"}};
         auto sym = symbols.find(key);
         if (sym == symbols.end()) {
-            throw Error(string(n));
+            throw Error("scalar bitwise " + string(key));
         }
-        bool shift = key == "lshl" || key == "lshr";
-        if (shift && f.dst.words != 1) {
-            throw Error(string(n));
+        auto y = word(f.src[1], k);
+        if (key == "lshl" || key == "lshr") {
+            if (f.dst.words != 1) {
+                throw Error("wide scalar shift " + string(key));
+            }
+            y = "(" + y + "&31u)";
         }
+        bool invert = key == "nand" || key == "nor" || key == "xnor";
+        return format("{}({}{}{})", invert ? "~" : "", x, sym->second, y);
+    }
+    void logic(Name n, const ScalarAlu& f) {
+        // lower.rs: capture both halves before overwriting either input.
+        auto key = n.substr(2, n.size() - 6);
         lines += "{uint flags=0u;\n";
         for (unsigned k = 0; k < f.dst.words; k++) {
-            auto y = word(f.src[1], k);
-            if (shift) {
-                y = "(" + y + "&31u)";
-            }
-            auto val = format("logic{}", k);
-            lines +=
-                format("uint {0}={1}{2}{3}; flags|={0};\n", val, word(f.src[0], k), sym->second, y);
-            store(f.dst, val, k);
+            lines += format("uint logic{0}={1};flags|=logic{0};\n", k, logicWord(key, f, k));
+        }
+        for (unsigned k = 0; k < f.dst.words; k++) {
+            store(f.dst, format("logic{}", k), k);
         }
         lines += "scc=flags!=0u;}\n";
     }
@@ -3402,10 +5562,37 @@ struct Compute : DescriptorIndices {
         }
         throw Error(string(n));
     }
+    static string countedBits(Name n, const ScalarAlu& f, const string& x, const string& y) {
+        if (n == "s_ff1_i32_b64" || n == "s_ff0_i32_b64") {
+            auto inv = n == "s_ff0_i32_b64" ? "~" : "";
+            return format("({0}{1}!=0u?ctz({0}{1}):({0}{2}!=0u?32u+ctz({0}{2}):~0u))", inv, x,
+                          word(f.src[0], 1));
+        }
+        if (n == "s_bcnt1_i32_b64" || n == "s_bcnt0_i32_b64") {
+            auto ones = format("(popcount({})+popcount({}))", x, word(f.src[0], 1));
+            return n == "s_bcnt0_i32_b64" ? "64u-" + ones : ones;
+        }
+        return scalarBits(n, x, y, [&] { return operand(f.dst); });
+    }
+    bool scalarWithStatus(Name n, Operand dst, const string& x, const string& y) {
+        if (scalarExtremum(n)) {
+            lines += format("{{uint a={},b={};scc={};", x, y, preferFirst(n, "a", "b"));
+            store(dst, "scc?a:b");
+        } else if (n == "s_not_b32" || n == "s_bfe_i32" || n == "s_bfe_u32" || n == "s_ashr_i32") {
+            auto value = n == "s_ashr_i32" ? packedMath("v_ashrrev_i32", y, x, "")
+                                           : aluExpression(n, {x, y, ""});
+            lines += format("{{uint changed={};scc=changed!=0u;", value);
+            store(dst, "changed");
+        } else {
+            return false;
+        }
+        lines += "}\n";
+        return true;
+    }
     void scalarWord(Name n, const ScalarAlu& f) {
         auto x = operand(f.src[0]);
         auto y = f.src[1] ? operand(f.src[1]) : "";
-        auto expression = scalarBits(n, x, y, [&] { return operand(f.dst); });
+        auto expression = countedBits(n, f, x, y);
         if (!expression.empty()) {
             lines += format("{{uint changed={};", expression);
             store(f.dst, "changed");
@@ -3421,12 +5608,12 @@ struct Compute : DescriptorIndices {
         if (n.starts_with("s_cselect_") || n.starts_with("s_pack_")) {
             return selectOrPack(n, f, x, y);
         }
-        if (n == "s_not_b32" || n == "s_bfe_i32" || n == "s_bfe_u32") {
-            auto value = aluExpression(n, {x, y, ""});
-            lines += format("{{uint changed={};scc=changed!=0u;", value);
-            store(f.dst, "changed");
-            lines += "}\n";
+        if (scalarWithStatus(n, f.dst, x, y)) {
             return;
+        }
+        if (n == "s_abs_i32") {
+            // Negate in uint so INT_MIN wraps and SCC is untouched.
+            return store(f.dst, format("(as_type<int>({0})<0?0u-{0}:{0})", x));
         }
         if (n == "s_brev_b32") {
             return store(f.dst, "reverse_bits(" + x + ")");
@@ -3445,28 +5632,37 @@ struct Compute : DescriptorIndices {
             store(f.dst, word(f.src[0], k), k);
         }
     }
-    std::unordered_map<Value, uint32_t> literals;
-    void noteImmediate(const Operation& op, const ScalarAlu& f, Name n) {
-        if (!f.dst || f.dst.value == 125) {
-            return;
+    void andNotWriteExec(const ScalarAlu& f) {
+        // Unlike SAVEEXEC, both outputs receive the new mask. The source can alias SDST.
+        Operand exec{Operand::scalar, f.dst.words, 126};
+        lines += "{\n";
+        for (unsigned k = 0; k < f.dst.words; k++) {
+            lines += format("uint mask{}={}&~{};\n", k, word(f.src[0], k), operand(exec, k));
         }
-        if (n == "s_movk_i32") {
-            literals[lookup(op.writes, reg(f.dst))] = uint32_t(int16_t(f.immediate));
-            return;
+        for (unsigned k = 0; k < f.dst.words; k++) {
+            auto mask = format("mask{}", k);
+            store(f.dst, mask, k);
+            store(exec, mask, k);
         }
-        if (n != "s_mov_b32" && n != "s_brev_b32") {
-            return;
+        lines += "scc=" + any(exec) + ";}\n";
+    }
+    void trackScalar(const Operation& op, const ScalarAlu& f, Name n) {
+
+        if (!spillAddress.empty() && f.dst && f.dst.value != 125) {
+            spillCopy(op, f, n);
         }
-        auto x = literalMask(f.src[0]);
-        if (x) {
-            literals[lookup(op.writes, reg(f.dst))] =
-                n == "s_brev_b32" ? __builtin_bitreverse32(*x) : *x;
-        }
+        copyOrigins(op, pointers, indices, samplerSlots, dynamicSamplers);
+        propagateIndex(op, f);
     }
     void emit(const Operation& op, const ScalarAlu& f) {
         auto n = op.machine.name();
-        noteImmediate(op, f, n);
-        propagateIndex(op, f);
+        if (codeArithmetic(op, f, n)) {
+            return;
+        }
+        trackScalar(op, f, n);
+        if (n == "s_andn2_wrexec_b64" || n == "s_andn2_wrexec_b32") {
+            return andNotWriteExec(f);
+        }
         if (n == "s_barrier") {
             return synchronize();
         }
@@ -3492,14 +5688,23 @@ struct Compute : DescriptorIndices {
         }
         scalarImmediate(n, f);
     }
-    void split64(Operand dst, const string& expr) {
+    void split64(Operand dst, const string& expr, bool updateScc = false) {
         // Both input words must be captured before an overlapping write.
         lines += "{ulong pair=" + expr + ";\n";
         store(dst, "uint(pair)");
         store(dst, "uint(pair>>32u)", 1);
+        if (updateScc) {
+            lines += "scc=pair!=0ul;";
+        }
         lines += "}\n";
     }
     void scalarImmediate(Name n, const ScalarAlu& f) {
+        if (n == "s_lshl_b64" || n == "s_lshr_b64") {
+            auto value =
+                format("((ulong({})<<32u)|ulong({})){}({}&63u)", word(f.src[0], 1),
+                       operand(f.src[0]), n == "s_lshl_b64" ? "<<" : ">>", operand(f.src[1]));
+            return split64(f.dst, value, true);
+        }
         if (n == "s_bfm_b64") {
             return split64(f.dst, fieldMask64(operand(f.src[0]), operand(f.src[1])));
         }
@@ -3538,10 +5743,314 @@ struct Compute : DescriptorIndices {
         list.push_back(target);
         return list.size() - 1;
     }
+    // A computed heap offset is sampled at the scalar load, before any
+    // destination aliases its source. Its SSA identity follows SGPR copies.
+    string heapLocals;
+    std::unordered_map<Value, std::array<BufferBinding, 2>> descriptorChoices;
+    // lower.rs::heap_index: a sampler is a 16-byte heap record. Capture a
+    // lane-derived byte offset before its source SGPR can be overwritten.
+    void computeSamplerLoad(const Operation& op, const ScalarLoad& f) {
+        if (f.data.words != 4 || f.offset < 0) {
+            throw Error("sampler descriptor size");
+        }
+        auto id = lookup(op.writes, reg(f.data));
+        if (auto ix = uniformIndex(op, f.soffset)) {
+            dynamicSamplers[id] = {unsigned(f.offset), std::move(*ix)};
+        }
+        if (f.soffset.value == 125) {
+            samplerSlots[id] = format("{}u", f.offset >> 4);
+            return;
+        }
+        auto slot = format("samplerSlot{}", id);
+        heapLocals += format("uint {}=0u;\n", slot);
+        lines += format("{}=({}+{}u)>>4u;\n", slot, operand(f.soffset), f.offset);
+        samplerSlots[id] = slot;
+    }
+    void samplerJoin(const Merge& phi, std::span<const size_t> predecessors) {
+        if (phi.arguments.empty() || !samplerSlots.contains(phi.arguments.front())) {
+            return;
+        }
+        string choice;
+        for (size_t i = 0; i < phi.arguments.size(); ++i) {
+            auto it = samplerSlots.find(phi.arguments[i]);
+            if (it == samplerSlots.end()) {
+                return;
+            }
+            if (i + 1 < phi.arguments.size()) {
+                choice += format("previous=={}u?{}:", predecessors[i], it->second);
+            } else {
+                choice += it->second;
+            }
+        }
+        auto slot = format("samplerSlot{}", phi.result.value);
+        heapLocals += format("uint {}=0u;\n", slot);
+        lines += format("{}={};\n", slot, choice);
+        samplerSlots[phi.result.value] = slot;
+    }
+    // lower.rs uniform_heap_index: retain the selected incoming descriptor,
+    // not its register number (both arms normally load into the same SGPR).
+    void descriptorJoin(const Merge& phi, size_t first) {
+        if (phi.arguments.empty() || phi.result.reg >= 128) {
+            return;
+        }
+        // Multiple control-flow edges can carry independent loads of the same view.
+        if (phi.arguments.size() != 2) {
+            auto firstView = pointers.find(phi.arguments.front());
+            if (firstView != pointers.end() && std::ranges::all_of(phi.arguments, [&](Value v) {
+                    auto view = pointers.find(v);
+                    return view != pointers.end() && view->second == firstView->second;
+                })) {
+                pointers.emplace(phi.result.value, firstView->second);
+            }
+            return;
+        }
+        auto x = pointers.find(phi.arguments[0]);
+        auto y = pointers.find(phi.arguments[1]);
+        if (x == pointers.end() || y == pointers.end()) {
+            return;
+        }
+        auto a = x->second, b = y->second;
+        auto id = phi.result.value;
+        if (a == b) {
+            pointers[id] = a;
+        } else if (indexed(a) && indexed(b)) {
+            heapLocals += format("uint heapOffset{}=0u;\n", 129 + id);
+            lines += format("heapOffset{}=previous=={}u?heapOffset{}+{}u:heapOffset{}+{}u;\n",
+                            129 + id, first, a.index.user, a.offset, b.index.user, b.offset);
+            a.offset = 0;
+            a.index.user = 129 + id;
+            pointers[id] = a;
+        } else if (!indexed(a) && !indexed(b)) {
+            heapLocals += format("bool first{}=false;\n", id);
+            lines += format("first{}=previous=={}u;\n", id, first);
+            descriptorChoices[id] = {a, b};
+        }
+    }
+    static bool indexed(const BufferBinding& d) {
+        return d.heap && d.index.user > 128;
+    }
+    static string heapSlot(const BufferBinding& d) {
+        return format("((heapOffset{}+{}u)>>5u)", d.index.user, d.offset);
+    }
+    string bufferEntry(const BufferBinding& d) {
+        result.heapBuffers = true;
+        return format("heap->entries[min({},heap->header.x)]", heapSlot(d));
+    }
     void storeDescriptorRange(const ScalarLoad& f, BufferBinding& d) {
+        if (indexed(d)) {
+            auto entry = bufferEntry(d);
+            for (unsigned k = 0; k < 4; ++k) {
+                store(f.data, format("{}.descriptor[{}]", entry, k), k);
+            }
+            return;
+        }
         auto at = binding(result.buffers, d);
         for (unsigned k = 0; k < 4; k++) {
             store(f.data, format("ranges[{}][{}]", at * 2 + 1, k), k);
+        }
+    }
+    // Keep a compact provenance graph for dynamic heap indices. An SGPR may
+    // be overwritten by its own load, so use SSA values, never register numbers.
+    struct HeapRead {
+        unsigned buffer;
+        Value address;
+        unsigned offset;
+    };
+    static constexpr Value noAddress = UINT32_MAX;
+    std::unordered_map<Value, HeapRead> heapReads;
+    std::unordered_map<Value, Value> heapSources;
+    void rememberRead(const Operation& op, const ScalarLoad& f, unsigned buffer) {
+        if (f.offset < 0 || f.soffset.kind != Operand::scalar) {
+            return;
+        }
+        auto address = f.soffset.value == 125 ? noAddress : lookup(op.reads, reg(f.soffset));
+        for (unsigned i = 0; i < f.data.words; ++i) {
+            auto value = lookup(op.writes, reg(f.data) + i);
+            heapReads.emplace(value, HeapRead{buffer, address, unsigned(f.offset) + i * 4});
+        }
+    }
+    // Follow scalar SSA definitions back from each actual heap load. A missing
+    // definition, a different stride, or an extra consumer keeps HeapDrawScan.
+    std::unordered_map<Value, const Operation*> addressDefs;
+    const Operation* addressDef(Value id, Name name) const {
+        auto it = addressDefs.find(id);
+        if (it == addressDefs.end() || it->second->machine.name() != name) {
+            return nullptr;
+        }
+        return it->second;
+    }
+    static Value scalarInput(const Operation& op, Operand src) {
+        if (src.kind != Operand::scalar) {
+            return noAddress;
+        }
+        auto it = std::ranges::find(op.reads, src.value, &Binding::reg);
+        return it == op.reads.end() ? noAddress : it->value;
+    }
+    Value scalarBase(Value id, Name name, unsigned amount) const {
+        auto op = addressDef(id, name);
+        if (!op) {
+            return noAddress;
+        }
+        auto& alu = std::get<ScalarAlu>(op->fields);
+        if (name == "s_addk_i32") {
+            return alu.immediate == amount ? scalarInput(*op, alu.dst) : noAddress;
+        }
+        if (indexConstant(*op, alu.src[1]) != amount) {
+            return noAddress;
+        }
+        return scalarInput(*op, alu.src[0]);
+    }
+    Value addBase(Value id, unsigned amount) const {
+        auto base = scalarBase(id, "s_add_i32", amount);
+        return base != noAddress ? base : scalarBase(id, "s_addk_i32", amount);
+    }
+    const HeapRead* readAt(Value id) const {
+        auto it = heapReads.find(id);
+        return it == heapReads.end() ? nullptr : &it->second;
+    }
+    const HeapRead* heapIndexRead(Value offset) const {
+        return readAt(scalarBase(offset, "s_lshl_b32", 5));
+    }
+    // Two adjacent pointers in each record. The first selects its second
+    // texture when nonzero and falls back to the first. The other uses both.
+    bool listField(const HeapRead& field, unsigned word, unsigned at, unsigned records,
+                   Value record) const {
+        if (field.buffer != records || field.offset > at) {
+            return false;
+        }
+        auto pointer = readAt(addBase(field.address, at - field.offset));
+        return pointer && pointer->buffer == records && pointer->address == record &&
+               pointer->offset == word;
+    }
+    bool listFields(unsigned records, Value record) const {
+        unsigned fields = 0;
+        for (auto& [key, source] : heapSources) {
+            auto read = heapIndexRead(source);
+            if (!read) {
+                return false;
+            }
+            if (read->buffer == records && !read->offset && addBase(read->address, 40) == record) {
+                continue;
+            }
+            unsigned before = fields;
+            for (unsigned i = 0; i < 4; ++i) {
+                if (listField(*read, 4 * (i / 2), 924 + 4 * (i % 2), records, record)) {
+                    fields |= 1u << i;
+                }
+            }
+            if (before == fields) {
+                return false;
+            }
+        }
+        return fields == 15;
+    }
+    void recognizeList() {
+        for (auto& [record, source] : heapReads) {
+            if (source.offset || scalarBase(source.address, "s_lshl_b32", 2) == noAddress) {
+                continue;
+            }
+            auto first = heapIndexRead(heapSources.begin()->second);
+            if (first && listFields(first->buffer, record)) {
+                result.textureList = TextureList{
+                    result.buffers[first->buffer], result.buffers[source.buffer], 4, 0, 924, 928};
+                return;
+            }
+        }
+    }
+    std::optional<Value> comparedToZero(size_t block) const {
+        auto& body = values.bodies[block].operations;
+        if (body.empty() || body.back().machine.name() != "s_cbranch_scc1") {
+            return {};
+        }
+        auto cmp = addressDef(lookup(body.back().reads, condition), "s_cmp_eq_u32");
+        if (!cmp) {
+            return {};
+        }
+        auto& alu = std::get<ScalarAlu>(cmp->fields);
+        if (literalMask(alu.src[1]) != 0) {
+            return {};
+        }
+        return scalarInput(*cmp, alu.src[0]);
+    }
+    bool loopLimit(Value counter, Value limit) const {
+        for (auto& body : values.bodies) {
+            for (auto& phi : body.merges) {
+                if (phi.result.value == counter && phi.arguments.size() == 2) {
+                    return countedBackEdge(phi, limit);
+                }
+            }
+        }
+        return false;
+    }
+    bool countedBackEdge(const Merge& phi, Value limit) const {
+        auto init = addressDef(phi.arguments[0], "s_mov_b32");
+        if (!init || literalMask(std::get<ScalarAlu>(init->fields).src[0]) != 0 ||
+            addBase(phi.arguments[1], 1) != phi.result.value) {
+            return false;
+        }
+        for (auto& body : values.bodies) {
+            if (body.operations.empty() ||
+                body.operations.back().machine.name() != "s_cbranch_scc0") {
+                continue;
+            }
+            auto cmp = addressDef(lookup(body.operations.back().reads, condition), "s_cmp_eq_u32");
+            if (cmp && cmp->reads.size() == 2 && cmp->reads[0].value == phi.arguments[1] &&
+                cmp->reads[1].value == limit) {
+                return true;
+            }
+        }
+        return false;
+    }
+    void recognizeCounted() {
+        if (values.bodies.size() < 3 || heapSources.size() != 1) {
+            return;
+        }
+        auto gate = comparedToZero(0), limit = comparedToZero(1);
+        auto field = heapIndexRead(heapSources.begin()->second);
+        if (!gate || !limit || !field || field->offset != 12) {
+            return;
+        }
+        auto count = readAt(*limit);
+        auto counter = scalarBase(addBase(field->address, 128), "s_mul_i32", 144);
+        if (!count || count->offset || count->address != noAddress || !loopLimit(counter, *limit)) {
+            return;
+        }
+        auto root = scalarBase(*gate, "s_and_b32", 1);
+        auto input = std::ranges::find(values.inputs, root, &Binding::value);
+        if (input == values.inputs.end()) {
+            return;
+        }
+        for (auto& parameter : result.constants) {
+            unsigned word = unsigned(input->reg) - parameter.user;
+            if (word < parameter.words) {
+                result.textureReach = TextureReach{parameter.slot,
+                                                   word,
+                                                   1,
+                                                   result.buffers[count->buffer],
+                                                   result.buffers[field->buffer],
+                                                   144,
+                                                   140};
+                return;
+            }
+        }
+    }
+    void recognizeTexturePlan() {
+        if (stage.stage != Program::cs || heapSources.empty() || result.heapTextures.empty()) {
+            return;
+        }
+        for (auto& body : values.bodies) {
+            for (auto& op : body.operations) {
+                if (std::holds_alternative<ScalarAlu>(op.fields)) {
+                    for (auto w : op.writes) {
+                        addressDefs.emplace(w.value, &op);
+                    }
+                }
+            }
+        }
+        if (heapSources.size() == 1) {
+            recognizeCounted();
+        } else {
+            recognizeList();
         }
     }
     void loadDescriptor(const Operation& op, const ScalarLoad& f, BufferBinding& d) {
@@ -3549,57 +6058,475 @@ struct Compute : DescriptorIndices {
             throw Error("negative descriptor offset");
         }
         if (d.heap) {
-            auto ix = heapIndex(op, f);
-            d.index = std::move(ix.index);
+            if (auto ix = uniformIndex(op, f.soffset)) {
+                d.index = std::move(*ix);
+            } else {
+                d.index.user = 129 + lookup(op.writes, reg(f.data));
+                heapSources.emplace(d.index.user, lookup(op.reads, reg(f.soffset)));
+                heapLocals += format("uint heapOffset{}=0u;\n", d.index.user);
+                lines += format("heapOffset{}={};\n", d.index.user, operand(f.soffset));
+            }
         } else if (f.soffset.value != 125) {
             throw Error("dynamic scalar offset");
         }
         d.offset += f.offset;
     }
+    bool codeArithmetic(const Operation& op, const ScalarAlu& f, Name n) {
+        if (n == "s_getpc_b64") {
+            if (codeOffsets.empty()) {
+                findCodeAddresses(values);
+            }
+            auto next = op.machine.end();
+            store(f.dst, format("{}u", next));
+            store(f.dst, "0u", 1);
+            return true;
+        }
+        if (n == "s_subb_u32") {
+            lines += format("{{uint a={},b={},diff=a-b,total=diff-uint(scc);scc=a<b||total>diff;",
+                            operand(f.src[0]), operand(f.src[1]));
+            store(f.dst, "total");
+            lines += "}\n";
+            return true;
+        }
+        if (n == "s_addc_u32") {
+            lines += format("{{uint a={},b={},sum=a+b,total=sum+uint(scc);scc=sum<a||total<sum;",
+                            operand(f.src[0]), operand(f.src[1]));
+            store(f.dst, "total");
+            lines += "}\n";
+            return true;
+        }
+        return false;
+    }
+    void codeLoad(Operand dst, uint32_t base, const string& address) {
+        firstCodeByte = std::min(firstCodeByte, base & ~3u);
+        // Sample the address once, before overwriting an overlapping source.
+        lines += format("{{uint codeAddress={};\n", address);
+        for (unsigned k = 0; k < dst.words; ++k) {
+            store(dst, format("codeDword(codeAddress+{}u)", k * 4), k);
+        }
+        lines += "}\n";
+    }
+    bool codeScalarLoad(const Operation& op, const ScalarLoad& f) {
+        auto base = codeOffset(op, f.base);
+        if (!base || !op.machine.name().starts_with("s_load_dword")) {
+            return false;
+        }
+        auto offset = uint32_t(f.offset);
+        codeLoad(f.data, *base + offset,
+                 format("{}+{}+{}u", operand(f.base), operand(f.soffset), offset));
+        return true;
+    }
+    void emit(const Operation& op, const FlatAccess& f) {
+        auto n = op.machine.name();
+        if (f.lds) {
+            throw Error(string(n));
+        }
+        if (f.saddr.value == 125 && n.starts_with("global_load_dword")) {
+            if (auto base = codeOffset(op, f.addr)) {
+                auto offset = uint32_t(f.offset);
+                return codeLoad(f.dst, *base + offset, format("{}+{}u", operand(f.addr), offset));
+            }
+        }
+        if (n == "global_load_ushort" || n == "global_load_sshort" || n == "global_load_ubyte" ||
+            n == "global_load_sbyte") {
+            return globalSubword(n, f);
+        }
+        globalMemory(n, f);
+    }
+    static string globalAddress(const FlatAccess& f) {
+        bool scalar = f.saddr.value != 125;
+        auto base = scalar ? f.saddr : f.addr;
+        auto address = format("(ulong({})|(ulong({})<<32u))", operand(base), operand(base, 1));
+        if (scalar) {
+            address += "+ulong(" + operand(f.addr) + ")";
+        }
+        // lower.rs::global_address: add the unsigned lane offset and signed
+        // instruction offset before dropping the upper 16 non-address bits.
+        return format("(({}+{}ul)&0xfffffffffffful)", address, uint64_t(int64_t(f.offset)));
+    }
+    void globalAtomic(Name n, const FlatAccess& f) {
+        result.globalMemory = true;
+        result.globalWrites = true;
+        auto value = operand(f.data);
+        if (!f.cache.glc && (n == "global_atomic_fmin" || n == "global_atomic_fmax")) {
+            lines += format("if(active)guestAtomicBound(memoryMap,{},{},{});\n", globalAddress(f),
+                            value, n == "global_atomic_fmax");
+            return;
+        }
+        if (n != "global_atomic_add" && n != "global_atomic_sub") {
+            throw Error(string(n));
+        }
+        auto assign = f.cache.glc && f.dst ? operand(f.dst) + "=" : "";
+        lines += format("if(active){}guestAtomicAdd(memoryMap,{},{});\n", assign, globalAddress(f),
+                        n == "global_atomic_sub" ? "0u-" + value : value);
+    }
+    void globalSubword(Name n, const FlatAccess& f) {
+        // lower.rs::flat: the last byte of a dword can begin a halfword.
+        // Resolve its high byte independently across a 64 KiB page boundary.
+        result.globalMemory = true;
+        bool halfword = n.ends_with("short");
+        lines += format("if(active){{ulong base={};uint shift=uint(base&3ul)*8u;"
+                        "base&=~3ul;uint word=guestRead(memoryMap,base)>>shift;\n",
+                        globalAddress(f));
+        if (halfword) {
+            lines += "if(shift==24u)word|=guestRead(memoryMap,base+4ul)<<8u;\n";
+        }
+        store(f.dst, Emitter::subword("word", halfword ? 4 : 0, n.starts_with("global_load_s")));
+        lines += "}\n";
+    }
+    void globalMemory(Name n, const FlatAccess& f) {
+        if (n.starts_with("global_atomic_")) {
+            return globalAtomic(n, f);
+        }
+        bool load = n.starts_with("global_load_dword");
+        if (!load && !n.starts_with("global_store_dword")) {
+            throw Error(string(n));
+        }
+        result.globalMemory = true;
+        result.globalWrites |= !load;
+        // Sample both halves before overwriting an overlapping address VGPR.
+        lines += format("if(active){{ulong base={};\n", globalAddress(f));
+        auto data = load ? f.dst : f.data;
+        for (unsigned k = 0; k < data.words; ++k) {
+            if (load) {
+                store(data, format("guestRead(memoryMap,base+{}u)", k * 4), k);
+            } else {
+                lines += format("guestWrite(memoryMap,base+{}u,{});\n", k * 4, operand(data, k));
+            }
+        }
+        lines += "}\n";
+    }
+    // Match memory_entry and memory_tail: a wide operation can visit unrelated
+    // pool pages. Resolve each dword independently; a missing dword is null.
+    static constexpr auto guestMemory = R"(
+struct GuestSpan { ulong start, end; device uchar* bytes; };
+static_assert(sizeof(GuestSpan)==24,"guest span layout");
+device packed_uchar4* guestAddress(device const GuestSpan* spans,ulong address){
+    address&=0xfffffffffffful;
+    if(address>0xfffffffffcul)return nullptr;
+    ulong lo=1ul,hi=spans[0].start+1ul;
+    while(lo<hi){
+        ulong mid=lo+(hi-lo)/2ul;
+        if(address<spans[mid].start)hi=mid;
+        else if(address>=spans[mid].end)lo=mid+1ul;
+        else {
+            if(spans[mid].end-address<4ul||spans[mid].bytes==nullptr)return nullptr;
+            return reinterpret_cast<device packed_uchar4*>(spans[mid].bytes+(address-spans[mid].start));
+        }
+    }
+    return nullptr;
+}
+uint guestRead(device const GuestSpan* spans,ulong address){
+    device packed_uchar4* p=guestAddress(spans,address);
+    if(p==nullptr)return 0u;
+    return as_type<uint>(*p);
+}
+uint guestAtomicAdd(device const GuestSpan* spans,ulong address,uint word){
+    device packed_uchar4* p=guestAddress(spans,address);
+    if(p==nullptr||(address&3ul))return 0u;
+    return atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint*>(p),word,memory_order_relaxed);
+}
+// lower.rs global atomics: positive IEEE words compare as signed integers;
+// negative words compare in reversed unsigned order. The other update is neutral.
+void guestAtomicBound(device const GuestSpan* spans,ulong address,uint word,bool upper){
+    device packed_uchar4* p=guestAddress(spans,address);
+    if(p==nullptr||(address&3ul))return;
+    device atomic_int* s=reinterpret_cast<device atomic_int*>(p);
+    device atomic_uint* u=reinterpret_cast<device atomic_uint*>(p);
+    int x=as_type<int>(word);
+    if(upper){
+        atomic_fetch_max_explicit(s,x<0?as_type<int>(0x80000000u):x,memory_order_relaxed);
+        atomic_fetch_min_explicit(u,x<0?word:0xffffffffu,memory_order_relaxed);
+    }else{
+        atomic_fetch_min_explicit(s,x<0?0x7fffffff:x,memory_order_relaxed);
+        atomic_fetch_max_explicit(u,x<0?word:0u,memory_order_relaxed);
+    }
+}
+void guestWrite(device const GuestSpan* spans,ulong address,uint word){
+    device packed_uchar4* p=guestAddress(spans,address);
+    if(p!=nullptr)*p=as_type<packed_uchar4>(word);
+}
+)";
+
+    void loadSpillWord(const Operation& op, Operand dst, unsigned k, unsigned user) {
+        auto param = std::ranges::find_if(stage.roots, [&](const RootParameter& root) {
+            return root.user >= 16 && user >= root.user && user - root.user < root.words;
+        });
+        if (param == stage.roots.end()) {
+            // A wide load can extend into padding beyond the last argument.
+            return store(dst, "0u", k);
+        }
+        auto id = lookup(op.writes, reg(dst) + k);
+        if (param->type == 0) {
+            if (param->user >= 128 || param->words > 128u - param->user) {
+                throw Error("spilled constant register range");
+            }
+            if (std::ranges::find(result.constants, param->user, &RootParameter::user) ==
+                result.constants.end()) {
+                result.constants.push_back(*param);
+            }
+            indices[id] = {user};
+            return store(dst, format("roots[{}]", user), k);
+        }
+        if (param->type != 1 && param->type != 3) {
+            throw Error("unsupported spilled root");
+        }
+        // Descriptor addresses are symbolic; use the same direct/table
+        // binding as an ordinary root instead of exposing a host pointer.
+        pointers[id] = {false, 4u * (user - param->user), param->slot, param->type == 1};
+        store(dst, "0u", k);
+    }
+    bool spillLoad(const Operation& op, const ScalarLoad& f) {
+        if (spillAddress.empty() || !op.machine.name().starts_with("s_load_dword")) {
+            return false;
+        }
+        auto high = f.base;
+        ++high.value;
+        auto lo = spillAddress.find(scalarInput(op, f.base));
+        auto hi = spillAddress.find(scalarInput(op, high));
+        if (lo == spillAddress.end() || lo->second != SpillPart::low || hi == spillAddress.end() ||
+            hi->second == SpillPart::low) {
+            return false;
+        }
+        auto offset = scalarWordOf(op, f.soffset, 0).bits;
+        if (!offset) {
+            throw Error("computed offset into spilled roots");
+        }
+        auto first = (64u + uint32_t(f.offset) + *offset) / 4u;
+        for (unsigned k = 0; k < f.data.words; ++k) {
+            loadSpillWord(op, f.data, k, first + k);
+        }
+        return true;
+    }
+    bool memoryScalarLoad(const Operation& op, const ScalarLoad& f) {
+        if (!op.machine.name().starts_with("s_load_dword") || f.base.kind != Operand::scalar) {
+            return false;
+        }
+        auto base = scalarInput(op, f.base);
+        if (pointers.contains(base) || descriptorChoices.contains(base) ||
+            spillAddress.contains(base)) {
+            return false;
+        }
+        // lower.rs::memory_smem: snapshot the numeric pair before a load can
+        // replace it. The immediate is signed, the scalar offset unsigned.
+        result.globalMemory = true;
+        lines += format("{{ulong address=(ulong({})|(ulong({}&65535u)<<32u))+{}ul+ulong({});\n",
+                        operand(f.base), operand(f.base, 1), uint64_t(int64_t(f.offset)),
+                        operand(f.soffset));
+        for (unsigned k = 0; k < f.data.words; ++k) {
+            store(f.data, format("guestRead(memoryMap,address+{}u)", k * 4), k);
+        }
+        lines += "}\n";
+        return true;
+    }
     void emit(const Operation& op, const ScalarLoad& f) {
+        if (spillLoad(op, f) || codeScalarLoad(op, f) || memoryScalarLoad(op, f)) {
+            return;
+        }
         if (f.soffset.kind != Operand::scalar) {
             throw Error("dynamic scalar offset");
         }
         auto d = origin(op, f.base);
         auto n = op.machine.name();
         if (n.starts_with("s_load_dword")) {
-            if (d.samplerHeap) {
-                return samplerLoad(op, f);
-            }
-            loadDescriptor(op, f, d);
-            if (f.data.words == 4) {
-                storeDescriptorRange(f, d);
-            }
-            for (unsigned k = 0; k < f.data.words; k++) {
-                auto source = d;
-                source.offset += 4 * k;
-                pointers[lookup(op.writes, reg(f.data) + k)] = source;
-            }
-            return;
+            return loadView(op, f, d);
         }
         if (!n.starts_with("s_buffer_load_dword")) {
             throw Error(string(n));
         }
-        auto idx = binding(result.buffers, d);
-        indexFromBuffer(op, f, idx);
-        auto offset = f.soffset.value == 125 ? "0u" : operand(f.soffset);
+        scalarBuffer(op, f, d);
+    }
+    void loadView(const Operation& op, const ScalarLoad& f, BufferBinding d) {
+        if (d.samplerHeap) {
+            computeSamplerLoad(op, f);
+            samplerData(op, f, result,
+                        [&](unsigned k, const string& expr) { store(f.data, expr, k); });
+            return;
+        }
+        loadDescriptor(op, f, d);
+        if (f.data.words == 4) {
+            storeDescriptorRange(f, d);
+        }
         for (unsigned k = 0; k < f.data.words; k++) {
-            store(f.data,
-                  format("read32(b{0},ranges[2*{0}],({1}+{2}u))", idx, offset,
-                         unsigned(f.offset) + 4 * k),
-                  k);
+            auto source = d;
+            source.offset += 4 * k;
+            auto id = lookup(op.writes, reg(f.data) + k);
+            pointers[id] = source;
+            if (f.data.words >= 8 && wordReads.contains(id)) {
+                storeImageWord(f, d, k);
+            }
         }
     }
+    void storeImageWord(const ScalarLoad& f, BufferBinding source, unsigned k) {
+        source.offset += 32 * (k / 8);
+        ImageBinding image{source, 1, false, true};
+        string record;
+        if (indexed(source)) {
+            image.origin.index = {};
+            binding(result.heapTextures, image);
+            record = heapWords("textureHeap", heapSlot(source));
+        } else {
+            result.imageWords = true;
+            record = format("imageWords[{}]", imageSlot(image));
+        }
+        store(f.data, metadataExpr(record, k % 8), k);
+    }
+    void scalarBuffer(const Operation& op, const ScalarLoad& f, const BufferBinding& d) {
+        string source;
+        if (indexed(d)) {
+            source = format("{0}.bytes,{0}.range", bufferEntry(d));
+        } else {
+            auto idx = binding(result.buffers, d);
+            indexFromBuffer(op, f, idx);
+            rememberRead(op, f, idx);
+            source = format("b{0},ranges[2*{0}]", idx);
+        }
+        lines += format("{{uint byteOffset={}+{}u;\n", operand(f.soffset), unsigned(f.offset));
+        for (unsigned k = 0; k < f.data.words; k++) {
+            store(f.data, format("read32({},byteOffset+{}u)", source, 4 * k), k);
+        }
+        lines += "}\n";
+    }
+    void storeWords(const BufferAccess& f, unsigned at, const string& offset) {
+        // lower.rs rawBufferStore.i32: EXEC guards the store, not address
+        // generation on other lanes. Offsets and limits are view-relative.
+        lines += format("if(active){{ulong base={};\n", offset);
+        for (unsigned k = 0; k < f.data.words; ++k) {
+            lines += format("write32(b{0},ranges[2*{0}],base+{1}u,{2});\n", at, 4 * k,
+                            operand(f.data, k));
+        }
+        lines += "}\n";
+    }
+    void atomicBuffer(Name n, const BufferAccess& f, unsigned at, const string& offset) {
+        // lower.rs buffer atomics: the returned VGPR is the old value only
+        // for GLC, and compare-exchange takes (replacement, expected).
+        static const std::unordered_map<Name, unsigned> operations = {
+            {"buffer_atomic_add", 0},  {"buffer_atomic_or", 2},     {"buffer_atomic_smin", 4},
+            {"buffer_atomic_smax", 5}, {"buffer_atomic_umin", 6},   {"buffer_atomic_umax", 7},
+            {"buffer_atomic_swap", 8}, {"buffer_atomic_cmpswap", 9}};
+        auto op = operations.find(n);
+        if (op == operations.end()) {
+            throw Error(string(n));
+        }
+        auto value = operand(f.data);
+        auto expected = n == "buffer_atomic_cmpswap" ? operand(f.data, 1) : "0u";
+        auto assign = f.cache.glc ? value + "=" : "";
+        lines += format("if(active){0}atomic32(b{1},ranges[2*{1}],{2},{3},{4},{5}u);\n", assign, at,
+                        offset, value, expected, op->second);
+    }
+    void writeBuffer(Name n, const BufferAccess& f, unsigned at, const string& offset) {
+        result.writableBuffers |= uint64_t{1} << at;
+        if (n.starts_with("buffer_store_dword")) {
+            return storeWords(f, at, offset);
+        }
+        if (n == "buffer_store_short" || n == "buffer_store_byte") {
+            lines += format("if(active)writeSubword(b{0},ranges[2*{0}],{1},{2},{3}u);\n", at,
+                            offset, operand(f.data), n == "buffer_store_short" ? 2 : 1);
+            return;
+        }
+        if (n.starts_with("buffer_atomic_")) {
+            return atomicBuffer(n, f, at, offset);
+        }
+        if (!n.starts_with("buffer_store_format_")) {
+            throw Error(string(n));
+        }
+        bool zero = (f.soffset.kind == Operand::constant && f.soffset.value == 128) ||
+                    (f.soffset.kind == Operand::scalar && f.soffset.value == 125);
+        if (f.offen || f.offset || !zero) {
+            throw Error("a typed buffer store at an offset");
+        }
+        result.formatted |= uint64_t{1} << at;
+        // lower.rs: typed stores write a full element; channels missing
+        // from the opcode are zero. D16 packs two values per VGPR, low first.
+        bool d16 = n.contains("_d16_");
+        auto count = n.size() - n.rfind('_') - 1;
+        std::array<string, 4> words{"0u", "0u", "0u", "0u"};
+        for (unsigned i = 0; i < count; ++i) {
+            words.at(i) = d16 ? format("(({}>>{}u)&65535u)", operand(f.data, i / 2), 16 * (i % 2))
+                              : operand(f.data, i);
+        }
+        lines +=
+            format("if(active)storeFormat(b{0},ranges[2*{0}],{1},uint4({2},{3},{4},{5}),{6});\n",
+                   at, offset, words[0], words[1], words[2], words[3], d16);
+    }
+    void loadFormatted(Name n, const BufferAccess& f, unsigned at, const string& offset) {
+        result.formatted |= uint64_t{1} << at;
+        lines +=
+            format("if(active){{uint4 components=fetch(b{0},ranges[2*{0}],{1});\n", at, offset);
+        bool d16 = n.contains("_d16_");
+        if (d16) {
+            // Integer views supply raw low halves. Otherwise convert each
+            // float component to binary16 before packing the result.
+            lines += format("uint mode=ranges[2*{}].w>>16u;\n", at);
+            lines += "if(mode==1u||mode==2u)components&=65535u;else "
+                     "components=uint4(as_type<ushort4>(half4(as_type<float4>(components))));\n";
+        }
+        auto count = n.size() - n.rfind('_') - 1;
+        for (unsigned k = 0; k < f.data.words; ++k) {
+            unsigned lo = d16 ? 2 * k : k;
+            auto word = format("components[{}]", lo);
+            if (d16 && lo + 1 < count) {
+                word += format("|(components[{}]<<16u)", lo + 1);
+            }
+            store(f.data, word, k);
+        }
+        lines += "}\n";
+    }
+    // A selected descriptor may feed a buffer or an image. Branch at the
+    // access so the inactive target never receives a write or an atomic.
+    void withDescriptor(const Operation& op, Operand resource, const auto& access) {
+        auto id = lookup(op.reads, reg(resource));
+        auto pair = descriptorChoices.find(id);
+        if (pair == descriptorChoices.end()) {
+            return access(origin(op, resource));
+        }
+        lines += format("if(first{}){{\n", id);
+        access(pair->second[0]);
+        lines += "}else{\n";
+        access(pair->second[1]);
+        lines += "}\n";
+    }
     void emit(const Operation& op, const BufferAccess& f) {
-        auto n = op.machine.name();
-        if (f.lds || f.tfe || n.contains("_d16")) {
+        if (f.lds || f.tfe) {
             throw Error("buffer addressing mode");
         }
-        auto at = binding(result.buffers, origin(op, f.resource));
-        if (at >= 29) {
-            throw Error("Metal buffer limit");
+        withDescriptor(op, f.resource,
+                       [&](const BufferBinding& d) { boundBuffer(op.machine.name(), f, d); });
+    }
+    void boundBuffer(Name n, const BufferAccess& f, const BufferBinding& d) {
+        if (!indexed(d)) {
+            return accessBuffer(n, f, binding(result.buffers, d), d.direct);
         }
-        auto offset = bufferOffset(f, at, [&](Operand src) { return operand(src); });
+        // Reuse the exact same typed/raw access paths for indirect views.
+        auto entry = bufferEntry(d);
+        lines += format(
+            "{{device uchar* b0={0}.bytes;uint4 ranges[2]={{{0}.range,{0}.descriptor}};\n", entry);
+        auto writable = result.writableBuffers, formatted = result.formatted;
+        accessBuffer(n, f, 0);
+        result.heapBufferWrites |=
+            n.starts_with("buffer_store_") || n.starts_with("buffer_atomic_");
+        result.writableBuffers = writable;
+        result.formatted = formatted;
+        lines += "}\n";
+    }
+    void accessBuffer(Name n, const BufferAccess& f, unsigned at, bool direct = false) {
+        if (at >= 64) {
+            throw Error("compute buffer access mask limit");
+        }
+        auto offset = bufferOffset(
+            f, at, [&](Operand src) { return operand(src); }, direct && !n.contains("_format_"));
+        if (n.starts_with("buffer_store_") || n.starts_with("buffer_atomic_")) {
+            return writeBuffer(n, f, at, offset);
+        }
+        if (n.starts_with("buffer_load_format_")) {
+            return loadFormatted(n, f, at, offset);
+        }
+        if (n.contains("_d16")) {
+            throw Error("buffer addressing mode");
+        }
+        if (n == "buffer_load_ushort") {
+            return store(f.data, format("read16(b{0},ranges[2*{0}],{1})", at, offset));
+        }
         if (n.starts_with("buffer_load_dword")) {
             for (unsigned k = 0; k < f.data.words; k++) {
                 store(f.data, format("read32(b{0},ranges[2*{0}],{1}+{2}u)", at, offset, 4 * k), k);
@@ -3611,16 +6538,6 @@ struct Compute : DescriptorIndices {
             for (unsigned k = 0; k < f.data.words; k++) {
                 store(f.data, fields.channel(at, offset, k), k);
             }
-            return;
-        }
-        if (n.starts_with("buffer_load_format_")) {
-            lines +=
-                format("if(active){{uint4 components=fetch(b{0},ranges[2*{0}],{1});\n", at, offset);
-            for (unsigned k = 0; k < f.data.words; k++) {
-                store(f.data, format("components[{}]", k), k);
-            }
-            lines += "}\n";
-            result.formatted |= 1u << at;
             return;
         }
         throw Error(string(n));
@@ -3665,44 +6582,332 @@ struct Compute : DescriptorIndices {
         }
         return coordinates(f, sample);
     }
-    string imageValue(const Operation& op, const ImageAccess& f, unsigned tex,
+    string quadSample(const Operation& op, const ImageAccess& f, unsigned tex,
+                      const string& coords) {
+        auto [width, height, depth] = stage.threads;
+        bool tiled = (width == 8 && (height == 4 || height == 8) && depth == 1) ||
+                     (width == 4 && height == 4 && depth == 2);
+        // The reference only synthesizes gradients for tiled 2D groups.
+        if (stage.stage == Program::cs && height == 1 && depth == 1 && !f.unorm) {
+            return format("tex{}.sample(smp{},{})", tex,
+                          imageSampler(op, f, result, literals, lines), coords);
+        }
+        if (stage.stage != Program::cs || f.dim != 1 || !tiled) {
+            throw Error("image_sample");
+        }
+        // lower.rs: each 2x2 tile fits in one 32-lane host SIMD group. Shuffle
+        // before the active-lane guard so every lane supplies its coordinates.
+        auto id = op.machine.offset;
+        auto samp = imageSampler(op, f, result, literals, lines);
+        lines += format("float2 uv{}={};\n", id, coords);
+        if (f.unorm) {
+            lines += format("uv{0}/=float2(tex{1}.get_width(),tex{1}.get_height());\n", id, tex);
+        }
+        lines += format("ushort tile{0}=ushort(tid&{1}u);\n"
+                        "float2 origin{0}=simd_shuffle(uv{0},tile{0});\n"
+                        "float2 dx{0}=simd_shuffle(uv{0},ushort(tile{0}|1u))-origin{0};\n"
+                        "float2 dy{0}=simd_shuffle(uv{0},ushort(tile{0}|{2}u))-origin{0};\n",
+                        id, 31u & ~(width | 1u), width);
+        return format("tex{0}.sample(smp{1},uv{2},gradient2d(dx{2},dy{2}))", tex, samp, id);
+    }
+    string imageValue(const Operation& op, const ImageAccess& f, unsigned tex, unsigned dimension,
                       const string& coords) {
         auto n = op.machine.name();
+        if (n == "image_sample") {
+            return quadSample(op, f, tex, coords);
+        }
         if (comparisonSample(n) && n != "image_sample_c") {
-            return compareDepth(op, f, tex, sampler(result, literals, op, f.sampler),
-                                result.images[tex].dimension,
-                                [](Operand src) { return operand(src); });
+            return compareDepth(op, f, format("tex{}", tex),
+                                format("smp{}", imageSampler(op, f, result, literals, lines)),
+                                dimension, [](Operand src) { return operand(src); });
+        }
+        if (n == "image_load_mip") {
+            auto mip = component(f, f.dim == 5 ? 3 : f.dim + 1, false);
+            return format("tex{}.read({},{})", tex, coords, mip);
         }
         if (n == "image_load") {
             return format("tex{}.read({})", tex, coords);
         }
         if (gathers(n)) {
-            return gatherTexels(f, tex, sampler(result, literals, op, f.sampler), n.ends_with("_o"),
-                                [](Operand src) { return operand(src); });
+            return gatherTexels(f, tex, imageSampler(op, f, result, literals, lines),
+                                n.ends_with("_o"), [](Operand src) { return operand(src); });
         }
         if ((n != "image_sample_lz" && n != "image_sample_l") || f.unorm) {
             throw Error(string(n));
         }
-        auto samp = sampler(result, literals, op, f.sampler);
+        auto samp = imageSampler(op, f, result, literals, lines);
+        // Metal 1D textures have only the base level.
+        if (dimension == 0) {
+            return format("tex{}.sample(smp{},{})", tex, samp, coords);
+        }
         auto lod = n == "image_sample_lz" ? "0.0f" : component(f, f.dim >= 3 ? 3 : f.dim + 1, true);
         return format("tex{}.sample(smp{},{},level({}))", tex, samp, coords, lod);
     }
+    std::unordered_set<unsigned> readWrites;
+    unsigned imageSlot(ImageBinding image) {
+        if (image.sampled || image.atomic) {
+            return binding(result.images, image);
+        }
+        for (unsigned n = 0; n < result.images.size(); n++) {
+            auto& prev = result.images[n];
+            if (prev.sampled || prev.atomic || prev.origin != image.origin ||
+                prev.dimension != image.dimension) {
+                continue;
+            }
+            if (prev.writable != image.writable) {
+                prev.writable = true;
+                readWrites.insert(n);
+            }
+            return n;
+        }
+        return binding(result.images, image);
+    }
+    bool gatherLevels = false;
+    void gatherLevel(const Operation& op, const ImageAccess& f, unsigned n) {
+        // lower.rs gather_at_level: whole mip, normalized 2D coordinates,
+        // explicit signed texel offsets and transparent-black border.
+        if (f.dim != 1 || f.a16 || f.d16 || f.unorm || std::popcount(f.dmask) > 1) {
+            throw Error("explicit gather level mode");
+        }
+        auto slot = staticSampler(result, literals, op, f.sampler);
+        auto [a, b, c, d] = result.samplers[slot];
+        if ((a & 63u) != 54 ||
+            (a & ((7u << 9) | (1u << 15) | (1u << 19) | (1u << 27) | (3u << 29))) || (d >> 30) ||
+            (c & 0xfffff) || (b & 0xff0ff)) {
+            throw Error("explicit gather sampler");
+        }
+        unsigned start = op.machine.name().ends_with("_o");
+        auto lod = (c >> 26 & 3) ? format("clamp({},{}.0f,{}.0f)", component(f, start + 2, true),
+                                          b >> 8 & 15, b >> 20 & 15)
+                                 : "0.f";
+        auto offset = start ? component(f, 0, false) : "0u";
+        auto channel = f.dmask ? std::countr_zero(f.dmask) : 0;
+        gatherLevels = true;
+        lines +=
+            format("if(active){{float4 pixel=gatherLevel(tex{},float2({},{}),{},{},{}u);\n", n,
+                   component(f, start, true), component(f, start + 1, true), lod, offset, channel);
+        imageResults(f, true, "pixel", [&](unsigned k, const string& x) { store(f.data, x, k); });
+        lines += "}\n";
+    }
+    static constexpr auto levelReads = R"(
+int gatherFirst(float u,uint size){
+    uint x=as_type<uint>(clamp(isnan(u)?0.f:u,-2.f,2.f));
+    uint e=(x>>23u)&255u,m=(x&0x7fffffu)|(e!=0u?0x800000u:0u);
+    long p=long(m)*long(size);
+    uint shift=min(63u,141u-max(1u,e));
+    return int(((((x>>31u)!=0u?-p:p)>>shift)-255l)>>9u);
+}
+float4 gatherLevel(texture2d<float> tex,float2 uv,float lod,uint offset,uint channel){
+    uint mip=min(uint(lod),tex.get_num_mip_levels()-1u);
+    uint2 size=uint2(tex.get_width(mip),tex.get_height(mip));
+    int2 first=int2(gatherFirst(uv.x,size.x),gatherFirst(uv.y,size.y));
+    first+=int2(int(offset<<26u)>>26,int(offset<<18u)>>26);
+    float4 values=0.f;
+    for(uint i=0u;i<4u;++i){
+        uint2 pos=uint2(first+int2(int(i==1u||i==2u),int(i<2u)));
+        if(all(pos<size))values[i]=tex.read(pos,mip)[channel];
+    }
+    return values;
+}
+)";
+    void dimensions(const ImageAccess& f, unsigned n, unsigned kind) {
+        // lower.rs image_get_resinfo: the first address is a mip, not X.
+        // An absent dimension is one; only selected channels consume VGPRs.
+        auto tex = format("tex{}", n);
+        lines += format("if(active){{uint mip={};uint levels={}.get_num_mip_levels();",
+                        component(f, 0, false), tex);
+        auto size = [&](Name axis) { return format("(mip<levels?{}.get_{}(mip):0u)", tex, axis); };
+        std::array<string, 4> shape{size("width"), kind ? size("height") : "1u", "1u", "levels"};
+        if (kind == 2) {
+            shape[2] = size("depth");
+        } else if (kind == 5 || kind == ImageBinding::cubeArray) {
+            shape[2] = tex + ".get_array_size()";
+        }
+        unsigned dst = 0;
+        for (unsigned k = 0; k < 4; ++k) {
+            if ((f.dmask >> k) & 1u) {
+                store(f.data, shape[k], dst++);
+            }
+        }
+        lines += "}\n";
+    }
+    void atomicPixel(Name op, const ImageAccess& f, unsigned n, const string& coords, bool wide) {
+        if (f.d16 || !f.dmask || std::popcount(f.dmask) > 2) {
+            throw Error("image atomic data size");
+        }
+        auto low = operand(f.data);
+        if (wide) {
+            if (f.cache.glc || op != "image_atomic_umax") {
+                throw Error("wide image atomic result");
+            }
+            lines += format("if(active)tex{}.atomic_max({},ulong4(ulong({})|(ulong({})<<32u),"
+                            "0ul,0ul,0ul));\n",
+                            n, coords, low, operand(f.data, 1));
+            return;
+        }
+        auto call = format("tex{}.atomic_fetch_{}({},uint4({},0u,0u,0u))", n,
+                           imageAtomicFunction(op), coords, low);
+        lines += "if(active){";
+        if (f.cache.glc) {
+            store(f.data, call + ".x");
+        } else {
+            lines += call + ";";
+        }
+        lines += "}\n";
+    }
+    void imageOperation(const Operation& op, const ImageAccess& f, const ImageBinding& image,
+                        unsigned n) {
+        if (op.machine.name() == "image_gather4_l" || op.machine.name() == "image_gather4_l_o") {
+            return gatherLevel(op, f, n);
+        }
+        if (op.machine.name() == "image_get_resinfo") {
+            return dimensions(f, n, image.dimension);
+        }
+        bool gather = gathers(op.machine.name());
+        auto coords = computeAddress(image.dimension, f, gather, image.sampled);
+        if (image.atomic) {
+            return atomicPixel(op.machine.name(), f, n, coords, image.wideAtomic);
+        }
+        if (image.writable) {
+            return writePixels(f, n, coords);
+        }
+        auto pixel = imageValue(op, f, n, image.dimension, coords);
+        lines += format("if(active){{float4 pixel={};\n", pixel);
+        imageResults(f, gather, "pixel", [&](unsigned k, const string& x) { store(f.data, x, k); });
+        lines += "}\n";
+    }
+    // emit/lower/bvh.rs: one node per instruction. The guest shader owns
+    // traversal, including instances, the stack, and the triangle extent test.
+    static constexpr auto bvhNodes = R"(
+void bvhRead(device const GuestSpan* spans,ulong at,thread uint* words,uint count){
+    device packed_uchar4* head=guestAddress(spans,at);
+    if(head!=nullptr&&guestAddress(spans,at+4u*(count-1u))==head+(count-1u)){
+        for(uint i=0;i<count;++i)words[i]=as_type<uint>(head[i]);
+    }else{
+        for(uint i=0;i<count;++i)words[i]=guestRead(spans,at+4u*i);
+    }
+}
+void bvhOrder(thread uint4& child,thread float4& key,uint a,uint b){
+    if(child[a]==~0u||(child[b]!=~0u&&key[b]<key[a])){
+        uint id=child[a];child[a]=child[b];child[b]=id;
+        float distance=key[a];key[a]=key[b];key[b]=distance;
+    }
+}
+uint4 bvhBoxes(thread const uint* w,uint kind,float extent,float3 origin,float3 inv){
+    uint4 child(~0u);
+    float4 key(0.0f);
+    for(uint i=0;i<4u;++i){
+        float bounds[6];
+        for(uint j=0;j<6u;++j){
+            if(kind==4u)bounds[j]=float(as_type<half2>(w[4u+3u*i+j/2u])[j&1u]);
+            else bounds[j]=as_type<float>(w[4u+6u*i+j]);
+        }
+        float enter=0.0f,exitAt=INFINITY;
+        bool invalid=false;
+        for(uint axis=0;axis<3u;++axis){
+            float lo=bounds[axis]-origin[axis],hi=bounds[axis+3u]-origin[axis];
+            float a=lo*inv[axis],b=hi*inv[axis];
+            // A ray in the plane (0 * infinity) is unbounded on that side.
+            invalid|=(isnan(a)&&lo!=0.0f)||(isnan(b)&&hi!=0.0f);
+            float first=inv[axis]>=0.0f?a:b,last=inv[axis]>=0.0f?b:a;
+            if(first>enter)enter=first;
+            if(last<exitAt)exitAt=last;
+        }
+        if(extent<exitAt)exitAt=extent;
+        if(!invalid&&enter<=exitAt)child[i]=w[i];
+        key[i]=enter;
+    }
+    bvhOrder(child,key,0,2);bvhOrder(child,key,1,3);
+    bvhOrder(child,key,0,1);bvhOrder(child,key,2,3);bvhOrder(child,key,1,2);
+    return child;
+}
+float3 bvhProject(thread const uint* w,uint corner,float3 origin,uint3 axes,float3 shear){
+    uint i=3u*corner;
+    float3 p=as_type<float3>(uint3(w[i],w[i+1u],w[i+2u]))-origin;
+    float z=p[axes.z];
+    return float3(p[axes.x]-shear.x*z,p[axes.y]-shear.y*z,shear.z*z);
+}
+uint4 bvhTriangle(thread const uint* w,uint kind,float3 origin,float3 direction){
+    float3 d=abs(direction);
+    uint z=d.x>=d.y&&d.x>=d.z?0u:(!(d.x>=d.y)&&d.y>=d.z?1u:2u);
+    uint x=(z+1u)%3u,y=(z+2u)%3u;
+    uint3 axes=direction[z]<0.0f?uint3(y,x,z):uint3(x,y,z);
+    float3 shear=float3(direction[axes.x],direction[axes.y],1.0f)*(1.0f/direction[z]);
+    uint3 vertices=kind==0u?uint3(0,1,2):kind==1u?uint3(1,3,2):
+                   kind==2u?uint3(2,3,4):uint3(2,4,0);
+    float3 a=bvhProject(w,vertices.x,origin,axes,shear);
+    float3 b=bvhProject(w,vertices.y,origin,axes,shear);
+    float3 c=bvhProject(w,vertices.z,origin,axes,shear);
+    float u=c.x*b.y-c.y*b.x,v=a.x*c.y-a.y*c.x,t=b.x*a.y-b.y*a.x;
+    float det=u+(v+t),num=(u*a.z+v*b.z)+t*c.z;
+    bool inside=(u>=0&&v>=0&&t>=0)||(u<=0&&v<=0&&t<=0);
+    bool ahead=(det>0&&num>=0)||(det<0&&num<=0);
+    if(!inside||!ahead)return uint4(0x7f800000u,0x3f800000u,0u,0u);
+    uint id=w[15]>>(kind*8u);
+    float4 weights(u,v,t,0.0f);
+    return as_type<uint4>(float4(num,det,weights[id&3u],weights[(id>>2u)&3u]));
+}
+uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float extent,
+                   float3 origin,float3 direction,float3 inv){
+    uint kind=node.x&7u;
+    if(kind>=6u)return uint4(~0u);
+    ulong base=(ulong(desc.x)|(ulong(desc.y&255u)<<32u))<<8u;
+    ulong at=base+((ulong(node.x&~7u)|(ulong(node.y)<<32u))<<3u);
+    uint w[28];
+    bvhRead(spans,at,w,16u);
+    if(kind<4u)return bvhTriangle(w,kind,origin,direction);
+    if(kind==5u)bvhRead(spans,at+64ul,w+16,12u);
+    return bvhBoxes(w,kind,extent,origin,inv);
+}
+)";
+    bool usesBvh = false;
+    void intersectRay(const ImageAccess& f, bool wide) {
+        if (f.a16 || f.data.words != 4 || f.resource.kind != Operand::scalar) {
+            throw Error("unsupported BVH intersection operands");
+        }
+        usesBvh = true;
+        result.globalMemory = true;
+        unsigned start = wide ? 2 : 1;
+        auto vector = [&](unsigned i) {
+            return format("float3({},{},{})", component(f, i, true), component(f, i + 1, true),
+                          component(f, i + 2, true));
+        };
+        // The title builds a BVH descriptor in SGPRs, not an image view. The
+        // instruction returns four words which can alias the node and ray.
+        lines += format("if(active){{uint4 hit=bvhIntersect(memoryMap,uint2({},{}),uint2({},{}),"
+                        "{},{},{},{});\n",
+                        operand(f.resource), operand(f.resource, 1), component(f, 0, false),
+                        wide ? component(f, 1, false) : "0u", component(f, start, true),
+                        vector(start + 1), vector(start + 4), vector(start + 7));
+        for (unsigned k = 0; k < 4; ++k) {
+            lines += format("{}=hit[{}];\n", operand(f.data, k), k);
+        }
+        lines += "}\n";
+    }
     void emit(const Operation& op, const ImageAccess& f) {
+        if (!f.tfe && !f.lwe && op.machine.name().starts_with("image_bvh")) {
+            return intersectRay(f, op.machine.name() == "image_bvh64_intersect_ray");
+        }
         if (f.tfe || f.lwe || (f.dim > 3 && f.dim != 5)) {
             throw Error("image dimensions or format");
         }
-        bool storePixels = op.machine.name() == "image_store";
-        bool gather = gathers(op.machine.name());
-        bool sample = gather || op.machine.name().starts_with("image_sample");
-        auto kind = dimension(values, op, f);
-        auto n = binding(result.images, {origin(op, f.resource), kind, storePixels, sample,
-                                         comparisonSample(op.machine.name())});
-        auto coords = computeAddress(kind, f, gather, sample);
-        if (storePixels) {
-            return writePixels(f, n, coords);
+        auto n = op.machine.name();
+        auto dim = dimension(values, op, f);
+        bool atomic = n.starts_with("image_atomic_");
+        withDescriptor(op, f.resource, [&](const BufferBinding& d) {
+            boundImage(op, f,
+                       {d, dim, atomic || n == "image_store",
+                        n.starts_with("image_gather4") || n.starts_with("image_sample"),
+                        comparisonSample(n), atomic, atomic && std::popcount(f.dmask) == 2});
+        });
+    }
+    void boundImage(const Operation& op, const ImageAccess& f, const ImageBinding& image) {
+        if (!indexed(image.origin)) {
+            return imageOperation(op, f, image, imageSlot(image));
         }
-        lines += format("if(active){{float4 pixel={};\n", imageValue(op, f, n, coords));
-        imageResults(f, gather, "pixel", [&](unsigned k, const string& x) { store(f.data, x, k); });
+        binding(result.heapTextures, image);
+        lines += format("{{auto tex0={};\n", heapTexture(image, heapSlot(image.origin)));
+        imageOperation(op, f, image, 0);
         lines += "}\n";
     }
     void writePixels(const ImageAccess& f, unsigned n, const string& coords) {
@@ -3743,6 +6948,10 @@ struct Compute : DescriptorIndices {
         }
         throw Error(string(n));
     }
+    const RasterWidths* link = nullptr;
+    unsigned outputWidth(unsigned row) const {
+        return link ? link->at(row) : 4;
+    }
     bool exportedPosition = false, exportedPrimitive = false;
     unsigned halfRows = 0;
     void meshHalf(const Export& f, const ParameterOutput& out) {
@@ -3760,6 +6969,9 @@ struct Compute : DescriptorIndices {
                 continue;
             }
             auto row = (slot - 1) / 4, col = (slot - 1) % 4;
+            if (col >= outputWidth(row)) {
+                continue;
+            }
             result.parameters |= 1u << row;
             halfRows |= 1u << row;
             lines += format("if(active)corner.p{}[{}]=as_type<half2>({})[{}];\n", row, col,
@@ -3779,8 +6991,10 @@ struct Compute : DescriptorIndices {
         if (it->flags & 1) {
             return meshHalf(f, *it);
         }
-        result.parameters |= 1u << it->row;
-        outputComponents(f, format("p{}", it->row));
+        if (auto width = outputWidth(it->row)) {
+            result.parameters |= 1u << it->row;
+            outputComponents(f, format("p{}", it->row), width);
+        }
     }
     void clipDistances(const Export& f, unsigned start) {
         auto mask = stage.mesh.clip & 255u;
@@ -3817,8 +7031,8 @@ struct Compute : DescriptorIndices {
         lines += "if(active)emitVertex=true;\n";
         outputComponents(f, "position");
     }
-    void outputComponents(const Export& f, const string& name) {
-        for (unsigned k = 0; k < 4; k++) {
+    void outputComponents(const Export& f, const string& name, unsigned width = 4) {
+        for (unsigned k = 0; k < width; k++) {
             if (f.src[k]) {
                 lines += format("if(active)corner.{}[{}]={};\n", name, k, real(operand(f.src[k])));
             }
@@ -3834,8 +7048,8 @@ struct Compute : DescriptorIndices {
         }
         for (unsigned k = 0; k < 32; k++) {
             if (result.parameters & (1u << k)) {
-                decl += format("{1}4 p{0} [[user(locn{0})]];\n", k,
-                               halfRows & (1u << k) ? "half" : "float");
+                decl += format("{1}{2} p{0} [[user(locn{0})]];\n", k,
+                               halfRows & (1u << k) ? "half" : "float", outputWidth(k));
             }
         }
         decl +=
@@ -3851,6 +7065,13 @@ struct Compute : DescriptorIndices {
         };
         if (!std::ranges::contains(op.writes, input, &Binding::reg)) {
             return false;
+        }
+        if (auto* f = std::get_if<ImageAccess>(&op.fields)) {
+            // The old destination exists only to preserve inactive lanes.
+            // Coordinates, unlike that retained value, are real inputs.
+            auto n = op.machine.name();
+            bool load = n.starts_with("image_sample") || n.starts_with("image_load") || gathers(n);
+            return load && reads(f->data) && !std::ranges::any_of(f->addr, reads);
         }
         if (auto* f = std::get_if<BufferAccess>(&op.fields)) {
             return reads(f->data) && !reads(f->addr) && op.machine.name().contains("_load_");
@@ -3921,6 +7142,14 @@ struct Compute : DescriptorIndices {
         const auto& block = values.flow.blocks.at(index);
         auto& ops = values.bodies.at(index).operations;
         lines += format("case {}u:{{\n", index);
+        if (!block.predecessors.empty()) {
+            for (auto& phi : values.bodies[index].merges) {
+                joins[phi.result.value] = &phi;
+                constantJoin(phi, literals);
+                samplerJoin(phi, block.predecessors);
+                descriptorJoin(phi, block.predecessors.front());
+            }
+        }
         for (auto& op : ops) {
             std::visit([&](auto& f) { emit(op, f); }, op.fields);
             if (std::ranges::any_of(op.writes,
@@ -3937,16 +7166,65 @@ struct Compute : DescriptorIndices {
             }
             break;
         case Block::jump:
-            lines += format("pc={}u;break;\n", block.targets[0]);
+            lines += format("previous={}u;pc={}u;break;\n", index, block.targets[0]);
             break;
         case Block::branch:
-            lines += format("pc=({})?{}u:{}u;break;\n", conditionFor(ops.back().machine.name()),
-                            block.targets[0], block.targets[1]);
+            lines +=
+                format("previous={}u;pc=({})?{}u:{}u;break;\n", index,
+                       conditionFor(ops.back().machine.name()), block.targets[0], block.targets[1]);
             break;
         case Block::indirect:
             throw Error("indirect compute branch");
         }
         lines += "}\n";
+    }
+    void appendBufferParameters(string& signature) const {
+        if (result.imageWords) {
+            signature += ",device const uint4* imageWords [[buffer(23)]]";
+        }
+        if (result.heapSamplers) {
+            signature += ",device const SamplerHeap* samplerHeap [[buffer(25)]]";
+        }
+        if (result.globalMemory) {
+            signature += ",device const GuestSpan* memoryMap [[buffer(26)]]";
+        }
+        if (!result.heapTextures.empty()) {
+            signature += textureParameter;
+        }
+        if (result.heapBuffers) {
+            signature += ",device const BufferHeap* heap [[buffer(29)]]";
+        }
+        if (!result.constants.empty()) {
+            signature += ",constant uint* roots [[buffer(28)]]";
+        }
+        if (result.bufferTable) {
+            signature += ",device const BufferEntry* views [[buffer(24)]]";
+            return;
+        }
+        for (size_t i = 0; i < result.buffers.size(); i++) {
+            auto access = (result.writableBuffers >> i) & 1u ? "" : "const ";
+            signature += format(",device {1}uchar* b{0} [[buffer({0})]]", i, access);
+        }
+        if (!result.buffers.empty()) {
+            signature += ",constant uint4* ranges [[buffer(30)]]";
+        }
+    }
+    void appendImageParameters(string& signature) const {
+        for (size_t i = 0; i < result.images.size(); i++) {
+            auto& target = result.images[i];
+            auto kind = textureDeclaration(target);
+            if (target.atomic) {
+                auto type = target.wideAtomic ? "ulong" : "uint";
+                signature +=
+                    format(",{}<{},access::read_write> tex{} [[texture({})]]", kind, type, i, i);
+                continue;
+            }
+            auto access = readWrites.contains(i) ? "read_write"
+                          : target.writable      ? "write"
+                          : target.sampled       ? "sample"
+                                                 : "read";
+            signature += format(",{}<float,access::{}> tex{} [[texture({})]]", kind, access, i, i);
+        }
     }
     string parameters() const {
         string signature = stage.stage == Program::ms
@@ -3956,22 +7234,12 @@ struct Compute : DescriptorIndices {
                                  "[[threadgroup_position_in_grid]], uint tid "
                                  "[[thread_index_in_threadgroup]], uint3 "
                                  "groupSize [[threads_per_threadgroup]]";
-        for (size_t i = 0; i < result.buffers.size(); i++) {
-            signature += format(",device const uchar* b{0} [[buffer({0})]]", i);
-        }
-        if (!result.constants.empty()) {
-            signature += ",constant uint* roots [[buffer(28)]]";
-        }
-        if (!result.buffers.empty()) {
-            signature += ",constant uint4* ranges [[buffer(30)]]";
-        }
-        for (size_t i = 0; i < result.images.size(); i++) {
-            auto& target = result.images[i];
-            auto kind = textureDeclaration(target);
-            auto access = target.writable ? "write" : target.sampled ? "sample" : "read";
-            signature += format(",{}<float,access::{}> tex{} [[texture({})]]", kind, access, i, i);
-        }
+        appendBufferParameters(signature);
+        appendImageParameters(signature);
         signature += samplerArguments(result);
+        if (result.heapSamplers) {
+            signature = samplerTypes + signature;
+        }
         return signature + "){\n";
     }
     void indexRoot(const RootParameter& root) {
@@ -4033,8 +7301,10 @@ struct Compute : DescriptorIndices {
     }
     void prepare() {
         collectConstants(result, values, stage.roots);
+        prepareSpill();
         prepareRoots();
-        lines = "uint s[128]={},v[256]={},hw[22]={};bool scc=false;\n";
+        inspectImageSources();
+        lines = "uint s[128]={},v[256]={},hw[22]={},previous=0u;bool scc=false;\n";
         if (stage.stage == Program::ms) {
             lines += meshSetup();
         } else {
@@ -4094,21 +7364,63 @@ struct Compute : DescriptorIndices {
             lines += "uint pc=0;while(true){switch(pc){\n";
         }
     }
+    unsigned directBufferLimit() const {
+        if (result.imageWords) {
+            return 23;
+        }
+        if (result.heapSamplers) {
+            return 25;
+        }
+        if (result.globalMemory) {
+            return 26;
+        }
+        if (!result.heapTextures.empty()) {
+            return 27;
+        }
+        return result.constants.empty() ? 29 : 28;
+    }
+    void validateBindings() {
+        if (result.buffers.size() > 64 || result.images.size() > 128) {
+            throw Error("compute binding limit");
+        }
+        result.bufferTable = result.buffers.size() > directBufferLimit();
+        if (result.bufferTable && stage.stage != Program::cs) {
+            throw Error("mesh buffer binding limit");
+        }
+    }
     MetalProgram run() {
+        trackWords(values);
         prepare();
         for (auto i : values.flow.order) {
             body(i);
         }
-        if (result.buffers.size() > (result.constants.empty() ? 29 : 28) ||
-            result.images.size() > 128) {
-            throw Error("compute binding limit");
-        }
+        recognizeTexturePlan();
+        validateBindings();
         result.source = R"(#include <metal_stdlib>
 using namespace metal;
 )";
         result.source += byteLoads;
+        if (result.globalMemory) {
+            result.source += guestMemory;
+        }
+        if (usesBvh) {
+            result.source += bvhNodes;
+        }
+        result.source += codeTable(stage.code);
         result.source += formattedLoads;
-        result.source += parameters() + lines;
+        if (result.writableBuffers || result.heapBufferWrites) {
+            result.source += bufferWrites;
+        }
+        if (result.heapBuffers || result.bufferTable) {
+            result.source += bufferTypes;
+        }
+        if (!result.heapTextures.empty()) {
+            result.source += textureTable;
+        }
+        if (gatherLevels) {
+            result.source += levelReads;
+        }
+        result.source += parameters() + bufferAliases(result) + heapLocals + lines;
         if (scheduled) {
             result.source += scheduler();
             if (stage.stage == Program::ms) {
@@ -4151,20 +7463,28 @@ bool earlyDepthEnabled() {
     }();
     return enabled;
 }
-MetalProgram computeProgram(const Program& stage, const RegisterValues& values) {
-    return Compute(stage, values).run();
+MetalProgram computeProgram(const Program& stage, const RegisterValues& values,
+                            const RasterWidths* link) {
+    Compute emit(stage, values);
+    emit.link = link;
+    return emit.run();
 }
 MetalProgram metalProgram(Program::Stage stage, const RegisterValues& values,
                           std::span<const RootParameter> roots, uint32_t pixelAddress,
                           std::span<const VertexAttribute> attributes,
                           std::span<const PixelInput> pixels, uint32_t depthControl,
-                          bool enableEarlyDepth, bool quadMask) {
+                          bool enableEarlyDepth, bool quadMask,
+                          std::span<const ParameterOutput> outputs, RasterWidths* link,
+                          Bytes code) {
     if (stage != Program::vs && stage != Program::ps) {
         throw Error("unsupported Metal stage");
     }
     Emitter emit{stage, values, roots};
+    emit.stageCode = code;
     emit.vertexInputs(attributes);
     emit.pixelLayout = pixels;
+    emit.link = link;
+    emit.outputLayout = outputs;
     if (stage == Program::ps) {
         emit.pixelInputs(pixelAddress);
         // DB_SHADER_CONTROL: early tests can change coverage or conflict

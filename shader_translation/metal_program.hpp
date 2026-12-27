@@ -63,6 +63,8 @@ struct ImageBinding {
     bool writable;
     bool sampled = false;
     bool comparison = false;
+    bool atomic = false;
+    bool wideAtomic = false;
     bool operator==(const ImageBinding&) const = default;
 };
 struct StaticSampler {
@@ -89,6 +91,19 @@ struct LoopBinding {
     ImageBinding image;
     std::optional<DescriptorPath> nextLimit{};
 };
+// A root-enabled counted loop reads one heap index per record. Buffer offsets
+// and the record stride are bytes; word selects a 32-bit root constant.
+struct TextureReach {
+    unsigned slot, word, mask;
+    BufferBinding count, records;
+    unsigned stride, offset;
+};
+// indices[offset + i*stride] supplies a byte offset into records. The two
+// record pointers there lead to texture indices at firstField/secondField.
+struct TextureList {
+    BufferBinding records, indices;
+    unsigned stride, offset, firstField, secondField;
+};
 struct MetalProgram {
     std::vector<BufferBinding> buffers;
     std::vector<ImageBinding> images;
@@ -100,7 +115,32 @@ struct MetalProgram {
     unsigned groupsPerDispatch = 1;
     uint16_t comparisonSamplers = 0;
     bool quadSampleMask = false;
-    uint32_t attributes = 0, parameters = 0, targets = 0, formatted = 0;
+    uint32_t attributes = 0, parameters = 0, targets = 0;
+    // Access belongs to the slot, not the descriptor identity: a UAV may be
+    // both loaded and stored through the same buffer argument.
+    uint64_t formatted = 0, writableBuffers = 0;
+    // Large compute layouts bind their views in program order through a
+    // headerless array of 48-byte BufferEntry records at buffer(24).
+    bool bufferTable = false;
+    // Device-indexed views at buffer(29): a uint4 count header followed by
+    // {GPU address, padding, uint4 range, uint4 descriptor} per heap slot.
+    bool heapBuffers = false;
+    bool heapBufferWrites = false;
+    // Guest VA ranges in buffer(26): count in header.x, followed by sorted
+    // {guest start, guest end (exclusive), GPU address} 64-bit triples.
+    bool globalMemory = false;
+    bool globalWrites = false;
+    // Runtime sampler lookups use buffer(25): uint4 count header, then one
+    // GPUResourceID per 16-byte guest descriptor and a final fallback slot.
+    bool heapSamplers = false;
+    // Guest-visible descriptor dwords, separate from Metal resource IDs.
+    // Direct image words use one uint4 per image at buffer(23). For sampler
+    // slots header.y at buffer(25) gives the byte offset to their uint4s.
+    bool imageWords = false, samplerWords = false;
+    // Runtime texture lookups share a GPUResourceID array in buffer(27).
+    std::vector<ImageBinding> heapTextures;
+    std::optional<TextureReach> textureReach{};
+    std::optional<TextureList> textureList{};
 };
 constexpr uint32_t quadMask(uint64_t samples) {
     uint32_t bits = 0;
@@ -111,10 +151,16 @@ constexpr uint32_t quadMask(uint64_t samples) {
 }
 bool quadMaskEnabled();
 bool earlyDepthEnabled();
-MetalProgram computeProgram(const Program& stage, const RegisterValues& values);
+// Shared by the two stages of an oversized mesh pipeline. Each entry is
+// the width required by the actual pixel reads of a signature row.
+using RasterWidths = std::array<unsigned, 32>;
+MetalProgram computeProgram(const Program& stage, const RegisterValues& values,
+                            const RasterWidths* link = nullptr);
 MetalProgram metalProgram(Program::Stage stage, const RegisterValues& values,
                           std::span<const RootParameter> roots = {}, uint32_t pixelAddress = 0,
                           std::span<const VertexAttribute> attributes = {},
                           std::span<const PixelInput> pixels = {}, uint32_t depthControl = 0,
-                          bool enableEarlyDepth = false, bool quadMask = quadMaskEnabled());
+                          bool enableEarlyDepth = false, bool quadMask = quadMaskEnabled(),
+                          std::span<const ParameterOutput> outputs = {},
+                          RasterWidths* link = nullptr, Bytes code = {});
 } // namespace martini::shader
