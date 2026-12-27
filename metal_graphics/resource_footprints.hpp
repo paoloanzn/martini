@@ -29,11 +29,20 @@ struct PlaneLayout {
     uint32_t bytes, standard, packed;
     MipLayout levels[15];
 };
+struct ResidentMips {
+    uint32_t first;
+    uint64_t bytes;
+};
 struct TextureLayout {
     uint64_t size, alignment;
     uint32_t levels, count;
     PlaneLayout planes[4];
     uint32_t dimension;
+
+    // Relative to the original guest base. Only sampled placed views may omit
+    // levels; resource objects, GPU writes and copies require the whole chain.
+    uint64_t bytesFrom(uint32_t first) const;
+    ResidentMips residentMips(uint32_t firstShown) const;
 };
 static_assert(sizeof(MipLayout) == 0x70 && sizeof(PlaneLayout) == 0x6c8 &&
               sizeof(TextureLayout) == 0x1b40);

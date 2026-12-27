@@ -304,6 +304,27 @@ bool textureLayout(const ResourceDesc& desc, TextureLayout& out) {
     out = {};
     return mipCount(desc) <= 15 && texture(desc, &out).alignment;
 }
+uint64_t TextureLayout::bytesFrom(uint32_t first) const {
+    // Each array slice and each volume slab contains its own chain. A prefix
+    // of the allocation cannot remove the fine levels from every chain.
+    const auto& plane = planes[0];
+    if (!first || first >= levels || count != 1 || dimension == 4 ||
+        plane.sliceSize != plane.size || plane.levels[0].samples != 1) {
+        return size;
+    }
+    // Standard mips are contiguous, smallest first. Packed mips share the
+    // initial tile; their individual offsets are not allocation boundaries.
+    const auto& mip = plane.levels[first];
+    return std::min(size, mip.tail ? plane.alignment : mip.offset + mip.sliceSize);
+}
+ResidentMips TextureLayout::residentMips(uint32_t firstShown) const {
+    if (!levels) {
+        return {0, size};
+    }
+    auto first = std::min({firstShown, planes[0].standard, levels - 1});
+    auto bytes = bytesFrom(first);
+    return {bytes == size ? 0u : first, bytes};
+}
 uint32_t mipCount(const ResourceDesc& d) {
     if (d.mips) {
         return d.mips;
