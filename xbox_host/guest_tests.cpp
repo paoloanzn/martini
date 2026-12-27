@@ -3736,6 +3736,24 @@ void testBitStrings(xbox::Host& host) {
     check(host.invoke(0x2400, std::array{pointer}).value().r[0] == 1ULL << 56, "movbe");
     check(host.invoke(0x2410, std::array<uint64_t, 1>{0x8000}).value().r[0] == 0xffff8000, "cwde");
 }
+extern "C" const GuestEntry simd[31];
+void testVectorInputs(xbox::Host& host) {
+    host.attach(simd);
+    uint64_t rhs[4]{7, 0, 0, 0};
+    auto op = [&](uint32_t rva) {
+        std::array<uint64_t, 3> args{reinterpret_cast<uint64_t>(rhs), UINT64_MAX, 7};
+        return host.invoke(rva, args, 6).value().x[0].q[0];
+    };
+    check(op(0x2970) == UINT64_MAX && op(0x2980) == UINT64_MAX, "signed min and unsigned max");
+    check(op(0x2990) == 7 && op(0x29a0) == 7, "unsigned min and signed max from memory");
+    auto convert = [&](uint32_t rva, auto value) {
+        return host.invoke(rva, std::array{reinterpret_cast<uint64_t>(&value)}).value().r[0];
+    };
+    check(convert(0x29b0, -3.75) == uint64_t(-3) && convert(0x29c0, -3.5) == uint64_t(-4),
+          "memory double truncation and rounding");
+    check(convert(0x29d0, -3.75f) == uint32_t(-3) && convert(0x29e0, 2.5f) == 2,
+          "memory float zero extension and ties to even");
+}
 void testVector(xbox::Host& host) {
     host.attach(lanes);
     auto run = [&](uint32_t rva, uint64_t a, uint64_t b = 0, uint64_t mask = 0) {
@@ -3814,6 +3832,7 @@ void testExecution() {
     check(division.r[0] == uint64_t(-5) && division.r[2] == uint64_t(-1), "integer division");
     check(!host.invoke(0x1800, std::array<uint64_t, 2>{8, 0}), "division by zero");
     testVector(host);
+    testVectorInputs(host);
     testAtomics(host);
     auto fused =
         host.invoke(0x1c00, std::array<uint64_t, 3>{floats[0], floats[1], floats[0]}, 7).value();
