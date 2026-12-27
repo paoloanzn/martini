@@ -102,7 +102,7 @@ class StandardStreams {
     }
     static int flush(Stream* p) {
         if (!p) {
-            return flush(stream(1)) | flush(stream(2));
+            return flushAll();
         }
         return withFile(p, EOF, std::fflush);
     }
@@ -339,6 +339,26 @@ class StandardStreams {
     }
 
   public:
+    static int flushAll() {
+        auto& self = current();
+        std::vector<Stream*> pending{stream(1), stream(2)};
+        {
+            // Records live for the host lifetime. Never hold the registry lock
+            // across a stream lock or a potentially blocking write.
+            std::scoped_lock guard(self.handles_);
+            for (auto& [file, id] : self.numbers_) {
+                pending.push_back(file);
+            }
+        }
+        int result = 0;
+        for (auto* p : pending) {
+            std::scoped_lock guard(p->lock);
+            if (descriptor(p) >= 0 && p->file && std::fflush(p->file)) {
+                result = EOF;
+            }
+        }
+        return result;
+    }
     ~StandardStreams() {
         for (auto& [id, p] : files_) {
             if (p->file) {
@@ -362,6 +382,8 @@ class StandardStreams {
         host.bind("fputc", "wi>w", put);
         host.bind("fputs", "ii>w", puts);
         host.bind("fflush", "i>w", flush);
+        host.bind("_fflush_nolock", "i>w", flush);
+        host.bind("_flushall", ">w", flushAll);
         host.bind("ferror", "i>w", +[](Stream* p) { return withFile(p, 1, std::ferror); });
         host.bind("fgetc", "i>w", +[](Stream* p) { return withFile(p, EOF, std::fgetc); });
         host.bind(
@@ -370,6 +392,9 @@ class StandardStreams {
             });
     }
 };
+void flushGuestStreams() {
+    StandardStreams::flushAll();
+}
 std::shared_ptr<StandardStreams> bindStreams(Host& host) {
     return std::make_shared<StandardStreams>(host);
 }
