@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,6 +39,14 @@ enum {
     GUEST_PARITY = 16,
     GUEST_AUXILIARY = 32
 };
+static inline unsigned guest_pack_flags(unsigned flags) {
+    return 0x202u | (flags & 1) | ((flags & 6) << 5) | ((flags & 8) << 8) | ((flags & 16) >> 2) |
+           ((flags & 32) >> 1);
+}
+static inline unsigned guest_unpack_flags(uint64_t image) {
+    return (image & 1) | ((image >> 5) & 6) | ((image >> 8) & 8) | ((image << 2) & 16) |
+           ((image << 1) & 32);
+}
 // CPUID as exposed by the reference host. Register order here is EAX/EBX/ECX/EDX.
 typedef struct {
     uint32_t leaf, sub, values[4];

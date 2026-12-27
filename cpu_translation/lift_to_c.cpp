@@ -891,33 +891,48 @@ struct Emitter {
         }
         return systemOperation();
     }
-    string scanString() const {
-        auto width = ins.op.operand_width;
-        auto step = format("a=(uint{0}_t)c->r[0];b=guest_load(c->r[7],{0});c->r[7]+={1};flags="
-                           "guest_arithmetic(a,b,a-b,{0},1);",
-                           width, width / 8);
-        bool equal = ins.op.attributes & ZYDIS_ATTRIB_HAS_REPE;
-        if (!equal && !(ins.op.attributes & ZYDIS_ATTRIB_HAS_REPNE)) {
+    string stringStep(string_view kind) const {
+        const auto bits = ins.op.operand_width;
+        auto source = format("guest_load(c->r[6],{})", bits);
+        auto advance = format("c->r[6]+={};", bits / 8);
+        auto nextDest = format("c->r[7]+={};", bits / 8);
+        if (kind == "lods") {
+            return accumulator(bits, source) + advance;
+        }
+        if (kind == "movs") {
+            return format("guest_store(c->r[7],{},{});", bits, source) + advance + nextDest;
+        }
+        if (kind == "stos") {
+            return format("guest_store(c->r[7],{},c->r[0]);", bits) + nextDest;
+        }
+        require(kind == "cmps" || kind == "scas");
+        auto first = kind == "cmps" ? source : format("(uint{}_t)c->r[0]", bits);
+        return format("a={0};b=guest_load(c->r[7],{1});flags=guest_arithmetic(a,b,a-b,{1},1);",
+                      first, bits) +
+               (kind == "cmps" ? advance : "") + nextDest;
+    }
+    string stringOperation() const {
+        auto kind = mnemonic.substr(0, 4);
+        auto step = stringStep(kind);
+        const auto prefixes = ins.op.attributes;
+        if (!(prefixes & (ZYDIS_ATTRIB_HAS_REPE | ZYDIS_ATTRIB_HAS_REPNE | ZYDIS_ATTRIB_HAS_REP))) {
             return step;
         }
-        return "while(c->r[1]){" + step + "--c->r[1];if(a" + (equal ? "!=" : "==") + "b)break;}";
+        string stop;
+        if (kind == "cmps" || kind == "scas") {
+            stop = prefixes & ZYDIS_ATTRIB_HAS_REPNE ? "if(a==b)break;" : "if(a!=b)break;";
+        }
+        return "while(c->r[1]){" + step + "--c->r[1];" + stop + "}";
     }
     string systemOperation() const {
-        if (mnemonic.starts_with("scas")) {
-            return scanString();
+        if (mnemonic == "rdtsc") {
+            return "a=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);c->r[0]=(uint32_t)a;c->r[2]=a>>32;";
         }
         if (mnemonic == "cpuid") {
             return "guest_cpuid(c);";
         }
         if (mnemonic == "xgetbv") {
             return "c->r[0]=(uint32_t)c->r[1]?0:7;c->r[2]=0;";
-        }
-        if (mnemonic == "stosq" || mnemonic == "stosw" || mnemonic == "stosb" ||
-            mnemonic == "stosd") {
-            auto size = ins.op.operand_width;
-            const bool repeat = ins.op.attributes & ZYDIS_ATTRIB_HAS_REP;
-            auto once = format("guest_store(c->r[7],{},c->r[0]);c->r[7]+={};", size, size / 8);
-            return repeat ? "while(c->r[1]){" + once + "--c->r[1];}" : once;
         }
         if (mnemonic == "int") {
             return "return -2;";
@@ -1033,11 +1048,35 @@ struct Emitter {
                       "flags=guest_logic(r,{});",
                       value(1), mnemonic, size, "r", size, op, size);
     }
+    string atomicUnary() const {
+        const auto size = args[0].size;
+        auto pointer = "r=" + address(args[0], next) + ";if(!r)return -5;";
+        if (mnemonic == "not") {
+            return pointer +
+                   format("__atomic_fetch_xor((uint{0}_t*)r,(uint{0}_t)-1,__ATOMIC_SEQ_CST);",
+                          size);
+        }
+        return pointer +
+               format(
+                   "{{uint{0}_t* p=(uint{0}_t*)r;uint{0}_t old=__atomic_load_n(p,__ATOMIC_RELAXED);"
+                   "do{{a=0ULL-old;}}while(!__atomic_compare_exchange_n(p,&old,(uint{0}_t)a,0,"
+                   "__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST));flags=guest_arithmetic(0,old,a,{0},1);}}",
+                   size);
+    }
+    string exchangeAdd() const {
+        if (args[0].type == ZYDIS_OPERAND_TYPE_MEMORY) {
+            return atomic();
+        }
+        return binary("+", false) + write(args[1], next, "a") + store("r");
+    }
     string atomic() const {
         require(args[0].type == ZYDIS_OPERAND_TYPE_MEMORY);
         const auto size = args[0].size;
         if (mnemonic == "and" || mnemonic == "or" || mnemonic == "xor") {
             return atomicLogic();
+        }
+        if (mnemonic == "neg" || mnemonic == "not") {
+            return atomicUnary();
         }
         const bool decrement = mnemonic == "dec" || mnemonic == "sub";
         const bool one = mnemonic == "dec" || mnemonic == "inc";
@@ -1060,6 +1099,9 @@ struct Emitter {
         if (ins.op.mnemonic == ZYDIS_MNEMONIC_CMPXCHG || ins.op.mnemonic == ZYDIS_MNEMONIC_XCHG) {
             return exchange();
         }
+        if (mnemonic == "xadd") {
+            return exchangeAdd();
+        }
         if (mnemonic == "cmpxchg16b") {
             return format("if(guest_compare_pair(c,{},&flags))return -5;", address(args[0], next));
         }
@@ -1080,14 +1122,8 @@ struct Emitter {
             mnemonic == "fnclex") {
             return ";";
         }
-        if (ins.op.meta.category == ZYDIS_CATEGORY_STRINGOP && mnemonic.starts_with("movs")) {
-            unsigned width = ins.op.operand_width;
-            auto step =
-                format("guest_store(c->r[7],{},guest_load(c->r[6],{}));c->r[7]+={};c->r[6]+={};",
-                       width, width, width / 8, width / 8);
-            return ins.op.attributes & ZYDIS_ATTRIB_HAS_REP
-                       ? "while(c->r[1]){" + step + "--c->r[1];}"
-                       : step;
+        if (ins.op.meta.category == ZYDIS_CATEGORY_STRINGOP) {
+            return stringOperation();
         }
         if (mnemonic == "vstmxcsr" || mnemonic == "stmxcsr") {
             return store("0x1f80");
@@ -1124,13 +1160,16 @@ struct Emitter {
             return "__asm__ volatile(\"yield\" ::: \"memory\");";
         case ZYDIS_MNEMONIC_NOP:
         case ZYDIS_MNEMONIC_ENDBR64:
+        case ZYDIS_MNEMONIC_CLD:
             return ";";
+        case ZYDIS_MNEMONIC_LAHF:
+            return "c->r[0]=(c->r[0]&~0xff00ULL)|((uint64_t)(guest_pack_flags(flags)&0xff)<<8);";
+        case ZYDIS_MNEMONIC_SAHF:
+            return "flags=(flags&GUEST_OVERFLOW)|guest_unpack_flags((uint8_t)(c->r[0]>>8));";
         case ZYDIS_MNEMONIC_PUSHFQ:
-            return "c->r[4]-=8;guest_store(c->r[4],64,0x202u|(flags&1)|((flags&6)<<5)|((flags&8)<<"
-                   "8)|((flags&16)>>2)|((flags&32)>>1));";
+            return "c->r[4]-=8;guest_store(c->r[4],64,guest_pack_flags(flags));";
         case ZYDIS_MNEMONIC_POPFQ:
-            return "a=guest_load(c->r[4],64);c->r[4]+=8;flags=(a&1)|((a>>5)&6)|((a>>8)&8)|((a<<2)&"
-                   "16)|((a<<1)&32);";
+            return "flags=guest_unpack_flags(guest_load(c->r[4],64));c->r[4]+=8;";
         case ZYDIS_MNEMONIC_PUSH:
             require(args[0].size != 16);
             return format("a={};c->r[4]-=8;guest_store(c->r[4],64,a);", value(0));

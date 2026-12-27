@@ -45,6 +45,32 @@ void orderingFixtures(std::ostream& out) {
     }
     out << "};\n";
 }
+void integerFixtures(std::ostream& out) {
+    // Compare until mismatch or match, then snapshot flags without changing the count.
+    emit(out, 0x2700, {0xfc, 0xf3, 0xa6, 0x9f, 0xc3});
+    emit(out, 0x2710, {0xf2, 0x66, 0xa7, 0x9f, 0xc3});
+    emit(out, 0x2720, {0xf3, 0xa7, 0x9f, 0xc3});
+    emit(out, 0x2730, {0x48, 0xa7, 0x9f, 0xc3});
+    // Narrow LODS preserves the high bits. A dword load zero-extends to RAX.
+    emit(out, 0x2740, {0xf3, 0xac, 0xc3});
+    emit(out, 0x2750, {0x66, 0xad, 0xc3});
+    emit(out, 0x2760, {0xf3, 0xad, 0xc3});
+    emit(out, 0x2770, {0x48, 0xad, 0xc3});
+    // LOCK NEG updates flags, LOCK NOT leaves them intact.
+    emit(out, 0x2780, {0x66, 0xf0, 0xf7, 0x19, 0x9f, 0x0f, 0x90, 0xc0, 0xc3});
+    emit(out, 0x2790, {0x9e, 0xf0, 0xf6, 0x11, 0x9f, 0xc3});
+    emit(out, 0x27a0, {0x0f, 0xc1, 0xd0, 0x0f, 0x92, 0xc1, 0xc3});
+    emit(out, 0x27b0, {0x48, 0x0f, 0xc1, 0x11, 0x9f, 0xc3});
+    emit(out, 0x27c0, {0x0f, 0x31, 0xc3});
+    // SAHF preserves OF, and aliases of XADD must leave the sum in the destination.
+    emit(out, 0x27d0, {0x80, 0xc1, 1, 0x9e, 0x9f, 0x0f, 0x90, 0xc0, 0xc3});
+    emit(out, 0x27e0, {0x48, 0x0f, 0xc1, 0xc0, 0xc3});
+    out << "const GuestEntry integers[]={";
+    for (unsigned i = 0x2700; i <= 0x27e0; i += 16) {
+        out << "{" << i << ",fn_" << i << "},";
+    }
+    out << "};\n";
+}
 void chainedFixture(std::ostream& out) {
     // JMP RCX transfers to one of two noncontiguous fragments of the same function.
     constexpr std::array<uint8_t, 2> jump = {0xff, 0xe1};
@@ -61,6 +87,7 @@ void chainedFixture(std::ostream& out) {
 void generate(std::ostream& out) {
     out << "#include \"cpu_translation/vector_lanes.h\"\n";
     orderingFixtures(out);
+    integerFixtures(out);
     chainedFixture(out);
     // QueryApiImpl through the import table; initialize and read through a COM vtable.
     emit(out, 0x2500, {0xff, 0x25, 0xfa, 0x02, 0, 0});
