@@ -12,7 +12,8 @@ permissions:
   contents: read
 jobs:
   native:
-    runs-on: macos-15
+    # The Xcode 16.4 default on macos-15 lacks libc++ jthread and stop_token.
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
         with:
