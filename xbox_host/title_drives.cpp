@@ -2,8 +2,11 @@
 #include "xbox_host/thread_environment.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <copyfile.h>
+#include <cstdio>
+#include <cstdlib>
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -213,6 +216,51 @@ class TitleDrives {
     std::mutex lock_;
     uint64_t next_ = fileBase;
     std::map<uint64_t, std::shared_ptr<File>> files_;
+    struct ReadTotals {
+        uint64_t calls = 0, bytes = 0;
+    };
+    std::mutex traceLock_;
+    std::map<std::string, ReadTotals> reads_;
+    static bool traceEnabled() {
+        auto value = std::getenv("MARTINI_TRACE_FILES");
+        if (!value) {
+            value = std::getenv("BAREMETAL_TRACE_FILES");
+        }
+        return value && std::string_view(value) == "1";
+    }
+    const bool trace_ = traceEnabled();
+    // Keep host directory names out of diagnostics, even for an absolute module path.
+    static std::string traceName(std::string_view path) {
+        std::string name(path.substr(path.find_last_of("/\\") + 1));
+        std::ranges::replace_if(name, [](unsigned char ch) { return ch < 32; }, '?');
+        return name;
+    }
+    void traceRead(int fd, uint32_t count) {
+        char path[PATH_MAX]{};
+        if (fcntl(fd, F_GETPATH, path) < 0) {
+            return;
+        }
+        std::scoped_lock guard(traceLock_);
+        auto& totals = reads_[path];
+        totals.bytes += count;
+        if (std::has_single_bit(++totals.calls)) {
+            std::fprintf(stderr, "ReadFile: reads=%llu bytes=%llu file=%s\n", totals.calls,
+                         totals.bytes, traceName(path).c_str());
+        }
+    }
+    int openGuest(std::string path, int mode, bool* existed) {
+        if (!trace_) {
+            return descriptor(std::move(path), mode, existed);
+        }
+        auto leaf = traceName(path);
+        int fd = descriptor(std::move(path), mode, existed);
+        int saved = errno;
+        std::fprintf(stderr, "%s: open=%d flags=0x%x errno=%d file=%s\n",
+                     existed ? "CreateFile" : "CRT", fd >= 0, unsigned(mode), fd < 0 ? saved : 0,
+                     leaf.c_str());
+        errno = saved;
+        return fd;
+    }
     static TitleDrives& current() {
         return *ThreadEnvironment::currentHost().drives_;
     }
@@ -419,7 +467,7 @@ class TitleDrives {
         }
         auto& self = current();
         bool found = false;
-        int fd = self.descriptor(std::move(path), mode, &found);
+        int fd = self.openGuest(std::move(path), mode, &found);
         if (fd < 0) {
             return invalid;
         }
@@ -656,6 +704,9 @@ class TitleDrives {
         }
         if (!data && count) {
             return error(87);
+        }
+        if (!writing && current().trace_) {
+            current().traceRead(item->data.fd, count);
         }
         auto n = transferAt(*item, data, count, request, writing);
         if (n < 0) {
@@ -1422,7 +1473,7 @@ class TitleDrives {
     }
     static int openCrt(std::string path, int mode) {
         errno = 0;
-        int fd = current().descriptor(std::move(path), mode, nullptr);
+        int fd = current().openGuest(std::move(path), mode, nullptr);
         if (fd < 0) {
             guestErrno = crtFileError(errno);
         }
