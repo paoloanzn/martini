@@ -460,10 +460,128 @@ struct SecondPick {
         return SecondPick{0, 1u << ((*value - 1) % 10), false, *value <= 10};
     }
 };
+uint32_t secondBits() {
+    static const auto bits = optionNumber(trimOption(option("BAREMETAL_SHADER_OPT_B"))).value_or(0);
+    return bits;
+}
+// Only the two switches that change shader dispatch are consumed here. A
+// present publishes the phase and its switches as one snapshot; encoders
+// never advance time or observe a pick from a different phase.
+struct ShaderPhases {
+    using Clock = std::chrono::steady_clock;
+    static constexpr unsigned queries = 1, second = 2, both = queries | second;
+    static constexpr uint64_t phaseStep = 4;
+    std::mutex lock;
+    std::optional<Clock::time_point> started, lastPoll;
+    std::optional<fs::path> path;
+    uint64_t interval = 0;
+    std::vector<unsigned> sets;
+    std::atomic_uint64_t published = both;
+    explicit ShaderPhases(std::string_view spec) {
+        spec = trimOption(spec);
+        if (spec.starts_with('@')) {
+            path.emplace(spec.substr(1));
+        } else if (!spec.empty()) {
+            parse(spec);
+        }
+    }
+    static unsigned assignment(std::string_view key) {
+        if (key.starts_with("BAREMETAL_")) {
+            key.remove_prefix(10);
+        }
+        if (key == "RAY_QUERIES") {
+            return rayPrograms().alternating ? queries : 0;
+        }
+        if (key == "SHADER_OPT_B") {
+            return secondBits() ? second : 0;
+        }
+        return 0;
+    }
+    static std::string_view take(std::string_view& text, char delimiter) {
+        auto at = text.find(delimiter);
+        auto first = text.substr(0, at);
+        text = at == text.npos ? std::string_view{} : text.substr(at + 1);
+        return trimOption(first);
+    }
+    static std::optional<unsigned> parseSet(std::string_view text) {
+        unsigned seen = 0, on = both;
+        if (text.empty() || text.ends_with(',')) {
+            return {};
+        }
+        while (!text.empty()) {
+            auto item = take(text, ',');
+            auto bit = assignment(take(item, '='));
+            auto value = optionNumber(trimOption(item));
+            if (!bit || (seen & bit) || !value || *value > 1) {
+                return {};
+            }
+            seen |= bit;
+            if (*value == 0) {
+                on &= ~bit;
+            }
+        }
+        return on | (seen << 2);
+    }
+    void parse(std::string_view spec) {
+        auto text = take(spec, ';');
+        spec = trimOption(spec);
+        if (!spec.ends_with('s') || text.empty() || text.ends_with('/')) {
+            return;
+        }
+        auto seconds = optionNumber(spec.substr(0, spec.size() - 1));
+        if (!seconds || *seconds < 2) {
+            return;
+        }
+        while (!text.empty()) {
+            auto set = parseSet(take(text, '/'));
+            if (!set) {
+                sets.clear();
+                return;
+            }
+            sets.push_back(*set);
+        }
+        if (sets.size() == 1) {
+            sets.push_back(sets.front() ^ (sets.front() >> 2));
+        }
+        interval = *seconds;
+    }
+    void arm(Clock::time_point now) {
+        if (!path || (lastPoll && now - *lastPoll < std::chrono::seconds(1))) {
+            return;
+        }
+        lastPoll = now;
+        std::error_code error;
+        if (!fs::exists(*path, error) && !error) {
+            return;
+        }
+        std::ifstream input(*path);
+        path.reset();
+        if (input) {
+            parse(std::string(std::istreambuf_iterator<char>(input), {}));
+        }
+    }
+    void present(Clock::time_point now) {
+        std::scoped_lock guard(lock);
+        arm(now);
+        if (sets.empty() || (started && now - *started < std::chrono::seconds(interval))) {
+            return;
+        }
+        uint64_t phase = started ? published.load(relaxed) / phaseStep + 1 : 0;
+        started = now;
+        published.store(phase * phaseStep + (sets[phase % sets.size()] & both), relaxed);
+    }
+};
+ShaderPhases& shaderPhases() {
+    static ShaderPhases phases(option("BAREMETAL_AB_SCHEDULE"));
+    return phases;
+}
 struct SecondForms {
     std::mutex lock;
     std::vector<uint32_t> keys;
     std::vector<SecondPick> picks;
+    std::atomic_uint64_t shortViews = 0;
+    std::unordered_set<std::string> reportedShort;
+    std::map<std::string, bool, std::less<>> ownWalks;
     SecondForms() {
         for (auto& text : optionList(option("BAREMETAL_SHADER_OPT_B_PICK"))) {
             auto value = SecondPick::parse(text);
@@ -491,6 +609,101 @@ void registerSecondForm(std::string_view hash) {
     if (at == forms.keys.end() || *at != *key) {
         forms.keys.insert(at, *key);
     }
+}
+// A second recording sees the same ray inputs only for image-only writes.
+// A store to a buffer or any atomic would leave an extra guest-visible effect.
+static bool imageWritesOnly(std::span<const shader::Program> stages) {
+    if (stages.empty()) {
+        return false;
+    }
+    for (const auto& stage : stages) {
+        for (const auto& op : shader::decode(stage.code)) {
+            auto name = op.name();
+            if (name.contains("atomic") ||
+                (name.contains("store") && !name.starts_with("image_"))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+void registerSecondForm(std::string_view hash, const shader::MetalProgram& first,
+                        const shader::MetalProgram& second,
+                        std::span<const shader::Program> stages) {
+    if (first.querySources.empty() || !second.querySources.empty()) {
+        return registerSecondForm(hash);
+    }
+    auto& forms = secondForms();
+    const auto& rays = rayPrograms();
+    bool both = rays.alternating && !rays.counted.empty() && imageWritesOnly(stages);
+    std::scoped_lock guard(forms.lock);
+    forms.ownWalks.insert_or_assign(std::string(hash), both);
+}
+static bool sameRays(std::string_view hash) {
+    auto& forms = secondForms();
+    std::scoped_lock guard(forms.lock);
+    auto own = forms.ownWalks.find(hash);
+    return own != forms.ownWalks.end() && own->second;
+}
+uint64_t secondShortCount() {
+    return secondForms().shortViews.load(relaxed);
+}
+bool secondFits(std::string_view hash, const shader::MetalProgram& program,
+                const std::function<std::optional<FixedView>(const shader::FixedRead&)>& lookup) {
+    if (!program.fixedReads) {
+        return true;
+    }
+    for (const auto& read : *program.fixedReads) {
+        auto view = lookup(read);
+        if (view && (view->nullView || view->bytes >= read.bytes)) {
+            continue;
+        }
+        auto& forms = secondForms();
+        forms.shortViews.fetch_add(1, relaxed);
+        std::scoped_lock guard(forms.lock);
+        if (forms.reportedShort.emplace(hash).second) {
+            std::fprintf(stderr,
+                         "compute %.8s selects first form: slot %u entry %u needs %u bytes, "
+                         "found %s%llu\n",
+                         hash.data(), read.slot, read.entry, read.bytes, view ? "" : "unknown ",
+                         static_cast<unsigned long long>(view ? view->bytes : 0));
+        }
+        return false;
+    }
+    return true;
+}
+void shaderPresent(bool shown) {
+    static const bool scheduled = !trimOption(option("BAREMETAL_AB_SCHEDULE")).empty();
+    if (shown && scheduled) {
+        shaderPhases().present(ShaderPhases::Clock::now());
+    }
+}
+ComputeDispatch computeDispatch(std::string_view hash, const shader::MetalProgram& primary,
+                                const shader::MetalProgram* second, bool structuresReady) {
+    if (!second && primary.querySources.empty()) {
+        return {};
+    }
+    auto state = shaderPhases().published.load(relaxed);
+    return computeDispatch(hash, primary, second, structuresReady, state & ShaderPhases::queries,
+                           state & ShaderPhases::second, state / ShaderPhases::phaseStep);
+}
+ComputeDispatch computeDispatch(std::string_view hash, const shader::MetalProgram& primary,
+                                const shader::MetalProgram* second, bool structuresReady,
+                                bool queriesEnabled, bool secondEnabled, size_t phase) {
+    const bool traces = !primary.querySources.empty();
+    if (traces && second && second->querySources.empty()) {
+        // Missing structures always select the title's own walk, even if a
+        // phase requests paired recording. Never run a partially bound query.
+        if (!structuresReady) {
+            return {false, true};
+        }
+        return {sameRays(hash), rayPrograms().alternating && !queriesEnabled};
+    }
+    if (traces && !structuresReady) {
+        throw shader::Error("missing top-level acceleration structure and software walk");
+    }
+    return {false, second && (structuresReady || second->querySources.empty()) &&
+                       secondFormSelected(hash, secondEnabled, phase)};
 }
 bool secondFormSelected(std::string_view hash, bool enabled, size_t phase) {
     if (!enabled || hash.size() < 8) {
@@ -944,6 +1157,9 @@ class ProgramRecord {
     void field(shader::RootParameter& root) {
         fields(root.type, root.offset, root.words, root.base, root.user, root.slot);
     }
+    void field(shader::FixedRead& read) {
+        fields(read.slot, read.entry, read.bytes);
+    }
     void field(shader::TextureReach& reach) {
         fields(reach.slot, reach.word, reach.mask, reach.count, reach.records, reach.stride, reach.offset);
     }
@@ -958,8 +1174,9 @@ class ProgramRecord {
                p->attributes, p->parameters, p->targets, p->formatted, p->writableBuffers,
                p->bufferTable, p->heapBuffers, p->heapBufferWrites, p->globalMemory,
                p->globalWrites, p->heapSamplers, p->imageWords, p->samplerWords, p->heapTextures,
-               p->textureReach, p->textureList, p->memoryInputs, p->querySources);
-        if (p->querySources.size() > 4) {
+               p->textureReach, p->textureList, p->memoryInputs, p->querySources, p->atomicLocks,
+               p->fixedReads, p->typedUnchecked);
+        if (p->querySources.size() > (p->atomicLocks ? 3u : 4u)) {
             throw shader::Error("invalid cached ray structure count");
         }
         if (!output_) {
@@ -993,7 +1210,7 @@ fs::path cacheFile(const RetainedShaders& files, const PipelineShader& stage,
         return {};
     }
     auto settings = std::format(
-        "martini-msl-7:{}:{}:{}:{}:{}:{}:{}", stage.name(), form, shader::nativeOptionKey(),
+        "martini-msl-8:{}:{}:{}:{}:{}:{}:{}", stage.name(), form, shader::nativeOptionKey(),
         shader::earlyDepthEnabled(), shader::quadMaskEnabled(),
         shader::MetalProgram::packedBufferFormats, shader::MetalProgram::heightOneTextures);
     std::format_to(std::back_inserter(settings), ":{}:{}:{}",
@@ -1433,6 +1650,9 @@ MetalShader PipelineShader::nativeThreads() const {
 static std::vector<uint8_t> bindingRecord(const MetalShader& program) {
     auto descriptor = std::make_shared<shader::MetalProgram>(*program);
     descriptor->source.clear();
+    // These are pre-dispatch checks, not entries in the Metal argument layout.
+    descriptor->fixedReads.reset();
+    descriptor->typedUnchecked = false;
     LinkedShaders stages;
     stages.passes.push_back(std::move(descriptor));
     std::vector<uint8_t> data;
@@ -1440,18 +1660,41 @@ static std::vector<uint8_t> bindingRecord(const MetalShader& program) {
     ProgramRecord(data).transfer(stages, refusal);
     return data;
 }
+// Host bindings for programs that make their own range checks. The converter
+// can omit its checks on typed stores: the texture unit bounds them. Direct
+// MSL keeps the equivalent element limit when it binds the same view as bytes.
+static bool requiresBounds(std::string_view hash, const shader::MetalProgram& program) {
+    if (program.atomicLocks || hash.starts_with("24da8a76ee9d2bda") ||
+        hash.starts_with("655606bde02cfb00")) {
+        return true;
+    }
+    if (program.fixedReads) {
+        return false;
+    }
+    return program.globalMemory || program.heapBufferWrites ||
+           (program.writableBuffers & ~program.formatted) ||
+           ((program.writableBuffers & program.formatted) && !program.typedUnchecked);
+}
 MetalShader PipelineShader::nativeSecond(const MetalShader& first, bool threadCounts) const {
-    static const auto bits = optionNumber(trimOption(option("BAREMETAL_SHADER_OPT_B"))).value_or(0);
-    if (stage != ShaderStage::compute || !bits || !first) {
+    auto bits = secondBits();
+    if (stage != ShaderStage::compute || !first) {
         return {};
     }
-    // Bit 31 is a backend request, not a translator flag. Direct MSL already
-    // owns the bounds checks and never removes the checks on dynamic writes.
+    // A cached or freshly compiled hardware PSO needs a software counterpart
+    // for unregistered structures even outside alternating phases. The two
+    // walks bind different arguments, unlike an ordinary optimizer variant.
+    bool own = !first->querySources.empty();
+    if (!own && !bits) {
+        return {};
+    }
+    auto additional = own ? 0u : bits & 0x7fffffffu;
     TranslationSlot slot;
-    auto form = std::format("second:{}:{}", bits, threadCounts);
+    auto form =
+        own ? std::format("own:{}", threadCounts) : std::format("second:{}:{}", bits, threadCounts);
     loadTranslation(slot, cacheFile(files_, *this, form), [&] {
         auto translated = std::make_shared<shader::MetalProgram>(
-            emitStage(program(), nullptr, {bits & 0x7fffffffu, rayCounterBase(), builder}));
+            emitStage(program(), nullptr,
+                      {additional, rayCounterBase(), builder, !own && (bits & 0x80000000u)}));
         if (threadCounts) {
             threadForm(*translated, program());
         }
@@ -1460,7 +1703,11 @@ MetalShader PipelineShader::nativeSecond(const MetalShader& first, bool threadCo
         return result;
     });
     auto other = slot.get().passes.front();
-    if (other->source == first->source) {
+    if (own) {
+        return other->querySources.empty() ? other : MetalShader{};
+    }
+    if (other->source == first->source &&
+        requiresBounds(hash, *other) == requiresBounds(hash, *first)) {
         return {};
     }
     if (bindingRecord(other) != bindingRecord(first)) {

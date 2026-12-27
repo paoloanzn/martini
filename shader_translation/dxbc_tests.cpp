@@ -480,6 +480,43 @@ void testMipFilters() {
         check(sampler.hostFilter(false) == (i + unsigned((i & 127) == 0x54)));
     }
 }
+void testAlternateBindings() {
+    // shader_tests.rs: load dword at offset 2048 from table entry 1, then
+    // store the result through entry 0. Only B can rely on the host check.
+    std::array<uint32_t, 14> words{0xbe8a0304, 0xbe8b0380, 0xf4080305, 0xfa000000, 0xf4080405,
+                                   0xfa000020, 0xbf8cc07f, 0x7e000281, 0xe0300800, 0x80040100,
+                                   0xbf8c3f70, 0xe0102000, 0x80030100, 0xbf810000};
+    Program p{};
+    p.stage = Program::cs;
+    p.waveSize = 32;
+    p.vectorRegisters = 8;
+    p.threads = {8, 1, 1};
+    p.roots = {{3, 0, 1, 0, 4, 0}};
+    p.code.resize(sizeof(words));
+    auto run = [&](uint32_t bits, bool unchecked = false) {
+        std::memcpy(p.code.data(), words.data(), sizeof(words));
+        auto values = buildValues(p.code, false, 8);
+        return computeProgram(p, values, nullptr, {bits, {}, false, unchecked});
+    };
+    auto first = run(0), checked = run(8192), typed = run(0, true);
+    check(!first.fixedReads && !typed.fixedReads);
+    check(checked.fixedReads == std::vector<FixedRead>{{0, 1, 2052}});
+    check(!first.typedUnchecked && checked.typedUnchecked && typed.typedUnchecked);
+    check(first.buffers == checked.buffers && first.buffers == typed.buffers);
+    check(checked.source.contains("fixed32(") && !first.source.contains("fixed32("));
+    // An atomic in place of the load does its own range check instead.
+    words[8] = 0xe0c84800;
+    auto atomic = run(8192);
+    check(atomic.fixedReads && atomic.fixedReads->empty());
+}
+void testNativeOptions() {
+    for (bool supported : {false, true}) {
+        check(locksWanted("", supported) != supported);
+        check(locksWanted("yes", supported) != supported);
+        check(locksWanted(" 1 ", supported));
+        check(!locksWanted(" 0 ", supported));
+    }
+}
 void testGroupDimensions() {
     Container container{};
     check(!container.threads());
@@ -681,6 +718,8 @@ int main() {
         testStaticSamplers();
         testMipFilters();
         testMeshLayout();
+        testAlternateBindings();
+        testNativeOptions();
         testGroupDimensions();
         testGraphicsLayout();
         testDecoder();

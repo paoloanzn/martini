@@ -202,7 +202,8 @@ MTLPixelFormat allocationFormat(const ResourceDesc& desc, uint32_t format) {
     if (kind == MTLPixelFormatR32Float || kind == MTLPixelFormatR32Sint) {
         return MTLPixelFormatR32Uint;
     }
-    if (kind == MTLPixelFormatRG32Float || kind == MTLPixelFormatRG32Sint) {
+    if ((kind == MTLPixelFormatRG32Float || kind == MTLPixelFormatRG32Sint) &&
+        !shader::useAtomicLocks()) {
         return MTLPixelFormatRG32Uint;
     }
     return kind;
@@ -230,7 +231,8 @@ id<MTLTexture> newTexture(id<MTLDevice> device, const ResourceDesc& desc, uint32
     }
     if ((desc.flags & 4) && !depthFormat(kind)) {
         usage |= MTLTextureUsageShaderWrite;
-        if (kind == MTLPixelFormatR32Uint || kind == MTLPixelFormatRG32Uint) {
+        if (kind == MTLPixelFormatR32Uint ||
+            (kind == MTLPixelFormatRG32Uint && !shader::useAtomicLocks())) {
             usage |= MTLTextureUsageShaderAtomic;
         }
     }

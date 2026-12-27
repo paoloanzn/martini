@@ -899,8 +899,8 @@ struct Payload {
     std::u16string name;
     QueueDesc desc{};
     id<MTLCommandQueue> queue = nil;
-    id<MTLSharedEvent> event = nil;
-    std::unique_ptr<MetalFence> fenceTimeline;
+    QueueDependencies::Ticket unmadeQueue;
+    QueueDependencies::Timeline fenceTimeline;
     std::multimap<uint64_t, uint64_t> waits;
     std::condition_variable_any reached;
 };
@@ -1100,23 +1100,30 @@ class GraphicsDevice {
     std::array<uint64_t, 24> allocators_{};
     std::array<uint64_t, 160> lists_{}, newLists_{};
     id<MTLDevice> metal_ = nil;
-    id<MTLBuffer> rayCounters_ = nil;
-    std::mutex rayLock_;
-    id<MTLBuffer> rayCounters() {
-        std::scoped_lock guard(rayLock_);
-        if (!rayCounters_) {
+    id<MTLBuffer> rayCounters_ = nil, atomicLocks_ = nil;
+    std::mutex shaderWordsLock_;
+    id<MTLBuffer> shaderWords(id<MTLBuffer> __strong& buffer, NSString* name) {
+        std::scoped_lock guard(shaderWordsLock_);
+        if (!buffer) {
             constexpr uint64_t bytes = 65536 * sizeof(uint32_t);
-            rayCounters_ = allocateBuffer(metal_, events_, Owner::descriptor, bytes);
-            if (!rayCounters_) {
-                throw shader::Error("ray counter buffer");
+            buffer = allocateBuffer(metal_, events_, Owner::descriptor, bytes);
+            if (!buffer) {
+                throw shader::Error("shader word buffer");
             }
-            std::memset(rayCounters_.contents, 0, bytes);
-            rayCounters_.label = @"Martini query counters";
+            std::memset(buffer.contents, 0, bytes);
+            buffer.label = name;
         }
-        return rayCounters_;
+        return buffer;
+    }
+    id<MTLBuffer> atomicLocks() {
+        return shaderWords(atomicLocks_, @"Martini atomic image locks");
+    }
+    id<MTLBuffer> rayCounters() {
+        return shaderWords(rayCounters_, @"Martini query counters");
     }
     MetalBackend backend_;
     std::atomic_bool newer_ = false, removed_ = false;
+    std::atomic_bool builderHeld_ = false;
     std::shared_ptr<Events> events_;
     std::shared_ptr<UploadBlocks> uploadBlocks_ = std::make_shared<UploadBlocks>();
     std::shared_ptr<PresentPlanes> presenter_ = std::make_shared<PresentPlanes>();
@@ -1295,6 +1302,7 @@ class GraphicsDevice {
                 self.metal_ = nil;
             }
             if (self.metal_) {
+                shader::setImageAtomics64([self.metal_ supportsFamily:MTLGPUFamilyApple8]);
                 self.compiler_.open(self.metal_, self.events_, self.host_.diagnostic());
                 self.shaders_.files = self.compiler_.files();
                 self.precompileGate();
@@ -1397,10 +1405,15 @@ class GraphicsDevice {
         queue->data().desc = *desc;
         queue->data().queue = self.backend_.makeQueue();
         if (!queue->data().queue) {
-            return fail;
+            queue->data().unmadeQueue = QueueDependencies::retryQueue(
+                [&self] { return self.backend_.makeQueue(); });
         }
         auto& methods = self.newer_ ? self.newQueues_ : self.queues_;
         return self.expose(std::move(queue), methods.data(), out);
+    }
+    id<MTLCommandQueue> ensureQueue(Object* queue) {
+        auto& payload = queue->data();
+        return payload.queue ?: dependencies_.ensureQueue(payload.unmadeQueue);
     }
     static uint32_t makeQueueX(Object* device, const QueueDesc* desc, const Iid* iid,
                                Object** out) {
@@ -1422,11 +1435,7 @@ class GraphicsDevice {
         auto fence = std::make_shared<Record>();
         fence->value = value;
         fence->data().desc.flags = flags;
-        fence->data().event = [self.metal_ newSharedEvent];
-        if (!fence->data().event) {
-            return fail;
-        }
-        fence->data().fenceTimeline = std::make_unique<MetalFence>(fence->data().event, value);
+        fence->data().fenceTimeline = QueueDependencies::fence(self.metal_, value);
         return self.expose(std::move(fence), self.fences_.data(), out);
     }
     static void publish(Object* obj, uint64_t value) {
@@ -1440,7 +1449,7 @@ class GraphicsDevice {
         obj->data().reached.notify_all();
     }
     static uint32_t signal(Object* obj, uint64_t value) {
-        if (!obj->data().fenceTimeline->signal(value)) {
+        if (!obj->data().device->dependencies_.signalCpu(obj->data().fenceTimeline, value)) {
             return fail;
         }
         publish(obj, value);
@@ -1525,7 +1534,7 @@ class GraphicsDevice {
     static uint32_t queueEvent(Object* queue, Object* obj, uint64_t value, bool write) {
         auto& self = *queue->data().device;
         auto fence = self.keep(obj);
-        if (!fence || !fence->data().event) {
+        if (!fence || !fence->data().fenceTimeline) {
             return invalid;
         }
         auto held = self.keep(queue);
@@ -1541,46 +1550,39 @@ class GraphicsDevice {
                             });
         return queued ? 0 : removed;
     }
-    // The Metal completion block outlives the queued closure. Capture its owner by value.
+    // A held signal may outlive both title handles. Keep the fence and the
+    // backend queue, and create its command only when it reaches the FIFO head.
+    id<MTLCommandBuffer> fenceCommand(id<MTLCommandQueue> queue, std::shared_ptr<Object> fence) {
+        auto command = [queue commandBuffer];
+        if (!command) {
+            return nil;
+        }
+        track(command, frame_.load());
+        auto callbacks = callbacks_;
+        dispatch_group_enter(callbacks);
+        MetalQueue::onRetire(command, ^(id<MTLCommandBuffer> work) {
+            if (work && work.status != MTLCommandBufferStatusCompleted) {
+                fence->data().device->commandFailed(work);
+                fence->data().reached.notify_all();
+            } else {
+                publish(fence.get(), QueueDependencies::completed(fence->data().fenceTimeline));
+            }
+            dispatch_group_leave(callbacks);
+        });
+        return command;
+    }
     static uint32_t encodeQueueEvent(Object* queue, std::shared_ptr<Object> fence, uint64_t value,
                                      bool write) {
         auto& self = *queue->data().device;
         @autoreleasepool {
             std::scoped_lock lock(queue->data().lock);
-            auto command = [queue->data().queue commandBuffer];
-            if (!command) {
-                return fail;
-            }
-            auto& timeline = *fence->data().fenceTimeline;
+            auto metal = queue->data().queue;
+            QueueDependencies::Command make;
             if (write) {
-                auto points = timeline.encodeSignal(value);
-                if (points.empty()) {
-                    return fail;
-                }
-                for (auto& point : points) {
-                    [command encodeSignalEvent:point.event value:point.raw];
-                    MetalQueue::owe(command, point.event, point.raw);
-                }
+                make = [&self, fence](id<MTLCommandQueue> q) { return self.fenceCommand(q, fence); };
             }
-            self.track(command, self.frame_.load());
-            auto callbacks = self.callbacks_;
-            dispatch_group_enter(callbacks);
-            MetalQueue::onRetire(command, ^(id<MTLCommandBuffer> work) {
-                if (work && work.status != MTLCommandBufferStatusCompleted) {
-                    fence->data().device->commandFailed(work);
-                    fence->data().reached.notify_all();
-                } else if (write) {
-                    publish(fence.get(), fence->data().fenceTimeline->completed());
-                }
-                dispatch_group_leave(callbacks);
-            });
-            if (write) {
-                self.dependencies_.signal(command);
-            } else {
-                auto point = timeline.encodeWait(value);
-                MetalQueue::trackEvent(point.event);
-                self.dependencies_.wait(command, point.event, point.raw);
-            }
+            self.dependencies_.queueEvent(metal, fence->data().fenceTimeline, value,
+                                          std::move(make), queue->data().unmadeQueue);
         }
         return 0;
     }
@@ -2301,6 +2303,9 @@ class GraphicsDevice {
             return;
         }
         auto& program = *p.pipeline->data().program;
+        if (program.isBuilder() && (!shader::builderRuns() || p.device->builderHeld_)) {
+            return;
+        }
         if (program.skipped() || (!program.compute && p.device->skippedDraw(program, kind))) {
             return;
         }
@@ -3261,6 +3266,9 @@ kernel void untile(device const uchar* src [[buffer(0)]], device uchar* dst [[bu
     }
     DescriptorViews::Snapshot snapshotHeap(const Payload& heap, uint32_t first = 0,
                                            uint32_t limit = UINT32_MAX) {
+        if (first >= heap.descriptors.count || !limit) {
+            return {};
+        }
         auto count = std::min(heap.descriptors.count - first, limit);
         auto stride = increment(nullptr, heap.descriptors.kind);
         auto address = heap.address + uint64_t(first) * stride;
@@ -4282,7 +4290,10 @@ kernel void untile(device const uchar* src [[buffer(0)]], device uchar* dst [[bu
         std::copy_n(queues_.begin(), 8, fences_.begin());
     }
     SubmitJobs jobs_;
-    QueueDependencies dependencies_{[this] { return host_.environment_->counterTicks(); }};
+    QueueDependencies dependencies_{[this] { return host_.environment_->counterTicks(); },
+                                    [this](uint64_t address, size_t bytes) {
+                                        return host_.gpuBacking(address, bytes);
+                                    }};
     // Resolving a title address must preserve resource identity. A second
     // no-copy view of the same pages would be independent to Metal's tracker.
     std::mutex bufferLock_;
@@ -4338,24 +4349,23 @@ kernel void untile(device const uchar* src [[buffer(0)]], device uchar* dst [[bu
         id<MTLBuffer> buffer = nil;
         size_t offset = 0;
     };
-    BufferSlice slice(Payload& data, uint64_t offset, uint64_t bytes) {
-        std::scoped_lock lock(data.lock);
-        if (!data.buffer) {
-            auto address = data.address;
-            auto extra = address % vm_page_size;
-            if (!address || data.resource.width > metal_.maxBufferLength - extra) {
-                return {};
-            }
-            auto size =
-                (data.resource.width + extra + vm_page_size - 1) & ~size_t(vm_page_size - 1);
-            data.buffer = backend_.alias(reinterpret_cast<void*>(address - extra), size);
-            trackBuffer(data.buffer);
-            data.bufferOffset = extra;
-        }
-        if (!data.buffer || data.bufferOffset + offset + bytes > data.buffer.length) {
+    // A placed table can straddle unmapped guest pages. Only buffers we
+    // own and keep alive for this read are suitable for a direct CPU load.
+    using ViewRecord=std::array<uint32_t,3>;
+    std::optional<DescriptorViews::View> viewAt(uint64_t at,ViewRecord* recordOut=nullptr) {
+        ViewRecord record{};
+        if (!at) {
             return {};
         }
-        return {data.buffer, data.bufferOffset + offset};
+        if (auto buffer = findBuffer(at, sizeof(record))) {
+            auto delta = at - reinterpret_cast<uint64_t>(buffer.contents);
+            std::memcpy(record.data(), static_cast<const uint8_t*>(buffer.contents) + delta,
+                        sizeof(record));
+        } else if (!readGuest(at, record)) {
+            return {};
+        }
+        if(recordOut){*recordOut=record;}
+        return views_.lookup(reinterpret_cast<uint64_t>(record.data()));
     }
     // textures/shown.rs: retain guest offsets for deswizzling, but leave
     // unshown fine levels out of the host allocation. Never shrink a live
@@ -4641,6 +4651,31 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         return filter_;
     }
+    // native/host.rs::mapping_list. Capture the epoch before walking the
+    // guest table. A concurrent remap invalidates this snapshot on next use.
+    static std::string submitTimingLine(size_t lists,size_t commands,uint64_t prepNs,uint64_t submitNs){
+        return std::format("submit timing: lists={} cmds={} prep={:.1f}ms encode_commit={:.1f}ms total={:.1f}ms",
+                        lists,commands,prepNs/1e6,submitNs/1e6,(prepNs+submitNs)/1e6);
+    }
+    static void reportSubmitTiming(size_t lists,size_t commands,uint64_t prepNs,uint64_t submitNs){
+        static const bool enabled=ProbeRound::enabled("BAREMETAL_SUBMIT_TIMING");
+        if(enabled){std::fprintf(stderr,"%s\n",submitTimingLine(lists,commands,prepNs,submitNs).c_str());}
+    }
+    using MappingList = std::vector<Host::GpuMapping>;
+    struct MappingSnapshot {
+        uint64_t generation;
+        MappingList ranges;
+    };
+    std::mutex mappingLock_;
+    std::shared_ptr<const MappingSnapshot> mappings_;
+    std::shared_ptr<const MappingSnapshot> mappingList() {
+        std::scoped_lock guard(mappingLock_);
+        auto generation = host_.gpuMappingGeneration();
+        if (!mappings_ || mappings_->generation != generation) {
+            mappings_ = std::make_shared<MappingSnapshot>(generation, host_.gpuMappings());
+        }
+        return mappings_;
+    }
     struct Encoder {
         GraphicsDevice& device;
         id<MTLCommandBuffer> command;
@@ -4666,6 +4701,37 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             static const ComputePolicy p;
             return p;
         }
+        struct HeldCompute {
+            static bool enabled() {
+                static const auto* flag = std::getenv("BAREMETAL_ENCODE_DEDUP");
+                return flag && std::string_view(flag) == "1";
+            }
+            std::optional<std::array<uint32_t, 128>> roots;
+            std::set<std::pair<uintptr_t, NSUInteger>> used;
+            bool changed(const std::array<uint32_t, 128>& values) {
+                if (!enabled()) {
+                    return true;
+                }
+                if (roots == values) {
+                    return false;
+                }
+                roots = values;
+                return true;
+            }
+            void declare(id<MTLComputeCommandEncoder> enc, const auto& resources,
+                         MTLResourceUsage usage) {
+                if (!enabled()) {
+                    [enc useResources:resources.data() count:resources.size() usage:usage];
+                    return;
+                }
+                for (auto resource : resources) {
+                    auto key = reinterpret_cast<uintptr_t>((__bridge void*)resource);
+                    if (used.emplace(key, usage).second) {
+                        [enc useResource:resource usage:usage];
+                    }
+                }
+            }
+        } heldCompute{};
         size_t narrowCandidates = 0;
         void computeBarrier(bool bufferOnly) {
             const auto& policy = computePolicy();
@@ -4701,6 +4767,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (activeCompute) {
                 order.finish(activeCompute);
                 activeCompute = nil;
+                heldCompute = {};
                 computeImages = false;
             }
         }
@@ -4782,15 +4849,31 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::map<uint32_t, uint32_t> checked;
         };
         std::map<const Object*, TwinHeap> twinHeaps{};
-        static unsigned twinExtent(const shader::MetalProgram& program, unsigned slot) {
-            auto count = parameterEntries(program, slot);
-            for (auto& image : program.images) {
-                auto& b = image.origin;
-                if (!b.heap && !b.direct && b.slot == slot) {
+        // native/host.rs::table_declared_count and table_check_count. Both
+        // geometry and pixel stages can extend the same resource table.
+        static unsigned tableDeclared(const shader::MetalProgram& program, unsigned slot) {
+            unsigned count = 0;
+            auto visit = [&](const shader::BufferBinding& b) {
+                if (!b.heap && !b.direct && !b.vertex && !b.attribute && b.slot == slot) {
                     count = std::max(count, b.offset / 32 + 1);
                 }
+            };
+            for (const auto& b : program.buffers) {
+                visit(b);
+            }
+            for (const auto& b : program.querySources) {
+                visit(b);
+            }
+            for (const auto& image : program.images) {
+                visit(image.origin);
             }
             return count;
+        }
+        static unsigned tableCheckCount(const shader::MetalProgram& program, unsigned slot,
+                                        const shader::MetalProgram* pixel = nullptr,
+                                        unsigned floor = 16) {
+            return std::max(
+                {floor, tableDeclared(program, slot), pixel ? tableDeclared(*pixel, slot) : 0u});
         }
         static bool twinCandidate(const DescriptorViews::View& view) {
             if (view.descriptor()[1] == 1) {
@@ -4876,10 +4959,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     continue;
                 }
                 auto first = uint32_t(offset / 32);
-                auto count = twinExtent(program, slot);
-                if (pixel) {
-                    count = std::max(count, twinExtent(*pixel, slot));
-                }
+                auto count = tableCheckCount(program, slot, pixel);
                 auto last = first + std::min(count, h.descriptors.count - first);
                 indexTwinRange(cache, h, ranges.emplace_back(first, last));
             }
@@ -4899,7 +4979,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
         }
         bool encode(const BufferFill& fill) {
-            auto dest = fill.dest ? device.slice(fill.dest->data(), fill.offset, fill.length)
+            auto dest = fill.dest ? resourceSlice(fill.dest->data(), fill.offset, fill.length)
                                   : mapped({fill.offset, uint32_t(fill.length), 0});
             if (!dest.buffer) {
                 return false;
@@ -4916,6 +4996,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                                                               fill.length, fill.byte));
                 device.backend_.encodedFill(command, address);
             }
+            QueueDependencies::noteWrite(command, uintptr_t(dest.buffer.contents) + dest.offset,
+                                         fill.length, fill.byte);
             MetalQueue::oweFill(command, dest.buffer, dest.offset, fill.length, fill.byte);
             [blit fillBuffer:dest.buffer
                        range:NSMakeRange(dest.offset, fill.length)
@@ -4923,8 +5005,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return true;
         }
         bool encode(const BufferCopy& copy) {
-            auto src = device.slice(copy.source->data(), copy.from, copy.bytes);
-            auto dst = device.slice(copy.dest->data(), copy.to, copy.bytes);
+            auto src = resourceSlice(copy.source->data(), copy.from, copy.bytes);
+            auto dst = resourceSlice(copy.dest->data(), copy.to, copy.bytes);
             return copyBytes(src, dst, copy.bytes);
         }
         bool encode(const MemoryCopy& copy) {
@@ -4950,6 +5032,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!blit) {
                 return false;
             }
+            QueueDependencies::noteWrite(command, uintptr_t(dst.buffer.contents) + dst.offset,
+                                         bytes);
             [blit copyFromBuffer:src.buffer
                      sourceOffset:src.offset
                          toBuffer:dst.buffer
@@ -4978,7 +5062,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return {};
             }
             auto length = span->end - span->begin;
-            auto bytes = device.slice(data, footprint.offset + span->begin, length);
+            auto bytes = resourceSlice(data, footprint.offset + span->begin, length);
             if (!bytes.buffer || bytes.offset > bytes.buffer.length ||
                 length > bytes.buffer.length - bytes.offset) {
                 return {};
@@ -5315,6 +5399,56 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return arg.address + binding.offset;
         }
+        std::map<uint64_t,ViewRecord> mirroredRecords{};
+        std::optional<DescriptorViews::View> entryView(uint64_t at){
+            if(!device.tracePasses_&&!device.flow_){return device.viewAt(at);}
+            ViewRecord record{};
+            auto view=device.viewAt(at,&record);
+            if(view){mirroredRecords[at]=record;}
+            return view;
+        }
+        using PoolRange = Host::GpuMapping;
+        std::map<uint64_t, PoolRange> poolLookups{};
+        uint64_t mappingGeneration = 0;
+        const PoolRange* cachedPool(uint64_t at) const {
+            auto after = poolLookups.upper_bound(at);
+            if (after == poolLookups.begin()) {
+                return nullptr;
+            }
+            auto& current = std::prev(after)->second;
+            return at - current.address < current.size ? &current : nullptr;
+        }
+        // A root descriptor needs the suffix of one mapping, not a walk of
+        // every pool. Cache the aligned lookup across other views on that run.
+        const PoolRange* mappingAt(uint64_t at) {
+            if (auto* hit = cachedPool(at)) {
+                return hit;
+            }
+            if (!mappingGeneration) {
+                mappingGeneration = device.host_.gpuMappingGeneration();
+            }
+            auto base = at & ~(guestPage - 1);
+            auto mapping = device.host_.gpuMappingAt(base);
+            if (!mapping || at - base >= mapping->size) {
+                return nullptr;
+            }
+            return &poolLookups.insert_or_assign(base, std::move(*mapping)).first->second;
+        }
+        // Root CBVs are restricted to 64 KiB. A raw root view can run only
+        // to the end of its GPU mapping, not the next virtually adjacent pool.
+        uint64_t rootExtent(uint64_t address) {
+            if (auto* mapping = mappingAt(address)) {
+                return mapping->size - (address - mapping->address);
+            }
+            if (auto buffer = device.findBuffer(address, 1)) {
+                return buffer.length - (address - reinterpret_cast<uint64_t>(buffer.contents));
+            }
+            auto region = nextRegion(address);
+            if (!region.readable || region.base > address || region.end <= address) {
+                return 0;
+            }
+            return region.end - address;
+        }
         ResolvedBuffer directBuffer(const StageArguments& root, unsigned slot) {
             if (slot >= root.args.size() || root.args[slot].table ||
                 !root.args[slot].values.empty()) {
@@ -5325,20 +5459,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!address) {
                 return {0, 0, 0};
             }
-            // The 64 KiB window applies to CBVs only. A raw root SRV/UAV
-            // can address the rest of the buffer (mesh data in particular).
             bool constant = root.args[slot].constantBuffer;
-            uint64_t size = constant ? 65536u : UINT32_MAX;
-            if (auto buffer = device.findBuffer(address, 1)) {
-                auto offset = address - reinterpret_cast<uint64_t>(buffer.contents);
-                size = std::min<uint64_t>(size, buffer.length - offset);
-            } else {
-                auto region = nextRegion(address);
-                if (!region.readable || region.base > address) {
-                    throw shader::Error("unmapped direct buffer");
-                }
-                auto available = device.metal_.maxBufferLength - address % vm_page_size;
-                size = std::min<uint64_t>({size, region.end - address, available});
+            auto limit = device.metal_.maxBufferLength - address % vm_page_size;
+            auto size =
+                std::min<uint64_t>({rootExtent(address), limit, constant ? 65536u : UINT32_MAX});
+            if (!size) {
+                return {0, 0, 0};
             }
             return {address, uint32_t(size), 0, constant ? 0x2403cu : 0u};
         }
@@ -5349,7 +5475,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return directBuffer(bindings.stages[compute], binding.slot);
             }
             auto at = bindingAddress(bindings, compute, program, binding);
-            auto v = device.views_.lookup(at);
+            auto v = entryView(at);
             if (!v) {
                 return inlineBuffer(at, binding.offset);
             }
@@ -5415,35 +5541,194 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return resolveBuffer(b, false, program, binding);
         }
-        std::map<std::pair<uint64_t, size_t>, id<MTLBuffer>> aliases{};
-        BufferSlice shaderSlice(const ResolvedBuffer& view) {
-            if (!view.address || !view.size) {
-                return {device.nullPage(), 0};
+        using AliasKey = std::pair<uint64_t, size_t>;
+        std::map<AliasKey, id<MTLBuffer>> aliases{};
+        std::map<AliasKey, MetalBackend::Buffer> poolSpans{}, poolWraps{};
+        // Different guest VAs can point to the same physical pool. Both the
+        // global address table and the direct bindings use the same Metal ID.
+        MetalBackend::Buffer poolWrap(uint8_t* source, size_t bytes,
+                                      const std::shared_ptr<uint8_t>& owner) {
+            auto& buffer = poolWraps[{reinterpret_cast<uint64_t>(source), bytes}];
+            if (!buffer) {
+                buffer = device.backend_.wrap(source, bytes, owner);
             }
-            return mapped(view);
+            return buffer;
         }
-        BufferSlice mapped(BufferView view) {
-            uint64_t address = view.address, length = view.size;
-            if (!address || !length || address > UINT64_MAX - length) {
-                throw shader::Error("invalid buffer view");
+        static constexpr uint64_t spanLimit = 1ULL << 30;
+        static bool readableRange(uint64_t start, uint64_t size) {
+            if (!start || size > UINT64_MAX - start) {
+                return false;
+            }
+            auto end = start + size;
+            while (start < end) {
+                auto region = nextRegion(start);
+                if (!region.readable || region.base > start || region.end <= start) {
+                    return false;
+                }
+                start = region.end;
+            }
+            return true;
+        }
+        BufferSlice hostAlias(uint64_t address, uint64_t length) {
+            constexpr uint64_t page = 1u << 14;
+            if (!address || !length || length > UINT64_MAX - address ||
+                address + length > UINT64_MAX - (page - 1)) {
+                return {};
+            }
+            uint64_t extra = address % page;
+            uint64_t bytes = (length + extra + page - 1) & ~(page - 1);
+            auto base = address - extra;
+            if (bytes > device.metal_.maxBufferLength) {
+                return {};
+            }
+            auto& alias = aliases[{base, bytes}];
+            if (!alias && readableRange(base, bytes)) {
+                alias = device.backend_.alias(reinterpret_cast<void*>(base), bytes);
+            }
+            return {alias, extra};
+        }
+        // A pool-backed buffer keeps the physical backing, independent of
+        // changes to the guest virtual mapping before the command retires.
+        BufferSlice linearPool(const PoolRange& mapping, uint64_t at, uint64_t length) {
+            auto limit =
+                std::min<uint64_t>(1ULL << 31, device.metal_.maxBufferLength) & ~(guestPage - 1);
+            if (!limit || length > limit) {
+                return {};
+            }
+            auto start = at - mapping.address;
+            auto offset = start / limit * limit;
+            if (start - offset > limit - length) {
+                offset = start & ~(guestPage - 1);
+            }
+            auto bytes = std::min(mapping.size - offset, limit);
+            if (start - offset > bytes || length > bytes - (start - offset)) {
+                return {};
+            }
+            auto* source = mapping.backing.get() + offset;
+            auto wrap = poolWrap(source, bytes, mapping.backing);
+            return wrap ? BufferSlice{wrap->buffer, start - offset} : BufferSlice{};
+        }
+        BufferSlice stitchedPool(uint64_t at, uint64_t length) {
+            auto start = at & ~(guestPage - 1);
+            auto offset = at - start;
+            auto size = (offset + length + guestPage - 1) & ~(guestPage - 1);
+            if (size > spanLimit || size > UINT64_MAX - start ||
+                size > device.metal_.maxBufferLength) {
+                return {};
+            }
+            auto& wrapped = poolSpans[{start, size}];
+            if (!wrapped) {
+                auto pieces = spanPieces(start, start + size);
+                if (pieces.empty()) {
+                    return {};
+                }
+                wrapped = device.backend_.stitch(size, pieces);
+            }
+            return wrapped ? BufferSlice{wrapped->buffer, offset} : BufferSlice{};
+        }
+        std::vector<MetalBackend::Piece> spanPieces(uint64_t first, uint64_t end) {
+            const auto& maps = poolSnapshot();
+            auto it = std::ranges::upper_bound(maps, first, {}, &PoolRange::address);
+            if (it == maps.begin()) {
+                return {};
+            }
+            std::vector<MetalBackend::Piece> pieces;
+            for (--it; it != maps.end() && it->address < end; ++it) {
+                auto start = std::max(it->address, first);
+                auto delta = start - it->address;
+                if (delta >= it->size) {
+                    return {};
+                }
+                auto length = std::min(it->size - delta, end - start);
+                if (((start - first) | length) & (guestPage - 1)) {
+                    return {};
+                }
+                pieces.push_back({start - first, it->backing.get() + delta, length});
+            }
+            return pieces;
+        }
+        BufferSlice resolvePool(uint64_t address, uint64_t length) {
+            if (auto* hit = cachedPool(address);
+                hit && length <= hit->size - (address - hit->address)) {
+                return linearPool(*hit, address, length);
+            }
+            if (!mappingGeneration) {
+                mappingGeneration = device.host_.gpuMappingGeneration();
+            }
+            auto base = address & ~(guestPage - 1);
+            auto bytes = (address - base + length + guestPage - 1) & ~(guestPage - 1);
+            // A known-size view gives no bound for an unbounded root SRV.
+            // Keep it out of the suffix cache, even when it starts at the same VA.
+            if (bytes > device.metal_.maxBufferLength || bytes > UINT64_MAX - base) {
+                return {};
+            }
+            auto it = poolSpans.find({base, bytes});
+            if (it != poolSpans.end() && it->second) {
+                return {it->second->buffer, address - base};
+            }
+            auto backing = device.host_.gpuBacking(base, bytes);
+            if (!backing) {
+                return {};
+            }
+            auto wrap = poolWrap(backing.get(), bytes, backing);
+            if (!wrap) {
+                return {};
+            }
+            poolSpans[{base, bytes}] = wrap;
+            return {wrap->buffer, address - base};
+        }
+        BufferSlice resolveBytes(uint64_t address, uint64_t length) {
+            if (!address || !length || length > device.metal_.maxBufferLength ||
+                address > UINT64_MAX - length) {
+                return {};
+            }
+            if (auto linear = resolvePool(address, length); linear.buffer) {
+                return linear;
             }
             if (auto buffer = device.findBuffer(address, length)) {
                 return {buffer, address - reinterpret_cast<uint64_t>(buffer.contents)};
             }
-            auto extra = address % vm_page_size;
-            auto bytes = (length + extra + vm_page_size - 1) & ~size_t(vm_page_size - 1);
-            auto& alias = aliases[{address - extra, bytes}];
-            if (!alias) {
-                uint8_t sample;
-                if (!readGuest(address, sample) || !readGuest(address + length - 1, sample)) {
-                    throw shader::Error("unmapped buffer view");
-                }
-                alias = device.backend_.alias(reinterpret_cast<void*>(address - extra), bytes);
-                if (!alias) {
-                    throw shader::Error("Metal buffer alias");
-                }
+            if (mappingAt(address)) {
+                return stitchedPool(address, length);
             }
-            return {alias, extra};
+            return hostAlias(address, length);
+        }
+        BufferSlice resolveView(BufferView view) {
+            return resolveBytes(view.address, view.size);
+        }
+        BufferSlice resourceSlice(Payload& data, uint64_t offset, uint64_t bytes) {
+            if (offset > data.resource.width || bytes > data.resource.width - offset ||
+                offset > UINT64_MAX - data.address) {
+                return {};
+            }
+            if (!data.buffer) {
+                return resolveBytes(data.address + offset, bytes);
+            }
+            auto length = data.buffer.length;
+            if (data.bufferOffset > length || offset > length - data.bufferOffset ||
+                bytes > length - data.bufferOffset - offset) {
+                return {};
+            }
+            return {data.buffer, data.bufferOffset + offset};
+        }
+        BufferSlice shaderSlice(ResolvedBuffer& view) {
+            auto slice = resolveView(view);
+            if (slice.buffer) {
+                return slice;
+            }
+            // Preserve a structure descriptor passed as raw words; its buffer
+            // length was already zero. A missing physical view reads as null.
+            if (view.size) {
+                view = {0, 0, 0};
+            }
+            return {device.nullPage(), 0};
+        }
+        BufferSlice mapped(BufferView view) {
+            auto slice = resolveView(view);
+            if (!slice.buffer) {
+                throw shader::Error("unmapped buffer view");
+            }
+            return slice;
         }
         using InlineValues = std::array<uint32_t, 128>;
         static uint32_t tableBytes(const Bindings& bindings, const Argument& arg) {
@@ -5512,14 +5797,15 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 if (c.user >= words.size() || count > words.size() - c.user) {
                     throw shader::Error("invalid root register range");
                 }
+                auto registers = std::span(words).subspan(c.user, count);
+                std::ranges::fill(registers, 0);
                 if (c.slot >= args.size()) {
-                    if (c.type == 0) {
-                        throw shader::Error("missing root constants");
+                    if (c.type == 3) {
+                        words[c.user] = UINT32_MAX;
                     }
-                    words[c.user] = c.type == 3 ? UINT32_MAX : 0;
                     continue;
                 }
-                inlineArgument(std::span(words).subspan(c.user, count), bindings, args[c.slot], c);
+                inlineArgument(registers, bindings, args[c.slot], c);
             }
             return words;
         }
@@ -5639,6 +5925,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             const auto& b = work.bindings;
             rasterConstants(enc, work, program, slot);
             bindRasterMemory(enc, program, slot);
+            if (program.atomicLocks) {
+                stageBuffer(enc, slot, device.atomicLocks(), 21);
+            }
             if (program.imageWords) {
                 auto words = directImageWords(b, false, program);
                 stageBuffer(enc, slot, words.buffer, 23, words.offset);
@@ -5709,12 +5998,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!r.args) {
                 return {};
             }
-            auto input = device.slice(r.args->data(), r.offset,
-                                      uint64_t(r.limit - 1) * r.stride + r.words * 4);
+            auto input = resourceSlice(r.args->data(), r.offset,
+                                       uint64_t(r.limit - 1) * r.stride + r.words * 4);
             if (!input.buffer) {
                 throw shader::Error("indirect argument buffer");
             }
-            auto count = r.counter ? device.slice(r.counter->data(), r.countOffset, 4) : input;
+            auto count = r.counter ? resourceSlice(r.counter->data(), r.countOffset, 4) : input;
             if (!count.buffer) {
                 throw shader::Error("indirect count buffer");
             }
@@ -5887,7 +6176,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         uint64_t drawCount = 0;
         id<MTLSamplerState> dynamicSampler(uint64_t address, bool comparison, bool argumentBuffer) {
-            auto v = device.views_.lookup(address);
+            auto v = entryView(address);
             if (!v) {
                 throw shader::Error("unresolved sampler heap entry");
             }
@@ -6043,11 +6332,33 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             });
         }
         bool putOff = false;
+        CompiledWork acquireBuilder(auto&& compile) {
+            if (device.builderHeld_ || !shader::builderRuns()) {
+                putOff = true;
+                return {};
+            }
+            try {
+                auto made = compile();
+                if (!made.compute) {
+                    throw shader::Error("incomplete structure builder pipeline");
+                }
+                return made;
+            } catch (const shader::Error&) {
+                device.builderHeld_ = true;
+                throw;
+            }
+        }
         CompiledWork compiled(const ShaderWork& work, const RenderVariant& key = {}) {
             auto& data = work.pipeline->data();
             std::unique_lock lock(data.lock);
-            auto state = device.compiler_.acquire(data.compilation, data.program,
-                                                  device.frame_.load(), key, &lock);
+            auto compiler = [&] {
+                return device.compiler_.acquire(data.compilation, data.program,
+                                                device.frame_.load(), key, &lock);
+            };
+            if (data.program->isBuilder()) {
+                return acquireBuilder(compiler);
+            }
+            auto state = compiler();
             if (!state) {
                 putOff = true;
                 device.deferred_.add(work);
@@ -6139,7 +6450,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
         }
         DescriptorViews::View descriptor(uint64_t at, shader::BufferBinding ref) {
-            auto view = device.views_.lookup(at);
+            auto view = entryView(at);
             if (!view) {
                 throw shader::Error(std::format("unresolved compute descriptor slot {} offset {}",
                                                 ref.slot, ref.offset));
@@ -6878,7 +7189,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 device.allocateTexture(data, format, 0);
                 return data.texture;
             }
-            // newTexture always requests ShaderAtomic for UINT UAV parents.
+            // Native atomics request ShaderAtomic when creating a UINT parent.
             // Metal need not report that creation hint back in texture.usage.
             if (old.pixelFormat == pixelFormat(format)) {
                 return old;
@@ -6902,12 +7213,36 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             [blit copyFromTexture:source toTexture:data.texture];
             return data.texture;
         }
-        std::optional<std::vector<Host::GpuMapping>> textureMappings{};
-        const std::vector<Host::GpuMapping>& poolSnapshot() {
-            if (!textureMappings) {
-                textureMappings = device.host_.gpuMappings();
+        std::shared_ptr<const MappingSnapshot> poolMaps{};
+        const MappingList& poolSnapshot() {
+            if (!poolMaps) {
+                poolMaps = device.mappingList();
+                if (!mappingGeneration) {
+                    mappingGeneration = poolMaps->generation;
+                }
             }
-            return *textureMappings;
+            return poolMaps->ranges;
+        }
+        // Refresh between passes, never halfway through a descriptor table.
+        // A previous table may already be consumed by the GPU: leave its
+        // retained backing on that command and publish a new table instead.
+        void followTitlePages() {
+            if (!mappingGeneration || mappingGeneration == device.host_.gpuMappingGeneration()) {
+                return;
+            }
+            mappingGeneration = device.host_.gpuMappingGeneration();
+            std::erase_if(poolLookups, [&](const auto& pair) {
+                auto mapping = device.host_.gpuMappingAt(pair.first);
+                return !mapping || mapping->size != pair.second.size ||
+                       mapping->backing != pair.second.backing;
+            });
+            poolMaps.reset();
+            aliases.clear();
+            poolSpans.clear();
+            poolWraps.clear();
+            textureAliases.clear();
+            globalTable = {};
+            mirrors.clear();
         }
         bool poolMapped(uint64_t at, uint64_t length) {
             auto& pool = poolSnapshot();
@@ -6992,7 +7327,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     return alias.owner;
                 }
                 textureAliases.erase(existing);
-                textureMappings.reset();
             }
             TextureLayout layout{};
             if (!textureLayout(data.resource, layout) || !layout.size) {
@@ -7104,7 +7438,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                         std::format("invalid atomic UAV format={} resource={} flags={:#x}", format,
                                     data.resource.format, data.resource.flags));
                 }
-                return atomicTexture(data, format);
+                // Software 64-bit atomics use an ordinary RG32Uint read/write
+                // view. They synchronize via buffer 21, not a Metal texture atomic.
+                if (!ref.wideAtomic || !shader::useAtomicLocks()) {
+                    return atomicTexture(data, format);
+                }
             }
             // The first user of a resource does not choose its backing. A
             // comparison read of a colour resource uses a depth twin below.
@@ -7116,7 +7454,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (ref.writable && !(tex.usage & MTLTextureUsageShaderWrite)) {
                 throw shader::Error("missing UAV texture usage");
             }
-            if (ref.atomic && tex.pixelFormat != format) {
+            if (ref.atomic && !(ref.wideAtomic && shader::useAtomicLocks()) &&
+                tex.pixelFormat != format) {
                 throw shader::Error("atomic UAV parent format mismatch");
             }
         }
@@ -7735,7 +8074,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             for (uint64_t offset = 0; offset < size; offset += chunk) {
                 auto* ptr = backing.get() + offset;
                 auto length = std::min(chunk, size - offset);
-                auto buffer = device.backend_.wrap(ptr, length, backing);
+                auto buffer = poolWrap(ptr, length, backing);
                 if (!buffer) {
                     throw shader::Error("Metal guest pool allocation");
                 }
@@ -7799,7 +8138,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
         }
         void buildGlobalTable() {
-            auto mappings = device.host_.gpuMappings();
+            const auto& mappings = poolSnapshot();
             retainTable(globalTable);
             auto buffers = poolBuffers(mappings);
             std::vector<MetalBackend::Buffer> allocations;
@@ -7856,9 +8195,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto usage = globalUsage(program);
             [enc setBuffer:globalTable.data offset:0 atIndex:26];
             if (!globalTable.resources.empty()) {
-                [enc useResources:globalTable.resources.data()
-                            count:globalTable.resources.size()
-                            usage:usage];
+                heldCompute.declare(enc, globalTable.resources, usage);
             }
         }
         using ImageWords = std::array<uint32_t, 4>;
@@ -8191,15 +8528,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
             }
         };
-        static unsigned parameterEntries(const shader::MetalProgram& program, unsigned slot) {
-            unsigned count = 16;
-            for (auto& b : program.buffers) {
-                if (!b.heap && !b.direct && b.slot == slot) {
-                    count = std::max(count, b.offset / 32 + 1);
-                }
-            }
-            return count;
-        }
         void scanPixelParameters(TextureSlots& slots, const Bindings& bindings,
                                  const shader::MetalProgram& program) {
             for (unsigned i = 0; i < program.buffers.size(); ++i) {
@@ -8209,7 +8537,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     continue;
                 }
                 auto at = bindingAddress(bindings, false, program, b);
-                auto v = device.views_.lookup(at);
+                auto v = entryView(at);
                 if (v && !v->isUav() && v->described && v->descriptor()[1] == 1) {
                     auto view = heapBuffer(*v);
                     if (view.size <= 512) {
@@ -8243,7 +8571,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     slots.add(word);
                 }
                 if (arg.table) {
-                    scanTable(slots, mirror, heap, arg.address, parameterEntries(program, slot));
+                    scanTable(slots, mirror, heap, arg.address, tableCheckCount(program, slot));
                 } else if (arg.constantBuffer) {
                     slots.scan({arg.address, 4096, 0});
                 }
@@ -8543,7 +8871,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 auto& ref = image.origin;
                 std::optional<DescriptorViews::View> view;
                 if (!ref.heap || b.heaps[0]) {
-                    view = device.views_.lookup(bindingAddress(b, compute, program, ref));
+                    view = entryView(bindingAddress(b, compute, program, ref));
                 }
                 *words++ = view ? textureWords(*view) : ImageWords{};
                 *controls++ = view ? imageControl(*view) : ImageWords{};
@@ -8690,7 +9018,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                          [enc setBuffer:table.data offset:0 atIndex:slot];
                          declareHeap(
                              table, slot, usage, [&](const auto& views, MTLResourceUsage access) {
-                                 [enc useResources:views.data() count:views.size() usage:access];
+                                 heldCompute.declare(enc, views, access);
                              });
                      });
         }
@@ -8766,7 +9094,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     return src;
                 },
                 [&](const auto& group, MTLResourceUsage usage) {
-                    [enc useResources:group.data() count:group.size() usage:usage];
+                    heldCompute.declare(enc, group, usage);
                 });
             [enc setBuffer:storage.buffer offset:storage.offset atIndex:24];
         }
@@ -8782,7 +9110,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             if (program.needsRoots()) {
                 auto values = inlineValues(bindings, true, program, &work.inlineRoot);
-                [enc setBytes:values.data() length:sizeof(values) atIndex:28];
+                if (heldCompute.changed(values)) {
+                    [enc setBytes:values.data() length:sizeof(values) atIndex:28];
+                }
+            } else {
+                // A direct view or a dispatch-count constant can occupy 28.
+                heldCompute.roots.reset();
             }
             if (program.bufferTable) {
                 return computeBufferTable(enc, bindings, program);
@@ -8818,18 +9151,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             endBlit();
             return images;
         }
-        static const ComputePipeline& selectCompute(const ComputePipeline& primary,
-                                                    const ShaderRef& stage) {
-            if (primary.second && stage && secondFormSelected(stage->hash, true)) {
-                return *primary.second;
-            }
-            return primary;
-        }
         uint64_t queryTitle(const Bindings& bindings, const shader::MetalProgram& program,
                             const shader::BufferBinding& source) {
             if (!source.direct) {
                 auto location = bindingAddress(bindings, true, program, source);
-                auto v = device.views_.lookup(location);
+                auto v = entryView(location);
                 if (v && v->structureLocation()) {
                     return v->structureLocation();
                 }
@@ -8867,6 +9193,90 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             [enc setBuffer:counters offset:0 atIndex:22];
             noteRayCounts({static_cast<const uint32_t*>(counters.contents), 65536});
         }
+        struct InputFill {
+            std::string hash;
+            uint64_t slot, entry;
+            uint8_t byte;
+            static std::optional<InputFill> parse(const char* setting) {
+                if (!setting) {
+                    return {};
+                }
+                auto text = std::string_view(setting);
+                auto first = text.find(':');
+                auto dot = text.find('.', first);
+                auto last = text.find(':', dot);
+                if (!first || last == text.npos) {
+                    return {};
+                }
+                auto slot = PassWindow::number(text.substr(first + 1, dot - first - 1));
+                auto entry = PassWindow::number(text.substr(dot + 1, last - dot - 1));
+                auto byte = PassWindow::number(text.substr(last + 1));
+                if (!slot || !entry || !byte || *byte > 255) {
+                    return {};
+                }
+                return InputFill{std::string(text.substr(0, first)), *slot, *entry, uint8_t(*byte)};
+            }
+        };
+        void debugFill(const ShaderWork& work) {
+            static const auto request = InputFill::parse(std::getenv("BAREMETAL_DEBUG_FILL_INPUT"));
+            if (!request || !namedStage(work, request->hash)) {
+                return;
+            }
+            auto& args = work.bindings.stages[1].args;
+            if (request->slot >= args.size()) {
+                return;
+            }
+            auto& root = args[request->slot];
+            if (!root.table || request->entry > (UINT64_MAX - root.address) / 32) {
+                return;
+            }
+            auto view = entryView(root.address + 32 * request->entry);
+            if (!view || view->placed()) {
+                return;
+            }
+            auto obj = device.keep(reinterpret_cast<Object*>(view->resource));
+            if (obj) {
+                fillShared(obj->data().texture, request->byte);
+            }
+        }
+        static void fillShared(id<MTLTexture> tex, uint8_t byte) {
+            if (!tex || tex.storageMode != MTLStorageModeShared || tex.sampleCount != 1) {
+                return;
+            }
+            auto block = textureBlock(tex.pixelFormat);
+            if (!block.bytes || block.block != 1) {
+                return;
+            }
+            auto row = tex.width * block.bytes;
+            std::vector<uint8_t> bytes(row * tex.height, byte);
+            auto region = MTLRegionMake2D(0, 0, tex.width, tex.height);
+            [tex replaceRegion:region
+                   mipmapLevel:0
+                         slice:0
+                     withBytes:bytes.data()
+                   bytesPerRow:row
+                 bytesPerImage:bytes.size()];
+        }
+        std::optional<FixedView> fixedView(const Bindings& bindings, const shader::FixedRead& r) {
+            auto& args = bindings.stages[1].args;
+            if (r.slot >= args.size() || !args[r.slot].table) {
+                return {};
+            }
+            auto base = args[r.slot].address;
+            if (!base) {
+                return FixedView{0, true};
+            }
+            auto offset = uint64_t(r.entry) * 32;
+            if (offset > UINT64_MAX - base) {
+                return {};
+            }
+            auto item = entryView(base + offset);
+            if (!item || !(item->isBuffer() || item->kind == DescriptorViews::constant)) {
+                return {};
+            }
+            auto view = heapBuffer(*item);
+            return FixedView{view.size, !view.address};
+        }
         void dispatchWork(const ShaderWork& work) {
             auto& data = work.pipeline->data();
             RenderVariant key;
@@ -8876,7 +9286,24 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return;
             }
             auto stage = data.program->computeShader();
-            auto& pipeline = selectCompute(*prepared.compute, stage);
+            const auto& primary = *prepared.compute;
+            const auto* other = primary.second ? &primary.second->translated : nullptr;
+            auto choice = stage ? computeDispatch(stage->hash, primary.translated, other, false)
+                                : ComputeDispatch{};
+            if (choice.secondLast && primary.translated.querySources.empty()) {
+                choice.secondLast = secondFits(stage->hash, *other, [&](const auto& read) {
+                    return fixedView(work.bindings, read);
+                });
+            }
+            if (choice.both) {
+                encodeWalk(work, stage, choice.secondLast ? primary : *primary.second);
+                encode(Barrier{});
+            }
+            encodeWalk(work, stage, choice.secondLast ? *primary.second : primary);
+        }
+        void encodeWalk(const ShaderWork& work, const ShaderRef& stage,
+                        const ComputePipeline& pipeline) {
+            auto& data = work.pipeline->data();
             twinTables(work.bindings, pipeline.translated, nullptr);
             auto images = sampledImages(work.bindings, true, pipeline.translated);
             auto groups = work.records.args ? UINT32_MAX : work.args[0];
@@ -8897,12 +9324,16 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                         });
             computeResources(enc, work, pipeline.translated);
             bindCounts(enc, stage);
+            if (pipeline.translated.atomicLocks) {
+                [enc setBuffer:device.atomicLocks() offset:0 atIndex:21];
+            }
             bindStructures(enc, work.bindings, pipeline.translated);
             bindComputeHeap(enc, heap, pipeline.translated);
             bindGlobalMemory(enc, pipeline.translated);
             for (size_t i = 0; i < images.size(); ++i) {
                 [enc setTexture:images[i] atIndex:i];
             }
+            debugFill(work);
             launchBatch(enc, pipeline, work, batch);
             publishTwins();
             if (stage && MetalBackend::barrierAfter(stage->hash)) {
@@ -8974,6 +9405,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         size_t passCount = 0;
         SubmitFailure failure{};
         bool encodePass(const Operation& op) {
+            followTitlePages();
             ++passCount;
             return std::visit([&](auto& item) { return encode(item); }, op);
         }
@@ -9266,7 +9698,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         bool encode(const QueryWrite& action) {
             end();
-            auto dest = device.slice(action.destination->data(), action.offset, action.length);
+            auto dest = resourceSlice(action.destination->data(), action.offset, action.length);
             if (!dest.buffer) {
                 return false;
             }
@@ -9465,17 +9897,39 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return {p[0] / 255.f, p[1] / 255.f, p[2] / 255.f};
         }
     }
+    // Diagnostic copies can survive a GPU completion while their file is encoded.
+    // Account for those copies until the final asynchronous owner lets go.
+    struct ReadbackBudget {
+        static inline std::atomic_size_t inUse = 0;
+        size_t bytes = 0;
+        explicit ReadbackBudget(size_t n) {
+            constexpr size_t limit = 256ull << 20;
+            if (n > limit) {
+                return;
+            }
+            if (inUse.fetch_add(n) > limit - n) {
+                inUse.fetch_sub(n);
+                return;
+            }
+            bytes = n;
+        }
+        ~ReadbackBudget() {
+            inUse.fetch_sub(bytes);
+        }
+    };
     struct PassDump {
         std::string file;
         size_t pitch, width, height, layers, bytes;
         uint32_t format;
         uint64_t key, frame;
+        static uint8_t channel(float v) {
+            return std::isfinite(v) ? uint8_t(std::clamp(v, 0.f, 1.f) * 255.f + 0.5f) : 0;
+        }
         void write(id<MTLBuffer> data) const {
-            auto stream = std::fopen(file.c_str(), "wb");
-            if (!stream) {
-                return;
+            auto stream = file.empty() ? nullptr : std::fopen(file.c_str(), "wb");
+            if (stream) {
+                std::fprintf(stream, "P6\n%zu %zu\n255\n", width, height * layers);
             }
-            std::fprintf(stream, "P6\n%zu %zu\n255\n", width, height * layers);
             auto base = static_cast<const uint8_t*>(data.contents);
             std::vector<uint8_t> rgb(3 * width);
             size_t lit = 0, nonFinite = 0;
@@ -9486,15 +9940,16 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     for (size_t c = 0; c < 3; ++c) {
                         float v = pixel[c];
                         nonFinite += !std::isfinite(v);
-                        rgb[3 * x + c] =
-                            std::isfinite(v) ? uint8_t(std::clamp(v, 0.f, 1.f) * 255.f + 0.5f) : 0;
+                        rgb[3 * x + c] = channel(v);
                     }
                 }
-                if (std::fwrite(rgb.data(), 1, rgb.size(), stream) != rgb.size()) {
+                if (stream && std::fwrite(rgb.data(), 1, rgb.size(), stream) != rgb.size()) {
                     break;
                 }
             }
-            std::fclose(stream);
+            if (stream) {
+                std::fclose(stream);
+            }
             std::fprintf(
                 stderr,
                 "PASSTEX present=%llu key=%#llx fmt=%u %zux%zu layers=%zu lit=%zu nonFinite=%zu\n",
@@ -9506,6 +9961,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto size = MTLSizeMake(width, height, volume ? layers : 1);
             auto total = pitch * height * layers;
             if (total > command.device.maxBufferLength) {
+                return;
+            }
+            auto budget = std::make_shared<ReadbackBudget>(total);
+            if (!budget->bytes) {
                 return;
             }
             auto dst = [command.device newBufferWithLength:total
@@ -9532,8 +9991,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto dump = *this;
             [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
                 if (completed.status == MTLCommandBufferStatusCompleted) {
-                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
-                                   ^{ dump.write(dst); });
+                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                        (void)budget;
+                        dump.write(dst);
+                    });
                 }
             }];
         }
@@ -9560,6 +10021,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         auto key = reinterpret_cast<uint64_t>(&object);
         auto file = std::format("{}/p{}_{:x}_f{}_{}x{}.ppm", directory, number, key, fmt, tex.width,
                                 tex.height);
+        if (directory.empty()) {
+            file.clear();
+        }
         auto pitch = (tex.width * element.bytes + 255) & ~size_t(255);
         auto slices = tex.depth * tex.arrayLength;
         if (tex.textureType == MTLTextureTypeCube || tex.textureType == MTLTextureTypeCubeArray) {
@@ -9910,8 +10374,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         return false;
     }
-    using MappingList = std::span<const Host::GpuMapping>;
-    static uint64_t traceLength(MappingList mappings, uint64_t address) {
+    using TraceMappings = std::span<const Host::GpuMapping>;
+    static uint64_t traceLength(TraceMappings mappings, uint64_t address) {
         for (auto& item : mappings) {
             if (address - item.address < item.size) {
                 return item.size - (address - item.address);
@@ -9919,7 +10383,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         return 0;
     }
-    static std::string traceSpan(MappingList mappings, uint64_t at) {
+    static std::string traceSpan(TraceMappings mappings, uint64_t at) {
         uint64_t mapped = std::min<uint64_t>(16 << 20, traceLength(mappings, at));
         auto base = at & ~65535ull;
         unsigned missing = 0;
@@ -9946,7 +10410,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         return "unreadable";
     }
-    static std::string describeArgument(const Argument& arg, MappingList mappings, bool compute,
+    static std::string describeArgument(const Argument& arg, TraceMappings mappings, bool compute,
                                         unsigned bytes) {
         std::string out;
         if (!arg.values.empty()) {
@@ -10004,7 +10468,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         auto& payload = obj->data();
         auto& r = payload.resource;
-        tracePasses_->targets[obj.get()] = obj;
+        if (tracePasses_ && tracePasses_->left >= 0) {
+            tracePasses_->targets[obj.get()] = obj;
+        }
+        if (flow_ && flow_->remaining && (flow_->collect || r.format == 41)) {
+            flow_->textures[obj.get()] = obj;
+        }
         std::format_to(std::back_inserter(note), " {}={}:f{}:{}x{}@{:#x}", label,
                        static_cast<void*>(obj.get()), r.format, r.width, r.height, payload.address);
     }
@@ -10023,6 +10492,39 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         passResource(note, "depth", work.bindings.depth.resource);
         passViews(note, encoder, work);
     }
+    struct PassTables {
+        std::map<unsigned,unsigned> entries;
+        static constexpr unsigned passTableCap=4096,passReadsListed=24;
+        void declare(const shader::BufferBinding& binding){
+            if(binding.heap||binding.direct||binding.vertex||binding.attribute){return;}
+            auto& count=entries[binding.slot];
+            count=std::max(count,std::min(passTableCap,binding.offset/32+1));
+        }
+        void collect(const shader::MetalProgram& program){
+            for(const auto& b:program.buffers){declare(b);}
+            for(const auto& b:program.querySources){declare(b);}
+            for(const auto& image:program.images){declare(image.origin);}
+        }
+        unsigned listed(unsigned slot) const {
+            auto it=entries.find(slot);
+            if(it!=entries.end()){return it->second;}
+            return entries.empty()?passReadsListed:0;
+        }
+        static bool listedRead(unsigned entry,bool compute){return !compute || entry<passReadsListed;}
+        bool mirrorNoted(unsigned slot,unsigned entry) const {
+            auto it=entries.find(slot);
+            return entry<std::max(16u,it==entries.end()?0u:it->second);
+        }
+    };
+    static std::string untexturedSrv(uint64_t resource,bool buffer,const uint32_t* desc){
+        if(resource){return std::format("{:#x}:{}",resource,buffer?"buf":"untracked");}
+        return desc?std::format("null:f{}:dim{}",desc[0],desc[1]):"null";
+    }
+    static std::string_view mirrorNote(const ViewRecord* mirrored,const ViewRecord* current){
+        if(!current){return {};}
+        if(!mirrored){return ":mir=none";}
+        return *mirrored!=*current?":mir=stale":"";
+    }
     void passViews(std::string& note, Encoder& encoder, const ShaderWork& work) {
         NamedImages named;
         try {
@@ -10039,6 +10541,159 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                              keep(reinterpret_cast<Object*>(view.resource)));
             }
         }
+    }
+    struct FlowCapture {
+        uint64_t delay = 0, frames = 2, remaining = 0, late = 0, sequence = 0;
+        bool started = false, collect = false;
+        std::optional<std::chrono::steady_clock::time_point> first;
+        const char* trigger = std::getenv("BAREMETAL_TRACE_FLOW_WHEN");
+        const char* images = std::getenv("BAREMETAL_TRACE_FLOW_IMAGES");
+        bool draws = std::getenv("BAREMETAL_TRACE_FLOW_DRAWS");
+        std::map<Object*, std::weak_ptr<Object>> textures;
+        std::map<std::string, size_t> drawCounts;
+        std::vector<std::pair<uint64_t, uint64_t>> records;
+        std::vector<uint64_t> snapAt;
+        static std::string option(const char* name) {
+            auto val = std::getenv(name);
+            return val ? val : "";
+        }
+        const std::string snap = option("BAREMETAL_TRACE_FLOW_SNAP"),
+                          dump = option("BAREMETAL_TRACE_FLOW_DUMP"),
+                          read = option("BAREMETAL_TRACE_FLOW_TEXTURES");
+        explicit FlowCapture(std::string_view text) {
+            auto comma = text.find(',');
+            delay = PassWindow::number(text.substr(0, comma)).value_or(UINT64_MAX);
+            if (comma != text.npos) {
+                frames = PassWindow::number(text.substr(comma + 1)).value_or(2);
+            }
+            auto at = option("BAREMETAL_TRACE_FLOW_SNAP_AT");
+            for (auto field : at | std::views::split(',')) {
+                if (auto n = PassWindow::number({field.begin(), field.end()})) {
+                    snapAt.push_back(*n);
+                }
+            }
+            if (snapAt.empty()) {
+                snapAt = {1, 30, 60, 90, 120};
+            }
+        }
+    };
+    std::unique_ptr<FlowCapture> flow_ = []() {
+        auto val = std::getenv("BAREMETAL_TRACE_FLOW");
+        return val ? std::make_unique<FlowCapture>(val) : nullptr;
+    }();
+    static std::string flowRecord(uint64_t at) {
+        std::array<uint32_t, 3> v{};
+        if (!TextureProbe::tryRead(at, {reinterpret_cast<uint8_t*>(v.data()), sizeof(v)})) {
+            return "unreadable";
+        }
+        return std::format("{}x{}x{}", v[0], v[1], v[2]);
+    }
+    void finishFlow(id<MTLCommandBuffer> command, uint64_t frame) {
+        auto& flow = *flow_;
+        if (++flow.late > 3) {
+            flow_.reset();
+            return;
+        }
+        for (auto [sequence, at] : flow.records) {
+            auto value = flowRecord(at);
+            std::fprintf(stderr, "flow: late=%llu seq=%llu record=%#llx %s\n", flow.late, sequence,
+                         at, value.c_str());
+        }
+        for (auto& [key, weak] : flow.textures) {
+            if (auto obj = weak.lock()) {
+                captureTarget(*obj, command, frame, flow.images ? flow.images : "");
+            }
+        }
+    }
+    void presentFlow(id<MTLCommandBuffer> command, uint64_t frame) {
+        if (!flow_) {
+            return;
+        }
+        auto& flow = *flow_;
+        if (flow.started) {
+            if (flow.remaining) {
+                --flow.remaining;
+            } else {
+                finishFlow(command, frame);
+            }
+            return;
+        }
+        auto clock = std::chrono::steady_clock::now();
+        if (!flow.first) {
+            flow.first = clock;
+        }
+        auto elapsed =
+            std::chrono::duration_cast<std::chrono::seconds>(clock - *flow.first).count();
+        if (uint64_t(elapsed) < flow.delay) {
+            return;
+        }
+        if (flow.trigger && access(flow.trigger, F_OK) != 0) {
+            return;
+        }
+        consumePassTrigger(flow.trigger);
+        flow.started = true;
+        flow.remaining = flow.frames;
+        std::fprintf(stderr, "flow: capture starts, %llu frames\n", flow.frames);
+    }
+    void flowArguments(std::string& note, const ShaderWork& work) {
+        auto& flow = *flow_;
+        auto& records = work.records;
+        auto compute = work.kind == ShaderWork::dispatch;
+        if (records.args) {
+            auto at = records.args->data().address + records.offset;
+            for (unsigned i = 0; i < records.limit; ++i, at += records.stride) {
+                flow.records.emplace_back(flow.sequence, at);
+                std::format_to(std::back_inserter(note), " record={:#x}:{}", at, flowRecord(at));
+            }
+        }
+        if (!namedStage(work, flow.dump)) {
+            return;
+        }
+        auto maps = host_.gpuMappings();
+        unsigned slot = 0;
+        for (auto& arg : work.bindings.stages[compute].args) {
+            auto text = describeArgument(arg, maps, true, 384);
+            if (!text.empty()) {
+                std::format_to(std::back_inserter(note), " s{}={}", slot, text);
+            }
+            ++slot;
+        }
+    }
+    void snapFlow(Encoder& encoder, const ShaderWork& work) {
+        auto& flow = *flow_;
+        if (!namedStage(work, flow.snap)) {
+            return;
+        }
+        auto& stages = work.pipeline->data().program->shaders;
+        auto n = ++flow.drawCounts[stages.front()->hash];
+        if (!std::ranges::contains(flow.snapAt, n)) {
+            return;
+        }
+        encoder.end();
+        for (auto& color : work.bindings.colors) {
+            if (color.resource) {
+                captureTarget(*color.resource, encoder.command, flow.sequence,
+                              flow.images ? flow.images : "");
+            }
+        }
+    }
+    void noteFlow(Encoder& encoder, const ShaderWork& work, bool ok) {
+        auto& flow = *flow_;
+        bool compute = work.kind == ShaderWork::dispatch;
+        if (!compute && ok) {
+            snapFlow(encoder, work);
+        }
+        if (!compute && !flow.draws && work.kind != ShaderWork::mesh) {
+            return;
+        }
+        std::string note =
+            std::format("flow: seq={} out={} groups={}x{}x{}", ++flow.sequence,
+                        ok ? "ran" : "refused", work.args[0], work.args[1], work.args[2]);
+        flow.collect = namedStage(work, flow.read);
+        passShader(note, encoder, work);
+        flow.collect = false;
+        flowArguments(note, work);
+        std::fprintf(stderr, "%s\n", note.c_str());
     }
     void notePass(Encoder& encoder, const Operation& op, size_t index, bool ok) {
         if (!tracePasses_ || tracePasses_->left < 0) {
@@ -10063,6 +10718,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         auto ok = encoder.encodePass(op);
         if (targets_) {
             targets_->trace.note(op, ok);
+        }
+        if (flow_ && flow_->remaining) {
+            if (auto work = std::get_if<ShaderWork>(&op)) {
+                noteFlow(encoder, *work, ok);
+            }
         }
         notePass(encoder, op, i, ok);
         if (!ok) {
@@ -10123,13 +10783,35 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         return list.submitted;
     }
+    struct SubmissionTimes {
+        using Clock = std::chrono::steady_clock;
+        static Clock::time_point stamp() {
+            static const bool enabled = ProbeRound::enabled("BAREMETAL_SUBMIT_TIMING");
+            return enabled ? Clock::now() : Clock::time_point{};
+        }
+        Clock::time_point start = stamp(), ready{};
+        void finish(std::span<const ClosedList> lists) const {
+            if (start == Clock::time_point{}) {
+                return;
+            }
+            auto end = Clock::now();
+            size_t commands = 0;
+            for (auto& list : lists) {
+                commands += list->size();
+            }
+            using std::chrono::nanoseconds;
+            reportSubmitTiming(lists.size(), commands, nanoseconds(ready - start).count(),
+                               nanoseconds(end - ready).count());
+        }
+    };
     void runLists(Object* queue, std::span<const ClosedList> lists, uint64_t frame) {
         if (flights_ >= 42) {
             paceFlights(38, std::chrono::milliseconds(500));
         }
+        SubmissionTimes timing;
         drainViews();
         Interval encode(events_.get(), Stage::encoding, frame);
-        auto command = guestCommand(queue->data().queue);
+        auto command = guestCommand(ensureQueue(queue));
         if (!command) {
             if (host_.diagnostic()) {
                 SubmitFailure::uncommitted("Metal command buffer allocation").report();
@@ -10139,6 +10821,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         std::optional<Encoder> encoder(Encoder{*this, command});
         NamedImages{}.prepare(*encoder, lists);
+        timing.ready = SubmissionTimes::stamp();
         std::scoped_lock lock(queue->data().lock);
         for (const auto& list : lists) {
             if (!list || !encodeList(*list, encoder, frame)) {
@@ -10153,6 +10836,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         encode.end();
         submitSegment(*encoder, frame);
+        timing.finish(lists);
     }
     static void executeX(Object* queue, uint32_t count, Object* const* lists, uint64_t token,
                          uint32_t) {
@@ -10427,6 +11111,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             dispatch_group_leave(group);
         });
         MetalQueue::commit(command);
+        shaderPresent(true);
         return true;
     }
     uint32_t presentPlanes(Object* queue, uint32_t count, const Plane* plane) {
@@ -10485,7 +11170,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return;
         }
         std::scoped_lock lock(queue->data().lock);
-        auto metal = queue->data().queue;
+        auto metal = ensureQueue(queue);
         auto command = [metal commandBuffer];
         if (!command) {
             removed_ = true;
@@ -10495,6 +11180,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         host_.observeStreamingFrame(draws);
         presentPasses(command, keys.front());
         dumpTargets(command, keys.front(), frame);
+        presentFlow(command, frame);
         Picture picture{command, std::move(planes), frame, draws,
                         events_ ? events_->takeUploads() : 0};
         dependencies_.ordered(metal,

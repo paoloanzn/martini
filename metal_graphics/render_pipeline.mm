@@ -928,7 +928,7 @@ ComputePipeline::ComputePipeline(id<MTLDevice> device, const Pipeline& pipeline,
         if (auto alternative = stage->nativeSecond(first, threadCounts)) {
             auto other = std::shared_ptr<ComputePipeline>(new ComputePipeline());
             other->compile(device, pipeline, events, frame, archive, alternative);
-            registerSecondForm(stage->hash);
+            registerSecondForm(stage->hash, *first, *alternative, stage->stages);
             second = std::move(other);
         }
     } catch (const std::exception& e) {
@@ -1397,7 +1397,10 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
                          size_t(device.maximumConcurrentCompilationTaskCount));
         }
     }
-    Duration waitFor(uint64_t frame, bool needed) {
+    Duration waitFor(uint64_t frame, bool needed, bool builder) {
+        if (builder) {
+            return std::chrono::seconds(120);
+        }
         auto stamp = now();
         auto wait = budget.left(frame, stamp);
         if (pastFrame != frame) {
@@ -1609,9 +1612,12 @@ CompiledWork PipelineCompiler::Pool::acquire(std::shared_ptr<PipelineJob> job, u
         shaderStats().hit();
         return job->result(key);
     }
-    auto wait = waitFor(frame, essential(*job->program, key));
-    auto capture = compileOfflock(job->program->compute) ? lookupLock : nullptr;
-    bool awaited = !cap || wait > std::chrono::milliseconds(*cap);
+    // A one-shot builder pass is never postponed to another frame: later
+    // dispatches consume its output, including during a streaming transition.
+    bool builder = job->program->isBuilder();
+    auto wait = waitFor(frame, essential(*job->program, key), builder);
+    auto capture = builder || compileOfflock(job->program->compute) ? lookupLock : nullptr;
+    bool awaited = builder || !cap || wait > std::chrono::milliseconds(*cap);
     auto end = std::chrono::steady_clock::now() + wait;
     while (!stopped && !job->ready(key)) {
         bool started = submitRequest(job, key, frame, awaited);

@@ -111,6 +111,26 @@ struct RayCount {
 };
 void noteRayCounts(std::span<const uint32_t> data);
 void registerSecondForm(std::string_view hash);
+void registerSecondForm(std::string_view hash, const shader::MetalProgram& first,
+                        const shader::MetalProgram& second,
+                        std::span<const shader::Program> stages);
+struct ComputeDispatch {
+    // When both are recorded, insert a barrier before the selected final walk.
+    bool both = false, secondLast = false;
+};
+struct FixedView {
+    uint64_t bytes;
+    bool nullView;
+};
+bool secondFits(std::string_view hash, const shader::MetalProgram& program,
+                const std::function<std::optional<FixedView>(const shader::FixedRead&)>& lookup);
+uint64_t secondShortCount();
+void shaderPresent(bool shown);
+ComputeDispatch computeDispatch(std::string_view hash, const shader::MetalProgram& primary,
+                                const shader::MetalProgram* second, bool structuresReady);
+ComputeDispatch computeDispatch(std::string_view hash, const shader::MetalProgram& primary,
+                                const shader::MetalProgram* second, bool structuresReady,
+                                bool queriesEnabled, bool secondEnabled, size_t phase);
 bool secondFormSelected(std::string_view hash, bool enabled, size_t phase = 0);
 std::optional<std::string> secondFormsByPlace();
 struct RasterStage;
