@@ -5223,7 +5223,8 @@ struct Compute : DescriptorIndices {
     }
     // Each wave advances independently between synchronization points. A
     // guest barrier waits for the other waves even if they reached different
-    // instructions. Internal ballots exchange data only within their own wave.
+    // instructions. A 64-lane wave also stops where its two SIMD groups must
+    // meet. Every stop is one Metal barrier for the whole threadgroup.
     unsigned resume = 0, waves = 1;
     bool scheduled = false;
     void pause(bool guest) {
@@ -5238,21 +5239,33 @@ struct Compute : DescriptorIndices {
             lines += "threadgroup_barrier(mem_flags::mem_threadgroup);\n";
         }
     }
-    string scheduler() const {
+    // Rounds alternate between two sets of states. No lane can overwrite a
+    // set before the barrier of the next round, when all have read it.
+    static string scheduler() {
         return R"(
         default:done=true;break;}}
-        if((tid%waveSize)==0u)states[wave]=uint(done)*2u+uint(waiting);
+        if((tid%waveSize)==0u)states[odd][wave]=uint(done)*2u+uint(waiting);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         bool finished=true,blocked=true;
         for(uint i=0u;i<waveCount;i++){
-            finished=finished&&(states[i]==2u);
-            blocked=blocked&&(states[i]!=0u);
+            finished=finished&&(states[odd][i]==2u);
+            blocked=blocked&&(states[odd][i]!=0u);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        odd^=1u;
         if(finished)break;
         if(blocked)waiting=false;
         }
         )";
+    }
+    // A wave keeps running through its branches. One that polls memory still
+    // stops now and then, since the wave it polls may sit at a barrier.
+    string jump(size_t from, size_t to) const {
+        if (!scheduled) {
+            return {};
+        }
+        auto& order = values.flow.order;
+        bool back = std::ranges::find(order, to) <= std::ranges::find(order, from);
+        return back ? "running=(++jumps&63u)!=0u;" : "running=true;";
     }
     unsigned sharedBytes() const {
         // COMPUTE_PGM_RSRC2.LDS_SIZE is in units of 128 dwords. Mesh
@@ -5294,27 +5307,46 @@ struct Compute : DescriptorIndices {
         }
         return false;
     }
-    void exchangePoint() {
+    // Only these waves span two Metal SIMD groups. In all others a SIMD
+    // instruction reaches every lane, without threadgroup memory or barriers.
+    bool halved() const {
+        return stage.waveSize == 64 && lanes > 32;
+    }
+    // Between a write and a read of threadgroup memory by two SIMD groups.
+    // Successive exchanges use alternate slots, so the reader needs no second
+    // barrier to protect its value from the next write.
+    void exchange() {
         if (scheduled) {
             pause(false);
         } else {
-            synchronize();
+            lines += "threadgroup_barrier(mem_flags::mem_threadgroup);\n";
         }
+    }
+    // Hardware selects lane zero when EXEC is empty.
+    string firstLane() const {
+        return halved() ? "(s[126]?ctz(s[126]):s[127]?32u+ctz(s[127]):0u)" : "(ctz(s[126])&31u)";
+    }
+    // Gives one lane's value to the whole wave, as an expression for `use`.
+    void broadcastLane(const string& lane, const string& value, const auto& use) {
+        if (!halved()) {
+            return use(format("simd_shuffle({},ushort({}))", value, lane));
+        }
+        lines += format("if((tid&63u)=={})broadcasts[turn][wave]={};\n", lane, value);
+        exchange();
+        use("broadcasts[turn][wave]");
+        lines += "turn^=1u;\n";
     }
     // lds_bounds.rs and ds_by_m0: the first active lane performs one
     // counter update for the whole guest wave, not one per host SIMD group.
     void counter(const DataShare& f, bool consume) {
         auto count =
             stage.waveSize == 64 ? "popcount(s[126])+popcount(s[127])" : "popcount(s[126])";
-        lines += "{uint first=s[126]?ctz(s[126]):(32u+ctz(s[127]));";
-        lines += format("if(tid%waveSize==first){{uint at=(s[124]+{}u)>>2u;",
+        lines += format("counted=0u;if((tid%waveSize)=={}){{uint at=(s[124]+{}u)>>2u;", firstLane(),
                         f.offset0 + 256u * f.offset1);
-        lines += format("broadcasts[wave]=at<{}u?atomic_fetch_{}_explicit(lds+at,{},memory_order_"
-                        "relaxed):0u;}}}}\n",
+        lines += format("counted=at<{}u?atomic_fetch_{}_explicit(lds+at,{},memory_order_"
+                        "relaxed):0u;}}\n",
                         (sharedBytes() + 3) / 4, consume ? "sub" : "add", count);
-        exchangePoint();
-        store(f.dst, "broadcasts[wave]");
-        exchangePoint();
+        broadcastLane(firstLane(), "counted", [&](const string& x) { store(f.dst, x); });
     }
     void compareStore(const DataShare& f) {
         // lower.rs: compare data0, replace with data1, return the old word.
@@ -5482,27 +5514,16 @@ struct Compute : DescriptorIndices {
         lines += "}\n";
     }
     void vote(const VectorAlu& f) {
-        if (scheduled) {
-            lines += "if((tid&31u)==0u)votes[tid>>5u]=vote; }\n";
-            pause(false);
-            lines += "{\n";
-            store(f.dst, "votes[2u*wave]");
-            store(f.dst, "votes[2u*wave+1u]", 1);
-        } else {
-            lines += "threadgroup_barrier(mem_flags::mem_threadgroup);if((tid&31u)==0u)votes[tid>>"
-                     "5]=vote;threadgroup_barrier(mem_flags::mem_threadgroup);\n";
-            store(f.dst, "votes[0]");
-            store(f.dst, "count>32u?votes[1]:0u", 1);
-        }
+        lines += "if((tid&31u)==0u)votes[turn][2u*wave+halfWave]=vote;}\n";
+        exchange();
+        store(f.dst, "votes[turn][2u*wave]");
+        // A final threadgroup of 32 lanes or fewer has nobody to write this.
+        store(f.dst, "count>32u?votes[turn][2u*wave+1u]:0u", 1);
+        lines += "turn^=1u;\n";
     }
     void broadcastWord(const string& dst, const string& src) {
-        lines += "{uint first=s[126]?ctz(s[126]):(32u+ctz(s[127]));";
-        lines += format("if((tid%{}u)==first)broadcasts[wave]={};}}\n", stage.waveSize, src);
-        exchangePoint();
-        lines += format("{}=broadcasts[wave];\n", dst);
-        // Both SIMD halves must consume the scalar before the next lane
-        // write can reuse this wave's shared word.
-        exchangePoint();
+        broadcastLane(firstLane(), src,
+                      [&](const string& x) { lines += format("{}={};\n", dst, x); });
     }
     void broadcast(const VectorAlu& f) {
         broadcastWord(operand(f.dst), operand(f.src[0]));
@@ -5646,18 +5667,15 @@ struct Compute : DescriptorIndices {
         finishVote(f, "test");
     }
     void finishVote(const VectorAlu& f, const string& condition) {
-        lines += "uint vote=simd_or((" + condition + ")?(1u<<(tid&31u)):0u);\n";
+        lines += "uint vote=uint((simd_vote::vote_t)simd_ballot(" + condition + "));\n";
+        if (halved()) {
+            return vote(f);
+        }
+        store(f.dst, "vote");
         if (stage.waveSize == 64) {
-            vote(f);
-        } else {
-            store(f.dst, "vote");
+            store(f.dst, "0u", 1);
         }
         lines += "}\n";
-        // A scheduled wave can reach a second comparison in the same case.
-        // Retire both reads of the old ballot before either half publishes again.
-        if (scheduled && stage.waveSize == 64) {
-            pause(false);
-        }
     }
     static string mask(Operand arg) {
         auto x = operand(arg);
@@ -6350,10 +6368,7 @@ struct Compute : DescriptorIndices {
                 format("if(tid%waveSize=={}){}={};\n", lane, operand(f.dst), operand(f.src[0]));
             return;
         }
-        lines += format("if(tid%waveSize=={})broadcasts[wave]={};\n", lane, operand(f.src[0]));
-        exchangePoint();
-        store(f.dst, "broadcasts[wave]");
-        exchangePoint();
+        broadcastLane(lane, operand(f.src[0]), [&](const string& x) { store(f.dst, x); });
     }
     void trackSelector(const Operation& op, const VectorAlu& f, Name n) {
         if (laneWriters.contains(&op)) {
@@ -8252,12 +8267,14 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
             }
             break;
         case Block::jump:
-            lines += format("previous={}u;pc={}u;break;\n", index, block.targets[0]);
+            lines += format("previous={}u;pc={}u;{}break;\n", index, block.targets[0],
+                            jump(index, block.targets[0]));
             break;
         case Block::branch:
-            lines +=
-                format("previous={}u;pc=({})?{}u:{}u;break;\n", index,
-                       conditionFor(ops.back().machine.name()), block.targets[0], block.targets[1]);
+            lines += format("previous={}u;if({}){{pc={}u;{}}}else{{pc={}u;{}}}break;\n", index,
+                            conditionFor(ops.back().machine.name()), block.targets[0],
+                            jump(index, block.targets[0]), block.targets[1],
+                            jump(index, block.targets[1]));
             break;
         case Block::indirect:
             throw Error("indirect compute branch");
@@ -8367,8 +8384,14 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
             bindAddressRoot(root);
         }
     }
+    bool guestBarrier() const {
+        return std::ranges::any_of(values.bodies, [](auto& body) {
+            return std::ranges::any_of(body.operations,
+                                       [](auto& op) { return op.machine.name() == "s_barrier"; });
+        });
+    }
     void groupLayout() {
-        if (stage.waveSize != 64 || lanes <= 64 || sharedBytes()) {
+        if (stage.waveSize != 64 || lanes <= 64 || sharedBytes() || guestBarrier()) {
             return;
         }
         // Independent waves must never share a Metal group barrier: control
@@ -8432,13 +8455,15 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
     }
     void beginWaves() {
         resume = values.bodies.size();
-        scheduled = result.groupsPerDispatch == 1 && lanes > stage.waveSize;
-        waves = scheduled ? (lanes + stage.waveSize - 1) / stage.waveSize : 1;
+        bool several = result.groupsPerDispatch == 1 && lanes > stage.waveSize;
+        waves = several ? (lanes + stage.waveSize - 1) / stage.waveSize : 1;
+        // Waves that never stop for one another need no common rounds.
+        scheduled = several && (halved() || guestBarrier());
         if (scheduled && lanes % stage.waveSize) {
             throw Error("partial multiwave group");
         }
         if (auto bytes = sharedBytes()) {
-            if ((bytes + 3u) / 4 + waves * (scheduled ? 4u : 3u) > 8192) {
+            if ((bytes + 3u) / 4 + waves * (scheduled ? 8u : 6u) > 8192) {
                 throw Error("shared memory size");
             }
             atomicCounters = needsCounters();
@@ -8447,11 +8472,12 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         }
         lines += format(
             "const uint waveSize={}u,waveCount={}u,wave=(tid/waveSize)%waveCount;threadgroup uint "
-            "votes[{}],broadcasts[{}];\n",
+            "votes[2][{}],broadcasts[2][{}];uint turn=0u,counted=0u;\n",
             stage.waveSize, waves, waves * 2, waves);
         if (scheduled) {
-            lines += format("threadgroup uint states[{}];bool done=false,waiting=false;uint "
-                            "pc=0;while(true){{if(!waiting&&!done){{switch(pc){{\n",
+            lines += format("threadgroup uint states[2][{}];bool done=false,waiting=false;uint "
+                            "pc=0,odd=0u,jumps=0u;while(true){{for(bool "
+                            "running=!waiting&&!done;running;){{running=false;switch(pc){{\n",
                             waves);
         } else {
             lines += "uint pc=0;while(true){switch(pc){\n";
