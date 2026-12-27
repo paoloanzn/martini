@@ -4,6 +4,7 @@
 #import "telemetry/frame_events.hpp"
 #include "xbox_host/game_runtime.hpp"
 #include "xbox_host/import_dispatch.hpp"
+#include "xbox_host/mouse_look.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -378,6 +379,65 @@ int launchGuest(const fs::path& pe, const fs::path& path, const fs::path& units,
     auto deadline = limitRun(host, seconds);
     return runEntry(host, image, diagnostic, startup);
 }
+class GameMouse {
+    id monitor_ = nil;
+    id resign_ = nil;
+    static void event(NSEvent* event) {
+        auto& mouse = xbox::MouseLook::window();
+        switch (event.type) {
+        case NSEventTypeLeftMouseDown:
+        case NSEventTypeRightMouseDown:
+            mouse.button(event.buttonNumber, true);
+            break;
+        case NSEventTypeLeftMouseUp:
+        case NSEventTypeRightMouseUp:
+            mouse.button(event.buttonNumber, false);
+            break;
+        case NSEventTypeScrollWheel:
+            if (!event.momentumPhase) {
+                mouse.scroll(event.scrollingDeltaY);
+            }
+            break;
+        default:
+            mouse.motion(event.deltaX, event.deltaY);
+            break;
+        }
+    }
+
+  public:
+    explicit GameMouse(NSWindow* window) {
+        if (std::getenv("MARTINI_KEYS") || !xbox::MouseLook::sensitivity()) {
+            return;
+        }
+        window.acceptsMouseMovedEvents = YES;
+        auto mask = NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged |
+                    NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged |
+                    NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDown | NSEventMaskRightMouseUp |
+                    NSEventMaskRightMouseDown | NSEventMaskScrollWheel;
+        monitor_ =
+            [NSEvent addLocalMonitorForEventsMatchingMask:mask
+                                                  handler:^NSEvent*(NSEvent* e) {
+                                                      if (e.window == window && window.keyWindow) {
+                                                          event(e);
+                                                      }
+                                                      return e;
+                                                  }];
+        resign_ = [NSNotificationCenter.defaultCenter
+            addObserverForName:NSWindowDidResignKeyNotification
+                        object:window
+                         queue:nil
+                    usingBlock:^(NSNotification*) { xbox::MouseLook::window().clear(); }];
+    }
+    ~GameMouse() {
+        if (monitor_) {
+            [NSEvent removeMonitor:monitor_];
+        }
+        if (resign_) {
+            [NSNotificationCenter.defaultCenter removeObserver:resign_];
+        }
+        xbox::MouseLook::window().clear();
+    }
+};
 struct GuestLaunch {
     fs::path pe, unit, units;
     bool diagnostic;
@@ -392,6 +452,7 @@ struct GuestLaunch {
     int windowed(id<MTLDevice> device, const std::shared_ptr<Events>& events, Tick start) const {
         NSWindow* window = create_metal_window(device, CGSizeMake(1920, 1080));
         window.title = @"Martini";
+        GameMouse mouse(window);
         auto display = std::make_shared<PresentPlanes>();
         display->attach((CAMetalLayer*)window.contentView.layer.sublayers.firstObject);
         auto game = std::async(std::launch::async, [&] {

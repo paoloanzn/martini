@@ -1,4 +1,5 @@
 #include "xbox_host/import_dispatch.hpp"
+#include "xbox_host/mouse_look.hpp"
 #include "xbox_host/thread_environment.hpp"
 
 #import <CoreHaptics/CoreHaptics.h>
@@ -287,6 +288,9 @@ class GameInput {
     Playback replay_;
     Controller controller_;
     bool physical_ = std::getenv("MARTINI_KEYS") == nullptr;
+    const double sensitivity_ = physical_ ? MouseLook::sensitivity() : 0;
+    bool padActive_ = false;
+    std::optional<Pad> base_;
     std::atomic_uint32_t motors_ = 0;
     uint64_t next_ = 1, read_ = 0;
     std::atomic_uint32_t policy_{0};
@@ -343,7 +347,17 @@ class GameInput {
                 keys.push_back({0, 0, uint8_t(vk), 0});
             }
         }
-        push(0, now, physical_ ? controller_.sample(motors_.load()) : controller(held), {});
+        auto base = physical_ ? controller_.sample(motors_.load()) : controller(held);
+        padActive_ =
+            physical_ && (base.buttons || std::max(base.leftTrigger, base.rightTrigger) > .02f ||
+                          std::max(std::hypot(base.x, base.y), std::hypot(base.rx, base.ry)) > .1f);
+        if (sensitivity_ && padActive_) {
+            MouseLook::window().clear(false);
+        }
+        if (!sensitivity_ || base_ != base || padActive_) {
+            push(0, now, base, {});
+        }
+        base_ = base;
         push(1, now, {}, std::move(keys));
     }
     void poll(std::stop_token stop) {
@@ -378,10 +392,28 @@ class GameInput {
         ++found->refs;
         return 0;
     }
+    void sampleMouse(uint32_t kind, Device* device) {
+        if (!sensitivity_ || !(kind & padKind) || (device && device != &devices_[0])) {
+            return;
+        }
+        auto& mouse = MouseLook::window();
+        if (padActive_) {
+            return mouse.clear(false);
+        }
+        auto pad = *base_;
+        auto sample = mouse.sample(sensitivity_);
+        pad.buttons |= sample.buttons;
+        pad.leftTrigger = std::max(pad.leftTrigger, sample.leftTrigger);
+        pad.rightTrigger = std::max(pad.rightTrigger, sample.rightTrigger);
+        pad.rx = std::clamp(pad.rx + sample.rx, -1.f, 1.f);
+        pad.ry = std::clamp(pad.ry + sample.ry, -1.f, 1.f);
+        push(0, read_, pad, {});
+    }
     static uint32_t latest(Object* obj, uint32_t kind, Device* device, Reading** out) {
         auto& self = *obj->owner;
         std::scoped_lock guard(self.lock_);
         self.read_ = micros();
+        self.sampleMouse(kind, device);
         if (device && !self.owns(device)) {
             return invalid;
         }
