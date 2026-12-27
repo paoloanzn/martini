@@ -1024,7 +1024,15 @@ void reportCrash(int signal) {
 }
 } // namespace
 int main(int argc, char** argv) {
-    std::signal(SIGSEGV, reportCrash);
+    // A stack overflow leaves no room for the handler on its own stack.
+    static std::array<char, 65536> stack;
+    stack_t spare{.ss_sp = stack.data(), .ss_size = stack.size(), .ss_flags = 0};
+    sigaltstack(&spare, nullptr);
+    struct sigaction action{};
+    action.sa_handler = reportCrash;
+    action.sa_flags = SA_ONSTACK;
+    sigaction(SIGSEGV, &action, nullptr);
+    sigaction(SIGBUS, &action, nullptr);
     @autoreleasepool {
         if (!MTLCreateSystemDefaultDevice()) {
             return 77;
