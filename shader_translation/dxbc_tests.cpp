@@ -116,6 +116,19 @@ void testLoopBindings() {
     auto mixed = metalProgram(Program::ps, withRaw, roots);
     check(mixed.globalMemory && mixed.loopBindings[1].buffer == 25 &&
           mixed.source.contains("items26 [[buffer(25)]]"));
+    // Both vertex entry points have to forward the loop tables to runVertex.
+    // Export position instead of the pixel color, keeping the remapped slot.
+    withMemory[withMemory.size() - 3] = 0xf80000cf;
+    auto vertex = metalProgram(
+        Program::vs,
+        buildValues({reinterpret_cast<const uint8_t*>(withMemory.data()), withMemory.size() * 4},
+                    true, 48),
+        roots);
+    check(vertex.source.contains("struct Item27{") &&
+          vertex.source.contains("constant Item26* items26){Raster out=") &&
+          vertex.source.contains("items26 [[buffer(25)]]){return runVertex(") &&
+          vertex.source.contains("items26 [[buffer(25)]]){\nuint first=") &&
+          vertex.source.contains(",items27,items26);"));
 }
 void testNextRecordBindings() {
     // s22 = i + 1. Only a taken s22 < end path can read either descriptor.
@@ -175,6 +188,68 @@ MetalProgram translated(std::initializer_list<uint32_t> words,
     p.code.resize(words.size() * 4);
     std::memcpy(p.code.data(), words.begin(), p.code.size());
     return computeProgram(p, buildValues(p.code, false, 8));
+}
+void testLaneTransfers() {
+    // v_writelane_b32 v2,s0,3 followed by a variable-index read must
+    // preserve v2 on every other lane, even if EXEC has narrowed.
+    uint32_t words[] = {0xd7610002, 0x02010600, 0xd7600007, 0x02000902, 0xbf810000};
+    auto values = buildValues({reinterpret_cast<const uint8_t*>(words), sizeof(words)}, false, 8);
+    const std::vector<RootParameter> roots{{0, 0, 5, 0, 0, 0}};
+    auto pixel = metalProgram(Program::ps, values, roots);
+    check(pixel.source.contains("pixelLane==(3u&31u)") && pixel.source.contains("simd_shuffle("));
+    // Packed shifts select the two halves independently; FMAC also
+    // consumes both halves of the old destination, not a third operand.
+    auto packed = translated({0x78040300, 0xcc054003, 0x1a020300, 0xbf810000}, {});
+    check(packed.source.contains("v[2]>>16u") && packed.source.contains("v[2]>>0u") &&
+          packed.source.contains("v[1]>>16u") && packed.source.contains("&15u)"));
+}
+void testScaledIndex() {
+    // s_mulk_i32 reads the old s6. s_addk_i32 sign extends its immediate.
+    auto program = translated({0xb8060020, 0xb786fffc, 0xf42001c4, 0x0c000000, 0x8f078507,
+                               0xf40c0406, 0x0e000000, 0xf0000108, 0x00040200, 0xbf810000},
+                              {{0, 0, 1, 0, 6, 0}, {1, 0, 2, 0, 8, 1}, {5, 0, 1, 0, 12, 2}});
+    check(program.images.size() == 1);
+    auto& ix = program.images[0].origin.index;
+    check(ix.user == 6);
+    auto read = [](unsigned source, unsigned at) {
+        check(source == 0);
+        return at;
+    };
+    check(ix.evaluate(2, read) == 60u * 32u);
+    check(ix.evaluate(0, read) == 0xffffff80u);
+}
+void testFullShared() {
+    uint32_t words[] = {0xbf8a0000, 0xbf810000};
+    Program p{};
+    p.stage = Program::cs;
+    p.vectorRegisters = 8;
+    p.threads = {9, 9, 1};
+    p.configuration = 64u << 15;
+    p.code.resize(sizeof(words));
+    std::memcpy(p.code.data(), words, sizeof(words));
+    for (unsigned wave : {32u, 64u}) {
+        p.waveSize = wave;
+        auto program = computeProgram(p, buildValues(p.code, wave == 64, 8));
+        check(program.source.contains("lds[8192]") &&
+              program.source.contains("uint saved=saving?") &&
+              program.source.contains("lds[tid]=saved") &&
+              !program.source.contains("threadgroup uint votes"));
+    }
+}
+void testAtomicResults() {
+    const std::vector<RootParameter> roots{{3, 0, 1, 0, 8, 0}};
+    // A replacement and compare word are a single 32-bit exchange.
+    auto cas = translated({0xf40c0404, 0xfa000000, 0xf0402310, 0x00040400, 0xbf810000}, roots);
+    check(cas.images.size() == 1 && !cas.images[0].wideAtomic && !cas.atomicLocks);
+    check(cas.source.contains("atomic_compare_exchange_weak") &&
+          cas.source.contains("compare=v[5]") && cas.source.contains("expected.x==compare"));
+    // A returning 64-bit max needs a read-modify-write; native atomic_max is void.
+    uint32_t words[] = {0xf40c0404, 0xfa000000, 0xf05c2308, 0x00040400, 0xbf810000};
+    auto values = buildValues({reinterpret_cast<const uint8_t*>(words), sizeof(words)}, false, 8);
+    auto pixel = metalProgram(Program::ps, values, roots);
+    check(pixel.images.size() == 1 && pixel.images[0].wideAtomic && pixel.atomicLocks);
+    check(pixel.source.contains("thread_scope_device") && pixel.source.contains("=pair;") &&
+          !pixel.source.contains(".atomic_max("));
 }
 void testImageViewControls() {
     // s[16:23] is a direct image. Mips follow the last address component,
@@ -308,6 +383,12 @@ void testRawDescriptor() {
     rejects(
         [&] { raw(0xc000fffe); },
         "a descriptor changed after loading: dword 1 masked or merged (s_and_b32 with 0xc000fffe)");
+    // Preserve the upper two SRD words when they are saved temporarily in VCC.
+    auto saved = translated({0xbe880304, 0xbe890380, 0xf4080204, 0xfa000160, 0xbeea040a, 0xbe8a046a,
+                             0xe0781000, 0x80020007, 0xbf810000},
+                            roots);
+    check(saved.buffers.size() == 1 && saved.buffers[0].offset == 0x160 &&
+          saved.writableBuffers == 1);
     auto plain = translated({0xbe880304, 0xbe890380, 0xf4080204, 0xfa000160, 0x8709ff09, 0xc000ffff,
                              0xe0703000, 0x80020005, 0xbf810000},
                             roots);
@@ -522,6 +603,59 @@ void testFlow() {
     check(split.blocks[0].targets[1] == 4 && split.blocks[4].targets[0] == 2 &&
           split.blocks[2].targets[1] == 3);
     rejects([&] { controlFlow(decodeWords({0xbf82ffff})); }, "a branch to the program entry");
+}
+void testCompactDispatch() {
+    // Identical conditional branches have different targets. The final one
+    // jumps back to block 1; falling through it terminates the wave.
+    std::vector<uint32_t> words(4094, 0xbf840001u);
+    words.front() = 0xbf820000u; // Single entry into the loop at block 1.
+    words.push_back(0xbf84f002u);
+    words.push_back(0xbf810000u);
+    Program p{};
+    p.stage = Program::cs;
+    p.waveSize = 32;
+    p.threads = {32, 1, 1};
+    p.code.resize(words.size() * 4);
+    std::memcpy(p.code.data(), words.data(), p.code.size());
+    auto graph = buildValues(p.code, false, 8);
+    auto source = computeProgram(p, graph).source;
+    check(source.contains("constant uint blockMap[]={65536u,196609u,262145u,"));
+    check(source.contains(",65537u,2u,};"));
+    check(source.contains("previous=pc;pc=(!scc)?(entry>>16u):pc+1u;"));
+    check(!source.contains("case 3u:{"));
+    // A scheduled multi-wave kernel must retain its per-wave resume labels.
+    p.threads[0] = 64;
+    auto scheduled = computeProgram(p, graph).source;
+    check(!scheduled.contains("blockMap") && scheduled.contains("case 4095u:{"));
+}
+void testCompactRegisters() {
+    // Unrolled copies alternate s8/v10 and s9/v11. Repeated reads must use
+    // the same column as the write, without folding the two register banks.
+    std::vector<uint32_t> words;
+    for (unsigned i = 0; i < 512; ++i) {
+        auto n = i & 1u;
+        for (unsigned j = 0; j < 8; ++j) {
+            words.push_back(0xbe880381u + (n << 16));
+            words.push_back(0x7e140208u + (n << 17) + n);
+        }
+        words.push_back(0xbf820000u);
+    }
+    words.push_back(0xbf810000u);
+    Program p{};
+    p.stage = Program::cs;
+    p.waveSize = 64;
+    p.threads = {64, 1, 1};
+    p.code.resize(words.size() * 4);
+    std::memcpy(p.code.data(), words.data(), p.code.size());
+    auto source = computeProgram(p, buildValues(p.code, true, 16)).source;
+    check(source.contains("constant ushort regOffset[]={0u,2u,4u,6u,"));
+    check(source.contains("constant uchar regTable[]={8u,10u,9u,11u,"));
+    check(source.contains("v[regTable[opBase+1u]]=s[regTable[opBase+0u]];"));
+    check(!source.contains("case 2u:{"));
+    p.waveSize = 32;
+    p.threads[0] = 32;
+    auto direct = computeProgram(p, buildValues(p.code, false, 16)).source;
+    check(!direct.contains("regTable") && direct.contains("case 512u:{"));
 }
 void testRegisterValues() {
     auto buildWords = [](std::initializer_list<uint32_t> words, bool wave64) {
@@ -845,6 +979,10 @@ int main() {
         testDecoder();
         testDescriptorPaths();
         testDescriptorData();
+        testLaneTransfers();
+        testScaledIndex();
+        testFullShared();
+        testAtomicResults();
         testImageViewControls();
         testSamplingOperands();
         testRawBufferOperations();
@@ -864,6 +1002,8 @@ int main() {
         testRootAddressPair();
         testOperands();
         testFlow();
+        testCompactDispatch();
+        testCompactRegisters();
         testRegisterValues();
         return 0;
     } catch (const std::exception& e) {

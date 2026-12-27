@@ -338,6 +338,9 @@ string specialMath(Name op, const string& x, const string& y, const string& z) {
     if (op == "v_mul_hi_i32") {
         return format("as_type<uint>(mulhi(as_type<int>({}),as_type<int>({})))", x, y);
     }
+    if (op == "v_med3_u32") {
+        return format("clamp({0},min({1},{2}),max({1},{2}))", x, y, z);
+    }
     if (op == "v_med3_f32") {
         return format("fmax(fmin({0},{1}),fmin(fmax({0},{1}),{2}))", x, y, z);
     }
@@ -545,9 +548,10 @@ string highWord(Operand src, const auto& read) {
     ++src.value;
     return read(src);
 }
-bool accumulates(Name n) {
-    return n.starts_with("v_fmac_") || n.starts_with("v_mac_") || n == "v_pk_fmac_f16" ||
-           n == "v_dot4c_i32_i8";
+// lower.rs::inputs: registers above the hardware-initialized range can
+// survive into a phi from an untaken edge. VCC_HI is scratch on wave32.
+bool undefinedScalar(Register r, unsigned initialized, bool wave64) {
+    return r >= initialized && (r <= 105 || (!wave64 && r == 107));
 }
 bool multiplyWide(Name n) {
     return n == "v_mad_u64_u32" || n == "v_mad_i64_i32";
@@ -1518,13 +1522,20 @@ string textureDeclaration(const ImageBinding& binding) {
     return (binding.comparison ? "depth" : "texture") +
            textureKind(metalDimension(binding.dimension));
 }
+// Metal's 64-bit texture max cannot return the old value. Use the same
+// locked read/modify/write as on Apple7 for every wide access in a program
+// that needs the result, so competing accesses agree on the protocol.
+bool wideImage(Name op, const ImageAccess& f) {
+    auto count = std::popcount(f.dmask);
+    return count == (op == "image_atomic_cmpswap" ? 4 : 2);
+}
 // Host fallback for Apple7 and the atomic-lock override. Only one lane in a
 // SIMD group may spin at a time: otherwise it can wait on a sibling whose
 // unlock is on the other side of a divergent branch.
 string wideImageMaximum(MetalProgram& result, unsigned tex, const string& coords, const string& low,
-                        const string& high, Name lane, unsigned dim) {
+                        const string& high, Name lane, unsigned dim, Name prior = {}) {
     auto value = format("(ulong({})|(ulong({})<<32u))", low, high);
-    if (!useAtomicLocks()) {
+    if (!result.atomicLocks && !useAtomicLocks() && prior.empty()) {
         return format("tex{}.atomic_max({},ulong4({},0ul,0ul,0ul));", tex, coords, value);
     }
     if (dim != 1 && dim != 2 && dim != 5) {
@@ -1540,33 +1551,33 @@ device atomic_uint* word=atomicLocks+(h&65535u);
 for(uint turn=0u;turn<32u;++turn){{
     if(turn=={2}){{
         while(atomic_exchange_explicit(word,1u,memory_order_relaxed)!=0u){{}}
-        atomic_thread_fence(mem_flags::mem_device|mem_flags::mem_texture,memory_order_acq_rel,memory_scope_device);
+        atomic_thread_fence(mem_flags::mem_device|mem_flags::mem_texture,memory_order_seq_cst,thread_scope_device);
         uint2 pair=tex{3}.read({4}).xy;
-        ulong old=ulong(pair.x)|(ulong(pair.y)<<32u),candidate={5};
+        ulong old=ulong(pair.x)|(ulong(pair.y)<<32u),candidate={5};{6}
         if(candidate>old)tex{3}.write(uint4(uint(candidate),uint(candidate>>32u),0u,0u),{4});
-        atomic_thread_fence(mem_flags::mem_device|mem_flags::mem_texture,memory_order_acq_rel,memory_scope_device);
+        atomic_thread_fence(mem_flags::mem_device|mem_flags::mem_texture,memory_order_seq_cst,thread_scope_device);
         atomic_store_explicit(word,0u,memory_order_relaxed);
     }}
 }}
 }})",
-                  position, depth, lane, tex, at, value);
+                  position, depth, lane, tex, at, value,
+                  prior.empty() ? string{} : format("{}=pair;", prior));
 }
-Name heapAccess(const ImageBinding& image) {
+Name heapAccess(const ImageBinding& image, bool locked) {
     if (image.atomic) {
-        return image.wideAtomic && !useAtomicLocks() ? "ulong,access::read_write"
-                                                     : "uint,access::read_write";
+        return image.wideAtomic && !locked ? "ulong,access::read_write" : "uint,access::read_write";
     }
     if (image.writable) {
         return "float,access::write";
     }
     return image.sampled ? "float,access::sample" : "float,access::read";
 }
-string heapTexture(const ImageBinding& image, const string& slot) {
+string heapTexture(const ImageBinding& image, const string& slot, bool locked = false) {
     // The heap array is made of GPUResourceIDs, independent of the view type.
     string heap = "textureHeap";
     if (image.dimension != 1 || image.comparison || !image.sampled) {
         heap = format("reinterpret_cast<device const TypedTextureHeap<{}<{}>>*>(textureHeap)",
-                      textureDeclaration(image), heapAccess(image));
+                      textureDeclaration(image), heapAccess(image, locked));
     }
     return format("{}->entries[min({},textureHeap->header.x)].value", heap, slot);
 }
@@ -2216,9 +2227,10 @@ void guestWrite(device const GuestSpan* spans,ulong address,uint word){
         {"v_min3_f16", "v_min3_f32"},   {"v_max3_f16", "v_max3_f32"},
         {"v_rsq_f16", "v_rsq_f32"},     {"v_fmac_f16", "v_fmac_f32"},
         {"v_trunc_f16", "v_trunc_f32"}, {"v_fma_f16", "v_fma_f32"},
-        {"v_sin_f16", "v_sin_f32"},     {"v_cos_f16", "v_cos_f32"},
-        {"v_sqrt_f16", "v_sqrt_f32"},   {"v_pk_add_f16", "v_add_f32"},
-        {"v_pk_mul_f16", "v_mul_f32"},  {"v_pk_fma_f16", "v_fma_f32"},
+        {"v_exp_f16", "v_exp_f32"},     {"v_sin_f16", "v_sin_f32"},
+        {"v_cos_f16", "v_cos_f32"},     {"v_sqrt_f16", "v_sqrt_f32"},
+        {"v_pk_add_f16", "v_add_f32"},  {"v_pk_mul_f16", "v_mul_f32"},
+        {"v_pk_fma_f16", "v_fma_f32"},  {"v_pk_fmac_f16", "v_fma_f32"},
         {"v_pk_min_f16", "v_min_f32"},  {"v_pk_max_f16", "v_max_f32"}};
     // lower.rs::valu16_op: the low four bits of a shift count select a bit
     // within the selected half. Arithmetic operations widen before saturation.
@@ -2228,6 +2240,32 @@ void guestWrite(device const GuestSpan* spans,ulong address,uint word){
         {"v_lshlrev_b16", "<<"}, {"v_lshrrev_b16", ">>"},  {"v_ashrrev_i16", ">>"},
         {"v_min_i16", "min"},    {"v_max_i16", "max"},     {"v_min_u16", "min"},
         {"v_max_u16", "max"}};
+    static inline const std::unordered_map<Name, Name> packedIntegers = {
+        {"v_pk_add_u16", "v_add_nc_u16"},      {"v_pk_sub_u16", "v_sub_nc_u16"},
+        {"v_pk_lshlrev_b16", "v_lshlrev_b16"}, {"v_pk_lshrrev_b16", "v_lshrrev_b16"},
+        {"v_pk_ashrrev_i16", "v_ashrrev_i16"}, {"v_pk_mul_lo_u16", "v_mul_lo_u16"},
+        {"v_pk_min_i16", "v_min_i16"},         {"v_pk_max_i16", "v_max_i16"},
+        {"v_pk_min_u16", "v_min_u16"},         {"v_pk_max_u16", "v_max_u16"},
+        {"v_pk_add_i16", "v_add_nc_i16"},      {"v_pk_sub_i16", "v_sub_nc_i16"}};
+    static string packedInteger(Name n, VectorAlu f, const auto& read) {
+        auto op = packedIntegers.at(n);
+        if (f.negHigh ||
+            (f.clamp && !n.contains("_add_") && !n.contains("_sub_") && !n.contains("_mul_"))) {
+            throw Error("modifiers on a packed integer operation");
+        }
+        auto low = halfInteger(op, f, read);
+        f.select = f.selectHigh;
+        auto high = halfInteger(op, f, read);
+        return format("(({}&65535u)|({}<<16u))", low, high);
+    }
+    static VectorAlu halfSources(Name n, VectorAlu f) {
+        if (n == "v_pk_fmac_f16") {
+            // VOP2 accumulates corresponding halves of the old destination.
+            f.src[2] = f.dst;
+            f.selectHigh = 7;
+        }
+        return f;
+    }
     static string halfInteger(Name n, const VectorAlu& f, const auto& read) {
         if (f.modifier || f.neg || f.absolute) {
             throw Error("16-bit integer modifiers");
@@ -2639,6 +2677,19 @@ uint2 volumeBounds(uint word,uint depth){
         }
         return path->steps[0].value;
     }
+    void immediateIndex(const Operation& op, const ScalarAlu& f, Name n) {
+        // SOPK uses the old destination, not an explicit source operand.
+        if (f.dst.value == 125) {
+            return;
+        }
+        auto path = n == "s_movk_i32" ? std::optional{DescriptorPath{}} : uniformIndex(op, f.dst);
+        if (!path || path->steps.size() >= 64) {
+            return;
+        }
+        auto action = n == "s_mulk_i32" ? DescriptorStep::multiply : DescriptorStep::add;
+        path->steps.push_back({action, uint32_t(int16_t(f.immediate))});
+        indices[lookup(op.writes, reg(f.dst))] = std::move(*path);
+    }
     void propagateIndex(const Operation& op, const ScalarAlu& f) {
         using enum DescriptorStep::Code;
         static const std::unordered_map<Name, DescriptorStep::Code> actions = {
@@ -2646,9 +2697,8 @@ uint2 volumeBounds(uint word,uint depth){
             {"s_lshl_b32", left}, {"s_lshr_b32", right}, {"s_and_b32", mask},
             {"s_or_b32", combine}};
         auto n = op.machine.name();
-        if (n == "s_movk_i32" && f.dst.value != 125) {
-            indices[lookup(op.writes, reg(f.dst))] = {128, {{add, uint32_t(int16_t(f.immediate))}}};
-            return;
+        if (n == "s_movk_i32" || n == "s_mulk_i32" || n == "s_addk_i32") {
+            return immediateIndex(op, f, n);
         }
         auto action = actions.find(n);
         if ((n != "s_mov_b32" && action == actions.end()) || !f.dst || f.dst.value == 125) {
@@ -3533,10 +3583,12 @@ uint2 volumeBounds(uint word,uint depth){
         }
     }
     void foldWords(const Operation& op, const ScalarAlu& f) {
-        if (!f.dst || f.dst.kind != Operand::scalar || f.dst.value >= 106) {
+        auto n = op.machine.name();
+        // VCC is also a legal temporary pair for a buffer descriptor.
+        bool copyToVcc = n == "s_mov_b64" && f.dst.value == 106;
+        if (!f.dst || f.dst.kind != Operand::scalar || (f.dst.value >= 106 && !copyToVcc)) {
             return;
         }
-        auto n = op.machine.name();
         auto id = lookup(op.writes, reg(f.dst));
         if (n == "s_movk_i32") {
             propagated[id] = {uint32_t(int16_t(f.immediate)), {}};
@@ -3876,8 +3928,13 @@ uint2 volumeBounds(uint word,uint depth){
             inherit(id, aliases.at(id), maps...);
         }
     }
+    bool lockWideImages = false;
     void inspectWords(const Operation& op) {
         if (auto img = std::get_if<ImageAccess>(&op.fields)) {
+            auto n = op.machine.name();
+            if (n.starts_with("image_atomic_") && wideImage(n, *img)) {
+                lockWideImages |= img->cache.glc || useAtomicLocks();
+            }
             noteDescriptor(op, img->resource);
             noteDescriptor(op, img->sampler);
         } else if (auto buf = std::get_if<BufferAccess>(&op.fields)) {
@@ -3886,7 +3943,8 @@ uint2 volumeBounds(uint word,uint depth){
             noteDescriptor(op, load->base);
         }
         for (auto src : op.reads) {
-            if (src.reg < 106 && readsWord(op, src.reg)) {
+            bool relative = src.reg == 124 && !op.machine.name().starts_with("v_interp_");
+            if (relative || (src.reg < 106 && readsWord(op, src.reg))) {
                 wordReads.insert(src.value);
             }
         }
@@ -4120,10 +4178,17 @@ struct Emitter : DescriptorIndices {
     Emitter(Program::Stage kind, const RegisterValues& graph, std::span<const RootParameter> params)
         : stage(kind), values(graph), roots(params) {}
     std::unordered_map<Register, string> hostInputs;
+    unsigned initializedScalars = 128;
     void primitiveMask() {
         unsigned user = 0;
         for (auto& param : roots) {
             user = std::max(user, param.user + param.words);
+        }
+        initializedScalars = std::clamp(user, 8u, 104u) + 2;
+        // In the native PS ABI the first system SGPR is the primitive
+        // mask. Metal rasterization supplies interpolation without it.
+        if (!roots.empty()) {
+            hostInputs[initializedScalars - 2] = "0u";
         }
         auto possible = [&](Binding b) { return b.reg >= user && b.reg <= 104; };
         if (std::ranges::none_of(values.inputs, possible)) {
@@ -4141,6 +4206,8 @@ struct Emitter : DescriptorIndices {
             candidate = b.reg;
         }
         if (candidate) {
+            hostInputs.erase(initializedScalars - 2);
+            initializedScalars = *candidate + 2;
             hostInputs[*candidate] = "0u";
         }
     }
@@ -4186,7 +4253,7 @@ struct Emitter : DescriptorIndices {
         }
         // lower.rs::inputs: a VGPR with no stage input is undefined on
         // entry, including edges which skip its first predicated write.
-        if (r == 125 || r >= firstVector) {
+        if (r == 125 || r >= firstVector || undefinedScalar(r, initializedScalars, values.wave64)) {
             return "0u";
         }
         throw Error(format("unbound stage input {}", r));
@@ -4345,6 +4412,23 @@ struct Emitter : DescriptorIndices {
             }
         }
     }
+    void carrySamplers(const Body& body, size_t index) {
+        string commit;
+        for (auto& phi : body.merges) {
+            auto id = phi.result.value, src = phi.arguments.at(index);
+            if (!laneSamplers.contains(src) && !laneSamplers.contains(id)) {
+                continue;
+            }
+            auto name = format("selectedSampler{}", id);
+            if (laneSamplers.emplace(id, name).second) {
+                declarations += "uint " + name + "=~0u;\n";
+            }
+            auto slot = laneSamplers.contains(src) ? laneSamplers.at(src) : "~0u";
+            lines += format("uint samplerEdge{}={};\n", id, slot);
+            commit += format("{}=samplerEdge{};\n", name, id);
+        }
+        lines += commit;
+    }
     void transition(size_t from, size_t to) {
         auto& pred = values.flow.blocks.at(to).predecessors;
         auto it = std::ranges::find(pred, from);
@@ -4352,6 +4436,7 @@ struct Emitter : DescriptorIndices {
             throw Error("missing branch predecessor");
         }
         size_t index = it - pred.begin();
+        carrySamplers(values.bodies.at(to), index);
         // Read all sources first: two loop-carried values may exchange registers.
         for (auto& phi : values.bodies.at(to).merges) {
             auto v = phi.arguments.at(index);
@@ -4618,7 +4703,7 @@ struct Emitter : DescriptorIndices {
     bool simdLane = false;
     string rasterShuffle(const Operation& op, const VectorAlu& f) {
         auto x = read(op, f.src[0]);
-        if (f.mode == VectorAlu::row && f.control <= 255 && f.fi) {
+        if (stage == Program::ps && f.mode == VectorAlu::row && f.control <= 255 && f.fi) {
             // Quad reads include helper pixels even when EXEC masks their output.
             quadLane = true;
             return format("quad_shuffle({},ushort(({}u>>(2u*lane))&3u))", x, f.control);
@@ -4642,7 +4727,7 @@ struct Emitter : DescriptorIndices {
                       value);
     }
     void rasterDpp(const Operation& op, const VectorAlu& f, Name n) {
-        if (stage != Program::ps || f.neg || f.absolute || f.clamp || f.modifier ||
+        if (f.neg || f.absolute || f.clamp || f.modifier ||
             (f.mode == VectorAlu::row && (f.rowMask != 15 || f.bankMask != 15))) {
             throw Error("pixel DPP modifiers");
         }
@@ -4667,6 +4752,15 @@ struct Emitter : DescriptorIndices {
                            src, value, fallback);
         }
         assign(op, f.dst, value);
+    }
+    void writeLane(const Operation& op, const VectorAlu& f) {
+        // Unlike a normal VALU write, this ignores EXEC. Direct scalar
+        // spills can be folded by readLane, but indexed reads still need
+        // the updated vector, including the unselected lanes.
+        simdLane = true;
+        auto old = previousLane(lookup(op.reads, reg(f.dst)));
+        define(lookup(op.writes, reg(f.dst)),
+               format("(pixelLane==({}&31u)?{}:{})", read(op, f.src[1]), read(op, f.src[0]), old));
     }
     void readLane(const Operation& op, const VectorAlu& f) {
         auto dest = lookup(op.writes, reg(f.dst));
@@ -5050,12 +5144,7 @@ struct Emitter : DescriptorIndices {
         return format("extract_bits({},{}u,{}u)", x, offset, width);
     }
     std::unordered_set<Value> uniform;
-    void readFirstLane(const Operation& op, const VectorAlu& f) {
-        auto id = lookup(op.reads, reg(f.src[0]));
-        auto x = fromValue(id);
-        if (uniform.contains(id)) {
-            return assign(op, f.dst, x);
-        }
+    string firstActive(const Operation& op, const string& x) const {
         auto guard = laneMask(lookup(op.reads, 126));
         if (!guard) {
             throw Error("readfirstlane execution mask");
@@ -5072,7 +5161,54 @@ struct Emitter : DescriptorIndices {
         if (stage == Program::ps) {
             broadcast = format("((simd_is_helper_thread()&&{})?{}:{})", *guard, x, broadcast);
         }
-        assign(op, f.dst, broadcast);
+        return broadcast;
+    }
+    // Samplers cannot be reconstructed from their four guest words in Metal.
+    // Preserve the selected heap index alongside the first word through
+    // predicated vector moves, loop-carried values and readfirstlane.
+    std::unordered_map<Value, string> laneSamplers;
+    void samplerMove(const Operation& op, const VectorAlu& f) {
+        if (samplerSlots.empty() && laneSamplers.empty()) {
+            return;
+        }
+        if (f.src[0].kind != Operand::vector &&
+            (f.src[0].kind != Operand::scalar || f.src[0].value == 125)) {
+            return;
+        }
+        auto id = lookup(op.reads, reg(f.src[0]));
+        auto dst = lookup(op.writes, reg(f.dst));
+        auto old = lookup(op.reads, reg(f.dst));
+        string next;
+        if (samplerSlots.contains(id)) {
+            next = samplerSlots.at(id);
+        }
+        if (laneSamplers.contains(id)) {
+            next = laneSamplers.at(id);
+        }
+        if (next.empty() && !laneSamplers.contains(old)) {
+            return;
+        }
+        string before = laneSamplers.contains(old) ? laneSamplers.at(old) : "~0u";
+        if (next.empty()) {
+            next = "~0u";
+        }
+        auto guard = laneMask(lookup(op.reads, 126));
+        auto var = format("selectedSampler{}", dst);
+        declarations += "uint " + var + "=~0u;\n";
+        lines += format("{}=({})?{}:{};\n", var, guard.value_or("true"), next, before);
+        laneSamplers[dst] = var;
+    }
+    void readFirstLane(const Operation& op, const VectorAlu& f) {
+        auto id = lookup(op.reads, reg(f.src[0]));
+        if (laneSamplers.contains(id)) {
+            auto dest = lookup(op.writes, reg(f.dst));
+            auto name = format("firstSampler{}", dest);
+            declarations += "uint " + name + "=~0u;\n";
+            lines += name + "=" + firstActive(op, laneSamplers.at(id)) + ";\n";
+            samplerSlots[dest] = name;
+        }
+        auto x = fromValue(id);
+        assign(op, f.dst, uniform.contains(id) ? x : firstActive(op, x));
     }
     void widenHalf(const Operation& op, const VectorAlu& f) {
         bool upper = f.mode == VectorAlu::sdwa ? f.srcSelect0 == 5 : (f.select & 1) != 0;
@@ -5093,7 +5229,11 @@ struct Emitter : DescriptorIndices {
         x = outputScale(x, f.modifier);
         assign(op, f.dst, bits(f.clamp ? "saturate(" + x + ")" : x));
     }
-    void rasterHalf(const Operation& op, const VectorAlu& f, Name n) {
+    void rasterHalf(const Operation& op, const VectorAlu& input, Name n) {
+        auto f = halfSources(n, input);
+        if (packedIntegers.contains(n)) {
+            return assign(op, f.dst, packedInteger(n, f, [&](Operand a) { return read(op, a); }));
+        }
         auto old = [&] { return read(op, f.dst); };
         if (halfIntegers.contains(n)) {
             auto word = halfInteger(n, f, [&](Operand a) { return read(op, a); });
@@ -5139,7 +5279,7 @@ struct Emitter : DescriptorIndices {
             lines += "ulong " + tmp + "=" + expr + ";\n";
             return split64(op, f.dst, tmp);
         }
-        if (halfOperations.contains(n) || halfIntegers.contains(n)) {
+        if (halfOperations.contains(n) || halfIntegers.contains(n) || packedIntegers.contains(n)) {
             return rasterHalf(op, f, n);
         }
         rasterLane(op, f, n);
@@ -5157,13 +5297,13 @@ struct Emitter : DescriptorIndices {
             return assign(op, f.dst,
                           format("({}+popcount({}&((1u<<{})-1u)))", read(op, f.src[1]), x, shift));
         }
-        if (stage == Program::ps && n == "v_permlanex16_b32") {
+        if (n == "v_permlanex16_b32") {
             return rasterPermute(op, f);
         }
-        if (stage == Program::ps && n == "v_writelane_b32") {
-            return;
+        if (n == "v_writelane_b32") {
+            return writeLane(op, f);
         }
-        if (stage == Program::ps && n == "v_readlane_b32") {
+        if (n == "v_readlane_b32") {
             return readLane(op, f);
         }
         rasterConversion(op, f, n);
@@ -5219,6 +5359,9 @@ struct Emitter : DescriptorIndices {
                         mnemonic.starts_with("v_cvt_f32_ubyte");
         if (!scalarSelection(f) || f.carry || f.select || f.modifier > 3) {
             throw Error("vector modifiers");
+        }
+        if (mnemonic == "v_mov_b32" && f.mode == VectorAlu::plain) {
+            samplerMove(op, f);
         }
         auto args = vectorArguments(op, f, mnemonic, floating);
         auto expression =
@@ -5294,7 +5437,12 @@ struct Emitter : DescriptorIndices {
     }
     std::unordered_map<Value, Value> samplerWords;
     string descriptorEdge(Value dest, Value src) {
-        if (wordReads.contains(dest) && (!pointers.contains(src) || numericWords.contains(src))) {
+        if (wordReads.contains(dest) &&
+            (tableRoots.contains(termOf(src).source.value_or(UINT32_MAX)) ||
+             !pointers.contains(src) || numericWords.contains(src))) {
+            // Table bases are zero in the table-relative address space.
+            // A phi can also receive a computed offset on other paths.
+            numericWords.insert(dest);
             return carried(src);
         }
         if (auto slot = samplerSlots.find(src); slot != samplerSlots.end()) {
@@ -5591,7 +5739,7 @@ struct Emitter : DescriptorIndices {
                              !write,
                              comparisonSample(op.machine.name()),
                              atomic,
-                             atomic && std::popcount(f.dmask) == 2};
+                             atomic && wideImage(op.machine.name(), f)};
         return bindImage(binding);
     }
     unsigned bindImage(const ImageBinding& binding) {
@@ -5679,7 +5827,7 @@ struct Emitter : DescriptorIndices {
         }
         return {};
     }
-    string loopArgs, loopTypes;
+    string loopArgs, loopTypes, loopParameters, loopInputs;
     string argumentArray(ImageBinding binding, bool sample) {
         auto& user = binding.origin.index.user;
         auto phi = user - 129;
@@ -5875,10 +6023,10 @@ struct Emitter : DescriptorIndices {
         return rasterSample(op, f, tex);
     }
     void rasterImageAtomic(const Operation& op, const ImageAccess& f, unsigned tex,
-                           const string& pos) {
+                           const string& pos, const string& prior) {
         // Non-GLC atomics consume the data VGPRs without defining them.
         auto n = op.machine.name();
-        if (f.d16 || f.cache.glc || std::popcount(f.dmask) > 2) {
+        if (f.d16 || !f.dmask || std::popcount(f.dmask) > 2) {
             throw Error(string(n));
         }
         auto low = read(op, f.data);
@@ -5889,13 +6037,14 @@ struct Emitter : DescriptorIndices {
             auto high = f.data;
             ++high.value;
             lines += wideImageMaximum(result, tex, pos, low, read(op, high), "pixelLane",
-                                      metalDimension(f.dim));
+                                      metalDimension(f.dim), prior);
             simdLane |= result.atomicLocks;
             lines += "}\n";
             return;
         }
         auto fn = imageAtomicFunction(n);
-        lines += format("tex{}.atomic_fetch_{}({},uint4({},0u,0u,0u));}}\n", tex, fn, pos, low);
+        auto call = format("tex{}.atomic_fetch_{}({},uint4({},0u,0u,0u))", tex, fn, pos, low);
+        lines += (prior.empty() ? call : prior + ".x=" + call + ".x") + ";}\n";
     }
     string rasterPosition(const Operation& op, const ImageAccess& f, unsigned tex) {
         auto coords = rasterTexel(op, f);
@@ -5927,10 +6076,22 @@ struct Emitter : DescriptorIndices {
             throw Error(string(op.machine.name()));
         }
         auto tex = image(op, f, d);
+        string prior;
+        if (result.images[tex].atomic && f.cache.glc) {
+            prior = format("oldPixel{}", op.machine.offset);
+            lines += "uint2 " + prior + "=uint2(0u);\n";
+        }
         lines += format("if(({})&&!simd_is_helper_thread()){{", *exec);
         auto pos = rasterPosition(op, f, tex);
         if (result.images[tex].atomic) {
-            return rasterImageAtomic(op, f, tex, pos);
+            rasterImageAtomic(op, f, tex, pos, prior);
+            if (!prior.empty()) {
+                lane(op, f.data, 0, prior + ".x");
+                if (result.images[tex].wideAtomic) {
+                    lane(op, f.data, 1, prior + ".y");
+                }
+            }
+            return;
         }
         auto pixel = storeTexel(f, [&](unsigned k) {
             auto data = f.data;
@@ -6089,12 +6250,13 @@ struct Emitter : DescriptorIndices {
                            const string& offset) {
         auto n = op.machine.name();
         auto exec = laneMask(lookup(op.reads, 126));
-        if (!exec || stage != Program::ps) {
-            throw Error(string(n));
+        if (!exec) {
+            throw Error("buffer write with unknown EXEC mask");
         }
-        // Whole-quad execution includes helper lanes, but only covered pixels may update a UAV.
         result.writableBuffers |= uint64_t{1} << at;
-        auto guard = format("(({})&&!simd_is_helper_thread())", *exec);
+        // Only fragment shaders have helper lanes. Vertex stores still respect EXEC.
+        auto guard =
+            stage == Program::ps ? format("(({})&&!simd_is_helper_thread())", *exec) : *exec;
         auto data = [&](unsigned i) {
             auto src = f.data;
             src.value += i;
@@ -6288,6 +6450,11 @@ struct Emitter : DescriptorIndices {
             return hardware(op, f);
         }
         if (f.dst.value == 124 && mnemonic == "s_mov_b32") {
+            // Interpolation consumes M0 implicitly, but relative moves index
+            // VGPRs with the actual scalar value, including across branches.
+            if (wordReads.contains(lookup(op.writes, 124))) {
+                assign(op, f.dst, read(op, f.src[0]));
+            }
             return;
         }
         if (moveAddress(op, f)) {
@@ -6569,8 +6736,8 @@ struct Emitter : DescriptorIndices {
     string rectangle() const {
         string signature = "vertex Raster guest_rectangle(uint vertexId [[vertex_id]],uint "
                            "instanceId [[instance_id]],constant uint& start [[buffer(29)]]" +
-                           resources() + "){\n";
-        auto args = vertexArguments();
+                           resources() + loopArgs + "){\n";
+        auto args = vertexArguments() + loopInputs;
         signature += "uint first=start+3u*(vertexId/6u);Raster corner[3];\n";
         for (unsigned i = 0; i < 3; ++i) {
             signature += format("corner[{0}]=runVertex(first+{0}u{1});\n", i, args);
@@ -6596,7 +6763,7 @@ struct Emitter : DescriptorIndices {
     string textureArguments(bool annotations) const {
         string signature;
         for (size_t i = 0; i < result.images.size(); i++) {
-            auto type = result.images[i].atomic     ? heapAccess(result.images[i])
+            auto type = result.images[i].atomic ? heapAccess(result.images[i], result.atomicLocks)
                         : result.images[i].writable ? "float,access::write"
                                                     : "float";
             signature += format(",{}<{}> tex{}", textureDeclaration(result.images[i]), type, i);
@@ -6665,9 +6832,9 @@ struct Emitter : DescriptorIndices {
         if (position != 15) {
             throw Error("incomplete position");
         }
-        string signature = "struct Raster{float4 position [[position]];\n";
+        string signature = loopTypes + "struct Raster{float4 position [[position]];\n";
         if (vertexClipCount) {
-            signature += format("float clip[{}] [[clip_distance]];\n", vertexClipCount);
+            signature += format("float clip [[clip_distance]] [{}];\n", vertexClipCount);
         }
         for (unsigned i = 0; i < 32; ++i) {
             if ((result.parameters >> i) & 1) {
@@ -6675,13 +6842,14 @@ struct Emitter : DescriptorIndices {
             }
         }
         return signature + "};\nRaster runVertex(uint vertexId,uint instanceId" + resources(false) +
-               "){Raster out={};\n";
+               loopParameters + "){Raster out={};\n" +
+               (simdLane ? "uint pixelLane=simd_prefix_exclusive_sum(1u);\n" : "");
     }
     string entryVertex() const {
         string signature = "vertex Raster guest_vertex(uint vertexId [[vertex_id]],uint instanceId "
                            "[[instance_id]]" +
-                           resources() + "){return runVertex(vertexId";
-        return signature + vertexArguments() + ");}\n" + rectangle();
+                           resources() + loopArgs + "){return runVertex(vertexId";
+        return signature + vertexArguments() + loopInputs + ");}\n" + rectangle();
     }
     string fragmentColors() const {
         string signature = "struct Colors{\n";
@@ -6877,12 +7045,16 @@ struct Emitter : DescriptorIndices {
             }
             auto slot = std::bit_width(free) - 1u;
             free &= ~(1u << slot);
-            loopArgs += format(",constant Item{0}* items{0} [[buffer({1})]]", table.buffer, slot);
+            auto parameter = format(",constant Item{0}* items{0}", table.buffer);
+            loopArgs += parameter + format(" [[buffer({})]]", slot);
+            loopParameters += parameter;
+            loopInputs += format(",items{}", table.buffer);
             table.buffer = slot;
         }
     }
     MetalProgram run() {
         trackWords(values);
+        result.atomicLocks = lockWideImages;
         prepareRasterInputs();
         loopCounters();
         emitBlocks();
@@ -6930,6 +7102,114 @@ ulong attributeOffset(uint vid,uint iid,uint4 r,uint4 layout){
             result.source += entryVertex();
         }
         return std::move(result);
+    }
+};
+// A second source of very large Metal kernels is vector math unrolled with
+// different physical register assignments. Intern the operation sequences,
+// with one row per guest block. Only the register numbers that actually vary
+// are indirect. Scalar and vector banks, predicates and resources stay literal.
+struct BlockRegisters {
+    using Numbers = std::vector<uint8_t>;
+    struct Row {
+        size_t pc;
+        Numbers slots;
+    };
+    std::map<string, std::vector<Row>> shapes;
+    std::vector<uint16_t> offsets;
+    Numbers indices;
+
+    // Recognize only exact register tokens of this emitter. Do not parameterize
+    // names ending in s/v (ranges, views, ...), or relative register accesses.
+    static bool registerToken(Name text, size_t bracket) {
+        if (!bracket || (text[bracket - 1] != 's' && text[bracket - 1] != 'v')) {
+            return false;
+        }
+        constexpr Name identifier =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.";
+        return bracket == 1 || !identifier.contains(text[bracket - 2]);
+    }
+    void collect(size_t pc, Name text) {
+        Row row{pc, {}};
+        string key;
+        size_t start = 0;
+        for (auto at = text.find('['); at != Name::npos; at = text.find('[', at + 1)) {
+            if (!registerToken(text, at)) {
+                continue;
+            }
+            unsigned slot;
+            auto end = text.data() + text.size();
+            auto [ptr, error] = std::from_chars(text.data() + at + 1, end, slot);
+            if (error != std::errc{} || ptr == end || *ptr != ']' || slot > UINT8_MAX) {
+                continue;
+            }
+            key.append(text.substr(start, at + 1 - start));
+            key += '\0';
+            row.slots.push_back(uint8_t(slot));
+            start = ptr - text.data();
+        }
+        key.append(text.substr(start));
+        shapes[std::move(key)].push_back(std::move(row));
+    }
+    using Columns = std::map<Numbers, size_t>;
+    static string operand(const std::vector<Row>& group, size_t index, Columns& columns) {
+        Numbers column;
+        for (auto& row : group) {
+            column.push_back(row.slots[index]);
+        }
+        if (std::ranges::all_of(column, [&](uint8_t slot) { return slot == column.front(); })) {
+            return std::to_string(column.front());
+        }
+        auto it = columns.try_emplace(std::move(column), columns.size()).first;
+        return format("regTable[opBase+{}u]", it->second);
+    }
+    void share(Name key, const std::vector<Row>& group, std::vector<string>& bodies) {
+        Columns columns;
+        string body;
+        size_t index = 0;
+        for (char c : key) {
+            if (c == '\0') {
+                body += operand(group, index++, columns);
+            } else {
+                body += c;
+            }
+        }
+        // Include the PC map and row offsets in the 64 KiB constant budget.
+        auto bytes = 6 * offsets.size() + indices.size() + columns.size() * group.size();
+        if (columns.empty() || bytes > 65536) {
+            return;
+        }
+        for (size_t i = 0; i < group.size(); ++i) {
+            auto pc = group[i].pc;
+            offsets[pc] = uint16_t(indices.size());
+            indices.resize(indices.size() + columns.size());
+            for (auto& [column, slot] : columns) {
+                indices[offsets[pc] + slot] = column[i];
+            }
+            bodies[pc] = body;
+        }
+    }
+    string fold(std::vector<string>& bodies) {
+        offsets.resize(bodies.size());
+        for (size_t i = 0; i < bodies.size(); ++i) {
+            collect(i, bodies[i]);
+        }
+        for (auto& [key, rows] : shapes) {
+            if (rows.size() > 1) {
+                share(key, rows, bodies);
+            }
+        }
+        if (indices.empty()) {
+            return {};
+        }
+        string tables = "constant ushort regOffset[]={";
+        for (auto n : offsets) {
+            tables += format("{}u,", n);
+        }
+        tables += "};\nconstant uchar regTable[]={";
+        for (auto n : indices) {
+            tables += format("{}u,", n);
+        }
+        return tables + "};\n";
     }
 };
 // A conditional GFX branch tests the mask for the whole wave. In particular a
@@ -6997,6 +7277,7 @@ struct Compute : DescriptorIndices {
     // instructions. Internal ballots exchange data only within their own wave.
     unsigned resume = 0, waves = 1;
     bool scheduled = false;
+    bool borrowShared = false;
     void pause(bool guest) {
         auto next = resume++;
         lines +=
@@ -7035,7 +7316,53 @@ struct Compute : DescriptorIndices {
             lines += guestBarrier();
         }
     }
+    string scratchStore(Name index, Name value) const {
+        return atomicCounters ? format("atomic_store_explicit(lds+({}),{},memory_order_relaxed);",
+                                       index, value)
+                              : format("lds[{}]={};", index, value);
+    }
+    // At a scheduler boundary all guest accesses have stopped. If LDS
+    // occupies the whole 32 KiB, park the first four words per wave in
+    // private registers while the waves exchange state, then restore them
+    // before allowing *any* lane to resume the guest. The scratch never
+    // aliases live guest accesses, including atomic LDS operations.
+    string sharedScheduler() const {
+        string body = R"(
+        default:done=true;break;}}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        bool saving=tid<4u*waveCount;
+        uint saved=saving?)" +
+                      sharedLoad("tid") + R"(:0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if((tid%waveSize)==0u))" +
+                      scratchStore("wave", "uint(done)*2u+uint(waiting)") + R"(
+        if((tid&31u)==0u))" +
+                      scratchStore("waveCount+(tid>>5u)", "pendingVote") + R"(
+        if(publishing))" +
+                      scratchStore("3u*waveCount+wave", "pendingWord") + R"(
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        bool finished=true,blocked=true;
+        for(uint i=0u;i<waveCount;i++){
+            uint state=)" +
+                      sharedLoad("i") + R"(;
+            finished=finished&&(state==2u);
+            blocked=blocked&&(state!=0u);
+        }
+        publishing=false;
+        )";
+        if (stage.waveSize == 64) {
+            body += "voteLo=" + sharedLoad("waveCount+2u*wave") + ";voteHi=valid>32u?" +
+                    sharedLoad("waveCount+2u*wave+1u") + ":0u;";
+        }
+        body += "waveWord=" + sharedLoad("3u*waveCount+wave") +
+                ";threadgroup_barrier(mem_flags::mem_threadgroup);if(saving)" +
+                scratchStore("tid", "saved");
+        return body + guestBarrier() + "if(finished)break;if(blocked)waiting=false;}\n";
+    }
     string scheduler() const {
+        if (borrowShared) {
+            return sharedScheduler();
+        }
         return R"(
         default:done=true;break;}}
         if((tid%waveSize)==0u)states[wave]=uint(done)*2u+uint(waiting);
@@ -7107,11 +7434,12 @@ struct Compute : DescriptorIndices {
         lines += "{uint first=s[126]?ctz(s[126]):(32u+ctz(s[127]));";
         lines += format("if(tid%waveSize==first){{uint at=(s[124]+{}u)>>2u;",
                         f.offset0 + 256u * f.offset1);
-        lines += format("broadcasts[wave]=at<{}u?atomic_fetch_{}_explicit(lds+at,{},memory_order_"
+        lines += publishWord();
+        lines += format("at<{}u?atomic_fetch_{}_explicit(lds+at,{},memory_order_"
                         "relaxed):0u;}}}}\n",
                         (sharedBytes() + 3) / 4, consume ? "sub" : "add", count);
         exchangePoint();
-        store(f.dst, "broadcasts[wave]");
+        store(f.dst, broadcastResult());
         exchangePoint();
     }
     void compareStore(const DataShare& f) {
@@ -7281,11 +7609,12 @@ struct Compute : DescriptorIndices {
     }
     void vote(const VectorAlu& f) {
         if (scheduled) {
-            lines += "if((tid&31u)==0u)votes[tid>>5u]=vote; }\n";
+            lines += borrowShared ? "pendingVote=vote; }\n"
+                                  : "if((tid&31u)==0u)votes[tid>>5u]=vote; }\n";
             pause(false);
             lines += "{\n";
-            store(f.dst, "votes[2u*wave]");
-            store(f.dst, "votes[2u*wave+1u]", 1);
+            store(f.dst, borrowShared ? "voteLo" : "votes[2u*wave]");
+            store(f.dst, borrowShared ? "voteHi" : "valid>32u?votes[2u*wave+1u]:0u", 1);
         } else {
             lines += "threadgroup_barrier(mem_flags::mem_threadgroup);if((tid&31u)==0u)votes[tid>>"
                      "5]=vote;threadgroup_barrier(mem_flags::mem_threadgroup);\n";
@@ -7293,11 +7622,17 @@ struct Compute : DescriptorIndices {
             store(f.dst, "count>32u?votes[1]:0u", 1);
         }
     }
+    Name publishWord() const {
+        return borrowShared ? "publishing=true;pendingWord=" : "broadcasts[wave]=";
+    }
+    string broadcastResult() const {
+        return borrowShared ? "waveWord" : "broadcasts[wave]";
+    }
     void broadcastWord(const string& dst, const string& src) {
         lines += "{uint first=s[126]?ctz(s[126]):(32u+ctz(s[127]));";
-        lines += format("if((tid%{}u)==first)broadcasts[wave]={};}}\n", stage.waveSize, src);
+        lines += format("if((tid%{}u)==first){{{}{};}}}}\n", stage.waveSize, publishWord(), src);
         exchangePoint();
-        lines += format("{}=broadcasts[wave];\n", dst);
+        lines += format("{}={};\n", dst, broadcastResult());
         // Both SIMD halves must consume the scalar before the next lane
         // write can reuse this wave's shared word.
         exchangePoint();
@@ -7367,6 +7702,9 @@ struct Compute : DescriptorIndices {
             return placeResult(f, expr);
         }
         auto x = vArg(f, 0, false);
+        if (n == "v_mov_b32") {
+            return placeResult(f, x);
+        }
         if (n == "v_cvt_f16_f32") {
             return placeHalf(f, format("narrow16({},hw[1])", real(x)));
         }
@@ -7412,7 +7750,7 @@ struct Compute : DescriptorIndices {
     }
     void packedLane(Name n, const VectorAlu& f) {
         if (auto it = halfOperations.find(n); it != halfOperations.end()) {
-            return halfArithmetic(n, it->second, f);
+            return halfArithmetic(n, it->second, halfSources(n, f));
         }
         if (n == "v_pack_b32_f16") {
             return store(f.dst, Emitter::packHalfPair(f, [&](Operand a) { return operand(a); }));
@@ -8185,6 +8523,9 @@ struct Compute : DescriptorIndices {
         if (f.mode == VectorAlu::row || f.mode == VectorAlu::lanes) {
             return dpp(n, f);
         }
+        if (packedIntegers.contains(n)) {
+            return store(f.dst, packedInteger(n, f, [](Operand a) { return operand(a); }));
+        }
         if (halfIntegers.contains(n)) {
             return placeHalf(f, halfInteger(n, f, [](Operand a) { return operand(a); }));
         }
@@ -8231,9 +8572,9 @@ struct Compute : DescriptorIndices {
                 format("if(tid%waveSize=={}){}={};\n", lane, operand(f.dst), operand(f.src[0]));
             return;
         }
-        lines += format("if(tid%waveSize=={})broadcasts[wave]={};\n", lane, operand(f.src[0]));
+        lines += format("if(tid%waveSize=={}){{{}{};}}\n", lane, publishWord(), operand(f.src[0]));
         exchangePoint();
-        store(f.dst, "broadcasts[wave]");
+        store(f.dst, broadcastResult());
         exchangePoint();
     }
     void trackSelector(const Operation& op, const VectorAlu& f, Name n) {
@@ -9535,7 +9876,8 @@ struct Compute : DescriptorIndices {
                       const string& coords) {
         auto [width, height, depth] = stage.threads;
         bool tiled = (width == 8 && (height == 4 || height == 8) && depth == 1) ||
-                     (width == 4 && height == 4 && depth == 2);
+                     (width == 4 && height == 4 && depth == 2) ||
+                     (width == 4 && height == 8 && depth == 1);
         // The reference only synthesizes gradients for tiled 2D groups.
         auto offset = sampleOffset(op, f);
         bool biased = sampleBase(op.machine.name()) == "image_sample_b";
@@ -9548,7 +9890,7 @@ struct Compute : DescriptorIndices {
                           coords + (biased ? format(",level(max({},0.f))", bias) : "") + offset);
         }
         if (stage.stage != Program::cs || f.dim != 1 || !tiled) {
-            throw Error("image_sample");
+            throw Error(format("image_sample dim={} group={}x{}x{}", f.dim, width, height, depth));
         }
         // lower.rs: each 2x2 tile fits in one 32-lane host SIMD group. Shuffle
         // before the active-lane guard so every lane supplies its coordinates.
@@ -9689,11 +10031,30 @@ float4 gatherLevel(texture2d<float> tex,float2 uv,float lod,uint offset,uint cha
         }
         lines += "}\n";
     }
+    void comparePixel(const ImageAccess& f, unsigned n, const string& coords) {
+        if (f.data.words != 2) {
+            throw Error("image atomic compare data size");
+        }
+        // Two data dwords encode one 32-bit exchange: replacement first,
+        // then expected. A weak failure can be spurious; retry only while
+        // the observed word still equals the expected word.
+        lines += format("if(active){{uint compare={};uint4 expected(compare,0u,0u,0u);"
+                        "while(!tex{}.atomic_compare_exchange_weak({},&expected,uint4({},0u,0u,0u))"
+                        "&&expected.x==compare){{}}",
+                        operand(f.data, 1), n, coords, operand(f.data));
+        if (f.cache.glc) {
+            store(f.data, "expected.x");
+        }
+        lines += "}\n";
+    }
     void atomicPixel(Name op, const ImageAccess& f, unsigned n, const string& coords, bool wide) {
         if (f.d16 || !f.dmask || std::popcount(f.dmask) > 2) {
             throw Error("image atomic data size");
         }
         auto low = operand(f.data);
+        if (op == "image_atomic_cmpswap") {
+            return comparePixel(f, n, coords);
+        }
         if (wide) {
             if (f.cache.glc || op != "image_atomic_umax") {
                 throw Error("wide image atomic result");
@@ -9738,7 +10099,8 @@ float4 gatherLevel(texture2d<float> tex,float2 uv,float lod,uint offset,uint cha
         imageAccess(op, f, image, n, "pos");
         if (!image.writable || (image.atomic && f.cache.glc)) {
             lines += "}else{\n";
-            for (unsigned k = 0; k < f.data.words; k++) {
+            unsigned outputs = image.atomic ? (image.wideAtomic ? 2u : 1u) : f.data.words;
+            for (unsigned k = 0; k < outputs; k++) {
                 store(f.data, "0u", k);
             }
         }
@@ -9901,7 +10263,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
             boundImage(op, f,
                        {d, dim, atomic || n == "image_store",
                         n.starts_with("image_gather4") || n.starts_with("image_sample"),
-                        comparisonSample(n), atomic, atomic && std::popcount(f.dmask) == 2});
+                        comparisonSample(n), atomic, atomic && wideImage(op.machine.name(), f)});
         });
     }
     void boundImage(const Operation& op, const ImageAccess& f, const ImageBinding& image) {
@@ -9909,7 +10271,8 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
             return imageOperation(op, f, image, imageSlot(image));
         }
         binding(result.heapTextures, image);
-        lines += format("{{auto tex0={};\n", heapTexture(image, heapSlot(image.origin)));
+        lines += format("{{auto tex0={};\n",
+                        heapTexture(image, heapSlot(image.origin), result.atomicLocks));
         imageOperation(op, f, image, 0);
         lines += "}\n";
     }
@@ -10036,7 +10399,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         }
         string decl = "struct Raster{float4 position [[position]];\n";
         if (auto n = std::popcount(stage.mesh.clip & 255u)) {
-            decl += format("float clip[{}] [[clip_distance]];\n", n);
+            decl += format("float clip [[clip_distance]] [{}];\n", n);
         }
         for (unsigned k = 0; k < 32; k++) {
             if (result.parameters & (1u << k)) {
@@ -10051,46 +10414,6 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
                       "[[threadgroup_position_in_grid]],uint tid "
                       "[[thread_index_in_threadgroup]],uint3 groupSize [[threads_per_threadgroup]]";
     }
-    bool retained(const Operation& op, Register input) const {
-        auto reads = [&](Operand a) {
-            return a.kind == Operand::vector && input >= reg(a) && input < reg(a) + a.words;
-        };
-        if (!std::ranges::contains(op.writes, input, &Binding::reg)) {
-            return false;
-        }
-        if (auto* f = std::get_if<ImageAccess>(&op.fields)) {
-            // The old destination exists only to preserve inactive lanes.
-            // Coordinates, unlike that retained value, are real inputs.
-            auto n = op.machine.name();
-            bool load = n.starts_with("image_sample") || n.starts_with("image_load") || gathers(n);
-            return load && reads(f->data) && !std::ranges::any_of(f->addr, reads);
-        }
-        if (auto* f = std::get_if<BufferAccess>(&op.fields)) {
-            return reads(f->data) && !reads(f->addr) && op.machine.name().contains("_load_");
-        }
-        if (auto* f = std::get_if<DataShare>(&op.fields)) {
-            return reads(f->dst) && !reads(f->addr) && op.machine.name().starts_with("ds_read");
-        }
-        if (auto* f = std::get_if<VectorAlu>(&op.fields)) {
-            return reads(f->dst) && !std::ranges::any_of(f->src, reads) &&
-                   !accumulates(op.machine.name());
-        }
-        return false;
-    }
-    bool retainedOnly(Binding input) const {
-        if (input.reg < firstVector) {
-            return false;
-        }
-        for (auto& body : values.bodies) {
-            for (auto& op : body.operations) {
-                if (std::ranges::contains(op.reads, input.value, &Binding::value) &&
-                    !retained(op, input.reg)) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
     string meshSetup() {
         auto& m = stage.mesh;
         if (m.topology != 2 || (m.clip & 0xff00u) || m.threads > 256 || !m.threads || !m.vertices ||
@@ -10099,13 +10422,16 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         }
         lanes = m.threads;
         for (auto b : values.inputs) {
-            if (b.reg == 3 || b.reg == firstVector + 5 ||
+            // The merged mesh ABI initializes eight system and up to 32 user
+            // SGPRs. The register array is zero-initialized; only v5 gets a
+            // group input, all other incoming vector words are undefined.
+            if (b.reg == 3 || b.reg >= firstVector || undefinedScalar(b.reg, 40, values.wave64) ||
                 std::ranges::any_of(result.constants, [&](auto& c) {
                     return b.reg >= c.user && b.reg < c.user + c.words;
                 })) {
                 continue;
             }
-            if (b.reg != 126 && b.reg != 127 && !pointers.contains(b.value) && !retainedOnly(b)) {
+            if (b.reg != 126 && b.reg != 127 && !pointers.contains(b.value)) {
                 throw Error(format("unbound mesh input {}", b.reg));
             }
         }
@@ -10141,7 +10467,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         return false;
     }
     static constexpr Name deviceFence =
-        "atomic_thread_fence(mem_flags::mem_device,memory_order_acq_rel,memory_scope_device);\n";
+        "atomic_thread_fence(mem_flags::mem_device,memory_order_seq_cst,thread_scope_device);\n";
     void emitOperation(const Operation& op) {
         // Builder waves can be divergent. Use a memory fence, not a group
         // rendezvous, around their atomic accesses and before coherent loads.
@@ -10156,10 +10482,9 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
             lines += deviceFence;
         }
     }
-    void body(size_t index) {
+    void instructions(size_t index) {
         const auto& block = values.flow.blocks.at(index);
         auto& ops = values.bodies.at(index).operations;
-        lines += format("case {}u:{{\n", index);
         if (!block.predecessors.empty()) {
             for (auto& phi : values.bodies[index].merges) {
                 joins[phi.result.value] = &phi;
@@ -10175,6 +10500,12 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
                 lines += "active=((s[126u+halfWave]>>(tid&31u))&1u)!=0u;\n";
             }
         }
+    }
+    void body(size_t index) {
+        const auto& block = values.flow.blocks.at(index);
+        auto& ops = values.bodies.at(index).operations;
+        lines += format("case {}u:{{\n", index);
+        instructions(index);
         switch (block.exit) {
         case Block::end:
             if (scheduled) {
@@ -10195,6 +10526,87 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
             throw Error("indirect compute branch");
         }
         lines += "}\n";
+    }
+    // Large unrolled kernels can overflow the Metal compiler with thousands of
+    // near-identical cases. Keep the guest PC (including the incoming edge for
+    // descriptor joins), but share identical lowered operations and predicates.
+    // Each table word packs a case number and the original taken destination.
+    void compactExit(size_t index) {
+        const auto& block = values.flow.blocks.at(index);
+        switch (block.exit) {
+        case Block::end:
+            lines += "return;\n";
+            break;
+        case Block::jump:
+            lines += "previous=pc;pc=(entry>>16u);break;\n";
+            break;
+        case Block::branch: {
+            // Irreducible loops can have a cloned, non-adjacent fallthrough.
+            auto other = block.targets[1] == index + 1 ? "pc+1u" : format("{}u", block.targets[1]);
+            auto& op = values.bodies[index].operations.back();
+            lines += format("previous=pc;pc=({})?(entry>>16u):{};break;\n",
+                            conditionFor(op.machine.name()), other);
+            break;
+        }
+        case Block::indirect:
+            throw Error("indirect compute branch");
+        }
+    }
+    string compactBlocks(bool shareRegisters) {
+        std::vector<string> bodies(values.bodies.size());
+        string cases = std::move(lines) + "uint entry=blockMap[pc];";
+        for (auto index : values.flow.order) {
+            lines.clear();
+            instructions(index);
+            compactExit(index);
+            bodies[index] = std::move(lines);
+        }
+        string registers;
+        if (shareRegisters) {
+            registers = BlockRegisters{}.fold(bodies);
+            if (!registers.empty()) {
+                cases += "uint opBase=regOffset[pc];";
+            }
+        }
+        cases += "switch(entry&65535u){\n";
+        std::unordered_map<Name, uint32_t> ids;
+        std::vector<uint32_t> table(bodies.size());
+        for (auto index : values.flow.order) {
+            auto [it, added] = ids.try_emplace(bodies[index], ids.size());
+            if (added) {
+                cases += format("case {}u:{{\n{}}}\n", it->second, it->first);
+            }
+            table[index] = it->second | (uint32_t(values.flow.blocks[index].targets[0]) << 16);
+        }
+        lines = std::move(cases);
+        string map = "constant uint blockMap[]={";
+        for (auto word : table) {
+            map += format("{}u,", word);
+        }
+        return map + "};\n" + registers;
+    }
+    string emitBlocks() {
+        auto n = values.bodies.size();
+        // Scheduled waves also dispatch synthetic resume labels. Leave those
+        // and small direct switches alone. Bound the constant table to 64 KiB.
+        if (!scheduled && stage.stage == Program::cs && n <= 16384) {
+            if (n >= 4096) {
+                return compactBlocks(false);
+            }
+            // Long wave64 arithmetic kernels can spend minutes in Metal's
+            // optimizer even with few branches: each ballot also synchronizes
+            // two SIMD groups. Keep ordinary programs on direct registers.
+            if (n >= 512 && stage.waveSize == 64 && stage.code.size() >= (32u << 10)) {
+                return compactBlocks(true);
+            }
+        }
+        if (!scheduled) {
+            lines += "switch(pc){\n";
+        }
+        for (auto index : values.flow.order) {
+            body(index);
+        }
+        return {};
     }
     void appendBufferParameters(string& signature) const {
         if (result.imageWords) {
@@ -10232,8 +10644,8 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
             auto& target = result.images[i];
             auto kind = textureDeclaration(target);
             if (target.atomic) {
-                signature +=
-                    format(",{}<{}> tex{} [[texture({})]]", kind, heapAccess(target), i, i);
+                signature += format(",{}<{}> tex{} [[texture({})]]", kind,
+                                    heapAccess(target, result.atomicLocks), i, i);
                 continue;
             }
             auto access = readWrites.contains(i) ? "read_write"
@@ -10309,7 +10721,9 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         // flow can differ between them. Keep waves using shared memory
         // together so a barrier can synchronize the complete guest group.
         if (lanes % 64) {
-            throw Error("partial multi-wave64 group");
+            // A split dispatch would run extra threads in the final group.
+            // Keep it together and let the scheduler mask its partial wave.
+            return;
         }
         auto& t = stage.threads;
         result.groupsPerDispatch = lanes / 64;
@@ -10372,27 +10786,38 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         resume = values.bodies.size();
         scheduled = result.groupsPerDispatch == 1 && lanes > stage.waveSize;
         waves = scheduled ? (lanes + stage.waveSize - 1) / stage.waveSize : 1;
-        if (scheduled && lanes % stage.waveSize) {
-            throw Error("partial multiwave group");
-        }
-        if (auto bytes = sharedBytes()) {
-            if ((bytes + 3u) / 4 + waves * (scheduled ? 4u : 3u) > 8192) {
-                throw Error("shared memory size");
-            }
-            atomicCounters = needsCounters();
-            lines += format("threadgroup {} lds[{}];\n", atomicCounters ? "atomic_uint" : "uint",
-                            (bytes + 3) / 4);
-        }
-        lines += format(
-            "const uint waveSize={}u,waveCount={}u,wave=(tid/waveSize)%waveCount;threadgroup uint "
-            "votes[{}],broadcasts[{}];\n",
-            stage.waveSize, waves, waves * 2, waves);
+        allocateShared();
+        lines += format("const uint waveSize={}u,waveCount={}u,wave=(tid/waveSize)%waveCount;",
+                        stage.waveSize, waves);
         if (scheduled) {
-            lines += format("threadgroup uint states[{}];bool done=false,waiting=false;uint "
-                            "pc=0;while(true){{if(!waiting&&!done){{switch(pc){{\n",
-                            waves);
+            lines += "bool done=false,waiting=false;uint "
+                     "pc=0;while(true){if(!waiting&&!done){switch(pc){\n";
         } else {
-            lines += "uint pc=0;while(true){switch(pc){\n";
+            lines += "uint pc=0;while(true){";
+        }
+    }
+    void allocateShared() {
+        auto bytes = sharedBytes();
+        auto words = (bytes + 3u) / 4;
+        borrowShared = words + waves * (scheduled ? 4u : 3u) > 8192;
+        if (bytes > 32768 || (borrowShared && (!scheduled || 4u * waves > lanes))) {
+            throw Error("shared memory size");
+        }
+        if (bytes) {
+            atomicCounters = needsCounters();
+            lines +=
+                format("threadgroup {} lds[{}];\n", atomicCounters ? "atomic_uint" : "uint", words);
+        }
+        if (borrowShared) {
+            lines += "bool publishing=false;uint pendingVote=0u,pendingWord=0u,waveWord=0u;\n";
+            if (stage.waveSize == 64) {
+                lines += "uint voteLo=0u,voteHi=0u;\n";
+            }
+            return;
+        }
+        lines += format("threadgroup uint votes[{}],broadcasts[{}];\n", waves * 2, waves);
+        if (scheduled) {
+            lines += format("threadgroup uint states[{}];", waves);
         }
     }
     unsigned directBufferLimit() const {
@@ -10430,11 +10855,10 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
     }
     MetalProgram run() {
         trackWords(values);
+        result.atomicLocks = lockWideImages;
         prepare();
         fencesUav = writesUav();
-        for (auto i : values.flow.order) {
-            body(i);
-        }
+        auto dispatchTable = emitBlocks();
         recognizeTexturePlan();
         validateBindings();
         result.source = R"(#include <metal_stdlib>
@@ -10466,7 +10890,7 @@ uint fixed32(device const uchar* p,uint4 r,ulong a){
         if (gatherLevels) {
             result.source += levelReads;
         }
-        result.source += parameters() + bufferAliases(result) + heapLocals + lines;
+        result.source += dispatchTable + parameters() + bufferAliases(result) + heapLocals + lines;
         if (scheduled) {
             result.source += scheduler();
             if (stage.stage == Program::ms) {
