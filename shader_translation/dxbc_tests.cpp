@@ -830,6 +830,15 @@ struct RandomFrame {
             since[i] = mixed ? uint8_t(both & ~PlannedFrame::attachment) : both;
         }
     }
+    // Half of the images are reached by an index computed on the GPU.
+    void expose(Planner::Access& access, Planner::Texture image, bool indexed) {
+        if (indexed) {
+            table.insert(image);
+            access.tables = {&table};
+        } else {
+            access.textures.push_back(image);
+        }
+    }
     Planner::Access access(Uses& uses) {
         Planner::Access result;
         for (unsigned i = 0; i < uses.size(); ++i) {
@@ -841,15 +850,8 @@ struct RandomFrame {
                        : stores ? PlannedFrame::write
                                 : PlannedFrame::read;
             result.stores |= stores;
-            if (i >= PlannedFrame::images) {
-                continue;
-            }
-            // Half of the images are reached by an index computed on the GPU.
-            if (!stores && pick(2)) {
-                table.insert(frame.image(i));
-                result.tables = {&table};
-            } else {
-                result.textures.push_back(frame.image(i));
+            if (i < PlannedFrame::images) {
+                expose(result, frame.image(i), !stores && pick(2));
             }
         }
         return result;
