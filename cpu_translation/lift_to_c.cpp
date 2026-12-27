@@ -1408,12 +1408,87 @@ struct Body {
         return out + "return -3;\n}\n";
     }
 };
+// A failed linear lift may have interpreted constants or a table as instructions.
+// Decode again from every legal entry and keep only disjoint, reachable runs.
+struct ReachableCode {
+    std::span<const Fragment> parts;
+    RecoveryTargets targets;
+    std::map<uint32_t, uint32_t> lengths{};
+    void follow(const Instruction& ins, uint32_t pc) {
+        if (ins.op.meta.category != ZYDIS_CATEGORY_COND_BR &&
+            ins.op.meta.category != ZYDIS_CATEGORY_UNCOND_BR) {
+            return;
+        }
+        if (ins.args[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            targets.continuations.push_back(ins.target(pc));
+            return;
+        }
+        // Never discard an unknown computed jump's potential destinations.
+        if (ins.args[0].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+            ins.args[0].mem.index == ZYDIS_REGISTER_NONE) {
+            return;
+        }
+        auto cases = targets.cases.find(pc);
+        require(cases != targets.cases.end());
+        targets.continuations.insert(targets.continuations.end(), cases->second.begin(),
+                                     cases->second.end());
+    }
+    void walk(uint32_t pc) {
+        auto part = std::ranges::find_if(parts, [pc](auto& p) { return p.contains(pc); });
+        if (part == parts.end()) {
+            return;
+        }
+        auto data = part->bytes.subspan(pc - part->start);
+        Instruction ins;
+        while (!data.empty() && !lengths.contains(pc)) {
+            require(ins.decode(data));
+            lengths.emplace(pc, ins.op.length);
+            follow(ins, pc);
+            if (ins.terminal() || ins.op.mnemonic == ZYDIS_MNEMONIC_HLT ||
+                ins.op.mnemonic == ZYDIS_MNEMONIC_INT || ins.op.mnemonic == ZYDIS_MNEMONIC_INT1) {
+                return;
+            }
+            pc += ins.op.length;
+            data = data.subspan(ins.op.length);
+        }
+    }
+    void collect(Fragment part, std::vector<Fragment>& result) const {
+        auto it = lengths.lower_bound(part.start);
+        while (it != lengths.end() && part.contains(it->first)) {
+            auto begin = it->first, end = begin;
+            do {
+                end += it->second;
+                ++it;
+            } while (it != lengths.end() && it->first == end && part.contains(end));
+            require(it == lengths.end() || it->first >= end);
+            const auto offset = begin - part.start;
+            require(end - begin <= part.bytes.size() - offset);
+            result.push_back({part.bytes.subspan(offset, end - begin), begin});
+        }
+    }
+    std::vector<Fragment> runs() {
+        for (auto part : parts) {
+            require(!part.bytes.empty() && part.bytes.size() <= UINT32_MAX - part.start);
+            targets.continuations.push_back(part.start);
+        }
+        while (!targets.continuations.empty()) {
+            auto pc = targets.continuations.back();
+            targets.continuations.pop_back();
+            walk(pc);
+        }
+        std::vector<Fragment> result;
+        for (auto part : parts) {
+            collect(part, result);
+        }
+        return result;
+    }
+};
 } // namespace
 Translation lift(xbox::Bytes bytes, uint32_t start) {
     const Fragment fragment{bytes, start};
     return lift(std::span(&fragment, 1));
 }
-static Translation liftAt(std::span<const Fragment> parts, uint32_t entry) {
+static Translation linearLift(std::span<const Fragment> parts, uint32_t entry) {
     Body body;
     string_view problem = "decode";
     try {
@@ -1427,8 +1502,32 @@ static Translation liftAt(std::span<const Fragment> parts, uint32_t entry) {
         return {{}, string(problem), body.lines.size()};
     }
 }
+static Translation liftAt(std::span<const Fragment> parts, uint32_t entry, auto&& recovery) {
+    auto original = linearLift(parts, entry);
+    if (original.failure.empty() || parts.empty()) {
+        return original;
+    }
+    try {
+        ReachableCode active{parts, recovery()};
+        active.targets.continuations.push_back(entry);
+        auto filtered = active.runs();
+        if (filtered.size() == parts.size() &&
+            std::ranges::equal(filtered, parts, [](const auto& a, const auto& b) {
+                return a.start == b.start && a.bytes.size() == b.bytes.size();
+            })) {
+            return original;
+        }
+        auto pruned = linearLift(filtered, entry);
+        if (pruned.failure.empty()) {
+            return pruned;
+        }
+    } catch (const Unsupported&) {
+        // Preserve the first failure if control flow cannot be recovered safely.
+    }
+    return original;
+}
 Translation lift(std::span<const Fragment> parts) {
-    return liftAt(parts, parts.empty() ? 0 : parts.front().start);
+    return liftAt(parts, parts.empty() ? 0 : parts.front().start, [] { return RecoveryTargets{}; });
 }
 using Children = std::map<uint32_t, std::vector<xbox::Function>>;
 static Children chainedFunctions(std::span<const xbox::Function> functions) {
@@ -1453,18 +1552,30 @@ static Children chainedFunctions(std::span<const xbox::Function> functions) {
     return children;
 }
 static Translation group(const xbox::Image& image, const xbox::Function& f,
-                         const Children& children, uint32_t entry) {
+                         const Children& children, uint32_t entry, const InnerEntries& inside) {
     auto first = image.bytes(f.begin, f.end - f.begin);
     auto it = children.find(f.begin);
-    if (it == children.end()) {
+    std::span<const xbox::Function> extra;
+    if (it != children.end()) {
+        extra = it->second;
+    }
+    auto recovery = [&] {
+        auto targets = recoveryTargets(image, f, extra);
+        if (auto aliases = inside.find(f.begin); aliases != inside.end()) {
+            targets.continuations.insert(targets.continuations.end(), aliases->second.begin(),
+                                         aliases->second.end());
+        }
+        return targets;
+    };
+    if (extra.empty()) {
         const Fragment fragment{first, f.begin};
-        return liftAt({&fragment, 1}, entry);
+        return liftAt({&fragment, 1}, entry, recovery);
     }
     std::vector<Fragment> parts = {{first, f.begin}};
-    for (auto& child : it->second) {
+    for (auto& child : extra) {
         parts.push_back({image.bytes(child.begin, child.end - child.begin), child.begin});
     }
-    return liftAt(parts, entry);
+    return liftAt(parts, entry, recovery);
 }
 static void emitTable(std::ostream* output, const std::vector<uint32_t>& entries) {
     if (output) {
@@ -1479,10 +1590,11 @@ struct Emission {
     const xbox::Image& image;
     std::ostream* output;
     Children children;
+    InnerEntries inside;
     Coverage report;
     std::vector<uint32_t> entries;
     void emit(const xbox::Function& f, uint32_t pc) {
-        auto result = group(image, f, children, pc);
+        auto result = group(image, f, children, pc, inside);
         if (!result.failure.empty()) {
             ++report.failures[result.failure];
             return;
@@ -1501,8 +1613,8 @@ struct Emission {
 };
 Coverage translate(const xbox::Image& image, std::span<const xbox::Function> functions,
                    std::ostream* output, bool innerOnly) {
-    Emission unit{image, output, chainedFunctions(functions), {}, {}};
-    auto inside = innerEntries(image, functions);
+    Emission unit{image, output, chainedFunctions(functions), innerEntries(image, functions),
+                  {},    {}};
     if (output) {
         *output << "#include \"cpu_translation/vector_lanes.h\"\n";
     }
@@ -1514,8 +1626,8 @@ Coverage translate(const xbox::Image& image, std::span<const xbox::Function> fun
             ++unit.report.total;
             unit.emit(f, f.begin);
         }
-        auto extra = inside.find(f.begin);
-        if (extra != inside.end()) {
+        auto extra = unit.inside.find(f.begin);
+        if (extra != unit.inside.end()) {
             for (auto pc : extra->second) {
                 unit.emit(f, pc);
             }

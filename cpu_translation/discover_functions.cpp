@@ -551,7 +551,13 @@ struct ExceptionTargets {
     const Image& image;
     const Function& f;
     std::vector<uint32_t> seeds{};
-    bool pad = false, checkPads = false;
+    std::vector<uint32_t> pads{};
+    bool checkPads = false;
+    void recordPad(uint32_t pc) {
+        if (checkPads && inside(pc)) {
+            pads.push_back(pc);
+        }
+    }
     bool inside(uint32_t pc) const {
         return pc >= f.begin && pc < f.end;
     }
@@ -567,24 +573,23 @@ struct ExceptionTargets {
             if (filter > 1) {
                 seeds.push_back(filter);
             }
-            pad |= inside(target);
+            recordPad(target);
         }
         return true;
     }
-    bool funclet(uint32_t pc) const {
+    void funclet(uint32_t pc) {
         if (inside(pc) || !image.executable(pc)) {
-            return false;
+            return;
         }
         auto code = image.bytes(pc, std::min(1024u, sectionEnd(image, pc) - pc));
         Instruction ins;
         while (!code.empty() && ins.decode(code) && ins.op.mnemonic != ZYDIS_MNEMONIC_INT3) {
-            if (ins.op.mnemonic == ZYDIS_MNEMONIC_LEA && inside(ins.target(pc))) {
-                return true;
+            if (ins.op.mnemonic == ZYDIS_MNEMONIC_LEA) {
+                recordPad(ins.target(pc));
             }
             pc += ins.op.length;
             code = code.subspan(ins.op.length);
         }
-        return false;
     }
     static void fields(HandlerReader& h, uint32_t flags) {
         if (flags & 1) {
@@ -600,8 +605,8 @@ struct ExceptionTargets {
     void recordCatch(uint32_t pc) {
         if (image.executable(pc)) {
             seeds.push_back(pc);
-            if (checkPads && !pad) {
-                pad = funclet(pc);
+            if (checkPads) {
+                funclet(pc);
             }
         }
     }
@@ -616,7 +621,7 @@ struct ExceptionTargets {
             recordCatch(h.take());
             for (unsigned k = 0; k < ((flags >> 4) & 3); ++k) {
                 auto pc = (flags & 8) ? f.begin + h.packed() : h.take();
-                pad |= inside(pc);
+                recordPad(pc);
             }
         }
         return h.valid;
@@ -728,13 +733,13 @@ struct ExceptionTargets {
         // Reject the whole map on malformed metadata. The personality thunk is independent.
         if (!data.valid || !info || !parseMetadata(data, handler, info)) {
             seeds.resize(1);
-            pad = false;
+            pads.clear();
         }
     }
     bool hasPad() {
         checkPads = true;
         parse();
-        return pad;
+        return !pads.empty();
     }
 };
 void Search::handlers(const Function& f) {
@@ -915,6 +920,23 @@ struct InteriorSearch {
     }
 };
 } // namespace
+RecoveryTargets recoveryTargets(const Image& image, const Function& owner,
+                                std::span<const Function> parts) {
+    RecoveryTargets result;
+    ExceptionTargets handlers{image, owner};
+    handlers.checkPads = true;
+    handlers.parse();
+    result.continuations = std::move(handlers.pads);
+    InteriorSearch scan{{image, {}, {}, {}}, {}, {}, {}, {}, {}, {}, {}};
+    scan.decode(owner);
+    for (const auto& part : parts) {
+        scan.decode(part);
+    }
+    for (auto [pc, target] : scan.cases) {
+        result.cases[pc].push_back(target);
+    }
+    return result;
+}
 InnerEntries innerEntries(const Image& image, std::span<const Function> functions,
                           std::span<const uint32_t> extra) {
     InteriorSearch scan{{image, {}, {}, {}}, functions, {}, {}, {}, {}, {}, {}};

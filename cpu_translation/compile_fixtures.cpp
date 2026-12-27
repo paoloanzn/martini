@@ -99,6 +99,30 @@ void verifySwitches() {
     test.code(0x120d, {0x0f, 0xb7, 0x04, 0x8a, 0x48, 0x01, 0xd0, 0xff, 0xe0});
     verify(0x1243);
 }
+void verifyContinuations() {
+    DiscoveryImage test;
+    test.code(0x1000, {0xc3, 0x90, 0xd9, 0xe8, 0xc3}); // RET; NOP; FLD1; RET
+    test.put(0x2004, 0x1005);
+    test.put(0x2048, 1);
+    test.put(0x204c, 0x1000);
+    test.put(0x2050, 0x1001);
+    test.put(0x2054, 1);
+    test.put(0x2058, 0x1002);
+    auto verify = [&](size_t expected) {
+        auto image = martini::xbox::Image::parse(test.bytes);
+        auto report = martini::cpu::translate(image, image.functions, nullptr);
+        if (report.lifted != expected) {
+            throw std::runtime_error("incorrect exception continuation reachability");
+        }
+    };
+    verify(0); // An unsupported instruction at the SEH landing pad must stay live.
+    test.put(0x2058, 0x1004);
+    verify(1);
+    test.put(0x2058, 0);
+    test.bytes[0x1001] = 0xd9;
+    test.bytes[0x1002] = 0xe8;
+    verify(0); // A non-padding orphan immediately after RET has its own entry.
+}
 void verifyDiscovery() {
     auto image = martini::xbox::Image::parse(DiscoveryImage{}.bytes);
     auto functions = martini::cpu::discover(image);
@@ -239,6 +263,23 @@ void simdFixtures(std::ostream& out) {
     }
     out << "};\n";
 }
+void recoveryFixtures(std::ostream& out) {
+    // Jump over a constant that decodes as FLD1. Fallthrough still returns 7.
+    emit(out, 0x2b00, {0x85, 0xc9, 0x74, 8, 0xb8, 7, 0, 0, 0, 0xc3, 0xd9, 0xe8, 0x31, 0xc0, 0xc3});
+    // Resynchronize at the jump target, even when the data begins with an invalid opcode.
+    emit(out, 0x2b10, {0xeb, 2, 0x06, 0x06, 0x89, 0xc8, 0xc3});
+    emit(out, 0x2b20, {0x89, 0xc8, 0xc3, 0x0f});
+    out << "const GuestEntry recovered[]={{11008,fn_11008},{11024,fn_11024},{11040,fn_11040}};\n";
+    auto reject = [](std::initializer_list<uint8_t> bytes) {
+        if (martini::cpu::lift({bytes.begin(), bytes.size()}, 0x2b40).failure.empty()) {
+            throw std::runtime_error("unsafe unreachable-code pruning");
+        }
+    };
+    reject({0x74, 1, 0xc3, 0xd9, 0xe8, 0xc3}); // Branch into FLD1.
+    reject({0x74, 1, 0x31, 0xc0, 0xc3, 0x0f}); // Overlapping instructions.
+    reject({0xff, 0xe1, 0xc3, 0x0f});          // Unknown computed jump.
+    reject({0x90, 0x0f});                      // Reachable truncated instruction.
+}
 void chainedFixture(std::ostream& out) {
     // JMP RCX transfers to one of two noncontiguous fragments of the same function.
     constexpr std::array<uint8_t, 2> jump = {0xff, 0xe1};
@@ -255,6 +296,8 @@ void chainedFixture(std::ostream& out) {
 void generate(std::ostream& out) {
     out << "#include \"cpu_translation/vector_lanes.h\"\n";
     verifyDiscovery();
+    verifyContinuations();
+    recoveryFixtures(out);
     verifySwitches();
     orderingFixtures(out);
     integerFixtures(out);

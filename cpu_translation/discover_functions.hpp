@@ -16,6 +16,14 @@ struct Instruction {
 using InnerEntries = std::map<uint32_t, std::set<uint32_t>>;
 InnerEntries innerEntries(const xbox::Image& image, std::span<const xbox::Function> functions,
                           std::span<const uint32_t> extra = {});
+// On a failed lift, retain indirect switch destinations and unwinder continuations
+// before deciding whether unsupported bytes can be discarded as unreachable.
+struct RecoveryTargets {
+    std::vector<uint32_t> continuations;
+    std::map<uint32_t, std::vector<uint32_t>> cases;
+};
+RecoveryTargets recoveryTargets(const xbox::Image& image, const xbox::Function& owner,
+                                std::span<const xbox::Function> parts);
 struct EscapingTargets {
     std::set<uint32_t> uncovered, interior;
 };
