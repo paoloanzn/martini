@@ -3581,10 +3581,15 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return arg.address + binding.offset;
         }
         ResolvedBuffer directBuffer(const StageArguments& root, unsigned slot) {
-            if (slot >= root.args.size() || root.args[slot].table || !root.args[slot].address) {
-                throw shader::Error("missing direct root buffer");
+            if (slot >= root.args.size() || root.args[slot].table ||
+                !root.args[slot].values.empty()) {
+                throw shader::Error(std::format("invalid direct root buffer slot={}", slot));
             }
             auto address = root.args[slot].address;
+            // A null root SRV/UAV selects the zero-sized view pair, not VA 0.
+            if (!address) {
+                return {0, 0, 0};
+            }
             // The 64 KiB window applies to CBVs only. A raw root SRV/UAV
             // can address the rest of the buffer (mesh data in particular).
             bool constant = root.args[slot].constantBuffer;
@@ -3613,19 +3618,20 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!v) {
                 return inlineBuffer(at, binding.offset);
             }
-            if (v->kind == DescriptorViews::constant) {
-                auto address = v->words[0] | (uint64_t(v->words[1]) << 32);
-                return {address, address ? v->words[2] : 0u, 0, 0x2403c};
-            }
-            return shaderBuffer(*v);
+            return heapBuffer(*v);
         }
-        ResolvedBuffer shaderBuffer(const DescriptorViews::View& v) {
-            uint64_t address = 0, size = 0;
-            bool unordered = v.isUav();
-            if (!v.resource && v.described && v.words[1] == 1 &&
-                (v.kind == DescriptorViews::shader || v.kind == DescriptorViews::unordered)) {
+        // Static table accesses and computed heap indices see the same buffer
+        // entry. A texture or empty slot has no buffer view: bind the null
+        // page with a zero byte range (native/host.rs::write_null_buffers).
+        ResolvedBuffer heapBuffer(const DescriptorViews::View& v) {
+            if (v.kind == DescriptorViews::constant) {
+                auto address = v.words[0] | (uint64_t(v.words[1]) << 32);
+                return {address, address ? v.words[2] : 0u, 0, 0x2403c};
+            }
+            if (v.described && v.descriptor()[1] != 1) {
                 return {0, 0, 0};
             }
+            uint64_t address = 0, size = 0;
             if (v.placed() && v.words[0] == 1) {
                 size = v.words[4] | (uint64_t(v.words[5]) << 32);
                 address = v.placementAddress();
@@ -3633,7 +3639,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 auto obj = device.keep(reinterpret_cast<Object*>(v.resource));
                 if (!obj || obj->methods != device.resources_.data() ||
                     obj->data().resource.dimension != 1) {
-                    throw shader::Error("missing buffer resource");
+                    return {0, 0, 0};
                 }
                 address = obj->data().address;
                 size = obj->data().resource.width;
@@ -3643,7 +3649,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!v.described) {
                 return {address, uint32_t(std::min<uint64_t>(size, UINT32_MAX)), 0};
             }
-            return subrange(address, size, v.descriptor(), unordered);
+            return subrange(address, size, v.descriptor(), v.isUav());
         }
         static ResolvedBuffer subrange(uint64_t address, uint64_t size, const uint32_t* d,
                                        bool unordered) {
@@ -3657,11 +3663,17 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto count = fields[2];
             bool raw = !fields[3] && (d[8] & 1);
             auto stride = fields[3] ? fields[3] : (raw ? 4u : copyElement(d[0]).bytes);
-            if (!stride || first > size / stride || count > size / stride - first ||
-                count > UINT32_MAX / stride || address > UINT64_MAX - size) {
+            if (!stride || address > UINT64_MAX - size) {
                 throw shader::Error("invalid shader buffer range");
             }
-            return {address + first * stride, count * stride, raw ? 0u : stride, 0, d[0]};
+            if (!address || !count || first >= size / stride) {
+                return {0, 0, 0};
+            }
+            // Expose only complete backed records. Later reads use the same
+            // byte bound in indexWord and Metal and return zero past the end.
+            auto records = std::min<uint64_t>({count, size / stride - first, UINT32_MAX / stride});
+            return {address + first * stride, uint32_t(records * stride), raw ? 0u : stride, 0,
+                    d[0]};
         }
         ResolvedBuffer resolve(const Bindings& b, const shader::MetalProgram& program,
                                shader::BufferBinding binding) {
@@ -3716,11 +3728,15 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     throw shader::Error("missing root constants");
                 }
                 auto& arg = root.args[c.slot];
-                if (arg.table || arg.address || c.words > arg.values.size() ||
+                if (arg.table || arg.address || c.user >= words.size() ||
                     c.words > words.size() - c.user) {
-                    throw shader::Error("invalid root constant count");
+                    throw shader::Error(
+                        std::format("invalid root constants slot={} words={} set={}", c.slot,
+                                    c.words, arg.values.size()));
                 }
-                std::copy_n(arg.values.begin(), c.words, words.begin() + c.user);
+                // host.rs::translated_args reads unset trailing dwords as zero.
+                auto count = std::min<size_t>(c.words, arg.values.size());
+                std::copy_n(arg.values.begin(), count, words.begin() + c.user);
             }
             return words;
         }
@@ -4869,8 +4885,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::array<uint32_t, 8> words;
         };
         static_assert(sizeof(BufferEntry) == 48);
-        template <class Entry> Entry* makeTable(HeapTable& table, uint32_t count) {
-            auto size = 16 + (size_t(count) + 1) * sizeof(Entry);
+        template <class Entry>
+        Entry* makeTable(HeapTable& table, uint32_t count, size_t extra = 0) {
+            auto size = 16 + (size_t(count) + 1) * sizeof(Entry) + extra;
             if (size > device.metal_.maxBufferLength) {
                 throw shader::Error("resource heap table too large");
             }
@@ -4886,16 +4903,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto header = static_cast<uint32_t*>(table.data.contents);
             header[0] = count;
             return reinterpret_cast<Entry*>(header + 4);
-        }
-        ResolvedBuffer heapBuffer(const DescriptorViews::View& v) {
-            if (v.kind == DescriptorViews::constant) {
-                auto address = v.words[0] | (uint64_t(v.words[1]) << 32);
-                return {address, address ? v.words[2] : 0u, 0, 0x2403c};
-            }
-            if (v.described && v.descriptor()[1] != 1) {
-                return {0, 0, 0};
-            }
-            return shaderBuffer(v);
         }
         void mapEntry(HeapMirror& mirror, BufferEntry& entry, const DescriptorViews::View& v) {
             if (entry.address) {
@@ -5164,11 +5171,83 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return nil;
         }
+        // descriptor.rs::image_words. The query describes guest level zero,
+        // even when a cropped Metal allocation begins several levels later.
+        using ImageWords = std::array<uint32_t, 4>;
+        static uint32_t imageType(const ResourceDesc& desc, const DescriptorViews::View& v) {
+            if (v.described) {
+                constexpr uint32_t types[] = {0, 0, 8, 12, 9, 13, 14, 15, 10, 11, 11};
+                auto dim = v.descriptor()[1];
+                return dim < std::size(types) ? types[dim] : 0;
+            }
+            auto array = uint32_t(desc.depth > 1);
+            if (desc.dimension == 2) {
+                return 8 + 4 * array;
+            }
+            if (desc.dimension == 3) {
+                return desc.samples > 1 ? 14 + array : 9 + 4 * array;
+            }
+            return 10;
+        }
+        static ImageWords imageWords(const ResourceDesc& desc, const DescriptorViews::View& v,
+                                     uint64_t address) {
+            auto type = imageType(desc, v);
+            if (!type || desc.dimension < 2 || !desc.width || !desc.height) {
+                return {};
+            }
+            auto d = v.descriptor();
+            uint32_t first = 0, count = v.isUav() ? 1u : mipCount(desc);
+            if (v.described && type >= 14) {
+                count = 1;
+            } else if (v.described && v.isUav()) {
+                first = d[2];
+            } else if (v.described) {
+                first = d[4];
+                count = d[5] == UINT32_MAX ? count - std::min(first, count) : d[5];
+            }
+            auto last = first + std::max(count, 1u) - 1;
+            auto w = uint32_t(desc.width - 1), h = desc.height - 1;
+            return {uint32_t(address), ((uint32_t(address >> 32) & 0x7fff) << 1) | 1 | (w << 30),
+                    ((w >> 2) & 0x3fff) | ((h & 0xffff) << 14),
+                    0xfac | ((first & 15) << 12) | ((last & 15) << 16) | (type << 28)};
+        }
+        ImageWords textureWords(const DescriptorViews::View& v) {
+            if (v.placed()) {
+                ResourceDesc desc{};
+                std::memcpy(&desc, v.words.data(), sizeof(desc));
+                return imageWords(desc, v, v.placementAddress());
+            }
+            if (!v.resource || (v.described && v.descriptor()[1] == 1)) {
+                return {};
+            }
+            auto obj = device.keep(reinterpret_cast<Object*>(v.resource));
+            if (!obj || obj->methods != device.resources_.data()) {
+                return {};
+            }
+            return imageWords(obj->data().resource, v, obj->data().address);
+        }
+        void makeTextureTable(HeapMirror& mirror, uint32_t count) {
+            auto entries = size_t(count) + 1;
+            auto bytes = 16 + entries * sizeof(MTLResourceID);
+            auto offset = (bytes + 15) & ~size_t(15);
+            if (offset > UINT32_MAX) {
+                throw shader::Error("texture heap metadata offset too large");
+            }
+            auto& table = mirror.textures;
+            makeTable<MTLResourceID>(table, count, offset - bytes + entries * sizeof(ImageWords));
+            auto header = static_cast<uint32_t*>(table.data.contents);
+            header[1] = uint32_t(offset);
+            auto words = reinterpret_cast<ImageWords*>(header + offset / 4);
+            // Reading descriptor data does not require making a texture resident.
+            for (auto& [slot, v] : mirror.slots) {
+                words[slot] = textureWords(v);
+            }
+        }
         void textureTable(HeapMirror& mirror, const TextureSlots& slots,
                           std::span<const shader::ImageBinding> refs) {
             auto& table = mirror.textures;
             if (!table.data) {
-                makeTable<MTLResourceID>(table, slots.count);
+                makeTextureTable(mirror, slots.count);
             }
             auto entries =
                 reinterpret_cast<MTLResourceID*>(static_cast<uint32_t*>(table.data.contents) + 4);
