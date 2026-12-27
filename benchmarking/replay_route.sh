@@ -165,7 +165,8 @@ def candidate(label,start,diagnostic=False):
     seconds=int(os.environ.get('MARTINI_PROBE_SECONDS',60)) if diagnostic else start+210
     with TemporaryDirectory(dir=out,prefix='isolated-save-') as tmp:
         restore(Path(tmp))
-        failed=out/'failed.dxbc' if diagnostic and os.getenv('MARTINI_CAPTURE_FAILURE')=='1' else None
+        # Only probes may retain a failing shader pair, under their private output path.
+        failed=out/'failed.dxbc' if diagnostic and os.getenv('MARTINI_CAPTURE_FAILURE','1')=='1' else None
         snapshot=out/'final.ppm' if diagnostic and os.getenv('MARTINI_READBACK')=='1' else None
         sandbox=['/usr/bin/sandbox-exec','-D','SNAPSHOT='+str(snapshot or report),'-D','FAILED='+str(failed if failed else report),'-D','PIXEL='+str(failed if failed else report)+('.ps' if failed else ''),'-D','SAVES='+str(Path(tmp).resolve()),'-D','REPORT='+str(report.resolve()),
                  '-p','(version 1)(allow default)(deny network-outbound)(deny file-write*)(allow file-write* (subpath (param "SAVES")) (literal (param "REPORT")) (literal (param "FAILED")) (literal (param "PIXEL")) (literal (param "SNAPSHOT")))']
