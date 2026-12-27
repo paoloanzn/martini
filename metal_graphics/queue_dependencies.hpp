@@ -3,6 +3,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -23,6 +24,21 @@ class QueueDependencies {
         MemoryPoint point;
         std::function<bool()> action;
     };
+    // native/title.rs and hold.rs: a blocked queue cannot prevent the
+    // producer on another queue from making the value visible.
+    struct Step {
+        id<MTLCommandBuffer> command;
+        std::function<bool()> ready;
+    };
+    struct Held {
+        id<MTLCommandQueue> queue;
+        std::deque<Step> work;
+    };
+    std::vector<Held> held_;
+    void enqueue(id<MTLCommandQueue> queue, Step step);
+    bool test(const MemoryPoint& point) const;
+    void wake();
+    void advance();
     std::mutex lock_;
     std::condition_variable changed_;
     std::vector<Pending> pending_;
@@ -36,6 +52,8 @@ class QueueDependencies {
     ~QueueDependencies();
     bool encode(id<MTLCommandBuffer> command, const MemoryPoint& point,
                 std::function<bool()> action = {});
+    void submit(id<MTLCommandBuffer> command, const MemoryPoint* waitAfter = nullptr);
+    void wait(id<MTLCommandBuffer> command, id<MTLSharedEvent> event, uint64_t value);
     bool failed() const {
         return failed_.load();
     }

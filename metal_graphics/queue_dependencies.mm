@@ -37,30 +37,91 @@ bool QueueDependencies::ready(Pending& item) {
         return true;
     }
     auto& p = item.point;
-    uint64_t value = 0;
     if (p.op == MemoryPoint::compare) {
-        mach_vm_size_t size = 0;
-        if (mach_vm_read_overwrite(mach_task_self(), p.address, p.bytes,
-                                   reinterpret_cast<mach_vm_address_t>(&value),
-                                   &size) == KERN_SUCCESS &&
-            size == p.bytes) {
-            return holds(p.comparison, value & p.mask, p.value);
-        }
-        failed_ = true;
-        return true;
+        return test(p);
     }
-    value = p.op == MemoryPoint::write ? p.value : now();
+    uint64_t value = p.op == MemoryPoint::write ? p.value : now();
     if (mach_vm_write(mach_task_self(), p.address, reinterpret_cast<vm_offset_t>(&value),
                       p.bytes) != KERN_SUCCESS) {
         failed_ = true;
     }
     return true;
 }
+bool QueueDependencies::test(const MemoryPoint& point) const {
+    if (point.comparison < 1 || point.comparison > 8) {
+        return true;
+    }
+    uint64_t value = 0;
+    mach_vm_size_t size = 0;
+    return mach_vm_read_overwrite(mach_task_self(), point.address, point.bytes,
+                                  reinterpret_cast<mach_vm_address_t>(&value),
+                                  &size) == KERN_SUCCESS &&
+           size == point.bytes && holds(point.comparison, value & point.mask, point.value);
+}
+void QueueDependencies::wake() {
+    if (!worker_.joinable()) {
+        worker_ = std::jthread([this] { run(); });
+    }
+    changed_.notify_one();
+}
+void QueueDependencies::enqueue(id<MTLCommandQueue> queue, Step step) {
+    for (auto& held : held_) {
+        if (held.queue == queue) {
+            held.work.push_back(std::move(step));
+            return;
+        }
+    }
+    if (closed_ || !step.ready || step.ready()) {
+        [step.command commit];
+        return;
+    }
+    held_.push_back({queue, {std::move(step)}});
+    wake();
+}
+void QueueDependencies::submit(id<MTLCommandBuffer> command, const MemoryPoint* waitAfter) {
+    std::scoped_lock lock(lock_);
+    if (!waitAfter) {
+        return enqueue(command.commandQueue, {command, {}});
+    }
+    auto event = [command.device newSharedEvent];
+    if (event) {
+        [command encodeSignalEvent:event value:1];
+    }
+    enqueue(command.commandQueue, {command, {}});
+    // Do not put an unresolved value wait on Metal. Its producer may still
+    // be compiling a pipeline when the five-second GPU watchdog fires.
+    enqueue(command.commandQueue, {nil, [this, command, event, point = *waitAfter] {
+                                       bool done = event ? event.signaledValue != 0
+                                                         : command.status ==
+                                                               MTLCommandBufferStatusCompleted;
+                                       return done && test(point);
+                                   }});
+}
+void QueueDependencies::wait(id<MTLCommandBuffer> command, id<MTLSharedEvent> event,
+                             uint64_t value) {
+    std::scoped_lock lock(lock_);
+    enqueue(command.commandQueue,
+            {command, [event, value] { return event.signaledValue >= value; }});
+}
+void QueueDependencies::advance() {
+    std::erase_if(held_, [](Held& queue) {
+        while (!queue.work.empty()) {
+            auto& step = queue.work.front();
+            if (step.ready && !step.ready()) {
+                return false;
+            }
+            [step.command commit];
+            queue.work.pop_front();
+        }
+        return true;
+    });
+}
 void QueueDependencies::run() {
     std::unique_lock lock(lock_);
     while (!closed_) {
-        changed_.wait(lock, [&] { return closed_ || !pending_.empty(); });
+        changed_.wait(lock, [&] { return closed_ || !pending_.empty() || !held_.empty(); });
         @autoreleasepool {
+            advance();
             std::erase_if(pending_, [&](Pending& item) {
                 if (!ready(item)) {
                     return false;
@@ -69,7 +130,7 @@ void QueueDependencies::run() {
                 return true;
             });
         }
-        if (!closed_ && !pending_.empty()) {
+        if (!closed_ && (!pending_.empty() || !held_.empty())) {
             changed_.wait_for(lock, std::chrono::microseconds(20));
         }
     }
@@ -84,13 +145,10 @@ bool QueueDependencies::encode(id<MTLCommandBuffer> command, const MemoryPoint& 
     if (closed_) {
         return false;
     }
-    if (!worker_.joinable()) {
-        worker_ = std::jthread([this] { run(); });
-    }
     [command encodeSignalEvent:event value:1];
     [command encodeWaitForEvent:event value:2];
     pending_.push_back({event, point, std::move(action)});
-    changed_.notify_one();
+    wake();
     return true;
 }
 void QueueDependencies::finish() {
@@ -105,6 +163,12 @@ void QueueDependencies::finish() {
             p.event.signaledValue = 2;
         }
         pending_.clear();
+        for (auto& queue : held_) {
+            for (auto& step : queue.work) {
+                [step.command commit];
+            }
+        }
+        held_.clear();
     }
     if (worker_.joinable()) {
         worker_.join();
