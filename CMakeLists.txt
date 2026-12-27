@@ -111,6 +111,24 @@ add_library(cpu-translation STATIC cpu_translation/discover_functions.cpp cpu_tr
 target_link_libraries(cpu-translation PUBLIC xbox-host Zydis::Zydis)
 add_executable(translate-image cpu_translation/translate_image.cpp)
 target_link_libraries(translate-image PRIVATE cpu-translation)
+# Key translated libraries to the code that generates and executes them, not
+# to unrelated renderer changes. Reconfigure when a translation input changes.
+set(lift_key "${CMAKE_CXX_COMPILER_VERSION};${CMAKE_CXX_FLAGS};${CMAKE_BUILD_TYPE};${zydis_VERSION}")
+foreach(input IN ITEMS cpu_translation/discover_functions.cpp cpu_translation/discover_functions.hpp
+        cpu_translation/lift_to_c.cpp cpu_translation/lift_to_c.hpp cpu_translation/translate_image.cpp
+        cpu_translation/guest_registers.h cpu_translation/vector_lanes.h cpu_translation/translated_unit.h
+        xbox_host/pe_image.cpp xbox_host/pe_image.hpp xbox_host/import_dispatch.cpp xbox_host/import_dispatch.hpp
+        benchmarking/compile_image.sh)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/${input}")
+    file(SHA256 "${PROJECT_SOURCE_DIR}/${input}" input_key)
+    string(APPEND lift_key "${input_key}")
+endforeach()
+execute_process(COMMAND /usr/bin/clang --version OUTPUT_VARIABLE lift_compiler COMMAND_ERROR_IS_FATAL ANY)
+string(SHA256 lift_key "${lift_key}${lift_compiler}")
+foreach(target IN ITEMS translate-image martini)
+    target_compile_definitions(${target} PRIVATE MARTINI_TRANSLATOR_ID="${lift_key}")
+endforeach()
+add_dependencies(martini translate-image)
 include(CTest)
 if(BUILD_TESTING)
     add_executable(compile-fixtures cpu_translation/compile_fixtures.cpp)
@@ -121,6 +139,7 @@ if(BUILD_TESTING)
     add_executable(guest-tests xbox_host/guest_tests.cpp ${CMAKE_BINARY_DIR}/translated_fixtures.c)
     target_link_libraries(guest-tests PRIVATE cpu-translation)
     add_test(NAME guest-abi COMMAND guest-tests)
+    add_test(NAME guest-cpu COMMAND guest-tests --cpu-translation)
     add_test(NAME guest-launch COMMAND ${PROJECT_SOURCE_DIR}/benchmarking/check_launch.sh ${CMAKE_BINARY_DIR})
     add_executable(game-save-tests xbox_host/game_save_tests.cpp ${CMAKE_BINARY_DIR}/translated_fixtures.c)
     target_link_libraries(game-save-tests PRIVATE xbox-host)

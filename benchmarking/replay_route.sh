@@ -18,6 +18,7 @@ case "$mode" in
         : "${MARTINI_BUILD:?Set MARTINI_BUILD to the build directory}"
         : "${MARTINI_UNIT:?Set MARTINI_UNIT to the translated executable}"
         : "${MARTINI_DLLS:?Set MARTINI_DLLS to the translated DLL directory}"
+        cmake --build "$MARTINI_BUILD" --target martini -j 4
         # Match the Series S hardware-ray profile on machines below 24 GiB.
         if (( $(/usr/sbin/sysctl -n hw.memsize) < 24 * 1073741824 )); then
             export BAREMETAL_METAL_TEXTURE_BUDGET_MB=${BAREMETAL_METAL_TEXTURE_BUDGET_MB:-2400}
@@ -191,6 +192,19 @@ def unpack_shader_batch(batch):
             return
     print(f'Incomplete shader batch after {count} shaders',file=sys.stderr)
 
+def seed_files(unit,units):
+    # Record misses next to the translated image, never in the guest install.
+    args=[]
+    for key,folder in (('MAINSEEDS',unit.parent),('DLLSEEDS',units)):
+        path=Path(os.environ.get('MARTINI_RUNTIME_SEEDS',folder/'runtime-seeds.txt'))
+        if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink!=1)):
+            raise SystemExit('Runtime seeds must be a private regular file')
+        path=path.resolve()
+        if any(path.is_relative_to(p) for p in (exe.parent,profile,launcher,Path.cwd())) or path in (archive,settings,unit):
+            raise SystemExit('Keep runtime seeds with out-of-tree translations')
+        args+=['-D',key+'='+str(path)]
+    return args
+
 def candidate(label,start,diagnostic=False):
     report=out/(label+'.jsonl')
     build=Path(os.environ['MARTINI_BUILD']).resolve()
@@ -206,8 +220,8 @@ def candidate(label,start,diagnostic=False):
         failed=out/'failed.dxbc' if diagnostic and os.getenv('MARTINI_CAPTURE_FAILURE','1')=='1' else None
         batch=out/'failed.dxbc.batch' if failed else None
         snapshot=out/'final.ppm' if diagnostic and os.getenv('MARTINI_READBACK')=='1' else None
-        sandbox=['/usr/bin/sandbox-exec','-D','SNAPSHOT='+str(snapshot or report),'-D','FAILED='+str(failed if failed else report),'-D','BATCH='+str(batch or report),'-D','PIXEL='+str(failed if failed else report)+('.ps' if failed else ''),'-D','SAVES='+str(Path(tmp).resolve()),'-D','REPORT='+str(report.resolve()),
-                 '-p','(version 1)(allow default)(deny network-outbound)(deny file-write*)(allow file-write* (subpath (param "SAVES")) (literal (param "REPORT")) (literal (param "FAILED")) (literal (param "PIXEL")) (literal (param "BATCH")) (literal (param "SNAPSHOT")))']
+        sandbox=['/usr/bin/sandbox-exec',*seed_files(unit,units),'-D','SNAPSHOT='+str(snapshot or report),'-D','FAILED='+str(failed if failed else report),'-D','BATCH='+str(batch or report),'-D','PIXEL='+str(failed if failed else report)+('.ps' if failed else ''),'-D','SAVES='+str(Path(tmp).resolve()),'-D','REPORT='+str(report.resolve()),
+                 '-p','(version 1)(allow default)(deny network-outbound)(deny file-write*)(allow file-write* (literal (param "MAINSEEDS")) (literal (param "DLLSEEDS")) (subpath (param "SAVES")) (literal (param "REPORT")) (literal (param "FAILED")) (literal (param "PIXEL")) (literal (param "BATCH")) (literal (param "SNAPSHOT")))']
         cmd=sandbox+[build/'martini','probe-entry' if diagnostic else 'guest',exe,unit,units,
                      '--title-data',Path(tmp)/'7952987A','--seconds',str(seconds),
                      '--telemetry','light','--jsonl',report]
@@ -297,12 +311,6 @@ if mode=='validate':
 elif mode=='probe':
     candidate('probe',240,True)
 elif mode=='candidate':
-    # The reference lift bakes in its display and timer settings. Rebuild the
-    # affected routines before timing and reuse them across all three runs.
-    display=out/'series-s.dylib'
-    subprocess.run([Path('benchmarking/compile_image.sh').resolve(),os.environ['MARTINI_BUILD'],exe,display],
-                   env=dict(os.environ,MARTINI_DISPLAY_ONLY='1'),check=True)
-    os.environ['MARTINI_DISPLAY_UNIT']=str(display)
     compare_runs()
 elif mode=='play':
     # Interactive play is opt-in. Keep the copied profile, with any progress,
@@ -323,8 +331,8 @@ elif mode=='play':
     build=Path(env['MARTINI_BUILD']).resolve(strict=True)
     unit=Path(env['MARTINI_UNIT']).resolve(strict=True)
     units=Path(env['MARTINI_DLLS']).resolve(strict=True)
-    cmd=['/usr/bin/sandbox-exec','-D','SAVES='+str(data),'-p',
-         '(version 1)(allow default)(deny network-outbound)(deny file-write*)(allow file-write* (subpath (param "SAVES")))',
+    cmd=['/usr/bin/sandbox-exec',*seed_files(unit,units),'-D','SAVES='+str(data),'-p',
+         '(version 1)(allow default)(deny network-outbound)(deny file-write*)(allow file-write* (literal (param "MAINSEEDS")) (literal (param "DLLSEEDS")) (subpath (param "SAVES")))',
          build/'martini','guest',exe,unit,units,'--title-data',data/'7952987A','--window','--telemetry','off']
     print('Martini: playing from copied save:',data,flush=True)
     raise SystemExit(subprocess.run(cmd,env=env).returncode)

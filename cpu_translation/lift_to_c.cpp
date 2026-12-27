@@ -7,6 +7,7 @@
 #include <ostream>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace martini::cpu {
 namespace {
@@ -1194,12 +1195,34 @@ struct Emitter {
         }
         return classify();
     }
+    string evexExtrema() const {
+        // Zydis includes the implicit k0 in the operand list. BMVI accepts
+        // only unmasked, non-broadcast AVX-512VL qword min/max forms.
+        require(mnemonic == "vpminsq" || mnemonic == "vpminuq" || mnemonic == "vpmaxsq" ||
+                mnemonic == "vpmaxuq");
+        require(ins.op.avx.mask.reg == ZYDIS_REGISTER_K0 &&
+                ins.op.avx.broadcast.mode == ZYDIS_BROADCAST_MODE_INVALID);
+        require(ins.op.operand_count_visible == 4 && isVector(args[0]) && isVector(args[2]));
+        VectorEmitter vector{args, 4, next, mnemonic.substr(1), true, false};
+        return vector.dest(format("vector_extreme({},{},8,{},{})", vector.source(2),
+                                  vector.source(3), mnemonic[3] == 'a' ? 1 : 0,
+                                  mnemonic[5] == 'u' ? 1 : 0));
+    }
+    bool legacyVector() const {
+        if (ins.op.operand_count_visible < 2) {
+            return false;
+        }
+        // A scalar memory-to-GPR conversion has no explicit vector register.
+        return isVector(args[0]) || isVector(args[1]) || mnemonic == "cvttsd2si" ||
+               mnemonic == "cvttss2si" || mnemonic == "cvtsd2si" || mnemonic == "cvtss2si";
+    }
     string classify() {
+        if (ins.op.encoding == ZYDIS_INSTRUCTION_ENCODING_EVEX) {
+            return evexExtrema();
+        }
         const bool vex =
             ins.op.encoding == ZYDIS_INSTRUCTION_ENCODING_VEX && mnemonic.starts_with('v');
-        const bool legacy =
-            ins.op.operand_count_visible >= 2 && (isVector(args[0]) || isVector(args[1]));
-        if (vex || legacy) {
+        if (vex || legacyVector()) {
             return VectorEmitter{args, ins.op.operand_count_visible,
                                  next, mnemonic.substr(vex ? 1 : 0),
                                  vex,  ins.op.operand_width == 64}
@@ -2199,8 +2222,8 @@ Translation lift(std::span<const Fragment> parts) {
 namespace {
 struct LiftAudit {
     struct Step {
-        uint32_t next, branch;
-        bool terminal, indirect, ignoreEnd;
+        uint32_t next, target;
+        bool terminal, indirect, ignoreEnd, direct, call;
     };
     std::span<const Fragment> parts;
     LiftDiagnostics result{};
@@ -2216,29 +2239,79 @@ struct LiftAudit {
             result.unsupported.emplace(pc, op);
         }
     }
-    void decode(Fragment part) {
+    Step describe(const Instruction& ins, uint32_t pc, bool afterCall) const {
+        auto kind = ins.op.meta.category;
+        auto m = ins.op.mnemonic;
+        bool branch = kind == ZYDIS_CATEGORY_COND_BR || kind == ZYDIS_CATEGORY_UNCOND_BR;
+        bool call = kind == ZYDIS_CATEGORY_CALL;
+        bool terminal = ins.terminal() || m == ZYDIS_MNEMONIC_HLT || m == ZYDIS_MNEMONIC_INT ||
+                        m == ZYDIS_MNEMONIC_INT1;
+        bool relative = (branch || call) && ins.args[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                        ins.args[0].imm.is_relative;
+        return {pc + ins.op.length,
+                relative ? ins.target(pc) : 0,
+                terminal,
+                branch && !relative,
+                call || (afterCall && m == ZYDIS_MNEMONIC_NOP),
+                relative,
+                call};
+    }
+    void decode(Fragment part, bool diagnose = true) {
         Instruction ins;
         bool afterCall = false;
         auto pc = part.start;
-        while (!part.bytes.empty()) {
+        while (!part.bytes.empty() && !instructions.contains(pc)) {
             if (!ins.decode(part.bytes)) {
                 result.unsupported.emplace(pc, "decode");
                 break;
             }
-            check(ins, pc);
-            auto kind = ins.op.meta.category;
-            auto m = ins.op.mnemonic;
-            bool branch = kind == ZYDIS_CATEGORY_COND_BR || kind == ZYDIS_CATEGORY_UNCOND_BR;
-            bool call = kind == ZYDIS_CATEGORY_CALL;
-            bool terminal = ins.terminal() || m == ZYDIS_MNEMONIC_HLT || m == ZYDIS_MNEMONIC_INT ||
-                            m == ZYDIS_MNEMONIC_INT1;
-            instructions[pc] = {pc + ins.op.length, branch ? ins.target(pc) : 0, terminal,
-                                branch && ins.args[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE,
-                                call || (afterCall && m == ZYDIS_MNEMONIC_NOP)};
-            afterCall = call;
+            if (diagnose) {
+                check(ins, pc);
+            }
+            auto step = describe(ins, pc, afterCall);
+            instructions.erase(instructions.lower_bound(pc), instructions.lower_bound(step.next));
+            instructions.emplace(pc, step);
+            afterCall = step.call;
             part.bytes = part.bytes.subspan(ins.op.length);
             pc += ins.op.length;
         }
+    }
+    // A linear decode can lose alignment in embedded data. Like decode_function_ext,
+    // restart at branch targets and range-checked cases, stopping at an existing IP.
+    void restart(uint32_t pc) {
+        auto part = std::ranges::find_if(parts, [pc](auto f) { return f.contains(pc); });
+        if (part == parts.end() || instructions.contains(pc)) {
+            return;
+        }
+        auto next = instructions.lower_bound(pc);
+        if (next != instructions.begin() && std::prev(next)->second.next > pc) {
+            instructions.erase(std::prev(next));
+        }
+        decode({part->bytes.subspan(pc - part->start), pc}, false);
+    }
+    void align(const RecoveryTargets& targets) {
+        std::set<uint32_t> tried;
+        for (int pass = 0; pass < 8; ++pass) {
+            std::vector<uint32_t> wanted;
+            for (const auto& [pc, step] : instructions) {
+                if (step.direct && !step.call && !targets.overlapsTable(pc, step.next, false)) {
+                    wanted.push_back(step.target);
+                }
+            }
+            targets.appendBounded(wanted);
+            std::erase_if(wanted, [&](auto pc) {
+                return instructions.contains(pc) || !tried.insert(pc).second;
+            });
+            if (wanted.empty()) {
+                break;
+            }
+            for (auto pc : wanted) {
+                restart(pc);
+            }
+        }
+        std::erase_if(instructions, [&](const auto& item) {
+            return targets.overlapsTable(item.first, item.second.next, true);
+        });
     }
     void visit(const RecoveryTargets& targets) {
         auto work = targets.continuations;
@@ -2257,8 +2330,8 @@ struct LiftAudit {
                 if (auto cases = targets.cases.find(pc); cases != targets.cases.end()) {
                     work.insert(work.end(), cases->second.begin(), cases->second.end());
                 }
-            } else if (step.branch) {
-                work.push_back(step.branch);
+            } else if (step.direct && !step.call) {
+                work.push_back(step.target);
             }
             if (!step.terminal) {
                 work.push_back(step.next);
@@ -2343,6 +2416,86 @@ static void emitTable(std::ostream* output, const std::vector<uint32_t>& entries
         *output << "{0,0}};\n";
     }
 }
+// Match baremetal-recomp::check_image. Linear decoding includes embedded data;
+// only reachable direct transfers and fall-throughs constitute hard errors.
+struct ImageCheck {
+    const xbox::Image& image;
+    Coverage& report;
+    std::unordered_set<uint32_t> starts{};
+    void index(std::span<const xbox::Function> functions, const InnerEntries& inside,
+               std::span<const uint32_t> seeds) {
+        uint32_t end = 0;
+        for (auto& f : functions) {
+            if (f.begin < end) {
+                report.findings.emplace(f.begin, "overlapping function extents");
+            }
+            end = f.end;
+            if (!f.parent) {
+                starts.insert(f.begin);
+            }
+        }
+        for (auto& [owner, aliases] : inside) {
+            starts.insert(aliases.begin(), aliases.end());
+        }
+        for (auto pc : seeds) {
+            if (!starts.contains(pc)) {
+                report.findings.emplace(pc, "runtime seed with no function or entry");
+            }
+        }
+    }
+    void switches(const LiftAudit& audit, const RecoveryTargets& targets) {
+        for (auto& [pc, labels] : targets.cases) {
+            for (auto dest : labels) {
+                if (!audit.instructions.contains(dest) &&
+                    std::ranges::any_of(audit.parts,
+                                        [dest](auto part) { return part.contains(dest); })) {
+                    report.findings.emplace(dest,
+                                            format("table case on no instruction from {:#x}", pc));
+                }
+            }
+        }
+    }
+    void edges(const LiftAudit& audit) {
+        auto known = [&](uint32_t pc) {
+            return audit.instructions.contains(pc) || starts.contains(pc);
+        };
+        for (auto pc : audit.result.reachable) {
+            const auto& step = audit.instructions.at(pc);
+            if (step.direct && !known(step.target)) {
+                report.findings.emplace(step.target,
+                                        format("unresolved direct target from {:#x}", pc));
+            }
+            if (step.terminal || step.ignoreEnd || known(step.next)) {
+                continue;
+            }
+            const auto padding = image.bytes(step.next, 1);
+            if (padding.empty() || padding.front() != 0xcc) {
+                report.findings.emplace(step.next, format("falls off function from {:#x}", pc));
+            }
+        }
+    }
+    void check(const xbox::Function& owner, std::span<const xbox::Function> children,
+               const InnerEntries& inside) {
+        auto fragment = [&](const auto& f) -> Fragment {
+            return {image.bytes(f.begin, f.end - f.begin), f.begin};
+        };
+        std::vector<Fragment> parts{fragment(owner)};
+        std::ranges::transform(children, std::back_inserter(parts), fragment);
+        LiftAudit audit{parts};
+        for (auto part : parts) {
+            audit.decode(part, false);
+        }
+        auto targets = recoveryTargets(image, owner, children);
+        if (auto it = inside.find(owner.begin); it != inside.end()) {
+            targets.continuations.insert(targets.continuations.end(), it->second.begin(),
+                                         it->second.end());
+        }
+        audit.align(targets);
+        audit.visit(targets);
+        switches(audit, targets);
+        edges(audit);
+    }
+};
 struct Emission {
     const xbox::Image& image;
     std::ostream* output;
@@ -2352,6 +2505,29 @@ struct Emission {
     Coverage report;
     std::vector<uint32_t> entries;
     std::set<uint32_t> emittedPads;
+    void validate(std::span<const uint32_t> seeds) {
+        ImageCheck check{image, report};
+        check.index(functions, inside, seeds);
+        for (const auto& f : functions) {
+            if (!f.parent) {
+                auto it = children.find(f.begin);
+                check.check(f,
+                            it == children.end() ? std::span<const xbox::Function>{} : it->second,
+                            inside);
+            }
+        }
+    }
+    void emitGroup(const xbox::Function& f, bool innerOnly) {
+        if (!innerOnly) {
+            ++report.total;
+            emit(f, f.begin);
+        }
+        if (auto extra = inside.find(f.begin); extra != inside.end()) {
+            for (auto pc : extra->second) {
+                emit(f, pc);
+            }
+        }
+    }
     void emitPads(std::span<const uint32_t> pads, uint32_t start) {
         for (auto pad : pads) {
             if (pad == start || !emittedPads.insert(pad).second) {
@@ -2374,6 +2550,7 @@ struct Emission {
         report.descriptorStores += result.descriptorStores;
         if (!result.failure.empty()) {
             ++report.failures[result.failure];
+            report.findings.emplace(pc, "stub: " + result.failure);
             // Failed lifts still own their address, including interior entries.
             result.source =
                 functionHead(pc, !functions.empty(), true) + "(void)d;(void)guest;return -2;\n}\n";
@@ -2390,11 +2567,23 @@ struct Emission {
     }
 };
 Coverage translate(const xbox::Image& image, std::span<const xbox::Function> functions,
-                   std::ostream* output, bool innerOnly) {
-    Emission unit{
-        image, output, functions, chainedFunctions(functions), innerEntries(image, functions),
-        {},    {},     {}};
-    if (innerOnly) {
+                   std::ostream* output, LiftOptions options) {
+    Emission unit{image,
+                  output,
+                  functions,
+                  chainedFunctions(functions),
+                  innerEntries(image, functions, options.seeds),
+                  {},
+                  {},
+                  {}};
+    if (options.validate || options.checkOnly) {
+        unit.validate(options.seeds);
+        if (options.checkOnly || !unit.report.findings.empty()) {
+            unit.report.total = std::ranges::count(functions, 0u, &xbox::Function::parent);
+            return std::move(unit.report);
+        }
+    }
+    if (options.innerOnly) {
         unit.functions = {};
     }
     if (output) {
@@ -2404,16 +2593,7 @@ Coverage translate(const xbox::Image& image, std::span<const xbox::Function> fun
         if (f.parent) {
             continue;
         }
-        if (!innerOnly) {
-            ++unit.report.total;
-            unit.emit(f, f.begin);
-        }
-        auto extra = unit.inside.find(f.begin);
-        if (extra != unit.inside.end()) {
-            for (auto pc : extra->second) {
-                unit.emit(f, pc);
-            }
-        }
+        unit.emitGroup(f, options.innerOnly);
     }
     std::ranges::sort(unit.entries);
     emitTable(output, unit.entries);

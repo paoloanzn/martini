@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -50,6 +51,16 @@ struct CodeView {
 };
 struct Image {
     ImageIdentity identity() const;
+    Bytes fileBytes() const {
+        return file_;
+    }
+    std::span<uint8_t> patchSite(uint32_t rva, size_t length) {
+        auto site = bytes(rva, length);
+        if (site.empty()) {
+            throw std::runtime_error("invalid translation patch range");
+        }
+        return std::span(file_).subspan(site.data() - file_.data(), length);
+    }
     uint64_t base = 0;
     uint32_t entry = 0, size = 0, headers = 0;
     std::vector<Section> sections;

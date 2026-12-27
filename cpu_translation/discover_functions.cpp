@@ -102,12 +102,16 @@ struct Switches {
         unsigned id = 0, count = 0, checkedAt = 0;
     };
     std::array<Index, 17> indices{};
-    std::set<uint32_t>* tables = nullptr;
+    // A linear sweep also traverses other arms of a switch. Remember the
+    // last RIP-relative LEA even when those arms clobber the live register.
+    std::array<uint64_t, 17> ripBases{};
+    uint64_t tableBase(int reg) const {
+        return bases[reg] ? bases[reg] : ripBases[reg];
+    }
     unsigned nextId = 0, step = 0;
     int compared = 16;
     uint64_t immediate = 0;
     bool newBlock = false;
-    bool keepTailCalls = false;
     Index& index(int reg) {
         if (!indices[reg].id) {
             indices[reg].id = ++nextId;
@@ -188,7 +192,7 @@ struct Switches {
         case ZYDIS_MNEMONIC_LEA:
             forget(dest);
             if (src.mem.base == ZYDIS_REGISTER_RIP && ins.args[0].size == 64) {
-                bases[dest] = uint64_t(ins.target(pc)) + 1;
+                ripBases[dest] = bases[dest] = uint64_t(ins.target(pc)) + 1;
             }
             return true;
         case ZYDIS_MNEMONIC_ADD:
@@ -216,16 +220,19 @@ struct Switches {
     }
     void load(const Image& image, int dest, const ZydisDecodedOperand& src, unsigned width) {
         if (src.type == ZYDIS_OPERAND_TYPE_REGISTER && width >= 32) {
-            const auto copy = index(general(src.reg.value));
+            auto source = general(src.reg.value);
+            const auto copy = index(source);
+            const auto base = width == 64 ? bases[source] : 0;
             forget(dest);
             indices[dest] = copy;
+            bases[dest] = base;
             return;
         }
         if (src.type != ZYDIS_OPERAND_TYPE_MEMORY) {
             forget(dest);
             return;
         }
-        auto base = bases[general(src.mem.base)];
+        auto base = tableBase(general(src.mem.base));
         auto idx = indices[general(src.mem.index)];
         forget(dest);
         if (!base) {
@@ -245,7 +252,7 @@ struct Switches {
     }
     void add(int dest, int src) {
         auto offset = registers[dest].loaded ? dest : src;
-        auto base = bases[offset == dest ? src : dest];
+        auto base = tableBase(offset == dest ? src : dest);
         auto table = registers[offset];
         forget(dest);
         if (dest != src && table.loaded && !table.relative && base) {
@@ -264,17 +271,11 @@ struct Switches {
         if (operand.type == ZYDIS_OPERAND_TYPE_REGISTER) {
             auto table = registers[general(operand.reg.value)];
             if (table.relative) {
-                if (tables) {
-                    tables->insert(table.table);
-                }
-                enumerate(image, table, start, limit, 4, report, keepTailCalls);
+                enumerate(image, table, start, limit, 4, report);
             }
         } else if (operand.type == ZYDIS_OPERAND_TYPE_MEMORY && operand.mem.scale == 8) {
             auto base = bases[general(operand.mem.base)];
             if (base) {
-                if (tables) {
-                    tables->insert(uint32_t(base - 1 + operand.mem.disp.value));
-                }
                 enumerate(image, {uint32_t(base - 1 + operand.mem.disp.value)}, start, limit, 8,
                           report);
             }
@@ -311,7 +312,7 @@ struct Switches {
     }
     template <class Report>
     static void enumerate(const Image& image, JumpTable table, uint32_t start, uint32_t limit,
-                          unsigned stride, Report report, bool keepTailCalls = false) {
+                          unsigned stride, Report report) {
         auto count = caseLimit(image, table, start, limit, stride);
         for (unsigned i = 0; i < count; ++i) {
             auto target = caseAddress(image, table, i, stride);
@@ -324,7 +325,7 @@ struct Switches {
             if (!local && (!table.count || !image.executable(*target))) {
                 break;
             }
-            if (local || keepTailCalls) {
+            if (local) {
                 report(*target);
             }
         }
@@ -459,11 +460,10 @@ struct Search {
     // A return or tailcall ends the initial walk. Follow control flow inside the
     // final extent to recover targets in blocks reached through switch tables.
     void collectBlocks(const Function& f, std::vector<uint8_t>& seen, std::vector<uint32_t>& blocks,
-                       auto&& visit, std::set<uint32_t>* tables = nullptr) {
+                       auto&& visit) {
         seen.assign(f.end - f.begin, 0);
         blocks.push_back(f.begin);
         Switches switches;
-        switches.tables = tables;
         Instruction ins;
         while (!blocks.empty()) {
             auto pc = blocks.back();
@@ -812,55 +812,97 @@ struct InteriorSearch {
         ZydisMnemonic kind;
         bool terminal;
         ZydisRegister dest;
+        uint8_t size;
         bool reached = false;
     };
     std::vector<Step> code;
     std::vector<std::pair<uint32_t, uint32_t>> cases;
-    bool keepTailCalls = false;
-    void absoluteTables(const Function& f, const Instruction& ins, uint32_t pc) {
-        std::set<uint32_t> unique;
-        auto base = ins.args[0].mem.base;
-        for (auto& step : code) {
-            if (step.kind != ZYDIS_MNEMONIC_LEA || step.dest != base || !step.target) {
-                continue;
-            }
-            auto address = uint32_t(step.target + ins.args[0].mem.disp.value);
-            if (!unique.insert(address).second) {
-                continue;
-            }
-            auto before = cases.size();
-            Switches::enumerate(search.image, {address}, f.begin, f.end, 8,
-                                [&](uint32_t label) { cases.emplace_back(pc, label); });
-            if (cases.size() > before) {
-                tables.insert(address);
-            }
-        }
-    }
-    void recordSwitches(const Function& f, const Instruction& ins, Switches& sw, uint32_t pc) {
+    RecoveryTargets* recovery = nullptr;
+    struct Candidate {
+        uint32_t pc;
+        JumpTable table;
+        unsigned stride;
+    };
+    std::vector<Candidate> pending{};
+    std::vector<std::pair<uint32_t, uint32_t>> embedded{};
+    void recordSwitches(const Instruction& ins, Switches& sw, uint32_t pc) {
         sw.track(search.image, ins, pc);
-        if (ins.op.mnemonic == ZYDIS_MNEMONIC_JMP &&
-            ins.args[0].type == ZYDIS_OPERAND_TYPE_MEMORY && ins.args[0].mem.scale == 8) {
-            absoluteTables(f, ins, pc);
+        if (ins.op.mnemonic != ZYDIS_MNEMONIC_JMP) {
             return;
         }
-        sw.targets(search.image, ins, f.begin, f.end,
-                   [&](uint32_t label) { cases.emplace_back(pc, label); });
+        auto& arg = ins.args[0];
+        if (arg.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+            auto table = sw.registers[general(arg.reg.value)];
+            if (table.relative) {
+                pending.push_back({pc, table, 4});
+            }
+        } else if (arg.type == ZYDIS_OPERAND_TYPE_MEMORY && arg.mem.scale == 8) {
+            std::set<uint32_t> unique;
+            for (auto& step : code) {
+                if (step.kind == ZYDIS_MNEMONIC_LEA && step.dest == arg.mem.base &&
+                    unique.insert(step.target).second) {
+                    pending.push_back({pc, {uint32_t(step.target + arg.mem.disp.value)}, 8});
+                }
+            }
+        }
     }
-    void decode(const Function& f, const Function& bounds) {
+    // Adjacent tables use different bases. Bound unguarded tables as well as
+    // checked ones by the next table in this function, never the next section.
+    void resolveTable(Candidate item, const Function& bounds, const std::set<uint32_t>& starts) {
+        auto [pc, table, stride] = item;
+        auto next = starts.upper_bound(table.table);
+        auto limit = std::min(table.count ? table.count : 4096u, 4096u);
+        if (next != starts.end()) {
+            limit = std::min(limit, (*next - table.table) / stride);
+        }
+        auto before = cases.size();
+        for (unsigned i = 0; i < limit; ++i) {
+            auto dest = Switches::caseAddress(search.image, table, i, stride);
+            if (!dest) {
+                break;
+            }
+            if ((*dest < bounds.begin || *dest >= bounds.end) &&
+                (!(table.count || next != starts.end()) || !search.image.executable(*dest))) {
+                break;
+            }
+            cases.emplace_back(pc, *dest);
+        }
+        auto count = uint32_t(cases.size() - before);
+        if (!count || (count < 2 && !table.count)) {
+            cases.resize(before);
+            return;
+        }
+        rememberTable(item, count);
+    }
+    void rememberTable(Candidate item, unsigned count) {
+        auto [pc, table, stride] = item;
+        tables.insert(table.table);
+        if (table.count) {
+            embedded.emplace_back(table.table, table.table + count * stride);
+        }
+        if (recovery) {
+            recovery->data.push_back({table.table, table.table + count * stride, table.count != 0});
+            if (table.count) {
+                recovery->boundedJumps.insert(pc);
+            }
+        }
+    }
+    bool hasDispatch = false;
+    void decode(const Function& f) {
         blocks.push_back(f.begin);
         auto data = search.image.bytes(f.begin, f.end - f.begin);
         Instruction ins;
-        Switches sw;
-        sw.tables = &tables;
-        sw.keepTailCalls = keepTailCalls;
         auto pc = f.begin;
         while (!data.empty() && ins.decode(data)) {
             auto next = pc + ins.op.length;
             auto dest =
                 ins.op.mnemonic == ZYDIS_MNEMONIC_LEA ? ins.args[0].reg.value : ZYDIS_REGISTER_NONE;
             code.push_back({pc, instructionTarget(ins, pc, search.image.base).value_or(0),
-                            ins.op.mnemonic, ins.terminal() || next == f.end, dest});
-            recordSwitches(bounds, ins, sw, pc);
+                            ins.op.mnemonic, ins.terminal() || next == f.end, dest, ins.op.length});
+            if (ins.op.mnemonic == ZYDIS_MNEMONIC_JMP &&
+                ins.args[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                hasDispatch = true;
+            }
             if (ins.op.meta.category == ZYDIS_CATEGORY_RET ||
                 ins.op.meta.category == ZYDIS_CATEGORY_UNCOND_BR) {
                 if (next < f.end) {
@@ -871,19 +913,49 @@ struct InteriorSearch {
             pc = next;
         }
     }
+    void findTables() {
+        std::set<uint32_t> joins;
+        for (const auto& step : code) {
+            if (step.target && step.kind != ZYDIS_MNEMONIC_LEA &&
+                step.kind != ZYDIS_MNEMONIC_CALL) {
+                joins.insert(step.target);
+            }
+        }
+        // A backward edge can enter after a comparison, bypassing its bound.
+        // Keep RIP-relative bases across chained .pdata ranges, not bounds
+        // across a join. An unchecked table stops outside the owning extent.
+        Switches sw;
+        Instruction ins;
+        for (const auto& step : code) {
+            if (joins.contains(step.pc)) {
+                sw.newBlock = true;
+            }
+            if (ins.decode(search.image.bytes(step.pc, step.size))) {
+                recordSwitches(ins, sw, step.pc);
+            }
+        }
+    }
     // A table belongs to the whole function. The dispatch may be in the hot
     // range while some or all of its cases live in chained unwind ranges.
     void decodeGroup(const Function& owner, std::span<const Function> parts) {
-        Function bounds = owner;
+        hasDispatch = false;
+        pending.clear();
+        embedded.clear();
+        decode(owner);
         for (const auto& part : parts) {
-            bounds.begin = std::min(bounds.begin, part.begin);
-            bounds.end = std::max(bounds.end, part.end);
+            decode(part);
         }
-        decode(owner, bounds);
-        for (const auto& part : parts) {
-            decode(part, bounds);
+        if (hasDispatch) {
+            findTables();
         }
-        if (!parts.empty() && !keepTailCalls) {
+        std::set<uint32_t> starts;
+        for (auto item : pending) {
+            starts.insert(item.table.table);
+        }
+        for (auto item : pending) {
+            resolveTable(item, owner, starts);
+        }
+        if (!parts.empty() && !recovery) {
             std::erase_if(cases, [&](auto item) {
                 auto contains = [pc = item.second](const Function& f) {
                     return pc >= f.begin && pc < f.end;
@@ -951,6 +1023,10 @@ struct InteriorSearch {
     }
     void orphans(const Function& f) {
         for (auto pc : after) {
+            if (std::ranges::any_of(
+                    embedded, [pc](auto span) { return span.first <= pc && pc < span.second; })) {
+                continue;
+            }
             auto ins = std::ranges::lower_bound(code, pc, {}, &Step::pc);
             if (ins != code.end() && !ins->reached && ins->pc == pc &&
                 ins->kind != ZYDIS_MNEMONIC_NOP && ins->kind != ZYDIS_MNEMONIC_INT3) {
@@ -987,7 +1063,7 @@ RecoveryTargets recoveryTargets(const Image& image, const Function& owner,
     RecoveryTargets result;
     result.continuations = landingPads(image, owner);
     InteriorSearch scan{{image, {}, {}, {}}, {}, {}, {}, {}, {}, {}, {}};
-    scan.keepTailCalls = true;
+    scan.recovery = &result;
     scan.decodeGroup(owner, parts);
     for (auto [pc, target] : scan.cases) {
         result.cases[pc].push_back(target);

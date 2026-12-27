@@ -3946,9 +3946,23 @@ void testImage(const char* exportFixture) {
     }
     throw std::runtime_error("invalid relocation accepted");
 }
+void testCpuTranslation() {
+    testFlags();
+    testCallTargets();
+    testImage(nullptr);
+    testExecution();
+}
 } // namespace
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--make-fixture") {
+            testImage(argv[2]);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--cpu-translation") {
+            testCpuTranslation();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--metal-queue") {
             testFirstBindBudget();
             testDescriptorHandoff();
@@ -4009,10 +4023,7 @@ int main(int argc, char** argv) {
         testWindowsText();
         testStartup();
         testArguments();
-        testFlags();
-        testCallTargets();
-        testImage(argc == 3 && std::string_view(argv[1]) == "--make-fixture" ? argv[2] : nullptr);
-        testExecution();
+        testCpuTranslation();
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
