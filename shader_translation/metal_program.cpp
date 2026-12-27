@@ -1755,16 +1755,21 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
         uint32_t offset = 0;
         bool varying = false;
     };
-    AddressSum tableSum(Term word, unsigned depth = 0) const {
+    AddressSum tableSum(Term word) const {
+        unsigned budget = 64;
+        return tableSum(word, budget);
+    }
+    AddressSum tableSum(Term word, unsigned& budget) const {
         if (word.bits) {
             return {{}, *word.bits, false};
         }
         if (word.source && tableRoots.contains(*word.source)) {
             return {word.source, 0, false};
         }
-        if (depth >= 64) {
+        if (!budget) {
             return {{}, 0, true};
         }
+        --budget;
         auto pair = binary(word, "s_add_u32");
         if (!pair) {
             pair = binary(word, "s_add_i32");
@@ -1772,7 +1777,7 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
         if (!pair) {
             return {{}, 0, true};
         }
-        auto x = tableSum(pair->x, depth + 1), y = tableSum(pair->y, depth + 1);
+        auto x = tableSum(pair->x, budget), y = tableSum(pair->y, budget);
         if ((x.base && y.base) || (x.varying && y.varying)) {
             return {{}, 0, true};
         }
@@ -1883,7 +1888,7 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
             if (op.machine.name().starts_with("image_bvh")) {
                 return;
             }
-            collectLoads(h, scalarWordOf(op, f->resource, 0), 1);
+            collectLoads(h, scalarWordOf(op, f->resource, 0), 1 | 8);
             if (f->sampler) {
                 collectLoads(h, scalarWordOf(op, f->sampler, 0), 2);
             }
@@ -1929,6 +1934,16 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
         }
         return candidate;
     }
+    void inferGlobal(HeapInputs& h, const Operation& op, unsigned role) const {
+        auto& f = std::get<FlatAccess>(op.fields);
+        auto base = f.saddr.value == 125 ? f.addr : f.saddr;
+        auto low = termOf(lookup(op.reads, reg(base)));
+        auto high = termOf(lookup(op.reads, reg(base) + 1));
+        if (auto input = unknownInput(h, low); input && tableHigh(low, high)) {
+            h.roles[*input] |= role & 2 ? 2 : 1;
+        }
+    }
+    std::unordered_map<const Operation*, unsigned> descriptorLoads;
     void inferLoad(HeapInputs& h, Program::Stage kind, const Operation& op, unsigned role) const {
         auto f = std::get_if<ScalarLoad>(&op.fields);
         if (!f) {
@@ -1964,8 +1979,13 @@ struct BufferHeap {uint4 header;BufferEntry entries[1];};
             }
         }
         for (auto& [op, role] : h.loads) {
-            inferLoad(h, kind, *op, role);
+            if (std::holds_alternative<FlatAccess>(op->fields)) {
+                inferGlobal(h, *op, role);
+            } else {
+                inferLoad(h, kind, *op, role);
+            }
         }
+        descriptorLoads = std::move(h.loads);
         for (auto [id, role] : h.roles) {
             if (role == 1 || role == 2) {
                 bind(Binding{h.inputs.at(id), id}, role == 2);
@@ -5706,19 +5726,350 @@ struct Compute : DescriptorIndices {
     // move preserves the selectors of lanes which did not take that edge.
     std::unordered_set<Value> sampleSources, imageSources;
     std::unordered_set<unsigned> samplerLanes, imageLanes;
-    void inspectImageSources() {
-        for (auto& body : values.bodies) {
-            for (auto& op : body.operations) {
-                auto img = std::get_if<ImageAccess>(&op.fields);
-                if (!img) {
-                    continue;
+    // A bit in a proof mask stands for equality with the first lane for
+    // one descriptor dword. AND collects requirements. A valid retry is
+    // exactly the original EXEC minus the lanes that matched every word.
+    struct Waterfall {
+        static constexpr unsigned unknown = ~0u, retry = 1u << 30;
+        unsigned required = 0;
+        std::unordered_map<Value, std::pair<Value, unsigned>> words;
+        std::array<unsigned, 128> conditions{};
+        explicit Waterfall() {
+            conditions.fill(unknown);
+            conditions[126] = conditions[127] = 0;
+        }
+        unsigned comparison(const Operation& op, const VectorAlu& f) const {
+            auto a = f.src[0], b = f.src[1];
+            if (a.kind == Operand::vector) {
+                std::swap(a, b);
+            }
+            if (a.kind != Operand::scalar || b.kind != Operand::vector ||
+                f.mode != VectorAlu::plain || f.neg || f.absolute) {
+                return unknown;
+            }
+            unsigned matched = 0;
+            for (unsigned k = 0; k < a.words; k++) {
+                auto it = words.find(lookup(op.reads, reg(a) + k));
+                if (it == words.end() || it->second.first != lookup(op.reads, reg(b) + k)) {
+                    return unknown;
                 }
-                imageSources.insert(lookup(op.reads, reg(img->resource)));
-                if (img->sampler) {
-                    sampleSources.insert(lookup(op.reads, reg(img->sampler)));
+                matched |= it->second.second;
+            }
+            return matched;
+        }
+        unsigned scalar(Name n, unsigned x, unsigned y, unsigned active) const {
+            if (n.starts_with("s_mov_b")) {
+                return x;
+            }
+            if (n.starts_with("s_and_saveexec")) {
+                return active;
+            }
+            if (n.starts_with("s_and_b")) {
+                return x | y;
+            }
+            if (n.starts_with("s_xor_b") &&
+                ((x == required && y == 0) || (x == 0 && y == required))) {
+                return retry;
+            }
+            if (n.starts_with("s_andn2_wrexec")) {
+                y = active;
+            }
+            if (n.starts_with("s_andn2_") && x == 0 && y == required) {
+                return retry;
+            }
+            return unknown;
+        }
+        void stepScalar(Name n, const ScalarAlu& f) {
+            for (unsigned k = 0; k < f.dst.words; k++) {
+                auto get = [&](Operand a) {
+                    return a.kind == Operand::scalar ? conditions.at(a.value + k) : unknown;
+                };
+                auto x = get(f.src[0]), y = get(f.src[1]);
+                auto& active = conditions.at(126 + k);
+                auto value = scalar(n, x, y, active);
+                if (n.starts_with("s_and_saveexec")) {
+                    active |= x;
+                }
+                if (n.starts_with("s_andn2_wrexec")) {
+                    active = value;
+                }
+                conditions.at(f.dst.value + k) = value;
+            }
+        }
+        void step(const Operation& op) {
+            auto n = op.machine.name();
+            if (auto f = std::get_if<ScalarAlu>(&op.fields);
+                f && f->dst.kind == Operand::scalar && f->dst.words <= 2) {
+                stepScalar(n, *f);
+                return;
+            }
+            unsigned equality = unknown;
+            if (n.starts_with("v_cmp_eq_") || n.starts_with("v_cmpx_eq_")) {
+                equality = comparison(op, std::get<VectorAlu>(op.fields));
+            }
+            unsigned k = 0;
+            for (auto dst : op.writes) {
+                if (dst.reg < 128) {
+                    conditions[dst.reg] = equality | conditions[126 + (k++ & 1)];
                 }
             }
         }
+        bool matches(unsigned value, bool wide) const {
+            return conditions[126] == value && (!wide || conditions[127] == value);
+        }
+    };
+    struct LaneFetch {
+        unsigned role, word;
+        bool operator==(const LaneFetch&) const = default;
+    };
+    std::unordered_map<const Operation*, LaneFetch> laneLoads;
+    const Operation* definition(Value id) const {
+        auto it = definitions.find(id);
+        return it == definitions.end() ? nullptr : it->second;
+    }
+    Value laneValue(const Operation& access, Operand src, unsigned word) const {
+        auto first = definition(lookup(access.reads, reg(src) + word));
+        auto a = std::get<VectorAlu>(first->fields).src[0];
+        return lookup(first->reads, reg(a));
+    }
+    std::unordered_set<Value> matchedReads;
+    Waterfall waterfallWords(const Operation& access, Operand src, unsigned width) {
+        Waterfall proof;
+        for (unsigned k = 0; k < width; k++) {
+            auto id = lookup(access.reads, reg(src) + k);
+            auto read = definition(id);
+            if (!read || read->machine.name() != "v_readfirstlane_b32") {
+                throw Error("partial lane descriptor load");
+            }
+            auto lane = std::get<VectorAlu>(read->fields).src[0];
+            proof.words[id] = {lookup(read->reads, reg(lane)), 1u << k};
+            proof.required |= 1u << k;
+            matchedReads.insert(id);
+        }
+        return proof;
+    }
+    void checkWaterfall(const Operation& access, Operand src, unsigned width, size_t block) {
+        auto& flow = values.flow.blocks[block];
+        auto& ops = values.bodies[block].operations;
+        if (flow.exit != Block::branch || flow.targets[0] != block || flow.targets[1] == block ||
+            ops.back().machine.name() != "s_cbranch_execnz") {
+            throw Error("first lane descriptor outside a waterfall");
+        }
+        auto proof = waterfallWords(access, src, width);
+        unsigned seen = 0;
+        for (auto& op : ops) {
+            if (&op == &access &&
+                (seen != width || !proof.matches(proof.required, values.wave64))) {
+                throw Error("waterfall compares do not select the access lanes");
+            }
+            if (!op.writes.empty() && proof.words.contains(op.writes.front().value)) {
+                if (!proof.matches(0, values.wave64)) {
+                    throw Error("masked first lane descriptor read");
+                }
+                ++seen;
+            }
+            proof.step(op);
+        }
+        if (!proof.matches(Waterfall::retry, values.wave64)) {
+            throw Error("incorrect waterfall retry mask");
+        }
+    }
+    static void validateLaneWords(const Operation& part, Operand dst,
+                                  std::span<const Value> words) {
+        if (!dst.words || dst.words > words.size()) {
+            throw Error("partial lane descriptor load");
+        }
+        for (unsigned k = 0; k < dst.words; k++) {
+            if (lookup(part.writes, reg(dst) + k) != words[k]) {
+                throw Error("partial lane descriptor load");
+            }
+        }
+    }
+    void inspectLaneFetch(std::span<const Value> words, unsigned role) {
+        auto load = definition(words[0]);
+        if (!load || !load->machine.name().starts_with("global_load_dword")) {
+            return;
+        }
+        const auto& base = std::get<FlatAccess>(load->fields);
+        for (unsigned i = 0; i < words.size();) {
+            auto part = definition(words[i]);
+            if (!part || !part->machine.name().starts_with("global_load_dword")) {
+                throw Error("partial lane descriptor load");
+            }
+            const auto& f = std::get<FlatAccess>(part->fields);
+            if (f.saddr.value != base.saddr.value ||
+                termOf(lookup(part->reads, reg(f.addr))) !=
+                    termOf(lookup(load->reads, reg(base.addr))) ||
+                uint32_t(f.offset) != uint32_t(base.offset) + 4 * i) {
+                throw Error("misaligned lane descriptor loads");
+            }
+            validateLaneWords(*part, f.dst, words.subspan(i));
+            auto [it, inserted] = laneLoads.try_emplace(part, role, i);
+            if (!inserted && it->second != LaneFetch{role, i}) {
+                throw Error("mixed lane descriptor roles");
+            }
+            i += f.dst.words;
+        }
+    }
+    void inspectLanePath(std::vector<Value> words, unsigned role, size_t loop, unsigned& budget) {
+        if (!budget) {
+            throw Error("per-lane descriptor join limit");
+        }
+        --budget;
+        if (!joins.contains(words.front())) {
+            return inspectLaneFetch(words, role);
+        }
+        auto phi = joins.at(words.front());
+        if (std::ranges::contains(values.bodies[loop].merges, phi->result.value,
+                                  [](auto& m) { return m.result.value; })) {
+            throw Error("first lane descriptor from loop phi");
+        }
+        for (size_t edge = 0; edge < phi->arguments.size(); edge++) {
+            auto branch = words;
+            for (auto& id : branch) {
+                if (joins.contains(id) && joins.at(id)->arguments.size() == phi->arguments.size()) {
+                    id = joins.at(id)->arguments[edge];
+                }
+            }
+            inspectLanePath(std::move(branch), role, loop, budget);
+        }
+    }
+    std::unordered_map<const Operation*, unsigned> laneWriters;
+    void visitLaneWriter(Value id, unsigned role, std::unordered_set<Value>& seen) {
+        if (!seen.insert(id).second) {
+            return;
+        }
+        if (joins.contains(id)) {
+            for (auto arg : joins.at(id)->arguments) {
+                visitLaneWriter(arg, role, seen);
+            }
+            return;
+        }
+        auto op = definition(id);
+        if (!op) {
+            return;
+        }
+        auto name = op->machine.name();
+        if (name.starts_with("ds_read")) {
+            throw Error("first lane descriptor from LDS");
+        }
+        if (name != "v_mov_b32" && name != "v_cndmask_b32") {
+            return;
+        }
+        laneWriters[op] = role;
+        auto& f = std::get<VectorAlu>(op->fields);
+        for (unsigned i = 0; i < (name == "v_cndmask_b32" ? 2u : 1u); ++i) {
+            if (f.src[i].kind == Operand::vector) {
+                visitLaneWriter(lookup(op->reads, reg(f.src[i])), role, seen);
+            }
+        }
+    }
+    void inspectSource(const Operation& op, Operand src, unsigned role, unsigned width,
+                       size_t block) {
+        if (src.kind != Operand::scalar) {
+            return;
+        }
+        auto id = lookup(op.reads, reg(src));
+        (role == 2 ? sampleSources : imageSources).insert(id);
+        auto first = definition(id);
+        if (!first || first->machine.name() != "v_readfirstlane_b32") {
+            return;
+        }
+        auto lane = std::get<VectorAlu>(first->fields).src[0];
+        if (lane.kind != Operand::vector) {
+            return;
+        }
+        for (unsigned k = 1; k < width; k++) {
+            auto read = definition(lookup(op.reads, reg(src) + k));
+            if (!read || read->machine.name() != "v_readfirstlane_b32") {
+                return;
+            }
+        }
+        checkWaterfall(op, src, width, block);
+        std::vector<Value> words;
+        for (unsigned k = 0; k < width; k++) {
+            words.push_back(laneValue(op, src, k));
+        }
+        unsigned budget = 256;
+        inspectLanePath(std::move(words), role, block, budget);
+        std::unordered_set<Value> seen;
+        visitLaneWriter(lookup(first->reads, reg(lane)), role, seen);
+    }
+    void inspectImageSources() {
+        for (size_t block = 0; block < values.bodies.size(); block++) {
+            for (auto& op : values.bodies[block].operations) {
+                if (auto buf = std::get_if<BufferAccess>(&op.fields)) {
+                    inspectSource(op, buf->resource, 4, 4, block);
+                }
+                auto img = std::get_if<ImageAccess>(&op.fields);
+                if (!img || op.machine.name().starts_with("image_bvh")) {
+                    continue;
+                }
+                inspectSource(op, img->resource, 1, 8, block);
+                if (img->sampler) {
+                    inspectSource(op, img->sampler, 2, 4, block);
+                }
+            }
+        }
+    }
+    // Table roots contain no numeric descriptor address in the guest SGPRs.
+    // Request the base only for uses that actually index the bound heap.
+    string rootOffset(unsigned slot, unsigned type = 3) {
+        auto root = std::ranges::find_if(stage.roots,
+                                         [&](auto& p) { return p.type == type && p.slot == slot; });
+        if (root == stage.roots.end()) {
+            throw Error("missing dynamic table root");
+        }
+        if (!std::ranges::contains(result.constants, root->user, &RootParameter::user)) {
+            auto param = *root;
+            param.words = type == 1 ? 2u : 1u;
+            result.constants.push_back(param);
+        }
+        return format("roots[{}]", root->user);
+    }
+    string absoluteOffset(const BufferBinding& d, const string& offset) {
+        if (d.heap) {
+            return offset;
+        }
+        auto base = rootOffset(d.slot);
+        return format("({0}==~0u?~0u:{0}+({1}))", base, offset);
+    }
+    string laneVariable(unsigned lane, bool sampler) {
+        auto& lanesUsed = sampler ? samplerLanes : imageLanes;
+        auto name = format("lane{}{}", sampler ? "Sampler" : "Image", lane);
+        if (lanesUsed.insert(lane).second) {
+            heapLocals += format("uint {}=~0u;\n", name);
+        }
+        return name;
+    }
+    string selectorOperand(const Operation& op, Operand src, bool sampler) {
+        if (src.kind == Operand::vector) {
+            return laneVariable(src.value, sampler);
+        }
+        if (src.kind == Operand::constant || src.kind == Operand::literal) {
+            return "~0u";
+        }
+        auto id = lookup(op.reads, reg(src));
+        if (sampler && samplerSlots.contains(id)) {
+            return samplerSlots.at(id);
+        }
+        if (!pointers.contains(id)) {
+            throw Error("untraced per-lane descriptor selection");
+        }
+        auto& d = pointers.at(id);
+        if (indexed(d)) {
+            return format("heapOffset{}+{}u", d.index.user, d.offset);
+        }
+        return absoluteOffset(d, format("{}u", d.offset));
+    }
+    void writeSelector(const Operation& op, const VectorAlu& f, bool pick) {
+        auto sampler = laneWriters.at(&op) == 2;
+        auto expr = selectorOperand(op, f.src[0], sampler);
+        if (pick) {
+            expr =
+                format("({}?{}:{})", mask(f.src[2]), selectorOperand(op, f.src[1], sampler), expr);
+        }
+        lines += format("if(active){}={};\n", laneVariable(f.dst.value, sampler), expr);
     }
     void moveSelector(const Operation& op, const VectorAlu& f) {
         if (f.src[0].kind != Operand::scalar || f.src[0].value >= 106) {
@@ -5750,14 +6101,22 @@ struct Compute : DescriptorIndices {
         if (sampleSources.contains(id) && samplerLanes.contains(lane)) {
             auto slot = format("firstSampler{}", id);
             heapLocals += format("uint {}=0u;\n", slot);
-            broadcastWord(slot, format("laneSampler{}", lane));
+            if (matchedReads.contains(id)) {
+                lines += format("{}=laneSampler{};\n", slot, lane);
+            } else {
+                broadcastWord(slot, format("laneSampler{}", lane));
+            }
             samplerSlots[id] = slot;
         }
         if (imageSources.contains(id) && imageLanes.contains(lane)) {
             auto key = 129 + id;
             auto selector = format("heapOffset{}", key);
             heapLocals += format("uint {}=0u;\n", selector);
-            broadcastWord(selector, format("laneImage{}", lane));
+            if (matchedReads.contains(id)) {
+                lines += format("{}=laneImage{};\n", selector, lane);
+            } else {
+                broadcastWord(selector, format("laneImage{}", lane));
+            }
             pointers[id] = {false, 0, 0, false, false, true, {key}};
         }
     }
@@ -5769,6 +6128,9 @@ struct Compute : DescriptorIndices {
             }
         }
         readSelector(op, f);
+        if (matchedReads.contains(lookup(op.writes, reg(f.dst)))) {
+            return store(f.dst, operand(f.src[0]));
+        }
         broadcast(f);
     }
     static string dppLane(const VectorAlu& f) {
@@ -5993,10 +6355,15 @@ struct Compute : DescriptorIndices {
         store(f.dst, "broadcasts[wave]");
         exchangePoint();
     }
-    void emitVector(const Operation& op, const VectorAlu& f, Name n) {
-        if (n == "v_mov_b32") {
+    void trackSelector(const Operation& op, const VectorAlu& f, Name n) {
+        if (laneWriters.contains(&op)) {
+            writeSelector(op, f, n == "v_cndmask_b32");
+        } else if (n == "v_mov_b32") {
             moveSelector(op, f);
         }
+    }
+    void emitVector(const Operation& op, const VectorAlu& f, Name n) {
+        trackSelector(op, f, n);
         if (n == "v_swap_b32") {
             lines += format("{{uint saved={};", operand(f.dst));
             store(f.dst, operand(f.src[0]));
@@ -6730,7 +7097,12 @@ struct Compute : DescriptorIndices {
                 lines += format("heapOffset{}={};\n", d.index.user, operand(f.soffset));
             }
         } else if (f.soffset.value != 125) {
-            throw Error("dynamic scalar offset");
+            auto key = 129 + lookup(op.writes, reg(f.data));
+            auto relative = format("{}+{}u", operand(f.soffset), d.offset + unsigned(f.offset));
+            heapLocals += format("uint heapOffset{}=~0u;\n", key);
+            lines += format("heapOffset{}={};\n", key, absoluteOffset(d, relative));
+            d = {false, 0, 0, false, false, true, {key}};
+            return;
         }
         d.offset += f.offset;
     }
@@ -6779,10 +7151,45 @@ struct Compute : DescriptorIndices {
                  format("{}+{}+{}u", operand(f.base), operand(f.soffset), offset));
         return true;
     }
+    // resource.rs::fetched: keep the table-relative byte address associated
+    // with the active lanes, independently of the visible descriptor words.
+    void laneFetch(const Operation& op, const FlatAccess& f, LaneFetch fetch) {
+        bool sampler = fetch.role == 2;
+        auto base = f.saddr.value == 125 ? f.addr : f.saddr;
+        auto address = tableSum(termOf(lookup(op.reads, reg(base))));
+        if (!address.base || !pointers.contains(*address.base)) {
+            throw Error("untraced lane descriptor address");
+        }
+        auto d = pointers.at(*address.base);
+        auto offset = operand(base);
+        if (f.saddr.value != 125) {
+            offset += "+" + operand(f.addr);
+        }
+        offset += format("+{}u", uint32_t(f.offset) - 4 * fetch.word);
+        lines += format("if(active){{uint descriptorAt={};\n", absoluteOffset(d, offset));
+        if (!fetch.word) {
+            lines += format("{}=descriptorAt{};\n", laneVariable(f.dst.value, sampler),
+                            sampler ? ">>4u" : "");
+        }
+        if (sampler) {
+            result.heapSamplers = result.samplerWords = true;
+        }
+        auto record = heapWords(sampler ? "samplerHeap" : "textureHeap",
+                                sampler ? "(descriptorAt>>4u)" : "(descriptorAt>>5u)");
+        for (unsigned k = 0; k < f.dst.words; k++) {
+            auto expr = sampler ? format("{}[{}]", record, k + fetch.word)
+                                : metadataExpr(record, fetch.word + k);
+            lines += format("{}={};\n", operand(f.dst, k), expr);
+        }
+        lines += "}\n";
+    }
     void emit(const Operation& op, const FlatAccess& f) {
         auto n = op.machine.name();
         if (f.lds) {
             throw Error(string(n));
+        }
+        if (laneLoads.contains(&op)) {
+            return laneFetch(op, f, laneLoads.at(&op));
         }
         if (f.saddr.value == 125 && n.starts_with("global_load_dword")) {
             if (auto base = codeOffset(op, f.addr)) {
@@ -7003,8 +7410,17 @@ void guestWrite(device const GuestSpan* spans,ulong address,uint word){
         withDescriptor(op, f.base, [&](const BufferBinding& d) { scalarBuffer(op, f, d); });
     }
     void loadView(const Operation& op, const ScalarLoad& f, BufferBinding d) {
-        if (d.samplerHeap) {
-            computeSamplerLoad(op, f);
+        if (d.samplerHeap || (descriptorLoads.contains(&op) && descriptorLoads.at(&op) == 2)) {
+            if (d.heap) {
+                computeSamplerLoad(op, f);
+            } else {
+                auto id = lookup(op.writes, reg(f.data));
+                auto offset = format("{}+{}u", operand(f.soffset), unsigned(f.offset) + d.offset);
+                auto slot = format("samplerSlot{}", id);
+                heapLocals += format("uint {}=~0u;\n", slot);
+                lines += format("{}={}>>4u;\n", slot, absoluteOffset(d, offset));
+                samplerSlots[id] = slot;
+            }
             samplerData(op, f, result,
                         [&](unsigned k, const string& expr) { store(f.data, expr, k); });
             return;
