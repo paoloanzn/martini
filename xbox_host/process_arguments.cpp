@@ -7,12 +7,61 @@
 #include <cstring>
 #include <mutex>
 #include <set>
+#include <unicode/utf16.h>
+#include <unicode/utf8.h>
 
 namespace martini::xbox {
 extern thread_local int guestErrno;
 int invalidProcessParameter(int error);
 namespace {
 template <class Char> using Text = std::basic_string<Char>;
+// Host environment bytes are not guaranteed to be UTF-8. Replace each invalid
+// subsequence once at ingestion so the two guest character widths agree.
+bool firstContinuation(uint8_t lead, uint8_t next) {
+    if (lead >= 0xf0) {
+        return U8_IS_VALID_LEAD4_AND_T1(lead, next);
+    }
+    if (lead >= 0xe0) {
+        return U8_IS_VALID_LEAD3_AND_T1(lead, next);
+    }
+    return U8_IS_TRAIL(next);
+}
+bool consumeContinuation(std::string_view text, size_t& i, uint8_t lead) {
+    if (!U8_IS_LEAD(lead) || i == text.size() || !firstContinuation(lead, text[i])) {
+        return false;
+    }
+    auto end = i + U8_COUNT_TRAIL_BYTES(lead);
+    while (i < end && i < text.size() && U8_IS_TRAIL(text[i])) {
+        ++i;
+    }
+    return i == end;
+}
+std::string environmentText(std::string_view text) {
+    std::string value;
+    size_t start = 0;
+    for (size_t i = 0; i < text.size();) {
+        auto lead = uint8_t(text[i++]);
+        size_t at = i - 1;
+        if (U8_IS_SINGLE(lead) || consumeContinuation(text, i, lead)) {
+            continue;
+        }
+        value.append(text.substr(start, at - start)).append("\xef\xbf\xbd");
+        start = i;
+    }
+    value.append(text.substr(start));
+    return value;
+}
+std::string environmentText(std::u16string_view text) {
+    std::u16string value(text);
+    for (size_t i = 0; i < value.size(); ++i) {
+        if (U16_IS_LEAD(value[i]) && i + 1 < value.size() && U16_IS_TRAIL(value[i + 1])) {
+            ++i;
+        } else if (U16_IS_SURROGATE(value[i])) {
+            value[i] = 0xfffd;
+        }
+    }
+    return std::filesystem::path(value).string();
+}
 template <class Char> Text<Char> convert(const std::string& value) {
     if constexpr (std::is_same_v<Char, char>) {
         return value;
@@ -41,7 +90,7 @@ std::string quoteArgument(std::string_view value) {
     return result;
 }
 template <class Char> struct Parameters {
-    Text<Char> executable, command, crtCommand, empty;
+    Text<Char> executable, argument, command, crtCommand, empty;
     std::array<Char*, 2> args;
     Char** argv = args.data();
     Char* program;
@@ -51,9 +100,9 @@ template <class Char> struct Parameters {
     Char** env = nullptr;
     std::set<Text<Char>> cache;
     explicit Parameters(const std::string& name)
-        : executable(convert<Char>(name)),
+        : executable(convert<Char>(name)), argument(executable),
           command(convert<Char>("\"" + name.substr(name.find_last_of("/\\") + 1) + "\"")),
-          crtCommand(convert<Char>(quoteArgument(name))), args{executable.data(), nullptr},
+          crtCommand(convert<Char>(quoteArgument(name))), args{argument.data(), nullptr},
           program(executable.data()), cmd(crtCommand.data()) {}
     void initialize(const std::map<std::string, std::string>& values) {
         for (auto& [key, value] : values) {
@@ -76,7 +125,7 @@ class ProcessArguments {
     Parameters<char> narrow_;
     Parameters<char16_t> wide_;
     std::map<std::string, std::string> values_;
-    std::recursive_mutex lock_;
+    std::mutex lock_;
     static ProcessArguments& current() {
         return *ThreadEnvironment::currentHost().arguments_;
     }
@@ -105,7 +154,7 @@ class ProcessArguments {
         auto& self = current();
         std::scoped_lock lock(self.lock_);
         try {
-            auto found = self.find(std::filesystem::path(name).string());
+            auto found = self.find(environmentText(name));
             if (found == self.values_.end()) {
                 return nullptr;
             }
@@ -140,7 +189,7 @@ class ProcessArguments {
         auto& self = current();
         std::scoped_lock lock(self.lock_);
         try {
-            auto key = std::filesystem::path(name).string();
+            auto key = environmentText(name);
             if (key.contains('=')) {
                 ThreadEnvironment::setError(87);
                 return 0;
@@ -151,8 +200,7 @@ class ProcessArguments {
                     self.values_.erase(it);
                 }
             } else {
-                self.values_[it == self.values_.end() ? key : it->first] =
-                    std::filesystem::path(value).string();
+                self.values_[it == self.values_.end() ? key : it->first] = environmentText(value);
             }
             return 1;
         } catch (...) {
@@ -263,7 +311,7 @@ class ProcessArguments {
         // Never leak launcher credentials to the guest or mutate the Mac's process environment.
         for (auto name : {"LANG", "TZ", "LC_ALL", "LC_CTYPE"}) {
             if (auto* value = std::getenv(name)) {
-                values_[name] = value;
+                values_[name] = environmentText(value);
             }
         }
         // The initial environment arrays are snapshots, independent of subsequent guest writes.
