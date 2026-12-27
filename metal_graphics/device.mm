@@ -4696,95 +4696,73 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         const PageRange* ranges;
     };
     static_assert(sizeof(PageRange) == 12 && sizeof(PageBatch) == 24);
-    struct MappingPlan {
-        uint64_t base, pages;
-        std::vector<Host::PageRun> runs;
+    // queue.rs::copy_page_mappings publishes aliases on the calling thread.
+    // The streamer can recycle a pool page as soon as the call returns, even
+    // when an earlier queue wait is outstanding.
+    struct PageMapper {
+        Host& host;
+        uint64_t pool, pages;
         static constexpr uint64_t page = 65536;
-        bool append(uint64_t at, PageRange range) {
+        bool map(uint64_t at, uint64_t source, uint64_t bytes) const {
+            Host::PageRun run{at, source, bytes};
+            return host.mapPool({&run, 1});
+        }
+        bool apply(uint64_t at, PageRange range) const {
             auto [kind, first, count] = range;
-            if (!count || kind == 3) {
+            if (kind == 3 || !count) {
                 return true;
             }
-            if (kind > 3 || runs.size() > 1048576) {
+            if (kind == 2) {
+                return map(at, 0, page * count);
+            }
+            if (kind > 1 || uint64_t(first) + (kind ? 1 : count) > pages) {
                 return false;
             }
-            if (kind < 2 && uint64_t(first) + (kind == 1 ? 1 : count) > pages) {
-                return false;
+            auto source = pool + first * page;
+            if (!kind) {
+                return map(at, source, page * count);
             }
-            auto source = base + first * page;
-            if (kind == 1) {
-                if (count > 1048576) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (!map(at + i * page, source, page)) {
                     return false;
                 }
-                for (unsigned n = 0; n < count; ++n) {
-                    runs.push_back({at + n * page, source, page});
-                }
-            } else {
-                runs.push_back({at, kind == 0 ? source : 0, page * count});
             }
             return true;
         }
-        bool batch(const PageBatch& batch) {
-            auto at = batch.destination;
-            if (batch.count > 1048576 || (!batch.ranges && batch.count) || at % page) {
-                return false;
+        bool batch(const PageBatch& batch) const {
+            if (!batch.ranges) {
+                return true;
             }
+            bool ok = true;
+            auto at = batch.destination;
             for (auto range : std::span(batch.ranges, batch.count)) {
-                if (at > UINT64_MAX - range.count * page || !append(at, range)) {
+                auto bytes = page * range.count;
+                if (at > UINT64_MAX - bytes) {
                     return false;
                 }
-                at += range.count * page;
+                ok &= apply(at, range);
+                at += bytes;
             }
-            return true;
+            return ok;
         }
     };
-    bool submitMappings(Object* queue, std::vector<Host::PageRun> runs) {
-        std::scoped_lock lock(queue->data().lock);
-        auto command = [queue->data().queue commandBuffer];
-        auto update = [this, plan = std::move(runs)] {
-            if (host_.mapPool(plan)) {
-                return true;
-            }
-            removed_ = true;
-            if (host_.diagnostic()) {
-                std::fprintf(stderr, "Metal guest page mapping failed: %zu runs\n", plan.size());
-                host_.requestExit(removed);
-            }
-            return false;
-        };
-        if (!command || !dependencies_.encode(command, {}, std::move(update))) {
-            return false;
-        }
-        track(command, frame_.load());
-        auto group = callbacks_;
-        dispatch_group_enter(group);
-        [command addCompletedHandler:^(id<MTLCommandBuffer> work) {
-            if (work.status != MTLCommandBufferStatusCompleted) {
-                removed_ = true;
-            }
-            dispatch_group_leave(group);
-        }];
-        [command commit];
-        return true;
-    }
     static uint32_t mapPages(Object* q, uint32_t count, const PageBatch* batches, uint64_t pool,
                              uint32_t pages, uint32_t) {
-        if (count > 1048576 || (!batches && count) ||
-            pool > UINT64_MAX - pages * MappingPlan::page) {
+        if ((!batches && count) || pool > UINT64_MAX - pages * PageMapper::page) {
             return invalid;
         }
-        MappingPlan plan{pool, pages, {}};
+        PageMapper mapper{q->data().device->host_, pool, pages};
+        bool ok = true;
         for (auto& batch : std::span(batches, count)) {
-            if (!plan.batch(batch)) {
-                return invalid;
-            }
+            ok &= mapper.batch(batch);
         }
-        if (plan.runs.empty()) {
-            return 0;
+        // A bad range does not discard the rest of the batch or remove the device.
+        if (!ok) {
+            static std::once_flag warning;
+            std::call_once(warning,
+                           [] { std::fprintf(stderr, "Metal guest page mapping failed\n"); });
         }
-        @autoreleasepool {
-            return q->data().device->submitMappings(q, std::move(plan.runs)) ? 0 : fail;
-        }
+        return 0;
     }
     void bindQueue(std::span<uint64_t> slots, size_t offset) {
         slots[10] = host_.method(

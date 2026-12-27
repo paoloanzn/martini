@@ -2074,9 +2074,10 @@ void testPageMapping(GuestObject queue, GuestObject fence, unsigned offset) {
     auto submit = [&](uint32_t count) {
         return queue(29 + offset, {1, pointer(batch), pool, count, 0});
     };
-    check(submit(1) == 0x80070057, "pool bounds");
+    check(queue(29 + offset, {1, 0, pool, 2, 0}) == 0x80070057, "missing page batches");
+    check(!submit(1) && !guest_load(dest, 32), "out-of-pool ranges do not map");
     check(!queue(15 + offset, {fence.object, 46}) && !submit(2), "queue mapping");
-    check(!guest_load(dest, 32), "mapping respects preceding wait");
+    check(guest_load(dest, 32) == 12, "pool alias visible before queued wait completes");
     check(!fence(10, {46}) && !queue(14 + offset, {fence.object, 47}) && !fence(9, {47, 0}),
           "mapping fence");
     check(guest_load(dest, 32) == 12 && guest_load(dest + page, 32) == 18 &&
