@@ -10,12 +10,28 @@ namespace martini::xbox {
 namespace {
 constexpr uint32_t invalid = 0x80070057, unsupported = 0x80004001;
 constexpr uint64_t tile = 65536;
-// XG copies and page updates can miss every sampled block. Keep only the recent
-// guest ranges, not texture data. Readers with older cursors recheck the full hash.
+// XG copies and page updates can miss every sampled block. Track recent ranges
+// exactly. For longer scatter bursts, remember the last write per 64 KiB page.
+// Addresses 4 GiB apart share a slot; collisions only cause extra hash checks.
+std::array<uint64_t, 65536> pageWrites{};
 struct TiledWrite {
     uint64_t base, size;
     bool overlaps(uint64_t at, uint64_t length) const {
         return at >= base ? at - base < size : base - at < length;
+    }
+    std::pair<uint64_t, uint64_t> pages() const {
+        auto first = base / tile;
+        auto last = (base + std::min(size - 1, UINT64_MAX - base)) / tile;
+        return {first, std::min(last + 1, first + pageWrites.size())};
+    }
+    bool pageWrittenSince(uint64_t cursor) const {
+        auto [first, end] = pages();
+        for (auto page = first; page < end; ++page) {
+            if (pageWrites[page % pageWrites.size()] > cursor) {
+                return true;
+            }
+        }
+        return false;
     }
 };
 std::array<TiledWrite, 256> writes{};
@@ -135,7 +151,12 @@ void noteTextureWrite(uint64_t address, uint64_t size) {
     }
     std::scoped_lock lock(writeLock);
     auto index = published.load(std::memory_order_relaxed);
-    writes[index % writes.size()] = {address, size};
+    TiledWrite range{address, size};
+    writes[index % writes.size()] = range;
+    auto [first, end] = range.pages();
+    for (auto page = first; page < end; ++page) {
+        pageWrites[page % pageWrites.size()] = index + 1;
+    }
     published.store(index + 1, std::memory_order_release);
 }
 bool textureWrittenSince(uint64_t& cursor, uint64_t address, uint64_t size) {
@@ -150,7 +171,7 @@ bool textureWrittenSince(uint64_t& cursor, uint64_t address, uint64_t size) {
     auto first = cursor;
     cursor = published.load(std::memory_order_relaxed);
     if (cursor - first > writes.size()) {
-        return true;
+        return TiledWrite{address, size}.pageWrittenSince(first);
     }
     while (first != cursor) {
         if (writes[first++ % writes.size()].overlaps(address, size)) {
