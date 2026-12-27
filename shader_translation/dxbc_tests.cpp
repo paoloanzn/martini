@@ -320,6 +320,38 @@ void testLaneExchange() {
         check(program.source.contains("rhs0&~old0"));
     }
 }
+void testSeparateHalves() {
+    // Three rounds of a loop that lanes leave one by one at v_cmp_lt_u32 vcc,
+    // v6, v1, each followed by a read of the first lane.
+    std::vector<uint32_t> rounds = {0x7e0e0280, 0xbe98047e, 0xbe9a0383, 0x7e0c0280,
+                                    0x4a0c0c81, 0x7d820306, 0x87fe6a7e, 0xbf89fffc,
+                                    0xbefe0418, 0x7e360506, 0x4a0e0d07, 0x4a0e0e1b,
+                                    0x811ac11a, 0xbf07801a, 0xbf85fff4, 0xbf810000};
+    auto alone = waterfall(rounds, 64);
+    check(occurrences(alone.source, "threadgroup_barrier(") == 1 &&
+          alone.source.contains("if(s[126u+halfWave]!=0u)"));
+    // s_bcnt1_i32_b64 s28, vcc counts the lanes of both halves in the loop.
+    rounds.insert(rounds.begin() + 6, 0xbe9c106a);
+    rounds[8] -= 1;
+    rounds[15] -= 1;
+    auto joint = waterfall(rounds, 64);
+    check(occurrences(joint.source, "threadgroup_barrier(") == 2 &&
+          !joint.source.contains("if(s[126u+halfWave]!=0u)"));
+}
+void testSharedOrder() {
+    // ds_write_b32 v0, v1, two times; ds_read_b32 v2, v1.
+    std::vector<uint32_t> words = {0xd8340000, 0x00000100, 0xd8340004, 0x00000100,
+                                   0xd8d80000, 0x02000001, 0xbf810000};
+    auto barriers = [&](unsigned wave) {
+        auto source = waterfall(words, wave).source;
+        return std::pair(occurrences(source, "simdgroup_barrier("),
+                         occurrences(source, "threadgroup_barrier("));
+    };
+    check(barriers(32) == std::pair(1uz, 0uz) && barriers(64) == std::pair(0uz, 1uz));
+    // An s_barrier in the program says where the order matters.
+    words.insert(words.begin() + 4, 0xbf8a0000);
+    check(barriers(64) == std::pair(0uz, 1uz));
+}
 void testInferredHeaps() {
     // s9 is a declared constant, s10 the single undeclared address base.
     // Its high word consumes SCC from the same ADD. s11 supplies a sampler.
@@ -979,6 +1011,8 @@ int main() {
         testInferredHeaps();
         testLaneLoads();
         testLaneExchange();
+        testSeparateHalves();
+        testSharedOrder();
         testBuiltMemory();
         testImplicitTable();
         testMemoryInputs();

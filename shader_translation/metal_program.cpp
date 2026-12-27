@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <format>
 #include <optional>
+#include <ranges>
 #include <unordered_map>
 #include <unordered_set>
 namespace martini::shader {
@@ -5481,6 +5482,724 @@ ulong attributeOffset(uint vid,uint iid,uint4 r,uint4 layout){
 };
 // A conditional GFX branch tests the mask for the whole wave. In particular a
 // wave64 program must not take two different edges on the two Apple SIMD groups.
+// A bitwise function of up to six scalar words, as a truth table. Lane masks
+// built by different instructions compare equal when they always hold the same
+// lanes, for example EXEC before a branch and after its restore.
+class Truth {
+    static constexpr unsigned capacity = 6;
+    std::array<Value, capacity> atoms_{};
+    unsigned count_ = 0;
+    uint64_t bits_ = 0;
+    uint64_t row(const Truth& wide, unsigned index) const {
+        unsigned own = 0;
+        for (unsigned i = 0; i < count_; ++i) {
+            auto at = std::ranges::find(wide.atoms_, atoms_[i]) - wide.atoms_.begin();
+            own |= (index >> at & 1u) << i;
+        }
+        return bits_ >> own & 1u;
+    }
+    bool dependsOn(unsigned atom) const {
+        for (unsigned i = 0; i < 1u << count_; ++i) {
+            if ((bits_ >> i & 1u) != (bits_ >> (i ^ (1u << atom)) & 1u)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    // Atoms are sorted and all matter, so equal functions have equal members.
+    void reduce() {
+        for (unsigned atom = count_; atom-- > 0;) {
+            if (dependsOn(atom)) {
+                continue;
+            }
+            uint64_t kept = 0;
+            for (unsigned i = 0; i < 1u << (count_ - 1); ++i) {
+                auto low = i & ((1u << atom) - 1);
+                kept |= (bits_ >> ((i ^ low) << 1 | low) & 1u) << i;
+            }
+            bits_ = kept;
+            std::shift_left(atoms_.begin() + atom, atoms_.begin() + count_, 1);
+            atoms_[--count_] = 0;
+        }
+    }
+
+  public:
+    // Bit 2x+y of a table is the result for operand bits x and y.
+    static constexpr uint8_t first = 12, conjunction = 8, difference = 4, exclusive = 6,
+                             either = 14;
+    static Truth constant(bool ones) {
+        Truth result;
+        result.bits_ = ones;
+        return result;
+    }
+    explicit Truth() = default;
+    explicit Truth(Value atom) : atoms_{atom}, count_(1), bits_(2) {}
+    bool operator==(const Truth&) const = default;
+    std::span<const Value> atoms() const {
+        return std::span(atoms_).first(count_);
+    }
+    static std::optional<Truth> apply(uint8_t table, const Truth& x, const Truth& y) {
+        std::vector<Value> atoms;
+        std::ranges::set_union(x.atoms(), y.atoms(), std::back_inserter(atoms));
+        if (atoms.size() > capacity) {
+            return {};
+        }
+        Truth result;
+        result.count_ = atoms.size();
+        // Unused places must not look like atom zero.
+        result.atoms_.fill(UINT32_MAX);
+        std::ranges::copy(atoms, result.atoms_.begin());
+        for (unsigned i = 0; i < 1u << result.count_; ++i) {
+            auto pair = x.row(result, i) << 1 | y.row(result, i);
+            result.bits_ |= uint64_t(table >> pair & 1u) << i;
+        }
+        std::fill(result.atoms_.begin() + result.count_, result.atoms_.end(), 0u);
+        result.reduce();
+        return result;
+    }
+    bool within(const Truth& other) const {
+        return apply(difference, *this, other) == constant(false);
+    }
+};
+// Guest waves of 64 lanes run as two SIMD groups. Hardware steers all lanes
+// together, but that is visible only where one half uses a word of the other.
+// This finds those places. Everywhere else a half keeps its own word of each
+// lane mask and follows its own EXEC, skipping work that only the other needs.
+class HalfWaves {
+  public:
+    enum Choice : uint8_t { both, first, second, zeros, ones };
+
+  private:
+    struct Rule {
+        uint8_t table;
+        std::array<Operand, 2> inputs{};
+        Operand result{};
+        bool select = false, saves = false, resumes = false;
+        bool writesExec() const {
+            return saves || resumes;
+        }
+    };
+    using Known = std::optional<Truth>;
+    // Values computed again after a branch. All others are as they were there.
+    using State = std::unordered_map<Value, Known>;
+    struct Region {
+        size_t branch, enter, join;
+        std::vector<char> inside;
+        bool allowed = true;
+    };
+    static constexpr Register exec = 126;
+    const RegisterValues& program;
+    std::unordered_set<const Operation*> meets;
+    bool rounds;
+    std::vector<Truth> truths;
+    std::vector<uint8_t> needs;
+    std::vector<size_t> rank;
+    std::unordered_map<const Operation*, Rule> rules;
+    // How much is still believed of a merge: all inputs alike, all of them
+    // within one, or nothing.
+    enum Belief : uint8_t { alike, bounded, nothing };
+    struct Joined {
+        Belief belief = alike;
+        Truth bound;
+    };
+    std::unordered_map<const Merge*, Joined> joined;
+    std::vector<std::unordered_set<Value>> live;
+    std::vector<Region> regions;
+    std::unordered_map<const Operation*, std::array<Choice, 2>> choices;
+
+    // Compares and carries write one bit of a register pair in each lane.
+    static std::optional<Register> voted(const Operation& op) {
+        if (!std::holds_alternative<VectorAlu>(op.fields) ||
+            op.machine.name().starts_with("v_read")) {
+            return {};
+        }
+        auto it = std::ranges::find_if(op.writes, [](auto& w) { return w.reg < condition; });
+        return it == op.writes.end() ? std::nullopt : std::optional(it->reg);
+    }
+    static std::optional<uint8_t> tableOf(Name n) {
+        static const std::unordered_map<Name, uint8_t> tables = {{"mov", Truth::first},
+                                                                 {"not", 3},
+                                                                 {"and", Truth::conjunction},
+                                                                 {"or", Truth::either},
+                                                                 {"xor", Truth::exclusive},
+                                                                 {"andn2", Truth::difference},
+                                                                 {"orn2", 13},
+                                                                 {"nand", 7},
+                                                                 {"nor", 1},
+                                                                 {"xnor", 9},
+                                                                 {"cselect", Truth::either}};
+        auto it = tables.find(n);
+        return it == tables.end() ? std::nullopt : std::optional(it->second);
+    }
+    static bool wordwise(Operand x) {
+        if (x.kind == Operand::scalar) {
+            return x.words == 2 && x.value != 125 && x.value + 1u < 128;
+        }
+        return x.kind == Operand::constant && (x.value == 128 || x.value == 193);
+    }
+    static std::optional<Rule> ruleFor(const Operation& op) {
+        auto* f = std::get_if<ScalarAlu>(&op.fields);
+        auto n = op.machine.name();
+        if (!f || !n.starts_with("s_") || !n.ends_with("_b64")) {
+            return {};
+        }
+        n = n.substr(2, n.size() - 6);
+        bool saves = n.ends_with("_saveexec"), resumes = n.ends_with("_wrexec");
+        auto table = tableOf(n.substr(0, n.find('_')));
+        if (!table || !wordwise(f->src[0]) || !wordwise(f->dst) || f->dst.kind != Operand::scalar ||
+            ((saves || resumes) && f->dst.value >= exec)) {
+            return {};
+        }
+        Rule rule{*table, f->src, f->dst, n == "cselect", saves, resumes};
+        if (saves || resumes) {
+            rule.inputs[1] = {Operand::scalar, 2, exec};
+        } else if (n == "mov" || n == "not") {
+            rule.inputs[1] = {Operand::constant, 0, 128};
+        }
+        return wordwise(rule.inputs[1]) ? std::optional(rule) : std::nullopt;
+    }
+    // One word of a mask operand.
+    static Known input(const Operation& op, Operand x, unsigned word, const auto& known) {
+        if (x.kind == Operand::constant) {
+            return Truth::constant(x.value == 193);
+        }
+        return known(lookup(op.reads, reg(x) + word));
+    }
+    // An unknown operand may still not matter, as in a conjunction with zero.
+    static Known apply(uint8_t table, const Known& x, const Known& y) {
+        // Two unknowns are not the same unknown.
+        constexpr Value left = UINT32_MAX - 1, right = UINT32_MAX;
+        auto result = Truth::apply(table, x.value_or(Truth(left)), y.value_or(Truth(right)));
+        if (result && !result->atoms().empty() && result->atoms().back() >= left) {
+            return {};
+        }
+        return result;
+    }
+    static Known evaluate(const Operation& op, const Rule& rule, unsigned word, const auto& known) {
+        auto x = input(op, rule.inputs[0], word, known);
+        auto y = input(op, rule.inputs[1], word, known);
+        if (!rule.select) {
+            return apply(rule.table, x, y);
+        }
+        auto pick = known(lookup(op.reads, condition));
+        return apply(Truth::either, apply(Truth::conjunction, x, pick),
+                     apply(Truth::difference, y, pick));
+    }
+    // Calls `write` with each mask word that a rule writes and its content.
+    static void results(const Operation& op, const Rule& rule, const auto& known,
+                        const auto& write) {
+        for (unsigned k = 0; k < 2; ++k) {
+            auto next = evaluate(op, rule, k, known);
+            auto old = rule.saves ? input(op, rule.inputs[1], k, known) : next;
+            write(lookup(op.writes, rule.result.value + k), old, k);
+            if (rule.writesExec()) {
+                write(lookup(op.writes, exec + k), next, k);
+            }
+        }
+    }
+    bool forward(size_t from, size_t to) const {
+        return rank[from] < rank[to];
+    }
+    Truth join(const Merge& phi, size_t block) {
+        auto& preds = program.flow.blocks[block].predecessors;
+        std::vector<Truth> known;
+        for (size_t i = 0; i < preds.size(); ++i) {
+            if (forward(preds[i], block)) {
+                known.push_back(truths[phi.arguments[i]]);
+            }
+        }
+        Truth own(phi.result.value);
+        auto& [belief, bound] = joined[&phi];
+        if (belief == alike && !known.empty() &&
+            std::ranges::all_of(known, [&](auto& t) { return t == known[0]; })) {
+            return bound = known[0];
+        }
+        // The merge is a new word, but often one input contains the others.
+        auto widest = std::ranges::find_if(known, [&](auto& outer) {
+            return std::ranges::all_of(known, [&](auto& t) { return t.within(outer); });
+        });
+        if (belief != nothing && widest != known.end()) {
+            if (auto part = Truth::apply(Truth::conjunction, own, *widest)) {
+                belief = bounded;
+                bound = *widest;
+                return *part;
+            }
+        }
+        belief = nothing;
+        return own;
+    }
+    void describe(const Operation& op) {
+        if (auto it = rules.find(&op); it != rules.end()) {
+            auto known = [&](Value v) { return Known(truths[v]); };
+            return results(op, it->second, known, [&](Value v, const Known& t, unsigned) {
+                truths[v] = t.value_or(Truth(v));
+            });
+        }
+        if (auto base = voted(op)) {
+            for (unsigned k = 0; k < 2; ++k) {
+                Truth own(lookup(op.writes, *base + k));
+                auto& active = truths[lookup(op.reads, exec + k)];
+                truths[own.atoms()[0]] =
+                    Truth::apply(Truth::conjunction, own, active).value_or(own);
+            }
+        }
+    }
+    // What was believed of loops must also hold along their back edges.
+    bool refuted(const Merge& phi) {
+        auto& [belief, bound] = joined[&phi];
+        bool holds = belief == nothing || std::ranges::all_of(phi.arguments, [&](Value v) {
+                         return belief == alike ? truths[v] == bound : truths[v].within(bound);
+                     });
+        if (!holds) {
+            belief = belief == alike ? bounded : nothing;
+        }
+        return !holds;
+    }
+    static auto scalars(const Body& body) {
+        return body.merges |
+               std::views::filter([](auto& phi) { return phi.result.reg <= condition; });
+    }
+    void describe() {
+        for (bool stale = true; stale;) {
+            for (auto id : program.flow.order) {
+                for (auto& phi : scalars(program.bodies[id])) {
+                    truths[phi.result.value] = join(phi, id);
+                }
+                for (auto& op : program.bodies[id].operations) {
+                    describe(op);
+                }
+            }
+            stale = false;
+            for (auto& body : program.bodies) {
+                for (auto& phi : scalars(body)) {
+                    stale |= refuted(phi);
+                }
+            }
+        }
+    }
+    static bool overlaps(Operand x, Register r) {
+        return (x.kind == Operand::scalar && r >= x.value && r < x.value + x.words) ||
+               (x.kind == Operand::constant &&
+                ((x.value == 251 && r / 2 == 53) || (x.value == 252 && r / 2 == 63)));
+    }
+    // The selecting mask of V_CNDMASK, or the carry into an addition.
+    static bool selects(const Operation& op) {
+        auto* f = std::get_if<VectorAlu>(&op.fields);
+        auto n = op.machine.name();
+        return f && f->src[2].kind == Operand::scalar && f->src[2].words == 2 &&
+               (n.starts_with("v_cndmask") || n.ends_with("_ci_u32"));
+    }
+    // Which halves read this scalar word, as a bit mask, unless it goes to
+    // another mask. Each lane looks up its own bit of EXEC and of a selecting
+    // mask. Any other use has one value for the whole wave.
+    uint8_t readers(const Operation& op, Register r) const {
+        bool lanes = selects(op);
+        auto named = std::visit(
+            [&](auto& f) {
+                bool found = false;
+                if constexpr (requires { f.src.begin(); }) {
+                    found = std::ranges::any_of(std::span(f.src).first(f.src.size() - lanes),
+                                                [&](auto& x) { return overlaps(x, r); });
+                }
+                if constexpr (requires { f.resource; }) {
+                    found |= overlaps(f.resource, r);
+                }
+                if constexpr (requires { f.soffset; }) {
+                    found |= overlaps(f.soffset, r);
+                }
+                if constexpr (requires { f.sampler; }) {
+                    found |= overlaps(f.sampler, r);
+                }
+                if constexpr (requires { f.saddr; }) {
+                    found |= overlaps(f.saddr, r);
+                }
+                return found;
+            },
+            op.fields);
+        if (named || std::holds_alternative<ScalarAlu>(op.fields) ||
+            std::holds_alternative<ScalarLoad>(op.fields) || meets.contains(&op)) {
+            return 3;
+        }
+        if (lanes && overlaps(std::get<VectorAlu>(op.fields).src[2], r)) {
+            return 1u << (r - std::get<VectorAlu>(op.fields).src[2].value);
+        }
+        return r / 2 == exec / 2 ? 1u << (r & 1) : 3;
+    }
+    bool raise(Value v, uint8_t halves) {
+        auto old = std::exchange(needs[v], needs[v] | halves);
+        return old != needs[v];
+    }
+    Choice choose(const Operation& op, const Rule& rule, unsigned word) const {
+        if (rule.select) {
+            return both;
+        }
+        auto known = [&](Value v) { return Known(truths[v]); };
+        auto next = evaluate(op, rule, word, known);
+        if (next == Truth::constant(false)) {
+            return zeros;
+        }
+        if (next == Truth::constant(true)) {
+            return ones;
+        }
+        if (next && next == input(op, rule.inputs[0], word, known)) {
+            return first;
+        }
+        return next && next == input(op, rule.inputs[1], word, known) ? second : both;
+    }
+    bool demand(const Operation& op, const Rule& rule) {
+        bool changed = false;
+        bool tested = std::ranges::any_of(
+            op.writes, [&](auto& w) { return w.reg == condition && needs[w.value]; });
+        for (unsigned k = 0; k < 2; ++k) {
+            auto stored = needs[lookup(op.writes, rule.result.value + k)];
+            uint8_t next = rule.writesExec() ? needs[lookup(op.writes, exec + k)] : 0;
+            next |= rule.saves ? 0 : stored;
+            // SCC tells whether either word has a lane.
+            next |= tested ? 3 : 0;
+            auto choice = choices.at(&op)[k];
+            for (unsigned i = 0; i < 2; ++i) {
+                bool used = choice == both || choice == (i ? second : first);
+                if (rule.inputs[i].kind == Operand::scalar) {
+                    uint8_t halves = (used ? next : 0) | (rule.saves && i ? stored : 0);
+                    changed |= raise(lookup(op.reads, reg(rule.inputs[i]) + k), halves);
+                }
+            }
+            if (rule.select && next) {
+                changed |= raise(lookup(op.reads, condition), 3);
+            }
+        }
+        return changed;
+    }
+    bool demand(size_t block) {
+        bool changed = false;
+        for (auto& op : program.bodies[block].operations | std::views::reverse) {
+            if (auto it = rules.find(&op); it != rules.end()) {
+                changed |= demand(op, it->second);
+                continue;
+            }
+            for (auto& read : op.reads) {
+                if (read.reg <= condition) {
+                    bool own = read.reg / 2 == exec / 2 && follows(block) &&
+                               &op == &program.bodies[block].operations.back();
+                    changed |=
+                        raise(read.value, own ? 1u << (read.reg & 1) : readers(op, read.reg));
+                }
+            }
+        }
+        for (auto& phi : scalars(program.bodies[block])) {
+            for (auto v : phi.arguments) {
+                changed |= raise(v, needs[phi.result.value]);
+            }
+        }
+        return changed;
+    }
+    // The first operation of a region that both halves would have to reach.
+    bool meeting(const Operation& op) const {
+        auto n = op.machine.name();
+        return meets.contains(&op) || shared(op) || n == "v_writelane_b32" ||
+               n.starts_with("s_setreg") || n.starts_with("s_sendmsg");
+    }
+    static bool polls(Name n) {
+        return n.contains("_atomic_") || (n.starts_with("ds_") && !n.starts_with("ds_write"));
+    }
+    void explore(Region& region) {
+        std::vector<size_t> pending;
+        auto visit = [&](size_t to) {
+            if (to != region.join && !std::exchange(region.inside[to], 1)) {
+                pending.push_back(to);
+            }
+        };
+        visit(region.enter);
+        bool loops = false, waits = false;
+        while (!pending.empty()) {
+            auto id = pending.back();
+            pending.pop_back();
+            auto& block = program.flow.blocks[id];
+            region.allowed &= block.edgeCount() != 0;
+            for (auto& op : program.bodies[id].operations) {
+                waits |= polls(op.machine.name());
+            }
+            for (auto to : block.successors()) {
+                loops |= !forward(id, to);
+                visit(to);
+            }
+        }
+        // Another wave could hold what such a loop is waiting for, and need
+        // this one at a barrier first.
+        region.allowed &= !(rounds && loops && waits);
+    }
+    void findRegions() {
+        for (size_t id = 0; id < program.bodies.size(); ++id) {
+            auto& block = program.flow.blocks[id];
+            auto& ops = program.bodies[id].operations;
+            auto n = block.exit == Block::branch ? ops.back().machine.name() : Name{};
+            if ((n != "s_cbranch_execz" && n != "s_cbranch_execnz") ||
+                block.targets[0] == block.targets[1]) {
+                continue;
+            }
+            bool skips = n == "s_cbranch_execz";
+            Region region{id, block.targets[skips], block.targets[!skips],
+                          std::vector<char>(program.bodies.size())};
+            explore(region);
+            if (region.allowed) {
+                regions.push_back(std::move(region));
+            }
+        }
+    }
+    void reaches(Value v, size_t block, const std::unordered_set<Value>* made) {
+        std::vector<size_t> pending{block};
+        while (!pending.empty()) {
+            auto id = pending.back();
+            pending.pop_back();
+            if (made[id].contains(v) || !live[id].insert(v).second) {
+                continue;
+            }
+            for (auto from : program.flow.blocks[id].predecessors) {
+                pending.push_back(from);
+            }
+        }
+    }
+    // Scalar words that hold a value some later instruction reads when control
+    // enters each block, other than its own merges.
+    void findLive() {
+        std::vector<std::unordered_set<Value>> made(program.bodies.size());
+        for (size_t id = 0; id < made.size(); ++id) {
+            for (auto& phi : scalars(program.bodies[id])) {
+                made[id].insert(phi.result.value);
+            }
+            for (auto& op : program.bodies[id].operations) {
+                for (auto& w : op.writes) {
+                    if (w.reg <= condition) {
+                        made[id].insert(w.value);
+                    }
+                }
+            }
+        }
+        live.resize(made.size());
+        for (size_t id = 0; id < made.size(); ++id) {
+            for (auto& op : program.bodies[id].operations) {
+                for (auto& read : op.reads) {
+                    if (read.reg <= condition) {
+                        reaches(read.value, id, made.data());
+                    }
+                }
+            }
+            auto& preds = program.flow.blocks[id].predecessors;
+            for (auto& phi : scalars(program.bodies[id])) {
+                for (size_t i = 0; i < preds.size(); ++i) {
+                    reaches(phi.arguments[i], preds[i], made.data());
+                }
+            }
+        }
+    }
+    // Follows a half without lanes through a region that hardware would take
+    // it through for the sake of the other half. The branch may leave it out
+    // if everything it reads later comes out as it was at the branch.
+    struct Walk {
+        const HalfWaves& waves;
+        const Region& region;
+        unsigned half;
+        Truth active;
+        std::unordered_map<size_t, State> entry{};
+        std::vector<size_t> pending{};
+
+        Known get(const State& state, Value v) const {
+            auto it = state.find(v);
+            return it == state.end() ? waves.truths[v] : it->second;
+        }
+        // Equal as long as this half has no lanes at the branch.
+        bool same(const Known& x, const Known& y) const {
+            return x && y &&
+                   apply(Truth::difference, apply(Truth::exclusive, x, y), active) ==
+                       Truth::constant(false);
+        }
+        bool empty(const Known& t) const {
+            return same(t, Truth::constant(false));
+        }
+        size_t edge(size_t from, size_t to) const {
+            auto& preds = waves.program.flow.blocks[to].predecessors;
+            return std::ranges::find(preds, from) - preds.begin();
+        }
+        bool wanted(Value v) const {
+            return waves.needs[v] >> half & 1;
+        }
+        bool leave(size_t from, const State& state) const {
+            auto taken = edge(from, region.join), skipped = edge(region.branch, region.join);
+            bool kept = std::ranges::all_of(state, [&](auto& item) {
+                return !wanted(item.first) || !waves.live[region.join].contains(item.first) ||
+                       same(item.second, waves.truths[item.first]);
+            });
+            return kept &&
+                   std::ranges::all_of(scalars(waves.program.bodies[region.join]), [&](auto& phi) {
+                       return !wanted(phi.result.value) ||
+                              same(get(state, phi.arguments[taken]),
+                                   waves.truths[phi.arguments[skipped]]);
+                   });
+        }
+        bool meet(size_t to, State&& state) {
+            auto [it, fresh] = entry.try_emplace(to, state);
+            bool changed = fresh;
+            auto& known = it->second;
+            for (auto& [v, t] : known) {
+                if (!fresh && t && !same(t, get(state, v))) {
+                    t.reset();
+                    changed = true;
+                }
+            }
+            for (auto& [v, t] : state) {
+                if (!known.contains(v)) {
+                    known[v] = same(t, waves.truths[v]) ? t : Known{};
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+        bool follow(size_t from, size_t to, const State& state) {
+            if (to == region.join) {
+                return leave(from, state);
+            }
+            State next = state;
+            auto at = edge(from, to);
+            for (auto& phi : scalars(waves.program.bodies[to])) {
+                auto value = get(state, phi.arguments[at]);
+                if (phi.result.reg == exec + half && !empty(value)) {
+                    return false;
+                }
+                next[phi.result.value] = value;
+            }
+            if (meet(to, std::move(next))) {
+                pending.push_back(to);
+            }
+            return true;
+        }
+        bool step(const Operation& op, State& state) const {
+            State next;
+            for (auto& w : op.writes) {
+                if (w.reg <= condition) {
+                    next[w.value] = {};
+                }
+            }
+            if (auto it = waves.rules.find(&op); it != waves.rules.end()) {
+                results(
+                    op, it->second, [&](Value v) { return get(state, v); },
+                    [&](Value v, const Known& t, unsigned) { next[v] = t; });
+            } else if (auto base = voted(op)) {
+                next[lookup(op.writes, *base + half)] = Truth::constant(false);
+            }
+            for (auto& [v, t] : next) {
+                state[v] = t;
+            }
+            return std::ranges::all_of(op.writes, [&](auto& w) {
+                return w.reg != exec + half || empty(state[w.value]);
+            });
+        }
+        bool harmless() {
+            if (!follow(region.branch, region.enter, {})) {
+                return false;
+            }
+            while (!pending.empty()) {
+                auto id = pending.back();
+                pending.pop_back();
+                auto state = entry.at(id);
+                for (auto& op : waves.program.bodies[id].operations) {
+                    if (!step(op, state)) {
+                        return false;
+                    }
+                }
+                for (auto to : waves.program.flow.blocks[id].successors()) {
+                    if (!follow(id, to, state)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+    };
+    bool harmless(const Region& region) const {
+        for (size_t id = 0; id < region.inside.size(); ++id) {
+            if (region.inside[id] && std::ranges::any_of(program.bodies[id].operations,
+                                                         [&](auto& op) { return meeting(op); })) {
+                return false;
+            }
+        }
+        auto& branch = program.bodies[region.branch].operations.back();
+        return std::ranges::all_of(std::array{0u, 1u}, [&](unsigned half) {
+            Walk walk{*this, region, half, truths[lookup(branch.reads, exec + half)]};
+            return walk.harmless();
+        });
+    }
+
+  public:
+    // `meets` lists the operations at which halves always wait for each other,
+    // `rounds` tells that several waves of a group wait for one another.
+    HalfWaves(const RegisterValues& values, std::unordered_set<const Operation*> stops,
+              bool severalWaves)
+        : program(values), meets(std::move(stops)), rounds(severalWaves) {
+        Value count = 0;
+        auto see = [&](const Binding& b) { count = std::max(count, b.value + 1); };
+        std::ranges::for_each(program.inputs, see);
+        for (auto& body : program.bodies) {
+            std::ranges::for_each(body.merges, see, &Merge::result);
+            for (auto& op : body.operations) {
+                std::ranges::for_each(op.writes, see);
+                if (auto rule = ruleFor(op)) {
+                    rules.emplace(&op, *rule);
+                }
+            }
+        }
+        for (Value v = 0; v < count; ++v) {
+            truths.emplace_back(v);
+        }
+        rank.resize(program.bodies.size());
+        for (size_t i = 0; i < program.flow.order.size(); ++i) {
+            rank[program.flow.order[i]] = i;
+        }
+        describe();
+        for (auto& [op, rule] : rules) {
+            choices[op] = {choose(*op, rule, 0), choose(*op, rule, 1)};
+        }
+        findLive();
+        findRegions();
+        // Start with every branch on its own. Each one that has to be taken
+        // together can only make more words shared, never fewer.
+        for (bool settled = false; !settled;) {
+            needs.assign(count, 0);
+            for (bool changed = true; changed;) {
+                changed = false;
+                for (auto id : program.flow.order | std::views::reverse) {
+                    changed |= demand(id);
+                }
+            }
+            settled = !std::erase_if(regions, [&](auto& region) { return !harmless(region); });
+        }
+    }
+    // Whether each half takes the branch that ends this block by itself.
+    bool follows(size_t block) const {
+        return std::ranges::contains(regions, block, &Region::branch);
+    }
+    // Whether only one half may be on its way from one block to the next.
+    bool alone(size_t from, size_t to) const {
+        return std::ranges::any_of(regions, [&](auto& region) {
+            return region.inside[to] && (from == region.branch || region.inside[from]);
+        });
+    }
+    // Whether a half needs the word that the other half votes on here.
+    bool shared(const Operation& op) const {
+        auto base = voted(op);
+        return base &&
+               ((needs[lookup(op.writes, *base)] & 2) || (needs[lookup(op.writes, *base + 1)] & 1));
+    }
+    bool meet() const {
+        return !meets.empty() || std::ranges::any_of(program.bodies, [&](auto& body) {
+            return std::ranges::any_of(body.operations, [&](auto& op) { return shared(op); });
+        });
+    }
+    // A simpler source for one word of a mask operation with the same result.
+    Choice choice(const Operation& op, unsigned word) const {
+        auto it = choices.find(&op);
+        return it == choices.end() ? both : it->second[word];
+    }
+};
 struct Compute : DescriptorIndices {
     const Program& stage;
     const RegisterValues& values;
@@ -5576,9 +6295,13 @@ struct Compute : DescriptorIndices {
     }
     // A wave keeps running through its branches. One that polls memory still
     // stops now and then, since the wave it polls may sit at a barrier.
+    // Halves apart from each other must not, as they would stop out of step.
     string jump(size_t from, size_t to) const {
         if (!scheduled) {
             return {};
+        }
+        if (halves && halves->alone(from, to)) {
+            return "running=true;";
         }
         auto& order = values.flow.order;
         bool back = std::ranges::find(order, to) <= std::ranges::find(order, from);
@@ -5628,6 +6351,27 @@ struct Compute : DescriptorIndices {
     // instruction reaches every lane, without threadgroup memory or barriers.
     bool halved() const {
         return stage.waveSize == 64 && lanes > 32;
+    }
+    std::optional<HalfWaves> halves;
+    const Operation* current = nullptr;
+    // One word of a lane mask made from x and y, by the shortest way.
+    static string shortest(HalfWaves::Choice choice, Operand x, Operand y, unsigned k,
+                           const string& whole) {
+        switch (choice) {
+        case HalfWaves::first:
+            return word(x, k);
+        case HalfWaves::second:
+            return word(y, k);
+        case HalfWaves::zeros:
+            return "0u";
+        case HalfWaves::ones:
+            return "~0u";
+        default:
+            return whole;
+        }
+    }
+    HalfWaves::Choice choice(unsigned k) const {
+        return halves ? halves->choice(*current, k) : HalfWaves::both;
     }
     // Between a write and a read of threadgroup memory by two SIMD groups.
     // Successive exchanges use alternate slots, so the reader needs no second
@@ -5788,8 +6532,94 @@ struct Compute : DescriptorIndices {
         store(f.dst, "shuffled");
         lines += "}\n";
     }
+    // What an access does to shared memory. Those that do the same can come in
+    // any order. Two stores count as the same when they extend one address,
+    // like the members of a structure.
+    using SharedUse = std::pair<Name, Value>;
+    static std::optional<SharedUse> sharedUse(const Operation& op) {
+        auto n = op.machine.name();
+        auto* f = std::get_if<DataShare>(&op.fields);
+        if (!f || n == "ds_swizzle_b32" || n == "ds_bpermute_b32") {
+            return {};
+        }
+        if (n.starts_with("ds_read")) {
+            return SharedUse{"read", 0};
+        }
+        if (n.starts_with("ds_write")) {
+            bool plain = f->addr.kind == Operand::vector;
+            return SharedUse{"write", plain ? lookup(op.reads, reg(f->addr)) : UINT32_MAX};
+        }
+        auto operation = sharedAtomicOp(n);
+        return SharedUse{operation.empty() ? n : operation, 0};
+    }
+    // The guest compiler leaves out a barrier when one wave holds the whole
+    // group, since hardware runs each instruction for all lanes before the
+    // next. Metal promises that order only across a barrier.
+    std::unordered_set<const Operation*> ordered;
+    std::vector<SharedUse> orderShared(const Body& body, std::vector<SharedUse> pending) {
+        for (auto& op : body.operations) {
+            auto use = sharedUse(op);
+            if (!use) {
+                continue;
+            }
+            if (std::ranges::any_of(pending, [&](auto& other) { return other != *use; })) {
+                ordered.insert(&op);
+            }
+            if (ordered.contains(&op)) {
+                pending.clear();
+            }
+            if (!std::ranges::contains(pending, *use)) {
+                pending.push_back(*use);
+            }
+        }
+        return pending;
+    }
+    void orderShared() {
+        if (!sharedBytes() || lanes > stage.waveSize || guestBarrier()) {
+            return;
+        }
+        std::vector<std::vector<SharedUse>> after(values.bodies.size());
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (auto id : values.flow.order) {
+                std::vector<SharedUse> before;
+                for (auto from : values.flow.blocks[id].predecessors) {
+                    std::ranges::copy_if(after[from], std::back_inserter(before), [&](auto& use) {
+                        return !std::ranges::contains(before, use);
+                    });
+                }
+                auto next = orderShared(values.bodies[id], std::move(before));
+                changed |= next.size() != after[id].size();
+                after[id] = std::move(next);
+            }
+        }
+    }
+    void separateHalves() {
+        orderShared();
+        if (!halved()) {
+            return;
+        }
+        auto meets = ordered;
+        for (auto& body : values.bodies) {
+            for (auto& op : body.operations) {
+                auto n = op.machine.name();
+                bool first = n == "v_readfirstlane_b32" &&
+                             !matchedReads.contains(
+                                 lookup(op.writes, reg(std::get<VectorAlu>(op.fields).dst)));
+                if (first || n == "v_readlane_b32" || n == "s_barrier" || n == "ds_append" ||
+                    n == "ds_consume") {
+                    meets.insert(&op);
+                }
+            }
+        }
+        halves.emplace(values, std::move(meets), result.groupsPerDispatch == 1 && lanes > 64);
+    }
     void emit(const Operation& op, const DataShare& f) {
         auto n = op.machine.name();
+        if (ordered.contains(&op)) {
+            lines += format("{}_barrier(mem_flags::mem_threadgroup);\n",
+                            halved() ? "threadgroup" : "simdgroup");
+        }
         if (!f.gds && (n == "ds_swizzle_b32" || n == "ds_bpermute_b32")) {
             return shuffle(f, n == "ds_bpermute_b32");
         }
@@ -5985,8 +6815,15 @@ struct Compute : DescriptorIndices {
     }
     void finishVote(const VectorAlu& f, const string& condition) {
         lines += "uint vote=uint((simd_vote::vote_t)simd_ballot(" + condition + "));\n";
-        if (halved()) {
+        if (halves && halves->shared(*current)) {
             return vote(f);
+        }
+        if (halves) {
+            if (f.dst.value != 125) {
+                lines += format("s[{}u+halfWave]=vote;", f.dst.value);
+            }
+            lines += "}\n";
+            return;
         }
         store(f.dst, "vote");
         if (stage.waveSize == 64) {
@@ -6971,7 +7808,8 @@ struct Compute : DescriptorIndices {
         auto key = n.substr(2, n.size() - 6);
         lines += "{uint flags=0u;\n";
         for (unsigned k = 0; k < f.dst.words; k++) {
-            lines += format("uint logic{0}={1};flags|=logic{0};\n", k, logicWord(key, f, k));
+            lines += format("uint logic{0}={1};flags|=logic{0};\n", k,
+                            shortest(choice(k), f.src[0], f.src[1], k, logicWord(key, f, k)));
         }
         for (unsigned k = 0; k < f.dst.words; k++) {
             store(f.dst, format("logic{}", k), k);
@@ -7000,7 +7838,13 @@ struct Compute : DescriptorIndices {
         }
         for (unsigned k = 0; k < f.dst.words; k++) {
             store(f.dst, format("old{}", k), k);
-            store(exec, format("rhs{0}{1}old{0}", k, it->second), k);
+            auto whole = format("rhs{0}{1}old{0}", k, it->second);
+            auto source = choice(k);
+            store(exec,
+                  source == HalfWaves::first    ? format("rhs{}", k)
+                  : source == HalfWaves::second ? format("old{}", k)
+                                                : shortest(source, {}, {}, k, whole),
+                  k);
         }
         lines += "scc=" + any(exec) + ";}\n";
     }
@@ -7086,7 +7930,7 @@ struct Compute : DescriptorIndices {
     void moveWords(const Operation& op, const ScalarAlu& f) {
         propagate(op, f);
         for (unsigned k = 0; k < f.dst.words; k++) {
-            store(f.dst, word(f.src[0], k), k);
+            store(f.dst, shortest(choice(k), f.src[0], {}, k, word(f.src[0], k)), k);
         }
     }
     void andNotWriteExec(const ScalarAlu& f) {
@@ -7094,7 +7938,8 @@ struct Compute : DescriptorIndices {
         Operand exec{Operand::scalar, f.dst.words, 126};
         lines += "{\n";
         for (unsigned k = 0; k < f.dst.words; k++) {
-            lines += format("uint mask{}={}&~{};\n", k, word(f.src[0], k), operand(exec, k));
+            auto whole = format("{}&~{}", word(f.src[0], k), operand(exec, k));
+            lines += format("uint mask{}={};\n", k, shortest(choice(k), f.src[0], exec, k, whole));
         }
         for (unsigned k = 0; k < f.dst.words; k++) {
             auto mask = format("mask{}", k);
@@ -8499,7 +9344,10 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
     template <typename T> void emit(const Operation& op, const T&) {
         throw Error(string(op.machine.name()));
     }
-    string conditionFor(Name n) const {
+    string conditionFor(size_t block, Name n) const {
+        if (halves && halves->follows(block)) {
+            return n == "s_cbranch_execz" ? "s[126u+halfWave]==0u" : "s[126u+halfWave]!=0u";
+        }
         if (n == "s_cbranch_scc0") {
             return "!scc";
         }
@@ -8722,6 +9570,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
             }
         }
         for (auto& op : ops) {
+            current = &op;
             std::visit([&](auto& f) { emit(op, f); }, op.fields);
             if (std::ranges::any_of(op.writes,
                                     [](const auto& w) { return w.reg == 126 || w.reg == 127; })) {
@@ -8742,7 +9591,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
             break;
         case Block::branch:
             lines += format("previous={}u;if({}){{pc={}u;{}}}else{{pc={}u;{}}}break;\n", index,
-                            conditionFor(ops.back().machine.name()), block.targets[0],
+                            conditionFor(index, ops.back().machine.name()), block.targets[0],
                             jump(index, block.targets[0]), block.targets[1],
                             jump(index, block.targets[1]));
             break;
@@ -8931,8 +9780,9 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         resume = values.bodies.size();
         bool several = result.groupsPerDispatch == 1 && lanes > stage.waveSize;
         waves = several ? (lanes + stage.waveSize - 1) / stage.waveSize : 1;
+        separateHalves();
         // Waves that never stop for one another need no common rounds.
-        scheduled = several && (halved() || guestBarrier());
+        scheduled = several && (halves ? halves->meet() : guestBarrier());
         if (scheduled && lanes % stage.waveSize) {
             throw Error("partial multiwave group");
         }

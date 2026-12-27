@@ -2042,9 +2042,15 @@ GuestObject testComputePipeline(GuestObject device) {
     constexpr GuestIid pipelineId{0x4c6ff624765a30f3, 0x45246248e9ac28a8};
     uint32_t registers[] = {0, 0, 0, 8 | (8 << 16), 1 | (16 << 16), 3, 6 | (1 << 11)};
     // Copy RGB from the tiled image. Source alpha from s2, a root constant,
-    // so descriptor reads alone cannot produce a passing readback.
-    uint32_t code[] = {0xf40c0200, 0xfa000000, 0xf40c0400, 0xfa000020, 0xf0001f08,
-                       0x00020200, 0x7e0a0202, 0xf0201f08, 0x00040200, 0xbf810000};
+    // so descriptor reads alone cannot produce a passing readback. Before it,
+    // three rounds count to max(1, y) in a loop that each half of the wave
+    // leaves at a different time, then add the count of the first lane. Alpha
+    // is zero in any lane whose sum v7 is not 3 * (max(1, y) + 1).
+    uint32_t code[] = {0xf40c0200, 0xfa000000, 0xf40c0400, 0xfa000020, 0x7e0e0280, 0xbe98047e,
+                       0xbe9a0383, 0x7e0c0280, 0x4a0c0c81, 0x7d820306, 0x87fe6a7e, 0xbf89fffc,
+                       0xbefe0418, 0x7e360506, 0x4a0e0d07, 0x4a0e0e1b, 0x811ac11a, 0xbf07801a,
+                       0xbf85fff4, 0x280c0281, 0x4a0c0c81, 0x160c0c83, 0x7d840f06, 0xf0001f08,
+                       0x00020200, 0x7e0a0202, 0x020a0a80, 0xf0201f08, 0x00040200, 0xbf810000};
     uint32_t metadata[30] = {0, 0,      std::size(code), 0, 0, 0, 0x41, 0x300, 0, 0,    0, 8, 0,
                              0, 0x41,   0x303,           8, 0, 0, 8,    0,     0, 0x41, 2, 0, 0,
                              0, 0x10201};
