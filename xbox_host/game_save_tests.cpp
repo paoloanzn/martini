@@ -1005,25 +1005,110 @@ void testSaveReadResults() {
               api.method(22, {block, 0, 0, 0}) == uint32_t(SaveStatus::missing),
           "read error precedence");
 }
+void testSaveQuota() {
+    Workspace tmp;
+    GameSaves store(tmp.dir, "");
+    check(store.update("Slot", "one", {{"a", Bytes{1}}}) == SaveStatus::ok, "quota seed");
+    auto root = tmp.dir / "saves/0009000000000001/default";
+    auto file = fs::directory_iterator(root)->path() / "v1/0";
+    // Sparse file: exercise the full quota without allocating 256 MiB.
+    fs::resize_file(file, 256ULL << 20);
+    check(!store.remaining() &&
+              store.update("Other", {}, {{"b", Bytes{2}}}) == SaveStatus::quotaExceeded,
+          "new data exceeds quota");
+    check(store.update("Slot", {}, {{"a", Bytes{3}}}) == SaveStatus::ok &&
+              store.remaining() == (256ULL << 20) - 1,
+          "replacement credits prior data");
+    SaveChanges changes;
+    changes["a"].emplace(16 << 20);
+    changes["b"] = Bytes{1};
+    check(store.update("Slot", "two", changes) == SaveStatus::updateTooBig,
+          "aggregate update limit");
+    auto slot = store.list().at(0);
+    check(slot.display == "one" && readBack(store, slot).at("a") == Bytes{3},
+          "refused update preserved old version");
+}
+void testLegacySaves() {
+    Workspace tmp;
+    auto root = tmp.dir / "saves/0009000000000001/scid";
+    auto old = root / "Player%2FSlot";
+    fs::create_directories(old);
+    std::ofstream(old / "Save%20Game%20Data") << "d";
+    std::ofstream(old / "Save%20Game%20Header") << "h";
+    std::ofstream(old / "%C3%A9%25") << "x";
+    std::ofstream(old / "Save%20Game%20Data.new") << "half";
+    std::ofstream(old / ".display") << "Chapter 1";
+    GameSaves store(tmp.dir, "scid");
+    check(!fs::exists(old), "legacy layout converted on open");
+    auto slot = store.list().at(0);
+    check(slot.name == "Player/Slot" && slot.display == "Chapter 1" &&
+              readBack(store, slot) == SaveChanges{{"Save Game Data", Bytes{'d'}},
+                                                   {"Save Game Header", Bytes{'h'}},
+                                                   {"é%", Bytes{'x'}}},
+          "legacy name decoding");
+    // A previous migration may have committed v1 without removing the source.
+    fs::create_directory(old);
+    std::ofstream(old / "stale") << "old";
+    check(store.list().size() == 1 && !fs::exists(old) && store.remaining() == (256ULL << 20) - 3,
+          "interrupted migration is not counted twice");
+    GameSaves empty(tmp.dir, "");
+    check(empty.list().empty() && GameSaves(tmp.dir, "other").list().empty() &&
+              store.list().size() == 1,
+          "configuration roots are isolated");
+}
 void testRecovery(const fs::path& title, GameSaves& store) {
     auto root = title / "saves/0009000000000001/default";
     auto dir = fs::directory_iterator(root)->path();
-    fs::create_directory(dir / "v5");
-    std::ofstream(dir / "v5/manifest") << "truncated";
+    for (auto stray : {"v01", "v001", "v+1", "v0", "v02"}) {
+        fs::create_directory(dir / stray);
+    }
+    fs::create_directory(dir / "v2");
+    fs::copy(dir / "v1", dir / "v3", fs::copy_options::recursive);
+    fs::remove(dir / "v3/1");
+    fs::create_directory(dir / "v4");
+    std::ofstream(dir / "v4/manifest") << "truncated";
+    std::ofstream(dir / "v5") << "not a directory";
     fs::create_directory(dir / "v6.new");
-    check(store.list().size() == 1, "previous save inaccessible");
+    check(store.list().size() == 1 && !fs::exists(dir / "v6.new") && fs::exists(dir / "v3"),
+          "recover previous save and keep incomplete newer versions");
     check(store.update("test/slot-1", {}, {{"b", std::nullopt}, {"c", Bytes{5}}}) == SaveStatus::ok,
           "recover");
-    check(fs::exists(dir / "v6/manifest"), "version reuse");
+    check(fs::exists(dir / "v6/manifest"), "commit above highest version including files");
     auto slot = store.list().at(0);
     check(slot.display == "Slot 1" && slot.blobs.size() == 2, "display and blob retention");
     check(readBack(store, slot) == SaveChanges{{"a", Bytes{1, 2}}, {"c", Bytes{5}}},
           "save contents");
-    fs::create_symlink(dir / "v6/0", dir / "v5/0");
-    fs::copy_file(dir / "v6/manifest", dir / "v5/manifest", fs::copy_options::overwrite_existing);
-    fs::copy_file(dir / "v6/1", dir / "v5/1");
+    check(!fs::exists(dir / "v3") && fs::exists(dir / "v5"), "clean only old versions");
+    for (auto stray : {"v01", "v001", "v+1", "v0", "v02"}) {
+        check(fs::is_directory(dir / stray), "leave noncanonical versions alone");
+    }
+    fs::copy(dir / "v6", dir / "v7", fs::copy_options::recursive);
+    fs::remove(dir / "v7/0");
+    fs::create_symlink(dir / "v6/0", dir / "v7/0");
+    check(store.list().size() == 1 && fs::exists(dir / "v6"), "blob symlink ignored");
     fs::rename(dir / "v6", dir / "parked");
-    check(store.list().empty(), "invalid version accepted");
+    check(store.list().empty() && store.update(slot.name, {}, {}) == SaveStatus::denied &&
+              fs::exists(dir / "v7/manifest"),
+          "unreadable versions refused and preserved");
+}
+void testInterruptedCommit() {
+    Workspace tmp;
+    GameSaves store(tmp.dir, "");
+    check(store.update("Slot", "old", {{"a", Bytes{1}}, {"b", Bytes{}}}) == SaveStatus::ok,
+          "initial version");
+    auto root = tmp.dir / "saves/0009000000000001/default";
+    auto dir = fs::directory_iterator(root)->path();
+    fs::copy(dir / "v1", dir / "v2", fs::copy_options::recursive);
+    std::ofstream(dir / "v2/0") << "x";
+    fs::remove(dir / "v2/1");
+    check(readBack(store, store.list().at(0)).at("a") == Bytes{1}, "missing empty file falls back");
+    std::ofstream(dir / "v2/1").close();
+    check(readBack(store, store.list().at(0)).at("a") == Bytes{'x'} && !fs::exists(dir / "v1"),
+          "post-rename version wins");
+    auto gone = dir;
+    gone += ".gone";
+    fs::rename(dir, gone);
+    check(store.list().empty() && !fs::exists(gone), "interrupted deletion completed on scan");
 }
 void testSynthetic() {
     Workspace scratch;
@@ -1058,8 +1143,11 @@ void testSynthetic() {
     testRecovery(scratch.dir, store);
 }
 void testCopies(const fs::path& title, std::string_view config) {
-    GameSaves source(title, config);
-    SaveInterface runtime(title, std::string(config).c_str());
+    Workspace isolated;
+    fs::copy(title / "saves", isolated.dir / "saves",
+             fs::copy_options::recursive | fs::copy_options::skip_symlinks);
+    GameSaves source(isolated.dir, config);
+    SaveInterface runtime(isolated.dir, std::string(config).c_str());
     auto slots = source.list();
     check(slots.size() == 2, "expected two post-story slots");
     Workspace scratch;
@@ -1080,6 +1168,9 @@ void testCopies(const fs::path& title, std::string_view config) {
 int main(int argc, char** argv) {
     try {
         if (argc == 1) {
+            testSaveQuota();
+            testLegacySaves();
+            testInterruptedCommit();
             testSynthetic();
             testSaveMethods();
             testSaveQueue();
