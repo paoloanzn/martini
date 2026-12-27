@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <mach/mach_vm.h>
+#include <utility>
 namespace martini::xbox {
 namespace {
 uint64_t holdLimit() {
@@ -106,7 +107,7 @@ std::vector<id<MTLCommandBuffer>> QueueDependencies::segments() const {
     std::vector<id<MTLCommandBuffer>> result;
     for (auto& q : held_) {
         for (auto& step : q.work) {
-            if (step.command && step.kind != Kind::fence) {
+            if (step.command && step.kind == Kind::action) {
                 result.push_back(step.command);
             }
         }
@@ -168,14 +169,12 @@ bool QueueDependencies::runnable(Step& step, size_t depth) {
     }
     return ok || broken;
 }
-void QueueDependencies::issue(const Step& step) {
-    // Queue segments are prepared before submission in this backend. The head
-    // is the only step allowed to request further preparation (ordered action).
+void QueueDependencies::issue(const Step& step, bool first) {
     // A fence token is retired by dropping its retained event, not GPU work.
     if (step.kind == Kind::fence) {
         ++pumped_.retired;
-    } else if (step.command) {
-        ++pumped_.pieces;
+    } else if (step.command && step.kind == Kind::action) {
+        pumped_.pieces += first;
         ++pumped_.segments;
     }
     [step.command commit];
@@ -188,6 +187,9 @@ void QueueDependencies::enqueue(id<MTLCommandQueue> queue, Step step) {
         }
     }
     if (closed_ || runnable(step, 1)) {
+        if (step.prepare) {
+            step.prepare();
+        }
         issue(step);
         return;
     }
@@ -201,17 +203,19 @@ void QueueDependencies::ordered(id<MTLCommandQueue> queue, std::function<bool()>
         enqueue(queue, {nil, std::move(action)});
     }
 }
-void QueueDependencies::submit(id<MTLCommandBuffer> command,
-                               std::span<const MemoryPoint> waitAfter) {
+void QueueDependencies::submit(id<MTLCommandBuffer> command, std::span<const MemoryPoint> waitAfter,
+                               std::function<void()> prepare) {
     std::scoped_lock lock(lock_);
+    Step segment{command, {}};
+    segment.prepare = std::move(prepare);
     if (waitAfter.empty()) {
-        return enqueue(command.commandQueue, {command, {}});
+        return enqueue(command.commandQueue, std::move(segment));
     }
     auto event = [command.device newSharedEvent];
     if (event) {
         [command encodeSignalEvent:event value:1];
     }
-    enqueue(command.commandQueue, {command, {}});
+    enqueue(command.commandQueue, std::move(segment));
     // Do not put an unresolved value wait on Metal. Its producer may still
     // be compiling a pipeline when the five-second GPU watchdog fires.
     pumped_.unknown += std::ranges::count_if(
@@ -231,6 +235,10 @@ void QueueDependencies::submit(id<MTLCommandBuffer> command,
                                    waitAfter.front().value,
                                    {waitAfter.begin(), waitAfter.end()}});
 }
+void QueueDependencies::signal(id<MTLCommandBuffer> command) {
+    std::scoped_lock lock(lock_);
+    enqueue(command.commandQueue, {command, {}, 0, Kind::signal});
+}
 void QueueDependencies::wait(id<MTLCommandBuffer> command, id<MTLSharedEvent> event,
                              uint64_t value) {
     std::scoped_lock lock(lock_);
@@ -238,23 +246,45 @@ void QueueDependencies::wait(id<MTLCommandBuffer> command, id<MTLSharedEvent> ev
             {command, [event, value] { return event.signaledValue >= value; }, 0, Kind::fence,
              reinterpret_cast<uintptr_t>((__bridge void*)event), value});
 }
+// A wait, fence or ordered action separates two pieces. Finish the current
+// piece's resource preparation in order, never crossing a still-held head.
+void QueueDependencies::preparePiece(Held& queue) {
+    for (auto& step : queue.work) {
+        if (!step.command || step.kind != Kind::action || step.ready) {
+            break;
+        }
+        if (step.prepare) {
+            auto prepare = std::exchange(step.prepare, {});
+            prepare();
+        }
+    }
+}
+bool QueueDependencies::issueReady(Held& queue) {
+    bool moved = false;
+    bool first = true;
+    while (!queue.work.empty()) {
+        auto& step = queue.work.front();
+        if (!runnable(step, queue.work.size())) {
+            break;
+        }
+        if (step.prepare) {
+            preparePiece(queue);
+        }
+        issue(step, first);
+        first = !step.command || step.kind != Kind::action;
+        queue.work.pop_front();
+        moved = true;
+    }
+    return moved;
+}
 void QueueDependencies::advance() {
-    // Once another queue has run, a previously blocked head may be ready.
     bool moved;
     do {
         moved = false;
-        std::erase_if(held_, [this, &moved](Held& queue) {
-            while (!queue.work.empty()) {
-                auto& step = queue.work.front();
-                if (!runnable(step, queue.work.size())) {
-                    return false;
-                }
-                issue(step);
-                queue.work.pop_front();
-                moved = true;
-            }
-            return true;
-        });
+        for (auto& queue : held_) {
+            moved |= issueReady(queue);
+        }
+        std::erase_if(held_, [](const Held& queue) { return queue.work.empty(); });
     } while (moved && !held_.empty());
 }
 bool QueueDependencies::fastPoll() const {
@@ -311,6 +341,9 @@ void QueueDependencies::finish() {
         pending_.clear();
         for (auto& queue : held_) {
             for (auto& step : queue.work) {
+                if (step.prepare) {
+                    step.prepare();
+                }
                 [step.command commit];
             }
         }

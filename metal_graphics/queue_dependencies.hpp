@@ -21,7 +21,7 @@ struct MemoryPoint {
 // A second signal resumes that queue, leaving other queues free to satisfy it.
 class QueueDependencies {
   public:
-    enum class Kind { action, fence, memory };
+    enum class Kind { action, fence, memory, signal };
     struct Hold {
         id<MTLCommandQueue> queue;
         Kind kind;
@@ -56,6 +56,7 @@ class QueueDependencies {
         Kind kind = Kind::action;
         uint64_t key = 0, target = 0;
         std::vector<MemoryPoint> waits{};
+        std::function<void()> prepare{};
         bool matches(const QueueDependencies& dependencies) const;
     };
     struct Held {
@@ -65,10 +66,12 @@ class QueueDependencies {
     std::vector<Held> held_;
     bool runnable(Step& step, size_t depth);
     void enqueue(id<MTLCommandQueue> queue, Step step);
-    void issue(const Step& step);
+    void issue(const Step& step, bool first = true);
     bool test(const MemoryPoint& point) const;
     void wake();
     void advance();
+    void preparePiece(Held& queue);
+    bool issueReady(Held& queue);
     bool fastPoll() const;
     mutable std::mutex lock_;
     std::condition_variable changed_;
@@ -89,7 +92,9 @@ class QueueDependencies {
     bool encode(id<MTLCommandBuffer> command, const MemoryPoint& point,
                 std::function<bool()> action = {});
     void ordered(id<MTLCommandQueue> queue, std::function<bool()> action);
-    void submit(id<MTLCommandBuffer> command, std::span<const MemoryPoint> waitAfter = {});
+    void submit(id<MTLCommandBuffer> command, std::span<const MemoryPoint> waitAfter = {},
+                std::function<void()> prepare = {});
+    void signal(id<MTLCommandBuffer> command);
     void wait(id<MTLCommandBuffer> command, id<MTLSharedEvent> event, uint64_t value);
     bool failed() const {
         return failed_.load();

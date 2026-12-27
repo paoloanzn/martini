@@ -1166,7 +1166,7 @@ class GraphicsDevice {
                 dispatch_group_leave(callbacks);
             }];
             if (write) {
-                self.dependencies_.submit(command);
+                self.dependencies_.signal(command);
             } else {
                 self.dependencies_.wait(command, fence->data().event, value);
             }
@@ -4633,13 +4633,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // A finer placement can replace the parent while an earlier draw
         // still reads a cached view. Account that allocation until retirement.
         std::set<std::shared_ptr<TextureCharge>> usedTextures{};
-        void retainTextures() {
-            if (usedTextures.empty()) {
-                return;
-            }
-            auto retained = std::move(usedTextures);
-            [command addCompletedHandler:^(id<MTLCommandBuffer>) { (void)retained; }];
-        }
         std::set<const Payload*> checked{};
         bool alreadyChecked(Payload& data, unsigned firstShown) {
             return !checked.emplace(&data).second && data.probe.loaded &&
@@ -5035,18 +5028,20 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // A guest buffer can alias a placed texture. Publish the affected views
         // only after Metal made them visible to the CPU, before fence completion.
         std::vector<BufferView> bufferWrites{};
-        void publishBufferWrites() {
-            if (bufferWrites.empty()) {
-                return;
+        MTLCommandBufferHandler pendingResources() {
+            if (usedTextures.empty() && bufferWrites.empty()) {
+                return nil;
             }
+            auto retained = std::move(usedTextures);
             auto writes = std::move(bufferWrites);
-            [command addCompletedHandler:^(id<MTLCommandBuffer> work) {
-                if (work.status == MTLCommandBufferStatusCompleted) {
+            return ^(id<MTLCommandBuffer> finished) {
+                (void)retained;
+                if (finished.status == MTLCommandBufferStatusCompleted) {
                     for (auto& view : writes) {
                         noteTextureWrite(view.address, view.size);
                     }
                 }
-            }];
+            };
         }
         // A submission mirrors the guest heap once. Direct descriptor copies
         // write the records themselves, so the snapshot belongs to the command,
@@ -6251,18 +6246,21 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         if (encoder.drawCount) {
             draws_.fetch_add(encoder.drawCount, std::memory_order_relaxed);
         }
-        encoder.retainTextures();
-        encoder.publishBufferWrites();
         track(command, frame);
         auto group = callbacks_;
         dispatch_group_enter(group);
-        [command addCompletedHandler:^(id<MTLCommandBuffer> work) {
+        auto resources = encoder.pendingResources();
+        MTLCommandBufferHandler complete = ^(id<MTLCommandBuffer> work) {
+            if (resources) {
+                resources(work);
+            }
             if (work.status != MTLCommandBufferStatusCompleted || dependencies_.failed()) {
                 commandFailed(work);
             }
             dispatch_group_leave(group);
-        }];
-        dependencies_.submit(command, waitAfter);
+        };
+        dependencies_.submit(command, waitAfter,
+                             [command, complete] { [command addCompletedHandler:complete]; });
         encoder.reportSubmission();
         keepToBudget(frame, encoder.serial);
     }
