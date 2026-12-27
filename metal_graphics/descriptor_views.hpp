@@ -29,6 +29,18 @@ class DescriptorViews {
         uint64_t resource = 0, counter = 0;
         std::array<uint32_t, 30> words{};
         auto operator<=>(const View&) const = default;
+        bool placed() const {
+            return kind == placedShader || kind == placedUnordered;
+        }
+        // Both ABIs use the same SRV/UAV union. Only placed views prefix
+        // it with a ResourceDesc and append the guest address after it.
+        const uint32_t* descriptor() const {
+            return words.data() + (placed() ? 14 : 0);
+        }
+        uint64_t placementAddress() const {
+            auto d = descriptor();
+            return d[10] | (uint64_t(d[11]) << 32);
+        }
     };
     void record(uint64_t at, View view) {
         if (!at) {

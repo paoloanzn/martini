@@ -1,6 +1,12 @@
 #include "render_pipeline.hpp"
 
+#include <algorithm>
 #include <bit>
+#include <cfloat>
+#include <cmath>
+#include <cstdlib>
+#include <optional>
+#include <string_view>
 namespace martini::xbox {
 namespace {
 using shader::Error;
@@ -79,48 +85,151 @@ static const shader::Program& computeStage(const Pipeline& pipeline) {
     throw Error("missing compute stage");
 }
 static MTLSamplerAddressMode addressMode(uint32_t field) {
-    switch (field & 7) {
-    case 0:
-        return MTLSamplerAddressModeRepeat;
+    switch (field) {
     case 1:
-        return MTLSamplerAddressModeMirrorRepeat;
+        return MTLSamplerAddressModeRepeat;
     case 2:
-        return MTLSamplerAddressModeClampToEdge;
-    case 3:
-        return MTLSamplerAddressModeMirrorClampToEdge;
-    case 6:
+        return MTLSamplerAddressModeMirrorRepeat;
+    case 4:
         return MTLSamplerAddressModeClampToBorderColor;
+    case 5:
+        return MTLSamplerAddressModeMirrorClampToEdge;
     default:
-        throw Error("sampler address mode");
+        return MTLSamplerAddressModeClampToEdge;
     }
 }
-static id<MTLSamplerState> samplerState(id<MTLDevice> device,
-                                        const std::array<uint32_t, 4>& words) {
-    auto [modes, lod, filters, border] = words;
-    if ((modes & 0x60000000u) || (filters & 0x3fffu) || ((filters >> 26 & 3) == 3)) {
-        throw Error("unsupported sampler filtering");
+// gfx.rs::set_sampler_reduction. Mixed filters still need shader emulation;
+// Metal only applies minimum/maximum when all three filters are linear.
+static void samplerReduction(id<MTLDevice> device, MTLSamplerDescriptor* desc, unsigned mode) {
+    if (!mode || mode > 2 || desc.magFilter != MTLSamplerMinMagFilterLinear ||
+        desc.minFilter != MTLSamplerMinMagFilterLinear ||
+        desc.mipFilter != MTLSamplerMipFilterLinear) {
+        return;
     }
+    static const bool enabled = [] {
+        auto value = std::getenv("BAREMETAL_SAMPLER_REDUCTION");
+        return value && std::string_view(value) == "1";
+    }();
+    if (@available(macOS 26.0, *)) {
+        if (enabled && [device supportsFamily:MTLGPUFamilyApple10]) {
+            desc.reductionMode = MTLSamplerReductionMode(mode);
+        }
+    }
+}
+static std::optional<MTLSamplerBorderColor> samplerBorder(const uint32_t* p) {
+    auto zero = [](auto x) { return std::bit_cast<float>(x) == 0.f; };
+    if (std::all_of(p, p + 3, zero)) {
+        if (zero(p[3])) {
+            return MTLSamplerBorderColorTransparentBlack;
+        }
+        if (p[3] == 0x3f800000) {
+            return MTLSamplerBorderColorOpaqueBlack;
+        }
+    }
+    if (std::all_of(p, p + 4, [](auto x) { return x == 0x3f800000; })) {
+        return MTLSamplerBorderColorOpaqueWhite;
+    }
+    return {};
+}
+static void heapFilters(id<MTLDevice> device, MTLSamplerDescriptor* desc, const uint32_t* p,
+                        bool console) {
+    auto aniso = console ? (p[1] >= 2 || p[2] >= 2) : (p[0] & 64u) != 0;
+    unsigned mag = console ? p[1] : (aniso || (p[0] & 4u));
+    unsigned min = console ? p[2] : (aniso || (p[0] & 16u));
+    unsigned mip = console ? p[3] : 1u + (aniso || (p[0] & 1u));
+    desc.magFilter = MTLSamplerMinMagFilter(mag & 1u);
+    desc.minFilter = MTLSamplerMinMagFilter(min & 1u);
+    desc.mipFilter = mip == 2 ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNearest;
+    if (aniso) {
+        desc.maxAnisotropy = std::clamp(p[console ? 13 : 5], 1u, 16u);
+    }
+    constexpr unsigned modes[] = {0, 0, 1, 2};
+    samplerReduction(device, desc, console ? p[5] : modes[(p[0] >> 7) & 3]);
+}
+static void heapLod(MTLSamplerDescriptor* d, const uint32_t* p, bool console) {
+    auto bounded = [](uint32_t word, float minimum) {
+        return std::min(std::max(minimum, std::bit_cast<float>(word)), FLT_MAX);
+    };
+    d.lodMinClamp = bounded(p[console ? 9 : 11], 0.f);
+    d.lodMaxClamp = console && !p[3] ? d.lodMinClamp : bounded(p[console ? 10 : 12], d.lodMinClamp);
+    // Immediate sampler bias is emitted by the shader translator. Heap bias
+    // is supplied at descriptor creation, not compiled into the shader.
+    if (@available(macOS 26.0, *)) {
+        auto bias = std::bit_cast<float>(p[console ? 11 : 4]);
+        d.lodBias = std::isfinite(bias) ? std::clamp(bias, -16.f, 15.999f) : 0.f;
+    }
+}
+static MTLCompareFunction samplerComparison(const uint32_t* p, bool console) {
+    // sampler.rs: absent comparison fields encode D3D's default LESS_EQUAL.
+    uint32_t function = 4;
+    if (console && p[16] >= 2 && p[16] <= 8) {
+        function = p[16];
+    } else if (!console && ((p[0] >> 7) & 3) == 1) {
+        function = std::clamp(p[6], 1u, 8u);
+    }
+    return MTLCompareFunction(function - 1);
+}
+id<MTLSamplerState> heapSampler(id<MTLDevice> device, const std::array<uint32_t, 30>& words,
+                                bool console, bool comparison, bool argumentBuffer) {
+    auto d = [MTLSamplerDescriptor new];
+    auto p = words.data();
+    d.supportArgumentBuffers = argumentBuffer;
+    heapFilters(device, d, p, console);
+    heapLod(d, p, console);
+    if (comparison) {
+        d.compareFunction = samplerComparison(p, console);
+    }
+    auto border = samplerBorder(p + (console ? 17 : 7));
+    auto address = [&](uint32_t field) { return addressMode(field == 4 && !border ? 3 : field); };
+    auto modes = p + (console ? 6 : 1);
+    d.sAddressMode = address(modes[0]);
+    d.tAddressMode = address(modes[1]);
+    d.rAddressMode = address(modes[2]);
+    d.borderColor = border.value_or(MTLSamplerBorderColorTransparentBlack);
+    auto state = [device newSamplerStateWithDescriptor:d];
+    if (!state) {
+        throw Error("failed to create heap sampler");
+    }
+    return state;
+}
+static id<MTLSamplerState> samplerState(id<MTLDevice> device, const std::array<uint32_t, 4>& words,
+                                        bool comparison) {
+    auto sampler = shader::StaticSampler::fromWords(words);
+    auto filter = sampler.hostFilter(false);
     auto desc = [MTLSamplerDescriptor new];
-    desc.sAddressMode = addressMode(modes);
-    desc.tAddressMode = addressMode(modes >> 3);
-    desc.rAddressMode = addressMode(modes >> 6);
-    desc.magFilter = MTLSamplerMinMagFilter(filters >> 20 & 1);
-    desc.minFilter = MTLSamplerMinMagFilter(filters >> 22 & 1);
-    desc.mipFilter = MTLSamplerMipFilter(filters >> 26 & 3);
-    desc.lodMinClamp = (lod & 4095) / 256.f;
-    desc.lodMaxClamp = (lod >> 12 & 4095) / 256.f;
-    if (filters & (10u << 20)) {
-        desc.maxAnisotropy = 1u << std::min(4u, modes >> 9 & 7);
+    desc.sAddressMode = addressMode(sampler.address[0]);
+    desc.tAddressMode = addressMode(sampler.address[1]);
+    desc.rAddressMode = addressMode(sampler.address[2]);
+    desc.magFilter = MTLSamplerMinMagFilter(filter >> 2 & 1);
+    desc.minFilter = MTLSamplerMinMagFilter(filter >> 4 & 1);
+    desc.mipFilter = MTLSamplerMipFilter(1 + (filter & 1));
+    if (filter & 256) {
+        samplerReduction(device, desc, 1 + ((filter >> 7) & 1));
     }
-    if ((border >> 30) == 3) {
-        throw Error("custom sampler border");
+    desc.lodMinClamp = sampler.minLod;
+    desc.lodMaxClamp = sampler.maxLod;
+    if (filter & 64) {
+        desc.maxAnisotropy = sampler.anisotropy;
     }
-    desc.borderColor = MTLSamplerBorderColor(border >> 30);
+    if (comparison) {
+        desc.compareFunction = MTLCompareFunction(index(sampler.comparison, 8));
+    }
+    desc.borderColor = MTLSamplerBorderColor(sampler.border);
     auto state = [device newSamplerStateWithDescriptor:desc];
     if (!state) {
         throw Error("cannot create sampler");
     }
     return state;
+}
+static std::vector<id<MTLSamplerState>> staticSamplers(id<MTLDevice> device,
+                                                       const shader::MetalProgram& program) {
+    std::vector<id<MTLSamplerState>> states;
+    states.reserve(program.samplers.size());
+    for (auto& words : program.samplers) {
+        bool compare = (program.comparisonSamplers >> states.size()) & 1u;
+        states.push_back(samplerState(device, words, compare));
+    }
+    return states;
 }
 ComputePipeline::ComputePipeline(id<MTLDevice> device, const Pipeline& pipeline, Events* events,
                                  uint64_t frame) {
@@ -155,9 +264,7 @@ ComputePipeline::ComputePipeline(id<MTLDevice> device, const Pipeline& pipeline,
         state.threadExecutionWidth != 32) {
         throw Error("unsupported compute group");
     }
-    for (auto& words : translated.samplers) {
-        samplers.push_back(samplerState(device, words));
-    }
+    samplers = staticSamplers(device, translated);
     group = MTLSizeMake(t[0], t[1], t[2]);
 }
 void RenderPipeline::compile(id<MTLDevice> device, const shader::Program& stage) {
@@ -173,7 +280,8 @@ void RenderPipeline::compile(id<MTLDevice> device, const shader::Program& stage)
     }
     program = mesh ? shader::computeProgram(stage, values)
                    : shader::metalProgram(stage.stage, values, stage.roots, stage.pixelAddress,
-                                          stage.attributes, stage.pixelInputs);
+                                          stage.attributes, stage.pixelInputs, stage.depthControl,
+                                          shader::earlyDepthEnabled());
     auto options = [MTLCompileOptions new];
     options.mathMode = MTLMathModeSafe;
     NSError* failure = nil;
@@ -196,9 +304,8 @@ RenderPipeline::RenderPipeline(id<MTLDevice> device, const Pipeline& pipeline, E
             compile(device, part.program);
         }
     }
-    for (auto& words : translated_[1].samplers) {
-        samplers_.push_back(samplerState(device, words));
-    }
+    geometrySamplers_ = staticSamplers(device, translated_[0]);
+    samplers_ = staticSamplers(device, translated_[1]);
     if (!libraries_[0] || (translated_[1].attributes & ~translated_[0].parameters)) {
         throw Error("unmatched raster stages");
     }
@@ -259,6 +366,13 @@ void RenderPipeline::bind(id<MTLRenderCommandEncoder> enc, const GraphicsSetting
     auto& p = settings.raster;
     for (size_t i = 0; i < samplers_.size(); i++) {
         [enc setFragmentSamplerState:samplers_[i] atIndex:i];
+    }
+    for (size_t i = 0; i < geometrySamplers_.size(); i++) {
+        if (meshThreads_) {
+            [enc setMeshSamplerState:geometrySamplers_[i] atIndex:i];
+        } else {
+            [enc setVertexSamplerState:geometrySamplers_[i] atIndex:i];
+        }
     }
     [enc setDepthStencilState:depth_];
     [enc setCullMode:MTLCullMode(p[1] ? index(p[1], 3) : 0)];

@@ -6,6 +6,8 @@
 #import <Metal/Metal.h>
 #include <map>
 namespace martini::xbox {
+id<MTLSamplerState> heapSampler(id<MTLDevice> device, const std::array<uint32_t, 30>& words,
+                                bool console, bool comparison, bool argumentBuffer);
 struct RenderVariant {
     std::array<MTLPixelFormat, 8> colors{};
     MTLPixelFormat depth = MTLPixelFormatInvalid, stencil = MTLPixelFormatInvalid;
@@ -24,7 +26,7 @@ class RenderPipeline {
     std::map<RenderVariant, id<MTLRenderPipelineState>> states_;
     std::array<id<MTLLibrary>, 2> libraries_{};
     std::array<shader::MetalProgram, 2> translated_;
-    std::vector<id<MTLSamplerState>> samplers_;
+    std::vector<id<MTLSamplerState>> samplers_, geometrySamplers_;
     id<MTLDepthStencilState> depth_ = nil;
     unsigned meshThreads_ = 0;
     void compile(id<MTLDevice> device, const shader::Program& stage);
