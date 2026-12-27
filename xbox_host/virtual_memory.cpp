@@ -1,3 +1,4 @@
+#include "xbox_host/game_runtime.hpp"
 #include "xbox_host/import_dispatch.hpp"
 #include "xbox_host/thread_environment.hpp"
 
@@ -91,7 +92,7 @@ class VirtualMemory {
     }
     uint64_t create(uint64_t at, uint64_t size, unsigned kind, uint64_t flags, unsigned access) {
         auto alignment = (kind & 0x20400000) == 0x20000000 ? large : granule;
-        auto bits = (flags >> 12) & 7;
+        auto bits = (flags & 4) ? 0 : (flags >> 12) & 7;
         auto limit = 1ULL << (bits ? 47 - bits : 40);
         mach_vm_address_t ptr = at ? at : 1ULL << 32;
         if (at % granule || size > limit) {
@@ -243,9 +244,17 @@ class VirtualMemory {
         return sizeof(Basic);
     }
 
-    // Series S title budget. Physical pages have one backing address, and
-    // mappings below are shared Mach aliases rather than copies of that data.
-    static constexpr uint64_t titleBytes = 7776ULL << 20;
+    struct Budget {
+        uint64_t standard, optimal;
+        uint64_t total() const {
+            return standard + optimal;
+        }
+    };
+    static Budget titleBudget() {
+        auto console = ThreadEnvironment::currentHost().runtime().console();
+        return console == GameRuntime::Console::seriesX ? Budget{3584ULL << 20, 10ULL << 30}
+                                                        : Budget{7776ULL << 20, 0};
+    }
     // A guest physical page number is a 4 KiB frame number, even though
     // mappings have 64 KiB granularity. Low bits are not an allocation index.
     static constexpr uint64_t frames = granule >> 12;
@@ -285,6 +294,7 @@ class VirtualMemory {
         }
         // Match the reference's guest-visible budget. Actual process footprint
         // comes from task_info, never this console compatibility structure.
+        auto titleBytes = titleBudget().total();
         *status = {64,
                    25,
                    titleBytes,
@@ -302,10 +312,10 @@ class VirtualMemory {
         uint64_t optimalLimit, optimalUsed, toolsOptimalLimit, toolsOptimalUsed;
         uint32_t kernelUsed, kernelLimit;
     };
-    static_assert(sizeof(WorkingSet) == 80);
+    static_assert(sizeof(WorkingSet) == 80 && offsetof(WorkingSet, optimalLimit) == 0x28);
     static uint32_t workingSet(uint32_t, WorkingSet* out) {
         if (!out) {
-            return fail(87);
+            return 0;
         }
         task_vm_info_data_t info{};
         mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
@@ -316,9 +326,10 @@ class VirtualMemory {
         auto& self = current();
         std::scoped_lock guard(self.lock_);
         *out = {};
-        out->titleLimit = titleBytes - self.transferred_;
+        auto budget = titleBudget();
+        out->titleLimit = budget.total() - self.transferred_;
         out->titleUsed = info.phys_footprint;
-        out->pageCount = uint32_t(self.pages_.size());
+        out->optimalLimit = budget.optimal;
         return 1;
     }
     static uint32_t transfer(unsigned direction, uint64_t bytes) {
@@ -327,8 +338,8 @@ class VirtualMemory {
         }
         auto& self = current();
         std::scoped_lock guard(self.lock_);
-        if (direction || bytes > titleBytes - self.transferred_) {
-            return fail(87);
+        if (direction || bytes > titleBudget().standard - self.transferred_) {
+            return 0;
         }
         self.transferred_ += (bytes + large - 1) & ~(large - 1);
         return 1;
@@ -715,7 +726,7 @@ class VirtualMemory {
         auto& self = current();
         std::scoped_lock guard(self.lock_);
         const auto n = *count;
-        if (n > (titleBytes - self.transferred_) / granule ||
+        if (n > (titleBudget().total() - self.transferred_) / granule ||
             n > self.recycled_.size() + ((1ULL << 25) - self.firstUnused_) / frames) {
             *count = 0;
             return fail(8);
@@ -803,7 +814,7 @@ class VirtualMemory {
     }
     static bool mapPages(uint64_t base, const uint64_t* addresses, uint64_t n,
                          const uint64_t* ids) {
-        if (!n || n > titleBytes / granule || base >= 1ULL << 47) {
+        if (!n || n > titleBudget().total() / granule || base >= 1ULL << 47) {
             return false;
         }
         auto& self = current();
@@ -833,6 +844,18 @@ class VirtualMemory {
     }
 
   public:
+    static uint64_t graphics(size_t size, size_t alignment, bool low) {
+        // arm64 macOS reserves the first 4 GiB. Keep requests for the low
+        // address space in the same 40-bit range as the reference host.
+        if (!low && alignment > large) {
+            return 0;
+        }
+        auto kind = reserve | commit | (alignment > granule && !low ? 0x20000000u : 0u);
+        return allocate(0, size, kind, low ? 7 : 3, 4);
+    }
+    static void freeGraphics(uint64_t at) {
+        free(at, 0, release);
+    }
     explicit VirtualMemory(Host& host) {
         pool_.configure(host.mapping());
         host.bind("D3D12ConfigureVirtualMemoryX", "i>w", configure);
@@ -859,6 +882,12 @@ class VirtualMemory {
         }
     }
 };
+uint64_t reserveGraphics(size_t size, size_t alignment, bool low) {
+    return VirtualMemory::graphics(size, alignment, low);
+}
+void releaseGraphics(uint64_t at) {
+    VirtualMemory::freeGraphics(at);
+}
 std::shared_ptr<VirtualMemory> bindMemory(Host& host) {
     return std::make_shared<VirtualMemory>(host);
 }

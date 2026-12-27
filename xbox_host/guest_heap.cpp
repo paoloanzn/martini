@@ -8,6 +8,8 @@
 #include <memory>
 
 namespace martini::xbox {
+uint64_t reserveGraphics(size_t size, size_t alignment, bool low);
+void releaseGraphics(uint64_t at);
 class GuestHeap {
     enum class Family { heap, aligned, local, graphics, xmem };
     struct Block {
@@ -114,16 +116,35 @@ class GuestHeap {
         return p ? guest_load(p + 8 * which, 64) : 0;
     }
     static uint64_t xDefault(size_t n, uint64_t attributes) {
-        if (attributes & (1ULL << 33)) {
-            return error(50);
-        }
         auto alignment = size_t(1) << ((attributes >> 24) & 31);
-        bool graphics = ((attributes >> 16) & 255) == 128;
-        if (graphics) {
-            alignment = alignment <= 65536 ? 65536 : std::max(alignment, size_t(1) << 21);
+        bool low = attributes & (1ULL << 33);
+        if (low || ((attributes >> 16) & 255) == 128) {
+            auto at = reserveGraphics(n, alignment, low);
+            if (at) {
+                auto& self = current();
+                std::scoped_lock guard(self.lock_);
+                self.live_.emplace(at, Block{{nullptr, &std::free}, n, Family::graphics});
+                return at;
+            }
+            if (low) {
+                return 0;
+            }
         }
-        return reserve(n, std::max(alignment, size_t(16)), 0,
-                       graphics ? Family::graphics : Family::xmem);
+        return xHeap(n, std::max<size_t>(16, alignment));
+    }
+    static uint64_t xHeap(size_t size, size_t alignment) {
+        void* raw = nullptr;
+        if (size > PTRDIFF_MAX - alignment || posix_memalign(&raw, alignment, size + alignment)) {
+            return error(8);
+        }
+        Block b{{raw, &std::free}, size, Family::xmem};
+        auto at = reinterpret_cast<uint64_t>(raw) + alignment;
+        guest_store(at - 16, 64, size + alignment);
+        guest_store(at - 8, 64, alignment);
+        auto& self = current();
+        std::scoped_lock guard(self.lock_);
+        self.live_.emplace(at, std::move(b));
+        return at;
     }
     static uint64_t xAlloc(size_t n, uint64_t attributes) {
         auto callback = hook(0);
@@ -134,8 +155,24 @@ class GuestHeap {
             callback, std::array<uint64_t, 2>{n, attributes});
         return result ? result->r[0] : error(87);
     }
-    static void xFreeDefault(uint64_t at, uint64_t attributes) {
-        release(at, ((attributes >> 16) & 255) == 128 ? Family::graphics : Family::xmem);
+    static void xFreeDefault(uint64_t at, uint64_t) {
+        if (!at) {
+            return;
+        }
+        auto& self = current();
+        std::unique_lock lock(self.lock_);
+        auto it = self.live_.find(at);
+        if (it == self.live_.end() ||
+            (it->second.family != Family::xmem && it->second.family != Family::graphics)) {
+            error(87);
+            return;
+        }
+        bool mapped = it->second.family == Family::graphics;
+        self.live_.erase(it);
+        lock.unlock();
+        if (mapped) {
+            releaseGraphics(at);
+        }
     }
     static void xFree(uint64_t at, uint64_t attributes) {
         auto callback = hook(1);

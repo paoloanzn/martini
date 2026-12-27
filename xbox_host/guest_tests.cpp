@@ -2,6 +2,7 @@
 #include "metal_graphics/descriptor_views.hpp"
 #include "metal_graphics/resource_footprints.hpp"
 #include "metal_graphics/root_signature.hpp"
+#include "xbox_host/game_runtime.hpp"
 #include "xbox_host/import_dispatch.hpp"
 
 #include <algorithm>
@@ -1784,6 +1785,51 @@ void testWindowsText() {
               std::u16string_view(wide) == u"abc",
           "secure copy truncation");
 }
+void testConsoleMemory() {
+    xbox::Image main;
+    main.size = 0x3000;
+    constexpr std::array names = {"XMemAllocDefault",   "XMemFreeDefault",
+                                  "XMemVirtualQuery",   "XMemGetWorkingSetStatistics",
+                                  "XMemTransferMemory", "XMemIsToolsMemAvailable"};
+    for (unsigned i = 0; i < names.size(); ++i) {
+        main.imports.push_back({"xmem.dll", names[i], 0x2100 + 8 * i});
+    }
+    xbox::Host host(main);
+    host.attach(imports);
+    check(host.link(main) == names.size(), "XMem default imports");
+    auto call = [&](unsigned i, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0) {
+        return host.invoke(imports[i].rva, std::array{a, b, c}).value().r[0];
+    };
+    constexpr uint64_t graphics = 128 << 16;
+    for (auto bits : {0, 4, 12, 16, 22}) {
+        auto alignment = 1ULL << std::max(bits, 4);
+        uint64_t attr = (bits << 24) | (bits == 22 ? graphics : 0);
+        auto p = call(0, 15, attr);
+        check(p && p % alignment == 0 && guest_load(p - 16, 64) == alignment + 15 &&
+                  guest_load(p - 8, 64) == alignment,
+              "XMem aligned allocation header");
+        call(1, p, attr);
+    }
+    for (uint64_t attr : std::array<uint64_t, 3>{graphics, graphics | (17 << 24), 1ULL << 33}) {
+        uint64_t info[8]{};
+        auto p = call(0, 55, attr);
+        auto alignment = (attr >> 24 & 31) ? 2 << 20 : 65536;
+        check(p >= (1ULL << 32) && p < (1ULL << 40) && !(p % alignment) && !guest_load(p, 64),
+              "XMem graphics address and contents");
+        auto query = [&]() { return call(2, 0, p, reinterpret_cast<uint64_t>(info)); };
+        check(query() && info[1] == p && info[6] == (attr >> 33 ? 7 : 3), "XMem virtual flags");
+        call(1, p, attr & ~graphics);
+        check(query() && !info[1], "XMem reservation release");
+    }
+    host.runtime().console(xbox::GameRuntime::Console::seriesX);
+    uint64_t stats[10]{};
+    auto read = [&]() { return call(3, 0x20000001, reinterpret_cast<uint64_t>(stats)); };
+    check(!call(5) && read() && stats[0] == (13824ULL << 20) && stats[5] == (10ULL << 30),
+          "Series X standard and GPU-optimal budgets");
+    check(call(4, 2, 0) && !call(4, 2, 1) && !call(4, 0, UINT64_MAX) &&
+              call(4, 0, (3584ULL << 20) - 1) && !call(4, 0, 1) && read() && stats[0] == stats[5],
+          "only transfer standard memory in whole 2 MiB pages");
+}
 void testHeap() {
     xbox::Image main;
     main.size = 0x3000;
@@ -2971,6 +3017,7 @@ int main(int argc, char** argv) {
         testHostStartup();
         testWorker();
         testCallbacks();
+        testConsoleMemory();
         testHeap();
         testWindowsText();
         testStartup();
