@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <set>
 
 namespace martini::xbox {
 namespace {
@@ -24,6 +25,7 @@ struct Block {
 class AudioProcessor {
     Host& host_;
     std::mutex lock_;
+    const std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
     std::map<uint64_t, Block> live_;
     std::map<uint32_t, uint64_t> bases_;
     std::map<uint32_t, uint32_t> free_{{65536, UINT32_MAX}};
@@ -128,7 +130,8 @@ class AudioProcessor {
         }
         --it;
         auto offset = address - it->first;
-        return offset + size <= live_.at(it->second).size ? it->second + offset : 0;
+        auto bytes = live_.at(it->second).size;
+        return offset <= bytes && size <= bytes - offset ? it->second + offset : 0;
     }
     static uint32_t createShape(void* bytes) {
         if (!bytes) {
@@ -177,6 +180,7 @@ class AudioProcessor {
     static_assert(sizeof(Message) == 28);
     struct Port {
         uint64_t* methods;
+        std::chrono::steady_clock::time_point start;
         bool connected = false;
         uint32_t mask = 0, capacity = 0, dropped = 0;
         std::deque<Message> messages;
@@ -190,15 +194,18 @@ class AudioProcessor {
                 }
                 return;
             }
-            messages.push_back({type, std::exchange(dropped, 0), uint32_t(time() / 1000), data});
-        }
-        static uint64_t time() {
-            return std::chrono::duration_cast<std::chrono::nanoseconds>(
-                       std::chrono::steady_clock::now().time_since_epoch())
-                .count();
+            auto elapsed = std::chrono::steady_clock::now() - start;
+            if (type == 16) {
+                // One ACP frame is 128 samples at 48 kHz.
+                using Frames = std::chrono::duration<uint64_t, std::ratio<1, 375>>;
+                data[3] = std::chrono::duration_cast<Frames>(elapsed).count();
+            }
+            auto usec = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+            messages.push_back({type, std::exchange(dropped, 0), uint32_t(usec), data});
         }
     };
     std::array<uint64_t, 6> methods_{};
+    std::set<uint32_t> reported_;
     std::map<Port*, std::unique_ptr<Port>> ports_;
     static uint32_t open(Port** out) {
         if (!out) {
@@ -208,6 +215,7 @@ class AudioProcessor {
         std::scoped_lock lock(self.lock_);
         auto port = std::make_unique<Port>();
         port->methods = self.methods_.data();
+        port->start = self.start_;
         *out = port.get();
         self.ports_[*out] = std::move(port);
         return 0;
@@ -230,6 +238,24 @@ class AudioProcessor {
         port->connected = false;
         return 0;
     }
+    void notify(uint32_t notification) {
+        auto address = resolve(notification, sizeof(uint32_t));
+        if (!address) {
+            return;
+        }
+        // A guest worker polls this word without taking the port lock. A packed
+        // destination may straddle an alignment boundary, but never a heap block.
+        if (address % alignof(uint32_t) == 0) {
+            std::atomic_ref(*reinterpret_cast<uint32_t*>(address))
+                .store(1, std::memory_order_release);
+        } else {
+            auto bytes = reinterpret_cast<volatile uint8_t*>(address);
+            bytes[3] = 0;
+            bytes[2] = 0;
+            bytes[1] = 0;
+            bytes[0] = 1;
+        }
+    }
     static uint32_t submit(Port* port, uint32_t command, uint64_t id, uint32_t, uint64_t data,
                            uint32_t notification) {
         auto& self = current();
@@ -246,21 +272,17 @@ class AudioProcessor {
             port->mask &= ~word(0);
             break;
         default:
-            if (self.host_.diagnostic()) {
-                std::fprintf(stderr, "missing audio command: %u\n", command);
+            // SHAPE commands without a software transform are still acknowledged.
+            if (self.host_.diagnostic() && self.reported_.insert(command).second) {
+                std::fprintf(stderr, "acknowledging unimplemented audio command: %u\n", command);
             }
-            return 0x80004001;
+            break;
         }
         if (id) {
-            port->post(16, {command, uint32_t(id), uint32_t(id >> 32),
-                            uint32_t(Port::time() / 1000 * 375 / 1000000)});
+            port->post(16, {command, uint32_t(id), uint32_t(id >> 32)});
         }
         if (notification) {
-            auto address = self.resolve(notification, 4);
-            if (!address) {
-                return invalid;
-            }
-            guest_store(address, 32, 1);
+            self.notify(notification);
         }
         return 0;
     }
