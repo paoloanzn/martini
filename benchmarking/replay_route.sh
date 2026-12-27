@@ -196,6 +196,8 @@ def candidate(label,start,diagnostic=False):
         # stop on the first unimplemented import to identify missing behavior.
         if not diagnostic: cmd.extend(['--unimplemented','zero'])
         env=dict(os.environ,MARTINI_KEYS=','.join(keys),BAREMETAL_TITLE_ASYNC='0')
+        # Match the Series S launcher: let the title supply typed shader stages.
+        env.setdefault('BAREMETAL_CONSOLE_PIPELINES','0')
         env.pop('MARTINI_FAILED_SHADER',None)
         env.pop('MARTINI_FAILED_BATCH',None)
         env.pop('MARTINI_FINAL_FRAME',None)

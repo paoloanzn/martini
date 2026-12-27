@@ -2498,9 +2498,40 @@ class GraphicsDevice {
         return desc ? d->data().device->makePipeline(desc->root, desc->codes, false, iid, out)
                     : invalid;
     }
+    // pipeline.rs and variant.rs: E_NOTIMPL tells the guest to retry with
+    // a stream whose stage descriptions distinguish mesh from vertex code.
+    static bool consolePipelines() {
+        static const auto* value = std::getenv("BAREMETAL_CONSOLE_PIPELINES");
+        static const bool enabled = !value || std::string_view(value) != "0";
+        return enabled;
+    }
+    static bool consoleCompute() {
+        static const bool enabled = consolePipelines() || [] {
+            auto* raw = std::getenv("BAREMETAL_CONSOLE_COMPUTE");
+            std::string_view value = raw ? raw : "";
+            constexpr auto space = " \t\n\r\f\v";
+            auto first = value.find_first_not_of(space);
+            if (first == value.npos) {
+                return false;
+            }
+            value = value.substr(first, value.find_last_not_of(space) - first + 1);
+            if (value.front() == '-' || value.front() == '+') {
+                value.remove_prefix(1);
+            }
+            if (value.empty() || value.find_first_not_of("0123456789") != value.npos) {
+                std::fputs("BAREMETAL_CONSOLE_COMPUTE: expected 1 or 0, keeping off\n", stderr);
+                return false;
+            }
+            return value.find_first_not_of('0') != value.npos;
+        }();
+        return enabled;
+    }
     using StateRecord = std::array<uint32_t, 83>;
     static uint32_t variant(Object* device, Object* base, uint32_t count,
                             const StateRecord* records, const Iid* iid, Object** out) {
+        if (!consolePipelines()) {
+            return 0x80004001;
+        }
         if (!out || !iid || !records || count > 8) {
             return invalid;
         }
@@ -2607,6 +2638,9 @@ class GraphicsDevice {
     };
     static uint32_t computePieces(Object* d, const ComputePieces* desc, const Iid* iid,
                                   Object** out) {
+        if (!consoleCompute()) {
+            return 0x80004001;
+        }
         if (!desc) {
             return invalid;
         }
@@ -2648,6 +2682,9 @@ class GraphicsDevice {
     }
     static uint32_t graphicsPieces(Object* d, const GraphicsPieces* desc, const Iid* iid,
                                    Object** out) {
+        if (!consolePipelines()) {
+            return 0x80004001;
+        }
         if (!desc) {
             return invalid;
         }
