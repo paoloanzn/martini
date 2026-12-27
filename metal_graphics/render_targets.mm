@@ -715,6 +715,11 @@ static bool coversTarget(const std::vector<TargetRect>& rects, id<MTLTexture> te
     }
     return true;
 }
+bool ClearTarget::covers(id<MTLTexture> texture) const {
+    unsigned level = texture.textureType == MTLTextureType3D ? view.level : 0;
+    return texture && (texture.usage & MTLTextureUsageRenderTarget) &&
+           coversTarget(rects, texture, level);
+}
 EncoderOrder::EncoderOrder(id<MTLDevice> device) : device_(device) {
     static const auto* waves = std::getenv("BAREMETAL_FENCE_ON_BARRIER");
     if (!waves || std::string_view(waves) != "1") {
@@ -755,14 +760,11 @@ void EncoderOrder::finish(id<MTLRenderCommandEncoder> encoder) {
 }
 bool ClearTarget::encode(id<MTLCommandBuffer> command, id<MTLTexture> texture,
                          EncoderOrder& order) const {
-    if (!texture || !(texture.usage & MTLTextureUsageRenderTarget)) {
+    if (!covers(texture)) {
         return false;
     }
     bool volume = texture.textureType == MTLTextureType3D;
     unsigned level = volume ? view.level : 0, first = volume ? view.first : 0;
-    if (!coversTarget(rects, texture, level)) {
-        return false;
-    }
     auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
     for (unsigned i = 0; i < view.count; ++i) {
         if (!flags) {

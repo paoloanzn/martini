@@ -850,23 +850,23 @@ struct ColdCompilation {
 template <class Desc, class Make> auto coldPipeline(Desc* d, PipelineArchive archive, Make make) {
     using State = decltype(make(MTLPipelineOptionNone, nullptr));
     auto job = std::make_shared<ColdCompilation>();
-    auto compile = dispatch_block_create_with_qos_class(DISPATCH_BLOCK_ENFORCE_QOS_CLASS,
-                                                        QOS_CLASS_DEFAULT, -15, ^{
-        @autoreleasepool {
-            NSError* __autoreleasing error = nil;
-            ++compilerClock.started;
-            compilerClock.advance(1);
-            job->result = make(MTLPipelineOptionNone, &error);
-            compilerClock.advance(-1);
-            if (job->result) {
-                archive.add(d);
-            } else {
-                job->failure = error.localizedDescription.UTF8String ?: "Metal pipeline";
-                rememberCrash(d.label, job->failure);
+    auto compile = dispatch_block_create_with_qos_class(
+        DISPATCH_BLOCK_ENFORCE_QOS_CLASS, QOS_CLASS_DEFAULT, -15, ^{
+            @autoreleasepool {
+                NSError* __autoreleasing error = nil;
+                ++compilerClock.started;
+                compilerClock.advance(1);
+                job->result = make(MTLPipelineOptionNone, &error);
+                compilerClock.advance(-1);
+                if (job->result) {
+                    archive.add(d);
+                } else {
+                    job->failure = error.localizedDescription.UTF8String ?: "Metal pipeline";
+                    rememberCrash(d.label, job->failure);
+                }
+                dispatch_semaphore_signal(job->done);
             }
-            dispatch_semaphore_signal(job->done);
-        }
-    });
+        });
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), compile);
     job->wait();
     return (State)job->result;
@@ -1023,8 +1023,9 @@ struct RasterStage {
     std::vector<id<MTLSamplerState>> samplers;
     unsigned meshThreads = 0;
 
-    RasterStage(id<MTLDevice> device, const shader::Program& stage,
-                const MetalShader& translation, bool dualSource = false) : program(*translation) {
+    RasterStage(id<MTLDevice> device, const shader::Program& stage, const MetalShader& translation,
+                bool dualSource = false)
+        : program(*translation) {
         bool mesh = stage.stage == shader::Program::ms;
         if (mesh) {
             meshThreads = stage.mesh.threads;
@@ -1049,6 +1050,12 @@ unsigned RenderPipeline::meshThreads() const {
 const shader::MetalProgram& RenderPipeline::stage(bool fragment) const {
     static const shader::MetalProgram empty{};
     return stages_[fragment] ? stages_[fragment]->program : empty;
+}
+std::span<const id<MTLSamplerState>> RenderPipeline::samplers(bool fragment) const {
+    if (auto& stage = stages_[fragment]) {
+        return stage->samplers;
+    }
+    return {};
 }
 // A linked result, including a refusal, belongs to exactly one pair. The
 // Metal library additionally depends on dual-source blend output remapping.
@@ -1232,7 +1239,8 @@ id<MTLRenderPipelineState> RenderPipeline::variant(id<MTLDevice> device,
     }
     Interval timer(events, Stage::pipeline, frame);
     checkRasterTargets(settings, variant);
-    tracePipeline(stageKey_, settings, variant, stage(false).globalMemory || stage(true).globalMemory);
+    tracePipeline(stageKey_, settings, variant,
+                  stage(false).globalMemory || stage(true).globalMemory);
     Passes passes;
     auto pixel = fragment(device, settings, variant);
     auto library = pixel ? pixel->library : nil;
@@ -1277,19 +1285,6 @@ id<MTLRenderPipelineState> RenderPipeline::variant(id<MTLDevice> device,
 }
 void RenderPipeline::bind(id<MTLRenderCommandEncoder> enc, const GraphicsSettings& settings) const {
     auto& p = settings.raster;
-    if (auto& fragment = stages_[1]) {
-        for (size_t i = 0; i < fragment->samplers.size(); i++) {
-            [enc setFragmentSamplerState:fragment->samplers[i] atIndex:i];
-        }
-    }
-    auto& samplers = stages_[0]->samplers;
-    for (size_t i = 0; i < samplers.size(); i++) {
-        if (meshThreads()) {
-            [enc setMeshSamplerState:samplers[i] atIndex:i];
-        } else {
-            [enc setVertexSamplerState:samplers[i] atIndex:i];
-        }
-    }
     [enc setDepthStencilState:depth_];
     [enc setCullMode:MTLCullMode(p[1] ? index(p[1], 3) : 0)];
     [enc setFrontFacingWinding:p[2] ? MTLWindingCounterClockwise : MTLWindingClockwise];
@@ -1787,7 +1782,7 @@ bool PipelineCompiler::makeAhead(const std::shared_ptr<const Pipeline>& pipeline
     std::shared_ptr<ComputePipeline> made;
     try {
         made = std::make_shared<ComputePipeline>(pool->device, *pipeline, pool->events.get(), 0,
-                                                  &pool->archive, threadCounts);
+                                                 &pool->archive, threadCounts);
     } catch (const std::exception& error) {
         if (archiveFlag("BAREMETAL_TRACE_WARM_FAILS")) {
             std::fprintf(stderr, "warm: compute pipeline %s failed before the title: %s\n",

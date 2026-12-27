@@ -3,10 +3,10 @@
 
 #include <array>
 #include <atomic>
-#include <functional>
-#include <map>
 #include <chrono>
 #include <filesystem>
+#include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -68,7 +68,16 @@ struct RetainedShaders {
 };
 // The stream selects the logical stage, even when two subobjects refer to the
 // same multi-program container. Keep it separate from the hardware stage.
-enum class ShaderStage : uint8_t { vertex, pixel, domain, hull, geometry, amplification, mesh, compute };
+enum class ShaderStage : uint8_t {
+    vertex,
+    pixel,
+    domain,
+    hull,
+    geometry,
+    amplification,
+    mesh,
+    compute
+};
 struct ShaderCode {
     ShaderStage stage;
     Bytecode code;
@@ -177,7 +186,8 @@ struct PipelineShader {
     mutable std::atomic_uintptr_t at = 0;
     mutable std::atomic_bool wanted = false;
     std::string_view name() const;
-    PipelineShader(ShaderStage selected, shader::Bytes bytes, ShaderDigest key, RetainedShaders files);
+    PipelineShader(ShaderStage selected, shader::Bytes bytes, ShaderDigest key,
+                   RetainedShaders files);
     ~PipelineShader();
     const shader::Program& program() const;
     using Source = std::shared_ptr<const std::vector<uint8_t>>;
@@ -204,8 +214,9 @@ struct PipelineShader {
     LinkedShaders nativeLinked(const PipelineShader* pixel) const;
     std::pair<bool, std::optional<LinkedShaders>> linkCached(const PipelineShader* pixel,
                                                              bool make) const;
-    std::optional<LinkedShaders> linkChanged(const PipelineShader* pixel,
-            const std::function<std::optional<std::vector<uint8_t>>(shader::Bytes)>& change) const;
+    std::optional<LinkedShaders> linkChanged(
+        const PipelineShader* pixel,
+        const std::function<std::optional<std::vector<uint8_t>>(shader::Bytes)>& change) const;
     void warm() const;
     static constexpr bool keepsTranslation(bool priority, bool disk, bool dumping) {
         return priority || !disk || dumping;
@@ -214,6 +225,7 @@ struct PipelineShader {
     // remain per pipeline and are never part of standalone stage identity.
     mutable std::once_flag compileRaster;
     mutable std::array<std::shared_ptr<const RasterStage>, 2> raster;
+
   private:
     const RetainedShaders files_;
     mutable TranslationSlot native_, rect_, threads_;
@@ -232,6 +244,7 @@ struct PipelineShader {
 class ShaderCache {
     std::mutex lock_;
     std::map<std::pair<ShaderStage, ShaderDigest>, ShaderRef> cache_;
+
   public:
     RetainedShaders files;
     ShaderRef load(ShaderCode source, bool inTitle = true);

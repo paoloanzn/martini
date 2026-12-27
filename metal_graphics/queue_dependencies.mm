@@ -7,17 +7,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <mach/mach_vm.h>
+#include <map>
+#include <objc/runtime.h>
 #include <pthread.h>
 #include <semaphore>
+#include <set>
+#include <sstream>
+#include <string_view>
+#include <sys/statvfs.h>
+#include <sys/sysctl.h>
 #include <system_error>
 #include <utility>
-#include <set>
-#include <objc/runtime.h>
-#include <sys/sysctl.h>
-#include <sstream>
-#include <sys/statvfs.h>
-#include <map>
-#include <string_view>
 
 // A command can outlive the guest queue and the device which recorded it.
 // Retain the counters and event in the handler, never the device or queue.
@@ -342,7 +342,8 @@ size_t MetalQueue::unfinished(uint64_t begin, uint64_t end) {
         return 0;
     }
     std::scoped_lock guard(flights->lock);
-    return std::distance(flights->unfinished.lower_bound(begin), flights->unfinished.lower_bound(end));
+    return std::distance(flights->unfinished.lower_bound(begin),
+                         flights->unfinished.lower_bound(end));
 }
 std::optional<double> MetalQueue::lastEnd(uint64_t begin, uint64_t end) {
     std::scoped_lock guard(flights->lock);

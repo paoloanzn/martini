@@ -154,6 +154,8 @@ class Host {
     void setDisplay(std::shared_ptr<PresentPlanes> presenter);
     void setTelemetry(std::shared_ptr<Events> events);
     std::array<uint64_t, 2> drawn() const;
+    // Metal render passes and compute encoders used so far.
+    std::array<uint64_t, 2> encoders() const;
     void observeStreamingFrame(uint64_t draws);
     void inputBoundary(bool start);
     enum class Unimplemented { trap, zero };

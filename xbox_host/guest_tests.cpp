@@ -1756,8 +1756,8 @@ void testPresentQueue(GuestObject queue, unsigned offset, uint64_t texture) {
         uint64_t token, count, resources, padding[5];
     };
     uint64_t resources[]{texture, texture};
-    Plane planes[] = {{11, 2, pointer(resources), {}}, {11, 1, pointer(resources), {}},
-                      {11, 1, 0, {}}};
+    Plane planes[] = {
+        {11, 2, pointer(resources), {}}, {11, 1, pointer(resources), {}}, {11, 1, 0, {}}};
     auto [presents, draws] = queue.host.drawn();
     check(draws && !queue(30 + offset, {3, pointer(planes), 0}), "present valid plane prefix");
     resources[1] = 0;
@@ -1846,6 +1846,71 @@ void testRectangle(GuestObject root, GuestObject queue, GuestObject fence, unsig
     }
     check(!l(2) && !a(2) && !t(2) && !dst(2) && !vertices(2) && !pipeline(2), "raster lifetime");
 }
+void verifySharedPass(const uint32_t* out, const uint32_t (&colors)[2]) {
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            bool first = x >= 1 && y >= 2 && x < 7 && y < 5;
+            auto expected = x >= 4 ? colors[1] : first ? colors[0] : 0xffff0000;
+            check(out[64 * y + x] == expected, "order inside a shared pass");
+        }
+    }
+}
+// Two draws with a barrier between them still belong in one pass, whose load
+// performs the clear. The later draw must win where they overlap.
+void testSharedPass(GuestObject root, GuestObject queue, GuestObject fence, unsigned n) {
+    auto dst = testBuffer(root, 3, 2048), vertices = testBuffer(root, 2),
+         pipeline = testRasterPipeline(root, 0);
+    uint64_t texture = 0, allocator = 0, list = 0;
+    uint32_t heap[] = {1, 0, 0, 1, 1};
+    xbox::ResourceDesc desc{3, 0, 8, 8, 1, 1, 28, 1, 0, 0, 1};
+    check(!root(27,
+                {pointer(heap), 0, pointer(&desc), 0, 0, pointer(&resourceId), pointer(&texture)}),
+          "shared pass target");
+    check(!root(9, {0, pointer(&allocatorId), pointer(&allocator)}) &&
+              !root(12, {1, 0, allocator, 0, pointer(&listId), pointer(&list)}),
+          "shared pass list");
+    GuestObject l{root.host, list}, a{root.host, allocator}, t{root.host, texture};
+    uint64_t view[16]{}, handle = pointer(view);
+    uint32_t rtv[] = {28, 4, 0, 0, 0, 0};
+    root(20, {texture, pointer(rtv), handle});
+    float blue[] = {0, 0, 1, 1}, viewport[] = {0, 0, 8, 8, 0, 1};
+    l(52, {handle, pointer(blue), 0, 0});
+    l(50, {1, pointer(&handle), 0, 0});
+    l(25, {pipeline.object});
+    l(20, {17});
+    l(21, {1, pointer(viewport)});
+    constexpr uint32_t colors[] = {0xff0000ff, 0xff00ff00};
+    int32_t scissors[][4] = {{1, 2, 7, 5}, {4, 0, 8, 8}};
+    uint32_t transition[8]{};
+    for (unsigned i = 0; i < 2; ++i) {
+        struct Vertex {
+            float x, y, z;
+            uint32_t rgba;
+        };
+        Vertex data[] = {{1, 1, 0, colors[i]}, {-1, 1, 0, colors[i]}, {-1, -1, 0, colors[i]}};
+        uint64_t buffer[] = {vertices(11) + 64 * i, sizeof(data) | (16ull << 32)};
+        std::memcpy(reinterpret_cast<void*>(buffer[0]), data, sizeof(data));
+        l(48, {0, 1, pointer(buffer)});
+        l(22, {1, pointer(scissors[i])});
+        l(12, {3, 1, 0, 0});
+        l(26, {1, pointer(transition)});
+    }
+    struct Location {
+        uint64_t obj, type;
+        xbox::PlacedFootprint footprint;
+    };
+    Location source{texture, 0, {0}}, dest{dst.object, 1, {0, 28, 8, 8, 1, 256}};
+    l(16, {pointer(&dest), 0, 0, 0, pointer(&source), 0});
+    check(!l(9), "shared pass recorded");
+    auto before = root.host.encoders();
+    queue(10, {1, pointer(&list)});
+    check(!queue(14 + n, {fence.object, 59}) && !fence(9, {59, 0}), "shared pass fence");
+    auto after = root.host.encoders();
+    check(after[0] == before[0] + 1 && after[1] == before[1], "one pass for two draws");
+    verifySharedPass(reinterpret_cast<uint32_t*>(dst(11)), colors);
+    check(!l(2) && !a(2) && !t(2) && !dst(2) && !vertices(2) && !pipeline(2),
+          "shared pass lifetime");
+}
 void testClearValues() {
     using xbox::clearByte;
     using xbox::ClearColor;
@@ -1910,11 +1975,13 @@ void testAttachments() {
           "Depth32 SRV");
     desc.format = 53;
     check(xbox::imageViewFormat(desc, 56, true) == 55 &&
-              xbox::imageViewFormat(desc, 56, false) == 55, "Depth16 SRV");
+              xbox::imageViewFormat(desc, 56, false) == 55,
+          "Depth16 SRV");
     desc.format = 118;
     check(xbox::imageViewFormat(desc, 119, true) == 118 &&
               xbox::imageViewFormat(desc, 120, false) == 120 &&
-              !xbox::imageViewFormat(desc, 120, true), "depth/stencil SRV planes");
+              !xbox::imageViewFormat(desc, 120, true),
+          "depth/stencil SRV planes");
 }
 void verifyClear(const unsigned char* out) {
     constexpr unsigned char expected[]{255, 0, 128, 255};
@@ -2024,11 +2091,18 @@ void testClear(GuestObject root, GuestObject queue, GuestObject fence, unsigned 
 }
 GuestObject testComputePipeline(GuestObject device) {
     constexpr GuestIid pipelineId{0x4c6ff624765a30f3, 0x45246248e9ac28a8};
-    uint32_t registers[] = {0, 0, 0, 8 | (8 << 16), 1 | (16 << 16), 3, 6 | (1 << 11)};
+    // Bit 20 of word 4 would ask for 32 lanes. The code below needs 64.
+    uint32_t registers[] = {0, 0, 0, 8 | (8 << 16), 1, 3, 6 | (1 << 11)};
     // Copy RGB from the tiled image. Source alpha from s2, a root constant,
-    // so descriptor reads alone cannot produce a passing readback.
-    uint32_t code[] = {0xf40c0200, 0xfa000000, 0xf40c0400, 0xfa000020, 0xf0001f08,
-                       0x00020200, 0x7e0a0202, 0xf0201f08, 0x00040200, 0xbf810000};
+    // so descriptor reads alone cannot produce a passing readback. Before it,
+    // three rounds count to max(1, y) in a loop that each half of the wave
+    // leaves at a different time, then add the count of the first lane. Alpha
+    // is zero in any lane whose sum v7 is not 3 * (max(1, y) + 1).
+    uint32_t code[] = {0xf40c0200, 0xfa000000, 0xf40c0400, 0xfa000020, 0x7e0e0280, 0xbe98047e,
+                       0xbe9a0383, 0x7e0c0280, 0x4a0c0c81, 0x7d820306, 0x87fe6a7e, 0xbf89fffc,
+                       0xbefe0418, 0x7e360506, 0x4a0e0d07, 0x4a0e0e1b, 0x811ac11a, 0xbf07801a,
+                       0xbf85fff4, 0x280c0281, 0x4a0c0c81, 0x160c0c83, 0x7d840f06, 0xf0001f08,
+                       0x00020200, 0x7e0a0202, 0x020a0a80, 0xf0201f08, 0x00040200, 0xbf810000};
     uint32_t metadata[30] = {0, 0,      std::size(code), 0, 0, 0, 0x41, 0x300, 0, 0,    0, 8, 0,
                              0, 0x41,   0x303,           8, 0, 0, 8,    0,     0, 0x41, 2, 0, 0,
                              0, 0x10201};
@@ -2100,6 +2174,17 @@ void dispatchRecords(GuestObject root, GuestObject list, GuestObject args, unsig
     list(59 + n, {sig, 1, args.object, 32, args.object, 8});
     check(!GuestObject{root.host, sig}(2), "recorded signature released");
 }
+// Which lanes are wrong tells a lane order, a wait and a binding fault apart.
+void verifyTiledCopy(const uint32_t* out, auto color) {
+    bool same = true;
+    for (unsigned i = 0; i < 64; ++i) {
+        same &= out[64 * (i / 8) + i % 8] == (color(i % 8, i / 8) | 0xff000000u);
+    }
+    for (unsigned i = 0; !same && i < 64; ++i) {
+        std::fprintf(stderr, "%08x%c", out[64 * (i / 8) + i % 8], i % 8 == 7 ? '\n' : ' ');
+    }
+    check(same, "tiled compute copy");
+}
 void testDispatch(GuestObject root, GuestObject queue, GuestObject fence, unsigned n) {
     auto dst = testBuffer(root, 3, 2048), pipeline = testComputePipeline(root);
     uint64_t texture = 0, allocator = 0, list = 0;
@@ -2147,14 +2232,12 @@ void testDispatch(GuestObject root, GuestObject queue, GuestObject fence, unsign
     Location source{texture, 0, {0}}, dest{dst.object, 1, {0, 28, 8, 8, 1, 256}};
     l(16, {pointer(&dest), 0, 0, 0, pointer(&source), 0});
     check(!l(9), "compute recorded");
+    auto encoders = root.host.encoders()[1];
     queue(10, {1, pointer(&list)});
     check(!queue(14 + n, {fence.object, 48}) && !fence(9, {48, 0}), "compute fence");
+    check(root.host.encoders()[1] == encoders + 1, "one encoder for filters and dispatches");
     auto* out = reinterpret_cast<uint32_t*>(dst(11));
-    for (unsigned y = 0; y < 8; y++) {
-        for (unsigned x = 0; x < 8; x++) {
-            check(out[64 * y + x] == (color(x, y) | 0xff000000u), "tiled compute copy");
-        }
-    }
+    verifyTiledCopy(out, color);
     // Reuse the recorded work, replacing its object UAV with a placed view
     // of the same memory. A private duplicate would leave the readback stale.
     std::ranges::fill(in, 0);
@@ -2379,8 +2462,7 @@ void testFirstBindBudget() {
     check(budget.left(6, 12'000'000'000) == 10s, "next frame budget");
     budget.spend(6, 12'100'000'000);
     check(budget.crashed() && budget.left(6, 12'100'000'001) == 0s, "compiler crash budget");
-    check(budget.left(7, 13'000'000'000, 20ms) == 20ms && !budget.crashed(),
-          "compiler recovery");
+    check(budget.left(7, 13'000'000'000, 20ms) == 20ms && !budget.crashed(), "compiler recovery");
     xbox::FirstBinds entries;
     entries.parse(" abcdef0123456789 \nabcdef0123456789\nnone\nnot-a-short-hash\n");
     check(entries.size() == 1 && entries.contains("abcdef0123456789"), "first bind parse");
@@ -2588,6 +2670,7 @@ void testMetalQueue(bool newer) {
     }
     check(call(3, {wake}), "close fence event");
     testResubmit(root, q, f, offset);
+    testSharedPass(root, q, f, offset);
     testStoppedFence(q, f, offset);
     check(!f(2) && !q(2), "guest queue release");
 }

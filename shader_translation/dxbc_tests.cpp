@@ -1,3 +1,4 @@
+#include "metal_graphics/render_targets.hpp"
 #include "shader_translation/control_flow.hpp"
 #include "shader_translation/dxbc.hpp"
 #include "shader_translation/instruction_operands.hpp"
@@ -7,6 +8,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <random>
+#include <set>
 #include <zlib.h>
 
 namespace {
@@ -399,6 +403,63 @@ void testLaneLoads() {
     auto crossed = wave32;
     crossed[7] += 16;
     rejects([&] { waterfall(crossed, 32); }, "misaligned lane descriptor loads");
+}
+size_t occurrences(std::string_view text, std::string_view part) {
+    size_t count = 0;
+    for (auto at = text.find(part); at != text.npos; at = text.find(part, at + part.size())) {
+        ++count;
+    }
+    return count;
+}
+void testLaneExchange() {
+    // v_cmp_gt_u32 vcc, 5, v0; s_and_saveexec; v_mov v1, v0; s_andn2_saveexec
+    // s4, s4; v_readfirstlane s2, v0; v_mov v2, s2.
+    constexpr std::array narrow = {0x7d880085u, 0xbe843c6au, 0x7e020300u, 0xbe843f04u,
+                                   0x7e040500u, 0x7e040202u, 0xbf810000u};
+    auto wide = narrow;
+    wide[1] = 0xbe84246a;
+    wide[3] = 0xbe842704;
+    auto one = waterfall(narrow, 32), two = waterfall(wide, 64);
+    // One SIMD group reads its own lanes. Two halves meet once per exchange:
+    // the compare and the read of the first lane.
+    check(one.source.contains("simd_ballot") && one.source.contains("simd_shuffle") &&
+          !occurrences(one.source, "threadgroup_barrier("));
+    check(occurrences(two.source, "threadgroup_barrier(") == 2);
+    for (auto& program : {one, two}) {
+        check(program.source.contains("rhs0&~old0"));
+    }
+}
+void testSeparateHalves() {
+    // Three rounds of a loop that lanes leave one by one at v_cmp_lt_u32 vcc,
+    // v6, v1, each followed by a read of the first lane.
+    std::vector<uint32_t> rounds = {0x7e0e0280, 0xbe98047e, 0xbe9a0383, 0x7e0c0280,
+                                    0x4a0c0c81, 0x7d820306, 0x87fe6a7e, 0xbf89fffc,
+                                    0xbefe0418, 0x7e360506, 0x4a0e0d07, 0x4a0e0e1b,
+                                    0x811ac11a, 0xbf07801a, 0xbf85fff4, 0xbf810000};
+    auto alone = waterfall(rounds, 64);
+    check(occurrences(alone.source, "threadgroup_barrier(") == 1 &&
+          alone.source.contains("if(s[126u+halfWave]!=0u)"));
+    // s_bcnt1_i32_b64 s28, vcc counts the lanes of both halves in the loop.
+    rounds.insert(rounds.begin() + 6, 0xbe9c106a);
+    rounds[8] -= 1;
+    rounds[15] -= 1;
+    auto joint = waterfall(rounds, 64);
+    check(occurrences(joint.source, "threadgroup_barrier(") == 2 &&
+          !joint.source.contains("if(s[126u+halfWave]!=0u)"));
+}
+void testSharedOrder() {
+    // ds_write_b32 v0, v1, two times; ds_read_b32 v2, v1.
+    std::vector<uint32_t> words = {0xd8340000, 0x00000100, 0xd8340004, 0x00000100,
+                                   0xd8d80000, 0x02000001, 0xbf810000};
+    auto barriers = [&](unsigned wave) {
+        auto source = waterfall(words, wave).source;
+        return std::pair(occurrences(source, "simdgroup_barrier("),
+                         occurrences(source, "threadgroup_barrier("));
+    };
+    check(barriers(32) == std::pair(1uz, 0uz) && barriers(64) == std::pair(0uz, 1uz));
+    // An s_barrier in the program says where the order matters.
+    words.insert(words.begin() + 4, 0xbf8a0000);
+    check(barriers(64) == std::pair(0uz, 1uz));
 }
 void testInferredHeaps() {
     // s9 is a declared constant, s10 the single undeclared address base.
@@ -811,6 +872,294 @@ void testNative() {
     rejects([&] { programs(part); }, "implausible XDAT entry count");
     check(programs({}).empty());
 }
+using Planner = martini::xbox::PassPlanner;
+// Runs guest work through the planner and records where each piece would sit in
+// a Metal command buffer, so any two pieces can be compared for a real order.
+struct PlannedFrame {
+    static constexpr unsigned images = 6, resources = 9;
+    std::array<char, resources> storage{};
+    // A read-only depth attachment can be sampled by the same draw.
+    enum Use { read = 1, write = 2, attachment = 4, sampled = 8 };
+    using Uses = std::array<uint8_t, resources>;
+    struct Place {
+        size_t encoder = 0, group = 0, index = 0;
+        Uses uses{};
+        size_t guest = 0, epoch = 0;
+    };
+    Planner planner;
+    std::vector<Place> places, compute, filters, pass;
+    std::map<unsigned, Place> clears;
+    size_t encoders = 0, passes = 0, group = 0, guest = 0, epoch = 0;
+    const void* image(unsigned i) const {
+        return &storage[i];
+    }
+    void close(std::vector<Place>& work) {
+        if (!work.empty()) {
+            ++encoders;
+        }
+        for (auto& place : work) {
+            place.encoder = encoders;
+            places.push_back(place);
+        }
+        work.clear();
+    }
+    void submit() {
+        close(compute);
+        close(filters);
+        passes += !pass.empty();
+        close(pass);
+        group = 0;
+    }
+    void encodeClears(const std::vector<unsigned>& ids) {
+        for (auto id : ids) {
+            std::vector work{clears.at(id)};
+            close(work);
+            ++passes;
+        }
+    }
+    void follow(const Planner::Step& step) {
+        if (step.submit) {
+            submit();
+        }
+        encodeClears(step.early);
+    }
+    Place place(const Uses& uses) {
+        return {0, 0, 0, uses, guest++, epoch};
+    }
+    void barrier() {
+        planner.barrier();
+        ++epoch;
+    }
+    void draw(const Planner::Targets& targets, const Planner::Access& access, const Uses& uses,
+              const Uses& arguments = {}) {
+        auto step = planner.draw(targets, access);
+        follow(step);
+        for (auto id : step.folded) {
+            auto clear = clears.at(id);
+            pass.push_back(clear);
+        }
+        auto work = place(uses);
+        if (arguments != Uses{}) {
+            filters.push_back(work);
+            filters.back().uses = arguments;
+        }
+        work.index = pass.size();
+        pass.push_back(work);
+    }
+    void dispatch(const Planner::Access& access, const Uses& uses) {
+        auto step = planner.dispatch(access);
+        follow(step);
+        group += step.begin;
+        auto work = place(uses);
+        work.group = group;
+        compute.push_back(work);
+    }
+    void clear(unsigned target, bool foldable) {
+        Uses uses{};
+        uses[target] = write | attachment;
+        auto work = place(uses);
+        auto id = unsigned(work.guest);
+        clears[id] = work;
+        // Odd images are depth targets.
+        planner.clear({id, image(target), image(target), target & 1, 1, foldable});
+    }
+    void serial(const Uses& uses) {
+        finish();
+        std::vector work{place(uses)};
+        close(work);
+    }
+    void finish() {
+        submit();
+        planner.submitted();
+        encodeClears(planner.takeClears());
+    }
+    static bool conflict(uint8_t a, uint8_t b) {
+        return a && b && ((a | b) & write);
+    }
+    static bool raster(uint8_t a, uint8_t b) {
+        return (a & b & attachment) && !((a | b) & sampled);
+    }
+    static bool ordered(const Place& a, const Place& b, bool attachments) {
+        if (a.encoder != b.encoder) {
+            return a.encoder < b.encoder;
+        }
+        return a.group < b.group || (attachments && a.index <= b.index);
+    }
+    bool sound() const {
+        for (auto& a : places) {
+            for (auto& b : places) {
+                for (unsigned i = 0; a.guest < b.guest && i < resources; ++i) {
+                    if (conflict(a.uses[i], b.uses[i]) &&
+                        !ordered(a, b, raster(a.uses[i], b.uses[i]))) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+};
+// A random but legal D3D12 stream. The generator knows every resource that the
+// work touches; the planner learns only what a real encoder can see.
+struct RandomFrame {
+    PlannedFrame frame;
+    std::mt19937 random;
+    std::shared_ptr<Planner::Table> table = std::make_shared<Planner::Table>();
+    std::array<uint8_t, PlannedFrame::resources> since{};
+    using Uses = PlannedFrame::Uses;
+    explicit RandomFrame(unsigned seed) : random(seed) {}
+    unsigned pick(unsigned n) {
+        return unsigned(random() % n);
+    }
+    // The title must separate conflicting uses, but attachments of successive
+    // draws and clears need nothing between them.
+    void synchronize(const Uses& uses) {
+        bool hazard = !pick(12);
+        for (unsigned i = 0; i < uses.size(); ++i) {
+            hazard |= PlannedFrame::conflict(since[i], uses[i]) &&
+                      !PlannedFrame::raster(since[i], uses[i]);
+        }
+        if (hazard) {
+            frame.barrier();
+            since = {};
+        }
+        for (unsigned i = 0; i < uses.size(); ++i) {
+            // One plain use makes the attachment order no longer sufficient.
+            auto both = uint8_t(since[i] | uses[i]);
+            bool mixed = since[i] && uses[i] && ((since[i] ^ uses[i]) & PlannedFrame::attachment);
+            since[i] = mixed ? uint8_t(both & ~PlannedFrame::attachment) : both;
+        }
+    }
+    // Half of the images are reached by an index computed on the GPU.
+    void expose(Planner::Access& access, Planner::Texture image, bool indexed) {
+        if (indexed) {
+            table->insert(image);
+            access.tables = {table};
+        } else {
+            access.textures.push_back(image);
+        }
+    }
+    Planner::Access access(Uses& uses) {
+        Planner::Access result;
+        for (unsigned i = 0; i < uses.size(); ++i) {
+            if ((uses[i] & PlannedFrame::write) || pick(4)) {
+                continue;
+            }
+            bool stores = !uses[i] && !pick(6);
+            uses[i] |= uses[i]  ? PlannedFrame::sampled
+                       : stores ? PlannedFrame::write
+                                : PlannedFrame::read;
+            result.stores |= stores;
+            if (i < PlannedFrame::images) {
+                expose(result, frame.image(i), !stores && pick(2));
+            }
+        }
+        return result;
+    }
+    void draw() {
+        Uses uses{}, arguments{};
+        Planner::Targets targets;
+        targets.whole = pick(8);
+        targets.layers = targets.samples = 1;
+        auto first = pick(2) * 2;
+        for (unsigned i = 0; i < 2; ++i) {
+            auto image = first + i;
+            bool written = !i || pick(3);
+            auto slot = i ? Planner::depthSlot : 0;
+            targets.slots[slot] = {frame.image(image), frame.image(image), written};
+            uses[image] =
+                PlannedFrame::attachment | (written ? PlannedFrame::write : PlannedFrame::read);
+        }
+        auto reads = access(uses);
+        if (!pick(3)) {
+            arguments[PlannedFrame::images + pick(3)] = PlannedFrame::read;
+        }
+        auto all = uses;
+        for (unsigned i = 0; i < all.size(); ++i) {
+            all[i] |= arguments[i];
+        }
+        synchronize(all);
+        frame.draw(targets, reads, uses, arguments);
+    }
+    void step() {
+        auto kind = pick(16);
+        Uses uses{};
+        if (kind < 8) {
+            draw();
+        } else if (kind < 12) {
+            auto reads = access(uses);
+            synchronize(uses);
+            frame.dispatch(reads, uses);
+        } else if (kind < 15) {
+            auto target = pick(4);
+            uses[target] = PlannedFrame::write | PlannedFrame::attachment;
+            synchronize(uses);
+            frame.clear(target, pick(4));
+        } else {
+            access(uses);
+            synchronize(uses);
+            frame.serial(uses);
+        }
+    }
+};
+void testPassOrder() {
+    size_t work = 0, encoders = 0;
+    for (unsigned seed = 0; seed < 4000; ++seed) {
+        RandomFrame random(seed);
+        for (unsigned i = 0; i < 40; ++i) {
+            random.step();
+        }
+        random.frame.finish();
+        check(random.frame.sound());
+        work += random.frame.guest;
+        encoders += random.frame.encoders;
+    }
+    check(encoders < work);
+}
+Planner::Targets sceneTargets(const PlannedFrame& frame, bool depth) {
+    Planner::Targets targets;
+    targets.whole = true;
+    targets.layers = targets.samples = 1;
+    targets.slots[0] = {frame.image(0), frame.image(0), true};
+    targets.slots[Planner::depthSlot] = {frame.image(1), frame.image(1), depth};
+    return targets;
+}
+void testPassGroups() {
+    // Clears become load actions, and barriers alone do not split a pass.
+    PlannedFrame scene;
+    auto targets = sceneTargets(scene, true);
+    scene.clear(0, true);
+    scene.clear(1, true);
+    for (unsigned i = 0; i < 100; ++i) {
+        scene.barrier();
+        scene.draw(targets, {{scene.image(3)}}, {});
+    }
+    // A dispatch with no barrier runs beside the ones before it, ahead of the
+    // pass that is still open only if nothing separates them.
+    scene.finish();
+    check(scene.passes == 1);
+    PlannedFrame mixed;
+    mixed.dispatch({}, {});
+    mixed.dispatch({}, {});
+    check(mixed.group == 0);
+    mixed.barrier();
+    mixed.dispatch({}, {});
+    check(mixed.group == 1);
+    mixed.draw(targets, {}, {});
+    mixed.dispatch({}, {});
+    mixed.draw(targets, {}, {});
+    mixed.finish();
+    check(mixed.passes == 1);
+    // Sampling a target needs the tiles stored, with or without a barrier.
+    PlannedFrame feedback;
+    auto fixed = sceneTargets(feedback, false), writes = sceneTargets(feedback, true);
+    feedback.draw(fixed, {{feedback.image(1)}}, {});
+    feedback.draw(fixed, {{feedback.image(1)}}, {});
+    feedback.draw(writes, {}, {});
+    feedback.draw(writes, {{feedback.image(0)}}, {});
+    feedback.finish();
+    check(feedback.passes == 3);
+}
 } // namespace
 int main() {
     try {
@@ -835,6 +1184,9 @@ int main() {
         testDescriptorCarry();
         testInferredHeaps();
         testLaneLoads();
+        testLaneExchange();
+        testSeparateHalves();
+        testSharedOrder();
         testDoubleSums();
         testBuiltMemory();
         testImplicitTable();
@@ -847,6 +1199,8 @@ int main() {
         testOperands();
         testFlow();
         testRegisterValues();
+        testPassGroups();
+        testPassOrder();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
