@@ -449,9 +449,15 @@ class VirtualMemory {
         struct Watch {
             Time since = Clock::now();
             uint64_t calls = 0, pictures = 0, draws = 0;
-            bool starved(Time now, uint64_t count, uint64_t frameCount, uint64_t total, bool full) {
+            bool starved(Time now, uint64_t count, uint64_t frameCount, uint64_t total, bool full,
+                         bool exhausted) {
                 auto average = (total - draws) / std::max<uint64_t>(1, frameCount - pictures);
-                bool waiting = full && count == calls && average >= 50 && average < 2000;
+                // A fixed budget keeps the reference's map/menu rule. In a growable
+                // pool a worker can exhaust every page before the first world draw.
+                // The next scatter then cannot happen until the budget grows.
+                bool loading = exhausted && frameCount != pictures && average < 50;
+                bool waiting =
+                    full && count == calls && (loading || (average >= 50 && average < 2000));
                 calls = count;
                 pictures = frameCount;
                 draws = total;
@@ -710,9 +716,10 @@ class VirtualMemory {
             reportIdlePool(host, seen);
             bool full = guest_load(host.address(refused), 8) &&
                         guest_load(host.address(used), 64) / granule + 2 * step > pages;
+            bool exhausted = pages < maximum && !guest_load(host.address(freeList + 8), 32);
             if (seen.starved(Clock::now(), calls.load(std::memory_order_relaxed),
                              pictures.load(std::memory_order_relaxed),
-                             draws.load(std::memory_order_relaxed), full)) {
+                             draws.load(std::memory_order_relaxed), full, exhausted)) {
                 if (pages >= limit) {
                     return false;
                 }

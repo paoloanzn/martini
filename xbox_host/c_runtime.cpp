@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <format>
 #include <numeric>
 #include <strings.h>
 #include <sys/time.h>
@@ -292,6 +293,297 @@ template <bool local> int64_t timestamp(Calendar* date) {
     *date = guestDate(fields);
     return seconds;
 }
+// TimeNames and TimeData use the guest UCRT layout from host_posix/ucrt/time.rs.
+// A single allocation owns the header and both sets of NUL-terminated strings.
+constexpr std::array<std::string_view, 43> names = {
+    "Sun",     "Mon",      "Tue",      "Wed",       "Thu",      "Fri",      "Sat",
+    "Sunday",  "Monday",   "Tuesday",  "Wednesday", "Thursday", "Friday",   "Saturday",
+    "Jan",     "Feb",      "Mar",      "Apr",       "May",      "Jun",      "Jul",
+    "Aug",     "Sep",      "Oct",      "Nov",       "Dec",      "January",  "February",
+    "March",   "April",    "May",      "June",      "July",     "August",   "September",
+    "October", "November", "December", "AM",        "PM",       "MM/dd/yy", "dddd, MMMM dd, yyyy",
+    "HH:mm:ss"};
+template <typename C> using TimeNames = std::array<const C*, names.size()>;
+struct TimeData {
+    TimeNames<char> narrow;
+    int32_t calendar, refs;
+    TimeNames<char16_t> wide;
+    const char16_t* locale;
+};
+static_assert(sizeof(TimeData) == 704);
+template <typename C> C* packNames(TimeNames<C>& result, C* dst) {
+    for (size_t n = 0; n < names.size(); n++) {
+        result[n] = dst;
+        dst = std::copy(names[n].begin(), names[n].end(), dst);
+        *dst++ = 0;
+    }
+    return dst;
+}
+TimeData* timeData() {
+    size_t total = 0;
+    for (auto n : names) {
+        total += n.size() + 1;
+    }
+    auto* p = static_cast<TimeData*>(std::malloc(sizeof(TimeData) + 3 * total));
+    if (!p) {
+        return nullptr;
+    }
+    p->calendar = 1;
+    p->refs = 0;
+    p->locale = nullptr;
+    auto* end = packNames(p->wide, reinterpret_cast<char16_t*>(p + 1));
+    packNames(p->narrow, reinterpret_cast<char*>(end));
+    return p;
+}
+template <typename C, bool months> C* nameList() {
+    constexpr size_t first = months ? 14 : 0, count = months ? 12 : 7;
+    std::string text;
+    for (size_t i = first; i < first + count; i++) {
+        text += ':';
+        text += names[i];
+        text += ':';
+        text += names[i + count];
+    }
+    auto* out = static_cast<C*>(std::malloc((text.size() + 1) * sizeof(C)));
+    if (out) {
+        std::copy_n(text.c_str(), text.size() + 1, out);
+    }
+    return out;
+}
+int ftime64(uint8_t* out) {
+    if (!out) {
+        return guestErrno = 22;
+    }
+    timeval stamp{};
+    gettimeofday(&stamp, nullptr);
+    tm local{};
+    localtime_r(&stamp.tv_sec, &local);
+    int16_t tail[] = {int16_t(stamp.tv_usec / 1000), int16_t(-local.tm_gmtoff / 60),
+                      int16_t(local.tm_isdst > 0)};
+    std::memcpy(out, &stamp.tv_sec, 8);
+    std::memcpy(out + 8, tail, sizeof tail);
+    return 0;
+}
+bool validDate(const Calendar& t) {
+    auto in = [](int x, int low, int high) { return x >= low && x <= high; };
+    return in(t.sec, 0, 60) && in(t.min, 0, 59) && in(t.hour, 0, 23) && in(t.day, 1, 31) &&
+           in(t.month, 0, 11) && in(t.year, -1900, INT_MAX - 1901) && in(t.weekday, 0, 6) &&
+           in(t.yearday, 0, 365);
+}
+template <typename C> struct DateWriter {
+    const Calendar& t;
+    const TimeNames<C>& symbols;
+    std::basic_string<C> out{};
+    void ascii(std::string_view value) {
+        out.append(value.begin(), value.end());
+    }
+    void number(int n, int width) {
+        ascii(std::format("{:0{}}", n, width));
+    }
+    void picture(C c, int count) {
+        if (c == 'd' && (count == 3 || count == 4)) {
+            out += symbols[(count == 3 ? 0 : 7) + t.weekday];
+            return;
+        }
+        if (c == 'M' && (count == 3 || count == 4)) {
+            out += symbols[(count == 3 ? 14 : 26) + t.month];
+            return;
+        }
+        if (c == 'y' && count <= 5) {
+            number((t.year + 1900) % (count <= 2 ? 100 : INT_MAX), count);
+            return;
+        }
+        if (count > 2) {
+            out.append(count, c);
+            return;
+        }
+        shortPicture(c, count);
+    }
+    void shortPicture(C c, int count) {
+        switch (c) {
+        case 'd':
+            return number(t.day, count);
+        case 'M':
+            return number(t.month + 1, count);
+        case 'H':
+            return number(t.hour, count);
+        case 'h':
+            return number((t.hour + 11) % 12 + 1, count);
+        case 'm':
+            return number(t.min, count);
+        case 's':
+            return number(t.sec, count);
+        case 't':
+            out.append(std::basic_string_view<C>(symbols[38 + (t.hour >= 12)]).substr(0, count));
+            break;
+        default:
+            out.append(count, c);
+        }
+    }
+    void picture(const C* format) {
+        while (*format) {
+            auto* next = format + 1;
+            while (*next == *format) {
+                ++next;
+            }
+            picture(*format, int(next - format));
+            format = next;
+        }
+    }
+    bool numeric(char c, bool strip) {
+        if (std::string_view("CdeGgHIjmMSuUVwWyYzZ").find(c) == std::string_view::npos) {
+            return false;
+        }
+        auto value = nativeDate(t);
+        if (c == 'z' || c == 'Z') {
+            if (t.dst < 0 || mktime(&value) < 0) {
+                return true;
+            }
+        }
+        char spec[] = {'%', c, 0};
+        char buffer[96] = {};
+        auto n = std::strftime(buffer, sizeof buffer, spec, &value);
+        std::string_view text(buffer, n);
+        if (strip && c != 'g' && c != 'G') {
+            while (text.size() > 1 && (text.front() == ' ' || text.front() == '0')) {
+                text.remove_prefix(1);
+            }
+        }
+        ascii(text);
+        return true;
+    }
+    bool composite(char c, bool strip) {
+        constexpr std::pair<char, std::string_view> combinations[] = {{'D', "%m/%d/%y"},
+                                                                      {'F', "%Y-%m-%d"},
+                                                                      {'r', "%I:%M:%S %p"},
+                                                                      {'R', "%H:%M"},
+                                                                      {'T', "%H:%M:%S"}};
+        for (auto [code, text] : combinations) {
+            if (c == code) {
+                std::basic_string<C> fmt(text.begin(), text.end());
+                return write(fmt.c_str(), strip);
+            }
+        }
+        return numeric(c, strip);
+    }
+    bool conversion(char c, bool strip) {
+        switch (c) {
+        case 'a':
+            out += symbols[t.weekday];
+            break;
+        case 'A':
+            out += symbols[7 + t.weekday];
+            break;
+        case 'h':
+        case 'b':
+            out += symbols[14 + t.month];
+            break;
+        case 'B':
+            out += symbols[26 + t.month];
+            break;
+        case 'p':
+            out += symbols[38 + (t.hour >= 12)];
+            break;
+        case 'c':
+        case 'x':
+            picture(symbols[40 + strip]);
+            if (c == 'c') {
+                out += ' ';
+                picture(symbols[42]);
+            }
+            break;
+        case 'X':
+            picture(symbols[42]);
+            break;
+        case 'n':
+            out += '\n';
+            break;
+        case 't':
+            out += '\t';
+            break;
+        case '%':
+            out += '%';
+            break;
+        default:
+            return composite(c, strip);
+        }
+        return true;
+    }
+    bool write(const C* format, bool strip = false) {
+        while (*format) {
+            auto ch = *format++;
+            if (ch != '%') {
+                out += ch;
+                continue;
+            }
+            bool minimal = *format == '#';
+            format += minimal;
+            if (uint32_t(*format) > 127 || !conversion(char(*format++), strip || minimal)) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+template <typename C> const TimeNames<C>& localeNames(const TimeData* data) {
+    if constexpr (std::is_same_v<C, char>) {
+        return data->narrow;
+    } else {
+        return data->wide;
+    }
+}
+template <typename C>
+size_t writeTime(C* out, size_t cap, const C* format, const Calendar* date, const TimeData* data) {
+    if (!out || !cap) {
+        guestErrno = 22;
+        return 0;
+    }
+    *out = 0;
+    if (!format || !date || !validDate(*date)) {
+        guestErrno = 22;
+        return 0;
+    }
+    static const std::unique_ptr<TimeData, decltype(&std::free)> defaults(timeData(), std::free);
+    if (!data) {
+        data = defaults.get();
+    }
+    if (!data) {
+        guestErrno = 12;
+        return 0;
+    }
+    DateWriter<C> text{*date, localeNames<C>(data)};
+    if (!text.write(format)) {
+        guestErrno = 22;
+        return 0;
+    }
+    if (text.out.size() >= cap) {
+        guestErrno = 34;
+        return 0;
+    }
+    std::copy_n(text.out.c_str(), text.out.size() + 1, out);
+    return text.out.size();
+}
+template <typename C> size_t dateText(C* out, size_t n, const C* fmt, const Calendar* date) {
+    return writeTime(out, n, fmt, date, nullptr);
+}
+template <bool local> Calendar* threadCalendar(const int64_t* value) {
+    thread_local Calendar t;
+    return calendar<local>(&t, value) ? nullptr : &t;
+}
+void bindDates(Host& host) {
+    host.bind("_Getdays", ">i", nameList<char, false>);
+    host.bind("_W_Getdays", ">i", nameList<char16_t, false>);
+    host.bind("_Getmonths", ">i", nameList<char, true>);
+    host.bind("_W_Getmonths", ">i", nameList<char16_t, true>);
+    host.bind("_Gettnames", ">i", timeData);
+    host.bind("_W_Gettnames", ">i", timeData);
+    host.bind("_Strftime", "iiiii>i", writeTime<char>);
+    host.bind("_Wcsftime", "iiiii>i", writeTime<char16_t>);
+    host.bind("strftime", "iiii>i", dateText<char>);
+    host.bind("wcsftime", "iiii>i", dateText<char16_t>);
+    host.bind("_ftime64_s", "i>w", ftime64);
+    host.bind("_ftime64", "i>v", +[](uint8_t* out) { ftime64(out); });
+}
 void bindClock(Host& host) {
     host.bind(
         "_time64", "i>i", +[](int64_t* out) {
@@ -304,11 +596,9 @@ void bindClock(Host& host) {
     host.bind("_difftime64", "ii>d", +[](int64_t a, int64_t b) { return std::difftime(a, b); });
     host.bind("_gmtime64_s", "ii>w", calendar<false>);
     host.bind("_localtime64_s", "ii>w", calendar<true>);
-    host.bind(
-        "_gmtime64", "i>i", +[](const int64_t* value) -> Calendar* {
-            thread_local Calendar t;
-            return calendar<false>(&t, value) ? nullptr : &t;
-        });
+    bindDates(host);
+    host.bind("_gmtime64", "i>i", threadCalendar<false>);
+    host.bind("_localtime64", "i>i", threadCalendar<true>);
     host.bind("_mkgmtime64", "i>i", timestamp<false>);
     host.bind("_mktime64", "i>i", timestamp<true>);
 }

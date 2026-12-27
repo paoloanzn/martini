@@ -153,7 +153,7 @@ class Host {
     void requireMethods(std::span<uint64_t> slots, std::string_view type);
     void setDisplay(std::shared_ptr<PresentPlanes> presenter);
     void setTelemetry(std::shared_ptr<Events> events);
-    std::array<uint64_t, 2> drawn() const;
+    std::array<uint64_t, 3> drawn() const;
     void observeStreamingFrame(uint64_t draws);
     void inputBoundary(bool start);
     enum class Unimplemented { trap, zero };

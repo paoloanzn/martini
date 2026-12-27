@@ -5,7 +5,11 @@
 #include <condition_variable>
 #include <cstring>
 #include <expected>
+#include <fcntl.h>
+#include <filesystem>
+#include <format>
 #include <set>
+#include <sys/stat.h>
 #include <thread>
 #include <tuple>
 #include <unistd.h>
@@ -697,8 +701,160 @@ struct Description {
     const char* name;
     uint64_t options;
 };
+// read_cache.rs: read-only source, sparse data and a separately published
+// validity byte per 64 KiB block. Never create a cache unless explicitly enabled.
+class BlockCache {
+    static constexpr uint64_t block = 65536, run = 64, limit = 12ull << 30;
+    static inline std::atomic_uint64_t added = 0;
+    int data = -1, map = -1;
+    uint64_t length = 0;
+    std::vector<uint8_t> have;
+    bool present(size_t n) {
+        return std::atomic_ref(have[n]).load(std::memory_order_acquire) != 0;
+    }
+    static bool transfer(int file, uint8_t* bytes, size_t size, uint64_t at, bool writing) {
+        while (size) {
+            auto n = writing ? pwrite(file, bytes, size, at) : pread(file, bytes, size, at);
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n <= 0) {
+                return false;
+            }
+            bytes += n;
+            at += n;
+            size -= n;
+        }
+        return true;
+    }
+    static int openCacheFile(const std::filesystem::path& path, int original) {
+        int fd = open(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+        if (fd < 0) {
+            return -1;
+        }
+        struct stat st{}, src{};
+        if (fstat(fd, &st) || fstat(original, &src) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+            st.st_uid != geteuid() || (st.st_dev == src.st_dev && st.st_ino == src.st_ino)) {
+            close(fd);
+            return -1;
+        }
+        return fd;
+    }
+    bool setup(int source, std::string_view value, size_t split) {
+        namespace fs = std::filesystem;
+        char file[PATH_MAX] = {};
+        struct stat st{};
+        if (fcntl(source, F_GETPATH, file) < 0 || fstat(source, &st) || !S_ISREG(st.st_mode)) {
+            return false;
+        }
+        std::error_code ec;
+        auto path = fs::canonical(file, ec);
+        if (ec) {
+            return false;
+        }
+        auto prefix = fs::canonical(value.substr(split + 1), ec);
+        if (ec) {
+            return false;
+        }
+        auto rel = path.lexically_relative(prefix);
+        if (rel.empty() || *rel.begin() == "..") {
+            return false;
+        }
+        fs::path dir(value.substr(0, split));
+        fs::create_directories(dir, ec);
+        if (ec) {
+            return false;
+        }
+        length = st.st_size;
+        // Include device/inode and nanoseconds to distinguish equal file names
+        // in different directories and patches made during the same second.
+        auto name = std::format("{}-{}-{}-{}-{}", st.st_dev, st.st_ino, length,
+                                st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec);
+        data = openCacheFile(dir / (name + ".data"), source);
+        map = openCacheFile(dir / (name + ".map"), source);
+        if (data < 0 || map < 0) {
+            return false;
+        }
+        return loadMap();
+    }
+    bool loadMap() {
+        auto count = (length + block - 1) / block;
+        if (ftruncate(data, length) || ftruncate(map, count)) {
+            return false;
+        }
+        have.resize(count);
+        return transfer(map, have.data(), count, 0, false);
+    }
+    bool fetch(int source, uint64_t start, uint64_t end) {
+        std::vector<uint8_t> bytes(end - start);
+        if (!transfer(source, bytes.data(), bytes.size(), start, false) ||
+            !transfer(data, bytes.data(), bytes.size(), start, true) || fsync(data)) {
+            return false;
+        }
+        auto first = start / block, count = (bytes.size() + block - 1) / block;
+        std::array<uint8_t, run> valid;
+        valid.fill(1);
+        if (!transfer(map, valid.data(), count, first, true)) {
+            return false;
+        }
+        for (size_t n = 0; n < count; ++n) {
+            std::atomic_ref(have[first + n]).store(1, std::memory_order_release);
+        }
+        added.fetch_add(bytes.size(), std::memory_order_relaxed);
+        return true;
+    }
+
+  public:
+    BlockCache() = default;
+    BlockCache(const BlockCache&) = delete;
+    ~BlockCache() {
+        if (data >= 0) {
+            close(data);
+        }
+        if (map >= 0) {
+            close(map);
+        }
+    }
+    static std::unique_ptr<BlockCache> attach(int source) {
+        auto* env = std::getenv("MARTINI_READ_CACHE");
+        if (!env) {
+            return {};
+        }
+        std::string_view value = env;
+        auto split = value.find(':');
+        if (!split || split == value.npos || split + 1 == value.size()) {
+            return {};
+        }
+        auto cache = std::make_unique<BlockCache>();
+        if (!cache->setup(source, value, split)) {
+            return {};
+        }
+        return cache;
+    }
+    ssize_t readAt(int source, uint8_t* target, size_t bytes, uint64_t offset) {
+        if (!bytes || offset >= length) {
+            return 0;
+        }
+        auto first = offset / block;
+        auto after = first + 1;
+        auto want = offset + std::min<uint64_t>(length - offset, bytes);
+        if (!present(first)) {
+            if (added.load(std::memory_order_relaxed) >= limit) {
+                return pread(source, target, bytes, offset);
+            }
+            while (after < first + run && after * block < want && !present(after)) {
+                ++after;
+            }
+            if (!fetch(source, first * block, std::min(after * block, length))) {
+                return -1;
+            }
+        }
+        return pread(data, target, std::min(after * block, want) - offset, offset);
+    }
+};
 struct File {
-    explicit File(int fd) : descriptor(fd) {}
+    explicit File(int fd) : cache(BlockCache::attach(fd)), descriptor(fd) {}
+    std::unique_ptr<BlockCache> cache;
     ~File() {
         ::close(descriptor);
     }
@@ -706,7 +862,8 @@ struct File {
     int descriptor;
     uint32_t read(uint8_t* target, size_t size, uint64_t offset) const {
         while (size) {
-            auto count = pread(descriptor, target, size, offset);
+            auto count = cache ? cache->readAt(descriptor, target, size, offset)
+                               : pread(descriptor, target, size, offset);
             if (count < 0 && errno == EINTR) {
                 continue;
             }

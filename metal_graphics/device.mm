@@ -1200,7 +1200,7 @@ class GraphicsDevice {
             deferred_.report(frame, "deferred");
         }
     }
-    std::atomic_uint64_t command_{0}, frame_{0}, draws_{0}, presents_{0};
+    std::atomic_uint64_t command_{0}, frame_{0}, draws_{0}, presents_{0}, composed_{0};
     static GraphicsDevice& current() {
         return *ThreadEnvironment::currentHost().graphics_;
     }
@@ -1686,27 +1686,63 @@ class GraphicsDevice {
     // Each list owns its recording, including target records. The slow path serializes
     // recording across lists when requested without holding the registry through a lookup.
     std::mutex recordingOrder_;
-    enum class RecordPath { plain, binding, draw, dispatch, indirectDraw, indirectDispatch };
-    static bool serialized(RecordPath path) {
+    enum class RecordPath {
+        plain,
+        binding,
+        draw,
+        mesh,
+        dispatch,
+        threads,
+        indirectDraw,
+        indirectDispatch
+    };
+    std::atomic_bool capturingPasses_ = false, capturingFlow_ = false;
+    static bool sharedRecording() {
+        constexpr const char* all[] = {"BAREMETAL_TRACE_TARGETS",    "BAREMETAL_TRACE_ROOT_MEMORY",
+                                       "BAREMETAL_SKIP_PIPELINES",   "BAREMETAL_SKIP_DRAWS",
+                                       "BAREMETAL_TRACE_RECORDS",    "BAREMETAL_TRACE_IC",
+                                       "BAREMETAL_TRACE_BVH_COPIES", "BAREMETAL_DEBUG_FILL_INPUT"};
+        return std::ranges::any_of(all,
+                                   [](const char* key) { return std::getenv(key) != nullptr; }) ||
+               (ProbeRound::enabled("BAREMETAL_AMBIENT") &&
+                !ProbeRound::enabled("BAREMETAL_AMBIENT_FAST"));
+    }
+    bool serialized(RecordPath path) const {
         static const bool plain = !ProbeRound::enabled("BAREMETAL_LIST_LOCAL", true);
         static const bool bindings = !ProbeRound::enabled("BAREMETAL_LIST_BINDS_LOCAL", true);
-        static const bool draws = ProbeRound::enabled("BAREMETAL_TRACE_RECTS");
-        static const bool flags = std::getenv("BAREMETAL_TRACE_DISPATCH_FLAGS") != nullptr;
-        static const bool writers = std::getenv("BAREMETAL_TRACE_RECORD_WRITERS") != nullptr;
+        static const bool all = sharedRecording();
         if (plain || path == RecordPath::plain) {
             return plain;
         }
         if (bindings || path == RecordPath::binding) {
             return bindings;
         }
-        if (path == RecordPath::dispatch || path == RecordPath::indirectDispatch) {
-            return writers || (flags && path == RecordPath::indirectDispatch);
+        return all || capturingPasses_.load(std::memory_order_relaxed) ||
+               capturingFlow_.load(std::memory_order_relaxed) || traceRecording(path);
+    }
+    static bool traceRecording(RecordPath path) {
+        static const bool draws = std::getenv("BAREMETAL_TRACE_RECTS") != nullptr;
+        static const bool flags = std::getenv("BAREMETAL_TRACE_DISPATCH_FLAGS") != nullptr;
+        static const bool writers = std::getenv("BAREMETAL_TRACE_RECORD_WRITERS") != nullptr;
+        static const bool present = std::getenv("BAREMETAL_TRACE_PRESENT") != nullptr;
+        switch (path) {
+        case RecordPath::dispatch:
+            return writers;
+        case RecordPath::indirectDispatch:
+            return writers || flags;
+        case RecordPath::draw:
+            return draws || present;
+        case RecordPath::indirectDraw:
+            return draws;
+        case RecordPath::mesh:
+            return present;
+        default:
+            return false;
         }
-        return draws;
     }
     static std::unique_lock<std::mutex> orderedList(Payload& data, RecordPath path) {
         std::unique_lock guard(data.device->recordingOrder_, std::defer_lock);
-        if (serialized(path)) {
+        if (data.device->serialized(path)) {
             guard.lock();
         }
         return guard;
@@ -1714,6 +1750,9 @@ class GraphicsDevice {
     static RecordPath recordPath(ShaderWork::Kind kind, bool indirectCall) {
         if (kind == ShaderWork::dispatch) {
             return indirectCall ? RecordPath::indirectDispatch : RecordPath::dispatch;
+        }
+        if (kind == ShaderWork::mesh) {
+            return RecordPath::mesh;
         }
         return indirectCall ? RecordPath::indirectDraw : RecordPath::draw;
     }
@@ -2910,8 +2949,16 @@ class GraphicsDevice {
         }();
         return on;
     }
+    static bool writtenBeforeSync() {
+        static const bool early =
+            barrierOwnership() || ProbeRound::enabled("BAREMETAL_WRITTEN_BEFORE_SYNC");
+        return early;
+    }
     static void gpuWritten(Payload& data, bool barrier = false) {
         std::scoped_lock lock(data.lock);
+        gpuWrittenLocked(data, barrier);
+    }
+    static void gpuWrittenLocked(Payload& data, bool barrier) {
         data.gpuOwned = true;
         data.barrierOwned |= barrier;
         data.barrierMapped = false;
@@ -3337,6 +3384,17 @@ kernel void untile(device const uchar* src [[buffer(0)]], device uchar* dst [[bu
     const uint64_t textureLimit_ = textureLimit();
     std::shared_ptr<std::atomic_uint64_t> liveTextures_ = std::make_shared<std::atomic_uint64_t>();
     std::atomic_uint64_t syncSerial_ = 0;
+    // Only the submitter transfers these between successive encoders. Keep the
+    // write identity, not a raw address which could name a recycled texture.
+    struct DispatchWrite {
+        std::weak_ptr<Object> owner;
+        uint64_t revision, resourceID;
+        bool matches(const Payload& data) const {
+            return data.texture && data.writeSerial == revision &&
+                   std::bit_cast<uint64_t>(data.texture.gpuResourceID) == resourceID;
+        }
+    };
+    std::unordered_map<Object*, DispatchWrite> dispatchWrites_;
     uint64_t lastBudgetFrame_ = 0, nextBudgetCheck_ = 0, memoryLogged_ = 0;
     TextureScanner textureScanner_;
     ProbeRound::Time probeTimes_;
@@ -5151,10 +5209,27 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         id<MTLBuffer> twinScratch = nil;
         using TwinWrite = std::pair<std::shared_ptr<DepthTwin>, DepthTwin::Side>;
         std::vector<TwinWrite> twinWrites{};
-        void publishTwins() {
+        void publishWrite(const std::shared_ptr<Object>& obj, bool dispatch) {
+            auto& data = obj->data();
+            if (!dispatch || writtenBeforeSync() || !data.address) {
+                return gpuWritten(data);
+            }
+            std::scoped_lock lock(data.lock);
+            auto& writes = device.dispatchWrites_;
+            auto last = writes.find(obj.get());
+            const bool consecutive = last != writes.end() && last->second.matches(data) &&
+                                     last->second.owner.lock() == obj;
+            const bool pending = !data.gpuOwned || consecutive;
+            gpuWrittenLocked(data, false);
+            if (pending && data.probe.loaded && data.texture) {
+                writes[obj.get()] = {obj, data.writeSerial,
+                                     std::bit_cast<uint64_t>(data.texture.gpuResourceID)};
+            }
+        }
+        void publishTwins(bool dispatch = false) {
             for (auto& [key, owner] : boundWrites) {
                 if (auto obj = owner.lock()) {
-                    gpuWritten(obj->data());
+                    publishWrite(obj, dispatch);
                     if (backEnabled(obj->data().resource)) {
                         textureWrites[key] = owner;
                     }
@@ -7306,7 +7381,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         static bool dirtyWatch(const TextureProbe& probe) {
             return probe.watch && probe.watch->dirty.load(std::memory_order_acquire);
         }
-        bool checkMemory(Payload& data, unsigned firstShown) {
+        bool checkMemory(Payload& data, unsigned firstShown, bool finalSync) {
             auto& probe = data.probe;
             // An unowned placed SRV can be the only description of CPU-written
             // D16/D32 data. Its single plane matches the Metal texel exactly;
@@ -7314,7 +7389,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto format = data.texture.pixelFormat;
             bool placedDepth = data.placedView && (format == MTLPixelFormatDepth32Float ||
                                                    format == MTLPixelFormatDepth16Unorm);
-            if (data.gpuOwned || (depthFormat(format) && !placedDepth)) {
+            if ((data.gpuOwned && !finalSync) || (depthFormat(format) && !placedDepth)) {
                 probe.watch.reset();
                 return false;
             }
@@ -7416,10 +7491,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return false;
         }
-        std::optional<TextureJob> textureJob(Payload& data, id<MTLTexture> tex,
-                                             unsigned firstShown,
-                                             const std::shared_ptr<Object>& owner = {}) {
-            if (!checkMemory(data, firstShown)) {
+        std::optional<TextureJob> textureJob(Payload& data, id<MTLTexture> tex, unsigned firstShown,
+                                             const std::shared_ptr<Object>& owner = {},
+                                             bool finalSync = false) {
+            if (!checkMemory(data, firstShown, finalSync)) {
                 return {};
             }
             auto& probe = data.probe;
@@ -7594,6 +7669,27 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             touchTexture(data, false, name.unordered);
             return textureJob(data, tex, name.first, name.owner);
+        }
+        // The default ownership transfer occurs after the next memory sync. Keep
+        // the GPU copy authoritative for all other binds, including aliases.
+        void takeDispatchWrites() {
+            auto writes = std::exchange(device.dispatchWrites_, {});
+            for (const auto& [key, write] : writes) {
+                if (auto owner = write.owner.lock()) {
+                    syncDispatch(owner->data(), write);
+                }
+            }
+        }
+        void syncDispatch(Payload& data, const DispatchWrite& write) {
+            std::scoped_lock lock(data.lock);
+            if (!write.matches(data) || !data.gpuOwned || !data.probe.loaded || data.barrierOwned) {
+                return;
+            }
+            if (auto job = textureJob(data, data.texture, data.probe.first, {}, true)) {
+                job->prepare(serial);
+                applyTexture(*job);
+            }
+            data.probe.watch.reset();
         }
         void takeProbes() {
             if (!asyncProbes()) {
@@ -9892,7 +9988,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             debugFill(work);
             launchBatch(enc, pipeline, work, batch);
-            publishTwins();
+            publishTwins(true);
             if (stage && MetalBackend::barrierAfter(stage->hash)) {
                 endCompute();
             }
@@ -10635,6 +10731,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             consumePassTrigger(window.trigger);
             window.targets.clear();
             window.left = window.duration;
+            capturingPasses_ = true;
             std::fprintf(stderr, "PASSWINDOW start present=%llu t=%lld\n", n,
                          static_cast<long long>(seconds));
             return;
@@ -10642,7 +10739,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         std::fprintf(stderr, "PASSPRESENT present=%llu left=%lld resource=%p\n", n, window.left,
                      static_cast<void*>(first.get()));
         window.targets[first.get()] = first;
-        if (window.left-- && !std::getenv("BAREMETAL_TRACE_PASSES_DUMP_EACH")) {
+        bool more = window.left-- > 0;
+        capturingPasses_ = more;
+        if (more && !std::getenv("BAREMETAL_TRACE_PASSES_DUMP_EACH")) {
             return;
         }
         for (const auto& [_, weak] : window.targets) {
@@ -11024,8 +11123,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     }
                 }
             }
-            if (!views.empty()) {
+            if (!verify) {
                 try {
+                    encoder.takeDispatchWrites();
                     encoder.prepareNamedTextures(views);
                 } catch (const shader::Error&) { /* a transient mapping is resolved again on bind */
                 }
@@ -11518,7 +11618,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         auto& flow = *flow_;
         if (flow.started) {
             if (flow.remaining) {
-                --flow.remaining;
+                capturingFlow_ = --flow.remaining > 0;
             } else {
                 finishFlow(command, frame);
             }
@@ -11539,6 +11639,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         consumePassTrigger(flow.trigger);
         flow.started = true;
         flow.remaining = flow.frames;
+        capturingFlow_ = flow.remaining != 0;
         std::fprintf(stderr, "flow: capture starts, %llu frames\n", flow.frames);
     }
     void flowArguments(std::string& note, const ShaderWork& work) {
@@ -12350,6 +12451,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             dispatch_group_leave(group);
         });
         MetalQueue::commit(command);
+        composed_.fetch_add(1, std::memory_order_relaxed);
         shaderPresent(true);
         return true;
     }
@@ -12599,9 +12701,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         methods_[48] = host_.method("iiii>w", makeQueueX);
         host_.requireMethods(methods_, "D3D12Device");
     }
-    std::array<uint64_t, 2> drawn() const {
+    std::array<uint64_t, 3> drawn() const {
         return {presents_.load(std::memory_order_relaxed),
-                recorded_.draws.load(std::memory_order_relaxed)};
+                recorded_.draws.load(std::memory_order_relaxed),
+                composed_.load(std::memory_order_relaxed)};
     }
     void setDisplay(std::shared_ptr<PresentPlanes> presenter) {
         presenter_ = std::move(presenter);
@@ -12681,7 +12784,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         diagnosticReadback();
     }
 };
-std::array<uint64_t, 2> Host::drawn() const {
+std::array<uint64_t, 3> Host::drawn() const {
     return graphics_->drawn();
 }
 void Host::setDisplay(std::shared_ptr<PresentPlanes> presenter) {

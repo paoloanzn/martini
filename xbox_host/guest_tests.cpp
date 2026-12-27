@@ -7,6 +7,7 @@
 #include "metal_graphics/texture_computer.hpp"
 #include "xbox_host/game_runtime.hpp"
 #include "xbox_host/import_dispatch.hpp"
+#include "xbox_host/mouse_look.hpp"
 
 #include <algorithm>
 #include <barrier>
@@ -473,6 +474,61 @@ void testStoragePages(const GuestObject& make, const GuestObject& state) {
     lane(2);
     check(call(2, {2, pointer(ids)}) && call(5, {base, 0, 0x8000}), "release streaming pages");
 }
+void verifyBlockMap(const DriveRoot& cache) {
+    bool complete = false;
+    for (auto& item : std::filesystem::directory_iterator(cache.dir)) {
+        if (item.path().extension() == ".map") {
+            std::ifstream map(item.path(), std::ios::binary);
+            std::string bytes(5, 0);
+            map.read(bytes.data(), 5);
+            complete = bytes == std::string(5, 1);
+        }
+    }
+    check(complete, "persistent cache validity bytes");
+}
+void testReadCache(DriveRoot& root, const GuestObject& make, const GuestObject& lane,
+                   const GuestObject& status) {
+    DriveRoot cache;
+    std::vector<uint8_t> data(300000);
+    for (size_t n = 0; n < data.size(); ++n) {
+        data[n] = uint8_t(n * 7 % 251);
+    }
+    {
+        std::ofstream src(root.dir / "blocks.bin", std::ios::binary);
+        src.write(reinterpret_cast<char*>(data.data()), data.size());
+    }
+    std::string option = cache.dir.string() + ":" + root.dir.string();
+    auto* prior = getenv("MARTINI_READ_CACHE");
+    std::string saved = prior ? prior : "";
+    for (int pass = 0; pass < 2; ++pass) {
+        uint64_t file = 0;
+        setenv("MARTINI_READ_CACHE", option.c_str(), 1);
+        auto opened = make(4, {pointer(u"G:\\blocks.bin"), 0, pointer(&file)});
+        if (!saved.empty()) {
+            setenv("MARTINI_READ_CACHE", saved.c_str(), 1);
+        } else {
+            unsetenv("MARTINI_READ_CACHE");
+        }
+        check(!opened && file, "cache source");
+        constexpr std::pair<size_t, size_t> cases[] = {
+            {0, 10}, {70000, 200000}, {299990, 10}, {65536, 65536}};
+        for (auto [at, n] : cases) {
+            std::vector<uint8_t> out(n);
+            uint64_t request[] = {0, pointer(out.data()), 0, n, file, at, n, 0, 0};
+            lane(3, {pointer(request)});
+            lane(4, {status.object, 0});
+            lane(6);
+            for (int i = 0; i < 1000 && !status(3, {0}); ++i) {
+                usleep(1000);
+            }
+            check(status(3, {0}) && !status(4, {0}) &&
+                      std::equal(out.begin(), out.end(), data.begin() + at),
+                  "cold and warm block reads");
+        }
+        GuestObject{make.host, file}(2);
+    }
+    verifyBlockMap(cache);
+}
 void testStorage() {
     DriveRoot root;
     uint8_t input[] = {7, 31, 16, 5, 1, 6, 24, 8};
@@ -538,6 +594,7 @@ void testStorage() {
           "file zlib and plain memory bytes");
     testTextureStreaming(lane, state);
     testStoragePages(make, state);
+    testReadCache(root, make, lane, state);
     lane(8);
     lane(2);
     state(2);
@@ -787,6 +844,84 @@ void testOpus() {
     check(output[512] == 1000 && call(3, connection, pointer(result)) == 0x8ac81001 &&
               !call(4, connection) && call(4, connection) == 0x80070057,
           "Opus disconnect");
+}
+void testRpcGuids() {
+    xbox::Image main;
+    main.size = 0x3000;
+    for (auto name : {"UuidCreate", "UuidCreateSequential", "UuidFromStringA", "UuidFromStringW",
+                      "UuidToStringA", "UuidToStringW", "RpcStringFreeA", "RpcStringFreeW"}) {
+        main.imports.push_back({"rpcrt4.dll", name, 0x2100u + uint32_t(main.imports.size()) * 8});
+    }
+    xbox::Host host(main);
+    host.attach(imports);
+    check(host.link(main) == 8, "RPC imports");
+    auto call = [&](unsigned i, uint64_t a, uint64_t b = 0) {
+        return host.invoke(imports[i].rva, std::array<uint64_t, 2>{a, b}).value().r[0];
+    };
+    std::array<uint8_t, 16> x{}, y{};
+    for (int n = 0; n < 64; ++n) {
+        check(!call(n % 2, pointer(&x)) && (x[7] >> 4) == 4 && (x[8] >> 6) == 2, "version 4 GUID");
+    }
+    const char* text = "1234abcd-00ef-4a5b-8012-3456789abcde";
+    auto wide = u"1234abcd-00ef-4a5b-8012-3456789abcde";
+    check(!call(2, pointer(text), pointer(&x)) &&
+              !call(3, pointer(u"{1234ABCD-00EF-4A5B-8012-3456789ABCDE}"), pointer(&y)) && x == y &&
+              x[0] == 0xcd && x[7] == 0x4a,
+          "GUID byte order");
+    for (auto invalid :
+         {"1234", "1234abcd-00ef-4a5b-8012-3456789abcde-", "{1234abcd-00ef-4a5b-8012-3456789abcde",
+          "{1234abcd-00ef-4a5b-8012-3456789abcde}extra"}) {
+        check(call(2, pointer(invalid), pointer(&y)) == 1705 && x == y, "reject GUID string");
+    }
+    char* a = nullptr;
+    char16_t* w = nullptr;
+    check(!call(4, pointer(&x), pointer(&a)) && std::string_view(a) == text &&
+              !call(5, pointer(&x), pointer(&w)) && std::u16string_view(w) == wide,
+          "GUID output");
+    check(!call(7, pointer(&a)) && !a && !call(6, pointer(&w)) && !w && !call(6, 0),
+          "free either string width");
+}
+void testTimeFormats() {
+    xbox::Image main;
+    main.size = 0x3000;
+    for (auto name : {"_Getdays", "_W_Getmonths", "_Gettnames", "_Strftime", "_Wcsftime",
+                      "strftime", "_ftime64_s", "_gmtime64_s", "free", "_errno"}) {
+        main.imports.push_back({"ucrtbase.dll", name, 0x2100u + uint32_t(main.imports.size()) * 8});
+    }
+    xbox::Host host(main);
+    host.attach(imports);
+    check(host.link(main) == 10, "time imports");
+    auto call = [&](unsigned i, std::array<uint64_t, 7> args = {}) {
+        return host.invoke(imports[i].rva, args).value().r[0];
+    };
+    auto days = call(0), months = call(1), loc = call(2);
+    check(std::string_view(reinterpret_cast<char*>(days)).starts_with(":Sun:Sunday:Mon:Monday") &&
+              std::u16string_view(reinterpret_cast<char16_t*>(months)).ends_with(u":Dec:December"),
+          "locale table strings");
+    int32_t date[9]{};
+    int64_t seconds = 0;
+    char text[100] = {};
+    char16_t wide[100] = {};
+    check(!call(7, {pointer(date), pointer(&seconds)}), "UTC epoch");
+    auto n = call(3, {pointer(text), 100, pointer("%#x %X"), pointer(date), loc});
+    check(std::string_view(text, n) == "Thursday, January 01, 1970 00:00:00", "guest long date");
+    n = call(4, {pointer(wide), 100, pointer(u"%F %r %a %#d"), pointer(date), loc});
+    check(std::u16string_view(wide, n) == u"1970-01-01 12:00:00 AM Thu 1", "guest wide date");
+    check(!call(5, {pointer(text), 4, pointer("%Y"), pointer(date)}) && !*text &&
+              guest_load(call(9), 32) == 34,
+          "short date buffer");
+    date[4] = 12;
+    check(!call(5, {pointer(text), 100, pointer("%B"), pointer(date)}) &&
+              guest_load(call(9), 32) == 22,
+          "invalid month");
+    uint8_t stamp[16] = {};
+    stamp[14] = 42;
+    check(!call(6, {pointer(stamp)}) && stamp[14] == 42 &&
+              guest_load(pointer(stamp + 8), 16) < 1000,
+          "ftime layout");
+    for (auto allocation : {days, months, loc}) {
+        call(8, {allocation});
+    }
 }
 void testOfflineHttp() {
     xbox::Image main;
@@ -1758,12 +1893,15 @@ void testPresentQueue(GuestObject queue, unsigned offset, uint64_t texture) {
     uint64_t resources[]{texture, texture};
     Plane planes[] = {{11, 2, pointer(resources), {}}, {11, 1, pointer(resources), {}},
                       {11, 1, 0, {}}};
-    auto [presents, draws] = queue.host.drawn();
+    auto [presents, draws, before] = queue.host.drawn();
     check(draws && !queue(30 + offset, {3, pointer(planes), 0}), "present valid plane prefix");
     resources[1] = 0;
     check(!queue(30 + offset, {1, pointer(planes), 0}), "invalid secondary plane resource");
-    auto [updated, recorded] = queue.host.drawn();
-    check(updated == presents + 2 && recorded == draws, "PresentX counters with tracing off");
+    auto [updated, recorded, submitted] = queue.host.drawn();
+    // A null resource invalidates the first plane of the second request. Only
+    // the first request can enqueue a picture; its submission is asynchronous.
+    check(updated == presents + 2 && recorded == draws && submitted - before <= 1,
+          "PresentX counters with tracing off");
 }
 void testRectangle(GuestObject root, GuestObject queue, GuestObject fence, unsigned n,
                    unsigned sampled) {
@@ -2582,6 +2720,7 @@ void testMetalQueue(bool newer) {
     testClear(root, q, f, offset);
     testRectangle(root, q, f, offset, 0);
     testPageMapping(q, f, offset);
+    check(host.drawn()[2] == 1, "only the valid picture was composed before the fence");
     testDispatch(root, q, f, offset);
     for (unsigned mode = 1; mode <= 7; mode++) {
         testRectangle(root, q, f, offset, mode);
@@ -2590,6 +2729,39 @@ void testMetalQueue(bool newer) {
     testResubmit(root, q, f, offset);
     testStoppedFence(q, f, offset);
     check(!f(2) && !q(2), "guest queue release");
+}
+void testMouseLook() {
+    xbox::MouseLook m;
+    m.motion(2.5, -4.25);
+    m.motion(-0.5, 1.25);
+    m.motion(INFINITY, 4);
+    auto sample = m.sample(0.125);
+    check(sample.rx == 0.25f && sample.ry == 0.375f && m.sample(0.125) == xbox::MouseLook::Sample{},
+          "mouse motion and reset");
+    m.motion(12, 3);
+    m.motion(-9, 10);
+    sample = m.sample(0.25);
+    check(sample.rx == 0.75 && sample.ry == -1, "clamp after accumulation");
+    m.motion(-10, -10);
+    sample = m.sample(0.25);
+    check(sample.rx == -1 && sample.ry == 1, "clamp and invert y");
+    m.button(0, true);
+    m.button(0, false);
+    m.button(1, true);
+    m.scroll(1);
+    sample = m.sample(.025);
+    check(sample.leftTrigger == 1 && sample.rightTrigger == 1 && sample.buttons == 1024,
+          "short click and wheel");
+    m.scroll(1);
+    sample = m.sample(.025);
+    check(sample.leftTrigger == 0 && sample.rightTrigger == 1 && !sample.buttons &&
+              m.sample(.025).buttons == 1024,
+          "release between wheel events");
+    m.scroll(-1);
+    check(m.sample(.025).buttons == 2048, "other shoulder");
+    m.motion(1, 1);
+    m.clear();
+    check(m.sample(.025) == xbox::MouseLook::Sample{}, "focus loss");
 }
 void testGameInput() {
     xbox::Image main;
@@ -4005,6 +4177,8 @@ int main(int argc, char** argv) {
         testOpus();
         testResolver();
         testLoopback();
+        testRpcGuids();
+        testTimeFormats();
         testOfflineHttp();
         testRandom();
         testProcessor();
@@ -4029,6 +4203,7 @@ int main(int argc, char** argv) {
         testStorage();
         testClearValues();
         testAttachments();
+        testMouseLook();
         testGameInput();
         testDates();
         testPhysicalPages();
