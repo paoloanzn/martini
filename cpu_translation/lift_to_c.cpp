@@ -1034,9 +1034,10 @@ struct Emitter {
             if (!compare) {
                 return move();
             }
-            return format("a=(uint{0}_t)c->r[0];b={1};flags=guest_arithmetic(a,b,a-b,{0},1);if(a=="
-                          "b){{{2}}}else{{{3}}}",
-                          size, value(0), store(value(1)), accumulator(size, "b"));
+            // Both writes matter for 32-bit operands: each clears its upper half.
+            return format(
+                "a=(uint{0}_t)c->r[0];b={1};r={2};flags=guest_arithmetic(a,b,a-b,{0},1);{3}{4}",
+                size, value(0), value(1), accumulator(size, "b"), store("a==b?r:b"));
         }
         require(args[0].type == ZYDIS_OPERAND_TYPE_MEMORY);
         auto check = "r=" + address(args[0], next) + ";if(!r)return -5;";
@@ -1051,7 +1052,7 @@ struct Emitter {
                format("{{uint{0}_t "
                       "expected=(uint{0}_t)c->r[0];a=expected;__atomic_compare_exchange_n((uint{0}_"
                       "t*){1},&expected,(uint{0}_t)({2}),0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);b="
-                      "expected;flags=guest_arithmetic(a,b,a-b,{0},1);if(a!=b){{{3}}}}}",
+                      "expected;flags=guest_arithmetic(a,b,a-b,{0},1);{3}}}",
                       size, pointer, value(1), accumulator(size, "b"));
     }
     static string accumulator(unsigned size, string_view expr) {

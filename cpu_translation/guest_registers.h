@@ -229,8 +229,7 @@ static inline uint64_t guest_shift(uint64_t value, uint64_t count, unsigned bits
 static inline uint64_t guest_low_bit(uint64_t a, unsigned bits, unsigned op, unsigned* flags) {
     a &= guest_mask(bits);
     uint64_t result = op == 0 ? a & (a - 1) : op == 1 ? a ^ (a - 1) : a & (0ULL - a);
-    *flags = (guest_logic(result, bits) & (GUEST_SIGN | GUEST_ZERO)) |
-             ((op == 2 ? a != 0 : a == 0) * GUEST_CARRY);
+    *flags = guest_logic(result, bits) | ((op == 2 ? a != 0 : a == 0) * GUEST_CARRY);
     return result;
 }
 static inline uint64_t guest_rorx(uint64_t a, unsigned bits, unsigned count) {
@@ -253,8 +252,7 @@ static inline uint64_t guest_zero_high(uint64_t value, uint64_t index, unsigned 
     if (index < bits) {
         value &= (UINT64_C(1) << index) - 1;
     }
-    *flags =
-        (guest_logic(value, bits) & (GUEST_SIGN | GUEST_ZERO)) | (index >= bits ? GUEST_CARRY : 0);
+    *flags = guest_logic(value, bits) | (index >= bits ? GUEST_CARRY : 0);
     return value;
 }
 static inline uint64_t guest_bit(uint64_t a, uint64_t index, unsigned bits, int op,
@@ -275,24 +273,25 @@ static inline uint64_t guest_bit(uint64_t a, uint64_t index, unsigned bits, int 
 static inline uint64_t guest_extract(uint64_t a, uint64_t control, unsigned bits, unsigned* flags) {
     const unsigned start = control & 255, length = (control >> 8) & 255;
     uint64_t result = start >= bits ? 0 : (a >> start);
-    if (length < 64) {
+    if (length < bits) {
         result &= (UINT64_C(1) << length) - 1;
     }
-    *flags = result == 0 ? GUEST_ZERO : 0;
+    *flags = guest_logic(result, bits);
     return result;
 }
 static inline uint64_t guest_double_shift(uint64_t a, uint64_t b, unsigned count, unsigned bits,
                                           int left, unsigned* flags) {
     count &= bits == 64 ? 63 : 31;
-    if (count == 0) {
+    if (!count || count >= bits) {
         return a;
     }
     const uint64_t mask = guest_mask(bits);
-    // Use a concatenated pair to avoid a shift by 64 at the boundary.
-    unsigned __int128 full = left ? ((unsigned __int128)(a & mask) << bits) | (b & mask)
-                                  : ((unsigned __int128)(b & mask) << bits) | (a & mask);
-    unsigned carry = left ? (full >> (2 * bits - count)) & 1 : (full >> (count - 1)) & 1;
-    uint64_t result = left ? ((full << count) >> bits) & mask : (full >> count) & mask;
+    a &= mask;
+    b &= mask;
+    unsigned carry = (a >> (left ? bits - count : count - 1)) & 1;
+    uint64_t result =
+        left ? (a << count) | (b >> (bits - count)) : (a >> count) | (b << (bits - count));
+    result &= mask;
     unsigned overflow = ((a ^ result) >> (bits - 1)) & 1;
     *flags = guest_logic(result, bits) | carry | (overflow * GUEST_OVERFLOW);
     return result;
