@@ -32,6 +32,9 @@ class DescriptorViews {
         bool placed() const {
             return kind == placedShader || kind == placedUnordered;
         }
+        bool isUav() const {
+            return kind == unordered || kind == placedUnordered;
+        }
         // Both ABIs use the same SRV/UAV union. Only placed views prefix
         // it with a ResourceDesc and append the guest address after it.
         const uint32_t* descriptor() const {

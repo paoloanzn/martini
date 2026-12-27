@@ -369,7 +369,7 @@ GuestRegion nextRegion(uint64_t at) {
 }
 struct TextureProbe {
     TextureHash samples{}, full{};
-    unsigned skipped = 0, backoff = 0;
+    unsigned skipped = 0, backoff = 0, first = UINT32_MAX;
     bool loaded = false, partial = false, sparse = false;
     static bool tryRead(uint64_t source, std::span<uint8_t> bytes) {
         mach_vm_size_t copied = 0;
@@ -419,8 +419,8 @@ struct TextureProbe {
         return readable == bytes.size();
     }
     // native/textures.rs::probe_read: eight spread pages plus mip centers.
-    static TextureHash sample(const ResourceDesc& desc, const TextureLayout& layout,
-                              uint64_t address, std::span<const uint8_t> snapshot = {}) {
+    TextureHash sample(const ResourceDesc& desc, const TextureLayout& layout, uint64_t address,
+                       std::span<const uint8_t> snapshot = {}) const {
         std::array<uint8_t, 32 * 256> data;
         size_t used = 0;
         std::array<size_t, 32> seen;
@@ -445,7 +445,7 @@ struct TextureProbe {
             take(k * pages / 8 * 4096);
         }
         if (layout.levels > 1) {
-            for (unsigned i = 0; i < layout.levels; ++i) {
+            for (unsigned i = first; i < layout.levels; ++i) {
                 TextureAddress mip(desc, layout, 0, i);
                 take(mip.offset(mip.width / 2, mip.height / 2, 0) & ~size_t(255));
             }
@@ -497,6 +497,7 @@ struct Payload {
     std::unique_ptr<Allocation> textureBytes;
     std::atomic_bool gpuOwned = false;
     TextureProbe probe;
+    bool sampledPlacement = false;
     DescriptorDesc descriptors{};
     uint64_t address = 0;
     id<MTLBuffer> buffer = nil;
@@ -2104,11 +2105,14 @@ class GraphicsDevice {
         return {};
     }
     std::shared_ptr<Object> imageObject(const DescriptorViews::View& v, bool write) {
-        if (v.kind == (write ? DescriptorViews::unordered : DescriptorViews::shader)) {
+        // The instruction determines access, not descriptor layout. image_load
+        // can read a UAV, including a mip also named by image_store.
+        if (v.kind == DescriptorViews::shader || v.kind == DescriptorViews::unordered) {
             return keep(reinterpret_cast<Object*>(v.resource));
         }
-        if (v.kind != (write ? DescriptorViews::placedUnordered : DescriptorViews::placedShader)) {
-            throw shader::Error("incorrect compute image descriptor");
+        if (!v.placed()) {
+            throw shader::Error(
+                std::format("not an image descriptor kind={} write={}", unsigned(v.kind), write));
         }
         TexturePlacement key{v.placementAddress(), {}};
         std::copy_n(v.words.begin(), 14, key.desc.begin());
@@ -2129,6 +2133,7 @@ class GraphicsDevice {
         }
         existing = std::make_shared<Record>();
         existing->resource = desc;
+        existing->sampledPlacement = !(desc.flags & 7) && !write && !v.isUav();
         existing->methods = resources_.data();
         existing->address = key.address;
         existing->device = this;
@@ -3261,8 +3266,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         ResolvedBuffer shaderBuffer(const DescriptorViews::View& v) {
             uint64_t address = 0, size = 0;
-            bool unordered =
-                v.kind == DescriptorViews::unordered || v.kind == DescriptorViews::placedUnordered;
+            bool unordered = v.isUav();
             if (v.placed() && v.words[0] == 1) {
                 size = v.words[4] | (uint64_t(v.words[5]) << 32);
                 address = v.placementAddress();
@@ -3835,21 +3839,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return *view;
         }
-        static void linearize(const TextureAddress& addr, const uint8_t* src, size_t size,
-                              uint8_t* out, size_t pitch) {
-            for (uint32_t z = 0; z < addr.depth; z++) {
-                for (uint32_t y = 0; y < addr.height; y++) {
-                    auto* row = out + (z * addr.height + y) * pitch;
-                    for (uint32_t x = 0; x < addr.width; x++) {
-                        auto byte = addr.offset(x, y, z);
-                        if (byte > size - addr.bytes) {
-                            throw shader::Error("swizzle outside texture");
-                        }
-                        std::memcpy(row + x * addr.bytes, src + byte, addr.bytes);
-                    }
-                }
-            }
-        }
         void uploadMip(const Payload& data, id<MTLTexture> tex, const TextureLayout& layout,
                        const uint8_t* src, unsigned n) {
             TextureAddress addr(data.resource, layout, 0, n);
@@ -3864,7 +3853,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!buf) {
                 throw shader::Error("texture staging memory");
             }
-            linearize(addr, src, layout.size, static_cast<uint8_t*>(buf.contents), pitch);
+            if (!detileTexture(addr, src, layout.size, static_cast<uint8_t*>(buf.contents),
+                               pitch)) {
+                throw shader::Error("swizzle outside texture");
+            }
             if (!blit) {
                 blit = [command blitCommandEncoder];
             }
@@ -3890,12 +3882,15 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
         }
         std::set<const Payload*> checked{};
-        void initializeTexture(Payload& data, id<MTLTexture> tex) {
+        void initializeTexture(Payload& data, id<MTLTexture> tex, unsigned firstShown = 0) {
             std::scoped_lock lock(data.lock);
             if (data.gpuOwned || data.texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
                 return;
             }
-            if (!checked.emplace(&data).second && data.probe.loaded) {
+            auto& probe = data.probe;
+            // A second view in this list can expose finer mips. Never let a
+            // prior narrow check skip their upload, or a later view shrink it.
+            if (!checked.emplace(&data).second && probe.loaded && firstShown >= probe.first) {
                 return;
             }
             TextureLayout layout{};
@@ -3903,23 +3898,41 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 layout.size > device.metal_.maxBufferLength) {
                 throw shader::Error("unsupported texture layout");
             }
+            auto [first, bytes] = layout.residentMips(std::min(firstShown, probe.first));
+            layout.size = bytes;
+            if (first < probe.first) {
+                probe.first = first;
+                probe.loaded = false;
+            }
             std::vector<uint8_t> snapshot;
-            if (!data.probe.changed(data.resource, layout, data.address, snapshot)) {
+            if (!probe.changed(data.resource, layout, data.address, snapshot)) {
                 return;
             }
             Interval timer(device.events_.get(), Stage::upload, device.frame_.load());
-            data.probe.loaded = false;
-            for (unsigned n = 0; n < layout.levels; n++) {
+            probe.loaded = false;
+            for (unsigned n = first; n < layout.levels; n++) {
                 uploadMip(data, tex, layout, snapshot.data(), n);
             }
-            data.probe.loaded = true;
+            probe.loaded = true;
         }
-        id<MTLTexture> imageTexture(uint64_t address, const shader::ImageBinding& ref) {
-            auto v = descriptor(address, ref.origin);
+        std::shared_ptr<Object> resolveImage(const DescriptorViews::View& v,
+                                             const shader::ImageBinding& ref) {
+            if (v.kind == DescriptorViews::constant || v.kind == DescriptorViews::sampler ||
+                v.kind == DescriptorViews::consoleSampler) {
+                throw shader::Error(std::format(
+                    "non-image descriptor kind={} slot={} offset={} heap={} write={} dim={}",
+                    unsigned(v.kind), ref.origin.slot, ref.origin.offset, ref.origin.heap,
+                    ref.writable, ref.dimension));
+            }
             auto obj = device.imageObject(v, ref.writable);
             if (!obj || obj->methods != device.resources_.data()) {
                 throw shader::Error("missing compute image");
             }
+            return obj;
+        }
+        id<MTLTexture> imageTexture(uint64_t address, const shader::ImageBinding& ref) {
+            auto v = descriptor(address, ref.origin);
+            auto obj = resolveImage(v, ref);
             auto& data = obj->data();
             auto requested = v.described ? v.descriptor()[0] : 0;
             if (!requested && v.placed()) {
@@ -3944,7 +3957,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto view = imageLevels(data, tex, pixelFormat(format), v, ref);
             // A shader may read the previous value or update only a subset.
             // First materialize CPU content, then transfer ownership to the GPU.
-            initializeTexture(data, tex);
+            bool streamed = data.sampledPlacement && !v.isUav() && ref.sampled && !ref.writable &&
+                            !ref.comparison;
+            initializeTexture(data, tex, streamed ? view.parentRelativeLevel : 0);
             if (ref.writable) {
                 data.gpuOwned = true;
             }
@@ -4006,7 +4021,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!v.described || v.descriptor()[1] != 5) {
                 return NSMakeRange(0, tex.arrayLength);
             }
-            auto base = ref.writable ? 3 : 6;
+            auto base = v.isUav() ? 3 : 6;
             size_t start = v.descriptor()[base], len = v.descriptor()[base + 1];
             if (start >= tex.arrayLength) {
                 throw shader::Error("array slice offset");
@@ -4017,10 +4032,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto count = ref.dimension == 1 ? 1UL : std::min(len, tex.arrayLength - start);
             return NSMakeRange(start, count);
         }
-        static NSRange mipRange(id<MTLTexture> tex, const DescriptorViews::View& v, bool write) {
+        static NSRange mipRange(id<MTLTexture> tex, const DescriptorViews::View& v) {
             auto d = v.descriptor();
-            NSUInteger first = v.described ? d[write ? 2 : 4] : 0u;
-            NSUInteger count = write ? 1u : v.described ? d[5] : UINT32_MAX;
+            NSUInteger first = v.described ? d[v.isUav() ? 2 : 4] : 0u;
+            NSUInteger count = v.isUav() ? 1u : v.described ? d[5] : UINT32_MAX;
             if (first >= tex.mipmapLevelCount) {
                 throw shader::Error("compute view mip");
             }
@@ -4052,7 +4067,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         static id<MTLTexture> imageLevels(Payload& data, id<MTLTexture> tex, MTLPixelFormat format,
                                           const DescriptorViews::View& v,
                                           const shader::ImageBinding& ref) {
-            auto mips = mipRange(tex, v, ref.writable);
+            auto mips = mipRange(tex, v);
             auto slices = sliceRange(tex, v, ref);
             auto type = viewType(tex, ref.dimension);
             auto mapping = componentMapping(format, v);
