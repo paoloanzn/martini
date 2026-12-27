@@ -140,11 +140,13 @@ struct ExitTable {
     uint64_t* last;
     uint64_t* end;
 };
-int reset(ExitTable* table) {
+int initialize(ExitTable* table) {
     if (!table) {
         return -1;
     }
-    *table = {};
+    if (!table->first && !table->last) {
+        table->end = nullptr;
+    }
     return 0;
 }
 int append(ExitTable* table, uint64_t callback) {
@@ -156,7 +158,7 @@ int append(ExitTable* table, uint64_t callback) {
         if (count > SIZE_MAX / 16) {
             return -1;
         }
-        size_t capacity = std::max(size_t(16), count * 2);
+        size_t capacity = std::max(size_t(8), count * 2);
         auto* next = static_cast<uint64_t*>(std::realloc(table->first, capacity * 8));
         if (!next) {
             return -1;
@@ -171,14 +173,15 @@ int execute(ExitTable* table) {
         return -1;
     }
     auto& host = ThreadEnvironment::currentHost();
-    while (table->last != table->first) {
+    while (table->last && table->last > table->first) {
         auto callback = *--table->last;
         if (callback && !host.invokeAddress(callback)) {
             return -1;
         }
     }
     std::free(table->first);
-    return reset(table);
+    *table = {};
+    return 0;
 }
 unsigned cpuCount() {
     return std::clamp(std::thread::hardware_concurrency(), 1u, 64u);
@@ -406,13 +409,14 @@ void bindClock(Host& host) {
 }
 } // namespace
 extern thread_local int guestErrno;
+void flushGuestStreams();
 class ExceptionDispatch;
 std::shared_ptr<ExceptionDispatch> makeExceptionDispatch();
 class ProcessStartup {
     std::shared_ptr<ExceptionDispatch> exceptions_ = makeExceptionDispatch();
-    ExitTable pending_{}, quick_{};
+    std::vector<uint64_t> pending_, quick_;
     std::atomic<uint64_t> threadExit_{};
-    std::recursive_mutex lock_;
+    std::mutex lock_;
     std::atomic<uint64_t> invalid_{}, pure_{}, math_{};
     std::atomic<uint64_t> newHandler_{}, terminate_{};
     uint64_t cookie_ = uint64_t(arc4random()) << 32 | arc4random();
@@ -420,13 +424,35 @@ class ProcessStartup {
         return *ThreadEnvironment::currentHost().startup;
     }
     static int record(uint64_t callback, bool quick) {
+        if (!callback) {
+            badParameter(22);
+            return -1;
+        }
         auto& self = current();
         std::scoped_lock guard(self.lock_);
-        return append(quick ? &self.quick_ : &self.pending_, callback);
+        (quick ? self.quick_ : self.pending_).push_back(callback);
+        return 0;
+    }
+    void drain(std::vector<uint64_t>& callbacks) {
+        auto& host = ThreadEnvironment::currentHost();
+        // Guest code may register another handler or wait for a worker that does.
+        for (;;) {
+            uint64_t callback;
+            {
+                std::scoped_lock guard(lock_);
+                if (callbacks.empty()) {
+                    return;
+                }
+                callback = callbacks.back();
+                callbacks.pop_back();
+            }
+            if (!host.invokeAddress(callback)) {
+                return;
+            }
+        }
     }
     static void finish() {
         auto& self = current();
-        std::scoped_lock guard(self.lock_);
         if (auto tls = self.threadExit_.exchange(0)) {
             auto& host = ThreadEnvironment::currentHost();
             // The executable TLS destructor receives DLL_PROCESS_DETACH.
@@ -435,9 +461,37 @@ class ProcessStartup {
                 return;
             }
         }
-        execute(&self.pending_);
+        self.drain(self.pending_);
+        flushGuestStreams();
     }
-
+    static void bindExit(Host& host) {
+        host.bind("_initialize_onexit_table", "i>w", initialize);
+        host.bind("_register_onexit_function", "ii>w", append);
+        host.bind("_execute_onexit_table", "i>w", execute);
+        for (auto name : {"_crt_atexit", "atexit"}) {
+            host.bind(name, "i>w", +[](uint64_t f) { return record(f, false); });
+        }
+        for (auto name : {"_crt_at_quick_exit", "at_quick_exit"}) {
+            host.bind(name, "i>w", +[](uint64_t f) { return record(f, true); });
+        }
+        host.bind("_onexit", "i>i", +[](uint64_t f) { return record(f, false) ? 0 : f; });
+        host.bind(
+            "_register_thread_local_exe_atexit_callback", "i>v",
+            +[](uint64_t tls) { current().threadExit_ = tls; });
+        host.bind("_cexit", ">v", finish);
+        host.bind("_c_exit", ">v", +[] {});
+        host.bind(
+            "exit", "w>v", +[](uint32_t status) {
+                finish();
+                stop(status);
+            });
+        host.bind(
+            "quick_exit", "w>v", +[](uint32_t status) {
+                auto& self = current();
+                self.drain(self.quick_);
+                stop(status);
+            });
+    }
     static int newHandler(uint64_t size) {
         auto callback = current().newHandler_.load();
         if (!callback) {
@@ -568,11 +622,6 @@ class ProcessStartup {
                 invalid();
                 stop(0xc0000417);
             });
-        host.bind(
-            "exit", "w>v", +[](uint32_t status) {
-                finish();
-                stop(status);
-            });
     }
 
   public:
@@ -597,19 +646,11 @@ class ProcessStartup {
             +[](uint64_t* a, uint64_t* b) { return runInitializers(a, b, true); });
         host.bind(
             "_initterm", "ii>v", +[](uint64_t* a, uint64_t* b) { runInitializers(a, b, false); });
-        host.bind("_initialize_onexit_table", "i>w", reset);
-        host.bind("_register_onexit_function", "ii>w", append);
-        host.bind("_execute_onexit_table", "i>w", execute);
-        host.bind("_crt_atexit", "i>w", +[](uint64_t f) { return record(f, false); });
-        host.bind("_crt_at_quick_exit", "i>w", +[](uint64_t f) { return record(f, true); });
-        host.bind(
-            "_register_thread_local_exe_atexit_callback", "i>v",
-            +[](uint64_t tls) { current().threadExit_ = tls; });
+        bindExit(host);
         // Continue the SEH search: neither CRT filter handles the exception.
         for (auto name : {"_seh_filter_dll", "_seh_filter_exe"}) {
             host.bind(name, "wi>w", +[](uint32_t, uint64_t) { return 0u; });
         }
-        host.bind("_cexit", ">v", finish);
         host.bind(
             "_set_purecall_handler", "i>i",
             +[](uint64_t f) { return current().pure_.exchange(f); });
@@ -617,10 +658,6 @@ class ProcessStartup {
             "_set_invalid_parameter_handler", "i>i",
             +[](uint64_t f) { return current().invalid_.exchange(f); });
         host.bind("__setusermatherr", "i>v", +[](uint64_t f) { current().math_.store(f); });
-    }
-    ~ProcessStartup() {
-        std::free(pending_.first);
-        std::free(quick_.first);
     }
 };
 int invalidProcessParameter(int error) {
