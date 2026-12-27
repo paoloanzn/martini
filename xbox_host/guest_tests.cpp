@@ -1729,6 +1729,15 @@ void testRectangle(GuestObject root, GuestObject queue, GuestObject fence, unsig
     }
     check(!l(2) && !a(2) && !t(2) && !dst(2) && !vertices(2) && !pipeline(2), "raster lifetime");
 }
+void verifySharedPass(const uint32_t* out, const uint32_t (&colors)[2]) {
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            bool first = x >= 1 && y >= 2 && x < 7 && y < 5;
+            auto expected = x >= 4 ? colors[1] : first ? colors[0] : 0xffff0000;
+            check(out[64 * y + x] == expected, "order inside a shared pass");
+        }
+    }
+}
 // Two draws with a barrier between them still belong in one pass, whose load
 // performs the clear. The later draw must win where they overlap.
 void testSharedPass(GuestObject root, GuestObject queue, GuestObject fence, unsigned n) {
@@ -1781,14 +1790,7 @@ void testSharedPass(GuestObject root, GuestObject queue, GuestObject fence, unsi
     auto after = root.host.encoders();
     check(!queue(14 + n, {fence.object, 57}) && !fence(9, {57, 0}), "shared pass fence");
     check(after[0] == before[0] + 1 && after[1] == before[1], "one pass for two draws");
-    auto out = reinterpret_cast<uint32_t*>(dst(11));
-    for (int y = 0; y < 8; ++y) {
-        for (int x = 0; x < 8; ++x) {
-            bool first = x >= 1 && y >= 2 && x < 7 && y < 5;
-            auto expected = x >= 4 ? colors[1] : first ? colors[0] : 0xffff0000;
-            check(out[64 * y + x] == expected, "order inside a shared pass");
-        }
-    }
+    verifySharedPass(reinterpret_cast<uint32_t*>(dst(11)), colors);
     check(!l(2) && !a(2) && !t(2) && !dst(2) && !vertices(2) && !pipeline(2),
           "shared pass lifetime");
 }
