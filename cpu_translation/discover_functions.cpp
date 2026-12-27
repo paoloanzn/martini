@@ -53,71 +53,160 @@ int general(ZydisRegister reg) {
 struct Switches {
     std::array<uint64_t, 17> bases{};
     std::array<JumpTable, 17> registers{};
-    std::array<unsigned, 17> bounds{};
+    // Copies of the index share a range check, even when the copy precedes CMP.
+    struct Index {
+        unsigned id = 0, count = 0, checkedAt = 0;
+    };
+    std::array<Index, 17> indices{};
     std::set<uint32_t>* tables = nullptr;
+    unsigned nextId = 0, step = 0;
     int compared = 16;
-    uint32_t immediate = 0;
-    void checkBound(const Instruction& ins) {
-        if (compared != 16) {
-            if (ins.op.mnemonic == ZYDIS_MNEMONIC_JNBE) {
-                bounds[compared] = immediate + 1;
-            }
-            if (ins.op.mnemonic == ZYDIS_MNEMONIC_JNB) {
-                bounds[compared] = immediate;
-            }
-            compared = 16;
+    uint64_t immediate = 0;
+    bool newBlock = false;
+    Index& index(int reg) {
+        if (!indices[reg].id) {
+            indices[reg].id = ++nextId;
         }
+        return indices[reg];
+    }
+    void constrain(int reg, uint64_t count) {
+        if (reg == 16 || !count || count > 65536) {
+            return;
+        }
+        const auto id = index(reg).id;
+        for (auto& idx : indices) {
+            if (idx.id == id && (!idx.count || idx.count > count)) {
+                idx.count = count;
+                idx.checkedAt = step;
+            }
+        }
+    }
+    void checkBound(const Instruction& ins) {
+        if (ins.op.mnemonic == ZYDIS_MNEMONIC_JNBE) {
+            constrain(compared, immediate + 1);
+        } else if (ins.op.mnemonic == ZYDIS_MNEMONIC_JNB) {
+            constrain(compared, immediate);
+        }
+        compared = 16;
         if (ins.op.mnemonic == ZYDIS_MNEMONIC_CMP &&
             ins.args[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
             ins.args[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
             compared = general(ins.args[0].reg.value);
             immediate = ins.args[1].imm.value.u;
+            if (ins.args[0].size <= 16) {
+                immediate &= (1u << ins.args[0].size) - 1;
+            }
         }
     }
-    void track(const Instruction& ins, uint32_t pc) {
+    void forget(int reg) {
+        registers[reg] = {};
+        bases[reg] = 0;
+        indices[reg] = {};
+    }
+    void invalidate(const Instruction& ins) {
+        if (ins.op.mnemonic == ZYDIS_MNEMONIC_CALL) {
+            for (int reg : {0, 1, 2, 8, 9, 10, 11}) {
+                forget(reg);
+            }
+        }
+        for (unsigned i = 0; i < ins.op.operand_count; ++i) {
+            const auto& operand = ins.args[i];
+            if (operand.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                (operand.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
+                forget(general(operand.reg.value));
+            }
+        }
+    }
+    void track(const Image& image, const Instruction& ins, uint32_t pc) {
+        if (newBlock) {
+            registers = {};
+            indices = {};
+            compared = 16;
+        }
+        ++step;
+        newBlock = ins.terminal();
         checkBound(ins);
-        if (ins.op.operand_count_visible < 2 || ins.args[0].type != ZYDIS_OPERAND_TYPE_REGISTER) {
+        if (ins.op.mnemonic == ZYDIS_MNEMONIC_CDQE || ins.op.mnemonic == ZYDIS_MNEMONIC_CWDE) {
             return;
         }
-        const auto dest = general(ins.args[0].reg.value);
-        if (dest == 16) {
-            return;
-        }
-        const auto& src = ins.args[1];
-        if (ins.op.mnemonic == ZYDIS_MNEMONIC_LEA && src.mem.base == ZYDIS_REGISTER_RIP) {
-            bases[dest] = uint64_t(ins.target(pc)) + 1;
-            registers[dest] = {};
-            return;
-        }
-        if (ins.op.mnemonic == ZYDIS_MNEMONIC_ADD && src.type == ZYDIS_OPERAND_TYPE_REGISTER) {
-            add(dest, general(src.reg.value));
-            return;
-        }
-        if (ins.op.mnemonic == ZYDIS_MNEMONIC_MOVSXD || ins.op.mnemonic == ZYDIS_MNEMONIC_MOV) {
-            load(dest, src);
-            bounds[dest] =
-                src.type == ZYDIS_OPERAND_TYPE_REGISTER ? bounds[general(src.reg.value)] : 0;
-        }
-    }
-    void load(int dest, const ZydisDecodedOperand& src) {
-        if (src.type == ZYDIS_OPERAND_TYPE_MEMORY && src.mem.scale == 4) {
-            auto base = bases[general(src.mem.base)];
-            if (base) {
-                registers[dest] = {uint32_t(base - 1 + src.mem.disp.value), uint32_t(base - 1),
-                                   true, false, bounds[general(src.mem.index)]};
+        if (ins.op.operand_count_visible >= 2 && ins.args[0].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+            auto dest = general(ins.args[0].reg.value);
+            if (dest != 16 && update(image, ins, pc, dest)) {
                 return;
             }
         }
-        registers[dest] = {};
+        invalidate(ins);
+    }
+    bool update(const Image& image, const Instruction& ins, uint32_t pc, int dest) {
+        const auto& src = ins.args[1];
+        switch (ins.op.mnemonic) {
+        case ZYDIS_MNEMONIC_LEA:
+            forget(dest);
+            if (src.mem.base == ZYDIS_REGISTER_RIP && ins.args[0].size == 64) {
+                bases[dest] = uint64_t(ins.target(pc)) + 1;
+            }
+            return true;
+        case ZYDIS_MNEMONIC_ADD:
+            if (src.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                add(dest, general(src.reg.value));
+                return true;
+            }
+            return false;
+        case ZYDIS_MNEMONIC_AND:
+            forget(dest);
+            if (src.type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                std::has_single_bit(src.imm.value.u + 1)) {
+                constrain(dest, src.imm.value.u + 1);
+            }
+            return true;
+        case ZYDIS_MNEMONIC_MOV:
+        case ZYDIS_MNEMONIC_MOVSX:
+        case ZYDIS_MNEMONIC_MOVZX:
+        case ZYDIS_MNEMONIC_MOVSXD:
+            load(image, dest, src, ins.args[0].size);
+            return true;
+        default:
+            return false;
+        }
+    }
+    void load(const Image& image, int dest, const ZydisDecodedOperand& src, unsigned width) {
+        if (src.type == ZYDIS_OPERAND_TYPE_REGISTER && width >= 32) {
+            const auto copy = index(general(src.reg.value));
+            forget(dest);
+            indices[dest] = copy;
+            return;
+        }
+        if (src.type != ZYDIS_OPERAND_TYPE_MEMORY) {
+            forget(dest);
+            return;
+        }
+        auto base = bases[general(src.mem.base)];
+        auto idx = indices[general(src.mem.index)];
+        forget(dest);
+        if (!base) {
+            return;
+        }
+        auto at = uint32_t(base - 1 + src.mem.disp.value);
+        auto count = step - idx.checkedAt <= 40 ? idx.count : 0;
+        if (src.mem.scale == 4 && src.size >= 16) {
+            registers[dest] = {at, uint32_t(base - 1), true, false, count};
+        } else if (src.size == 8 && src.mem.scale == 1 && count) {
+            // MSVC remaps a sparse switch through a checked byte selector table.
+            auto selectors = image.bytes(at, count);
+            if (!selectors.empty()) {
+                constrain(dest, 1u + std::ranges::max(selectors));
+            }
+        }
     }
     void add(int dest, int src) {
-        if (registers[dest].loaded && bases[src]) {
-            registers[dest].base = bases[src] - 1;
-            registers[dest].relative = true;
-        } else if (registers[src].loaded && bases[dest]) {
-            registers[dest] = registers[src];
-            registers[dest].base = bases[dest] - 1;
-            registers[dest].relative = true;
+        auto offset = registers[dest].loaded ? dest : src;
+        auto base = bases[offset == dest ? src : dest];
+        auto table = registers[offset];
+        forget(dest);
+        if (dest != src && table.loaded && !table.relative && base) {
+            table.base = base - 1;
+            table.relative = true;
+            registers[dest] = table;
         }
     }
     template <class Report>
@@ -146,30 +235,50 @@ struct Switches {
             }
         }
     }
+    static std::optional<uint32_t> caseAddress(const Image& image, JumpTable table, unsigned i,
+                                               unsigned stride) {
+        auto at = uint64_t(table.table) + stride * i;
+        if (at + stride > image.size) {
+            return {};
+        }
+        auto data = image.bytes(at, stride);
+        if (data.empty()) {
+            return {};
+        }
+        uint64_t value = 0;
+        std::memcpy(&value, data.data(), stride);
+        if (stride == 4) {
+            return uint32_t(table.base + value);
+        }
+        if (value - image.base > UINT32_MAX) {
+            return {};
+        }
+        return uint32_t(value - image.base);
+    }
     template <class Report>
     static void enumerate(const Image& image, JumpTable table, uint32_t start, uint32_t limit,
                           unsigned stride, Report report) {
-        uint32_t first = 0;
-        const auto count = table.count && table.count < 4096 ? table.count : 4096;
+        // Without a range check, require at least two consecutive local cases.
+        if (!table.count) {
+            auto second = caseAddress(image, table, 1, stride);
+            if (!second || *second < start || *second >= limit) {
+                return;
+            }
+        }
+        const auto count = table.count ? std::min(4096u, table.count) : 4096u;
         for (unsigned i = 0; i < count; ++i) {
-            auto data = image.bytes(table.table + stride * i, stride);
-            if (data.empty()) {
+            auto target = caseAddress(image, table, i, stride);
+            if (!target) {
                 break;
             }
-            uint64_t value = 0;
-            std::memcpy(&value, data.data(), stride);
-            auto target = stride == 8 ? value - image.base : uint32_t(table.base + value);
-            if (target < start || target >= limit) {
+            // Checked tables may contain external tail calls between local cases.
+            if (*target < start || *target >= limit) {
+                if (table.count && image.executable(*target)) {
+                    continue;
+                }
                 break;
             }
-            if (i == 0 && count > 1) {
-                first = target;
-                continue;
-            }
-            if (i == 1) {
-                report(first);
-            }
-            report(uint32_t(target));
+            report(*target);
         }
     }
 };
@@ -256,7 +365,7 @@ struct Search {
         Instruction ins;
         auto pc = start, reach = start;
         while (pc < end && ins.decode(bytes)) {
-            switches.track(ins, pc);
+            switches.track(image, ins, pc);
             switches.targets(image, ins, start, limit,
                              [&](uint32_t t) { reach = std::max(reach, t + 1); });
             pc += ins.op.length;
@@ -318,7 +427,7 @@ struct Search {
             while (pc < f.end && !seen[pc - f.begin] && ins.decode(data)) {
                 seen[pc - f.begin] = 1;
                 visit(pc, ins);
-                switches.track(ins, pc);
+                switches.track(image, ins, pc);
                 switches.targets(image, ins, f.begin, f.end,
                                  [&](uint32_t label) { blocks.push_back(label); });
                 if (ins.terminal()) {
@@ -683,24 +792,8 @@ struct InteriorSearch {
             }
         }
     }
-    static void invalidateBounds(Switches& sw, const Instruction& ins) {
-        if (ins.terminal() || ins.op.mnemonic == ZYDIS_MNEMONIC_CALL) {
-            sw.bounds = {};
-            return;
-        }
-        if (ins.op.mnemonic == ZYDIS_MNEMONIC_MOV || ins.op.mnemonic == ZYDIS_MNEMONIC_MOVSXD) {
-            return;
-        }
-        for (unsigned i = 0; i < ins.op.operand_count; ++i) {
-            auto& operand = ins.args[i];
-            if (operand.type == ZYDIS_OPERAND_TYPE_REGISTER &&
-                (operand.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
-                sw.bounds[general(operand.reg.value)] = 0;
-            }
-        }
-    }
     void recordSwitches(const Function& f, const Instruction& ins, Switches& sw, uint32_t pc) {
-        sw.track(ins, pc);
+        sw.track(search.image, ins, pc);
         if (ins.op.mnemonic == ZYDIS_MNEMONIC_JMP &&
             ins.args[0].type == ZYDIS_OPERAND_TYPE_MEMORY && ins.args[0].mem.scale == 8) {
             absoluteTables(f, ins, pc);
@@ -723,15 +816,11 @@ struct InteriorSearch {
             code.push_back(
                 {pc, ins.target(pc), ins.op.mnemonic, ins.terminal() || next == f.end, dest});
             recordSwitches(f, ins, sw, pc);
-            invalidateBounds(sw, ins);
             if (ins.op.meta.category == ZYDIS_CATEGORY_RET ||
                 ins.op.meta.category == ZYDIS_CATEGORY_UNCOND_BR) {
                 if (next < f.end) {
                     after.push_back(next);
                 }
-            }
-            if (ins.terminal()) {
-                sw.registers = {};
             }
             data = data.subspan(ins.op.length);
             pc = next;

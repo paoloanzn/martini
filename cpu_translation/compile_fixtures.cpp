@@ -64,6 +64,41 @@ struct DiscoveryImage {
         put(0x20ac, 0x10d1);
     }
 };
+void verifySwitches() {
+    // CMP/JA; LEA RDX, [RIP + table]; MOVSXD; ADD; JMP. The cases lie beyond
+    // the default return. Only the checked entries belong to this switch.
+    DiscoveryImage test;
+    test.put(0x10a2, 0x1201 - 0x10a6);
+    test.code(0x1201, {0x83, 0xf9, 2, 0x77, 0x19, 0x48, 0x8d, 0x15});
+    test.put(0x1209, 0x2300 - 0x120d);
+    test.code(0x120d, {0x48, 0x63, 0x04, 0x8a, 0x48, 0x01, 0xd0, 0xff, 0xe0});
+    std::fill(test.bytes.begin() + 0x1216, test.bytes.begin() + 0x1250, 0xcc);
+    for (auto pc : {0x121f, 0x1221, 0x1231, 0x1241}) {
+        test.code(pc, {0x90, 0xc3});
+    }
+    auto verify = [&](uint32_t expected) {
+        auto image = martini::xbox::Image::parse(test.bytes);
+        auto functions = martini::cpu::discover(image);
+        if (functions.back().begin != 0x1201 || functions.back().end != expected) {
+            throw std::runtime_error("incorrect bounded switch extent");
+        }
+    };
+    test.put(0x2300, 0x1221u - 0x2300);
+    test.put(0x2304, 0x1000u - 0x2300); // External tail call between two local cases.
+    test.put(0x2308, 0x1241u - 0x2300);
+    verify(0x1243);
+    test.put(0x2304, 0x2000u - 0x2300); // Non-code terminates even a checked table.
+    verify(0x1223);
+    test.put(0x2304, 0x1231u - 0x2300);
+    test.code(0x1214, {0x31, 0xc0, 0xff, 0xe0}); // Clobbered target.
+    verify(0x1221);
+    test.code(0x120d,
+              {0x0f, 0xb6, 0x4c, 0x0a, 0x40, 0x48, 0x63, 0x04, 0x8a, 0x48, 0x01, 0xd0, 0xff, 0xe0});
+    test.code(0x2340, {0, 1, 1}); // Three selectors, only two offsets.
+    verify(0x1233);
+    test.code(0x120d, {0x0f, 0xb7, 0x04, 0x8a, 0x48, 0x01, 0xd0, 0xff, 0xe0});
+    verify(0x1243);
+}
 void verifyDiscovery() {
     auto image = martini::xbox::Image::parse(DiscoveryImage{}.bytes);
     auto functions = martini::cpu::discover(image);
@@ -170,6 +205,7 @@ void chainedFixture(std::ostream& out) {
 void generate(std::ostream& out) {
     out << "#include \"cpu_translation/vector_lanes.h\"\n";
     verifyDiscovery();
+    verifySwitches();
     orderingFixtures(out);
     integerFixtures(out);
     chainedFixture(out);
