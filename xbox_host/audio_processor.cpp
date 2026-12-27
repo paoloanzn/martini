@@ -9,9 +9,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <format>
+#include <mach/vm_statistics.h>
 #include <numbers>
 #include <pthread.h>
 #include <set>
+#include <sys/mman.h>
 #include <thread>
 
 namespace martini::xbox {
@@ -953,11 +957,38 @@ struct Context {
     }
 };
 inline constexpr size_t blockBytes = 256, blockSamples = blockBytes / sizeof(int16_t);
+struct VoiceTrace {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point start = Clock::now();
+    int64_t ended = -1;
+    uint64_t produced = 0, taken = 0, takes = 0, partial = 0, frames = 0, bad = 0;
+    int peak = 0;
+    int64_t elapsed() const {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+    }
+    void decoded(uint32_t index, const Frame& frame, bool ok) {
+        ++frames;
+        if (!ok && ++bad <= 2) {
+            std::fprintf(stderr, "XMA %u: bad frame at %zu (%zu bits)\n", index, frame.start,
+                         frame.bits);
+        }
+    }
+    void report(uint32_t index, Context ctx) const {
+        auto channels = 1 + ctx.field(1, 29, 1);
+        std::fprintf(stderr,
+                     "XMA %u: %lld ms produced=%llu taken=%llu reads=%llu partial=%llu frames=%llu "
+                     "bad=%llu peak=%d ended_ms=%lld read_bit=%u input_bits=%zu\n",
+                     index, elapsed(), produced / channels, taken * blockSamples / channels, takes,
+                     partial, frames, bad, peak, ended, ctx.field(2, 0, 26),
+                     ctx.field(0, 0, 12) * packetBits);
+    }
+};
 struct Voice {
     std::unique_ptr<Decoder> decoder;
     std::deque<int16_t> pcm;
     size_t skip;
     bool ended = false;
+    std::optional<VoiceTrace> trace;
     explicit Voice(Context ctx) : skip(ctx.field(1, 24, 3) * subframeSamples) {
         ctx.set(2, 26, 6, 0);
     }
@@ -966,6 +997,9 @@ struct Voice {
             decoder->flush(pcm);
         }
         ended = true;
+        if (trace) {
+            trace->ended = trace->elapsed();
+        }
         // Input invalid (4) and error present (bit 31).
         ctx.set(2, 26, 6, 0x24);
         return !pcm.empty();
@@ -995,6 +1029,12 @@ struct Voice {
         auto count = std::min(pcm.size(), blockSamples);
         std::copy_n(pcm.begin(), count, out.begin());
         pcm.erase(pcm.begin(), pcm.begin() + count);
+        if (trace) {
+            trace->produced += blockSamples;
+            for (int sample : out) {
+                trace->peak = std::max(trace->peak, std::min(32767, std::abs(sample)));
+            }
+        }
         std::memcpy(reinterpret_cast<void*>(address), out.data(), blockBytes);
     }
 };
@@ -1008,7 +1048,17 @@ struct Shape {
 };
 static_assert(sizeof(Shape) == 96);
 struct Block {
-    std::unique_ptr<void, decltype(&std::free)> data;
+    struct Release {
+        size_t mapping;
+        void operator()(void* ptr) const {
+            if (mapping) {
+                munmap(ptr, mapping);
+            } else {
+                std::free(ptr);
+            }
+        }
+    };
+    std::unique_ptr<void, Release> data;
     uint32_t address, size;
 };
 } // namespace
@@ -1068,14 +1118,20 @@ class AudioProcessor {
         if (!at) {
             return false;
         }
-        auto data = std::calloc(size_t(size) + alignment - 1, 1);
-        if (!data) {
+        // A fresh mapping avoids eagerly clearing reused large malloc blocks.
+        auto bytes = size_t(size) + alignment - 1;
+        auto* option = size >= 1u << 20 ? std::getenv("MARTINI_FRESH_PAGES") : nullptr;
+        bool fresh = option && std::string_view(option) == "1";
+        auto data = fresh ? mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE,
+                                 VM_MAKE_TAG(VM_MEMORY_SBRK), 0)
+                          : std::calloc(bytes, 1);
+        if (fresh ? data == MAP_FAILED : !data) {
             reclaim(at, at + size);
             return false;
         }
         auto address =
             (reinterpret_cast<uint64_t>(data) + alignment - 1) & ~uint64_t(alignment - 1);
-        live_.emplace(address, Block{{data, std::free}, at, size});
+        live_.emplace(address, Block{{data, Block::Release{fresh ? bytes : 0}}, at, size});
         bases_.emplace(at, address);
         *out = address;
         if (apu) {
@@ -1245,11 +1301,15 @@ class AudioProcessor {
             voice->decoder = std::make_unique<xma::Decoder>(channels, rate);
         }
         auto first = voice->pcm.size();
-        voice->decoder->decode({frame.bytes.data(), (frame.bits + 7) / 8}, frame.bits, voice->pcm);
+        bool ok = voice->decoder->decode({frame.bytes.data(), (frame.bits + 7) / 8}, frame.bits,
+                                         voice->pcm);
         lock.lock();
         auto live = voices_.find(index);
         if (live == voices_.end() || live->second != voice) {
             return false;
+        }
+        if (voice->trace) {
+            voice->trace->decoded(index, frame, ok);
         }
         voice->append(ctx, input, frame, channels, first);
         return true;
@@ -1298,17 +1358,72 @@ class AudioProcessor {
                            [&] { return generation_ != pass; });
         }
     }
+    void dumpVoice(uint32_t index, xma::Context ctx) {
+        auto* dir = std::getenv("MARTINI_XMA_DUMP");
+        if (!dir || !*dir) {
+            return;
+        }
+        static std::atomic_uint count = 0;
+        auto n = count.fetch_add(1, std::memory_order_relaxed);
+        if (n >= 32) {
+            return;
+        }
+        std::error_code error;
+        std::filesystem::create_directories(dir, error);
+        if (error) {
+            return;
+        }
+        auto path = std::filesystem::path(dir) / std::format("{:02}-{}", n, index);
+        auto save = [&](const char* ext, const void* data, size_t bytes) {
+            if (auto* f = std::fopen(path.replace_extension(ext).c_str(), "wb")) {
+                if (data) {
+                    std::fwrite(data, 1, bytes, f);
+                }
+                std::fclose(f);
+            }
+        };
+        uint32_t words[16];
+        for (unsigned i = 0; i < 16; ++i) {
+            words[i] = ctx.get(i);
+        }
+        save("ctx", words, sizeof words);
+        auto bytes = (words[0] & 4095) * xma::packetBytes;
+        auto address = resolve(words[5] & ~0x7ffu, bytes);
+        save("xma", reinterpret_cast<const void*>(address), bytes);
+    }
     void changeVoice(uint32_t index, bool enable) {
         if (!shape_ || index >= shape_->counts[4]) {
             return;
         }
         if (!enable) {
-            voices_.erase(index);
+            auto slot = voices_.extract(index);
+            if (slot && slot.mapped()->trace) {
+                slot.mapped()->trace->report(index, context(index));
+            }
             return;
         }
-        voices_[index] = std::make_shared<xma::Voice>(context(index));
+        auto& voice = voices_[index];
+        voice = std::make_shared<xma::Voice>(context(index));
+        if (host_.diagnostic()) {
+            voice->trace.emplace();
+        }
+        dumpVoice(index, context(index));
         if (!worker_.joinable()) {
             worker_ = std::jthread([this](std::stop_token stop) { work(stop); });
+        }
+    }
+    void advanceVoice(uint32_t index, uint32_t blocks) {
+        if (index >= shape_->counts[4]) {
+            return;
+        }
+        auto ctx = context(index);
+        ctx.advance(blocks);
+        auto voice = voices_.find(index);
+        if (voice != voices_.end() && voice->second->trace) {
+            auto& trace = *voice->second->trace;
+            trace.taken += blocks;
+            ++trace.takes;
+            trace.partial += blocks < std::max(1u, ctx.field(0, 22, 5));
         }
     }
     void commandXma(uint32_t command, uint64_t data) {
@@ -1323,10 +1438,7 @@ class AudioProcessor {
                 }
             }
         } else if (command == 18) {
-            auto index = word(0);
-            if (index < shape_->counts[4]) {
-                context(index).advance(word(1));
-            }
+            advanceVoice(word(0), word(1));
         } else {
             changeVoice(word(0), command == 5);
         }
