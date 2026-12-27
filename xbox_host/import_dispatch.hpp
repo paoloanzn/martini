@@ -152,6 +152,11 @@ class Host {
         uint64_t destination, source, size;
     };
     bool mapPool(std::span<const PageRun> plan);
+    struct GpuMapping {
+        uint64_t address, size;
+        std::shared_ptr<uint8_t> backing;
+    };
+    std::vector<GpuMapping> gpuMappings() const;
     std::shared_ptr<uint8_t> pageWindow(const uint64_t* pages, size_t offset, size_t length);
     bool writePhysical(const uint64_t* pages, size_t offset, Bytes data);
     bool closeFile(uint64_t id);

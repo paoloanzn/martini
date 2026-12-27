@@ -1053,6 +1053,29 @@ bool Host::mapPool(std::span<const PageRun> plan) {
     }
     return true;
 }
+std::vector<Host::GpuMapping> Host::gpuMappings() const {
+    auto& memory = *memoryManager_;
+    std::scoped_lock guard(memory.lock_);
+    std::vector<GpuMapping> ranges;
+    // views_ is ordered by guest VA. Only join consecutive aliases when one
+    // allocation can keep the entire Metal buffer alive through completion.
+    for (const auto& [address, number] : memory.views_) {
+        auto page = memory.pages_.find(number);
+        if (page == memory.pages_.end()) {
+            continue;
+        }
+        if (!ranges.empty()) {
+            auto& tail = ranges.back();
+            if (address == tail.address + tail.size &&
+                VirtualMemory::adjacent(tail.backing, page->second, tail.size)) {
+                tail.size += granule;
+                continue;
+            }
+        }
+        ranges.push_back({address, granule, page->second});
+    }
+    return ranges;
+}
 std::shared_ptr<uint8_t> Host::pageWindow(const uint64_t* ids, size_t offset, size_t length) {
     if (!ids || !length || offset >= granule || length > SIZE_MAX - offset) {
         return {};
