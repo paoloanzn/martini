@@ -9,6 +9,8 @@
 #include <unordered_map>
 namespace martini::xbox {
 class Host;
+TextureAddress textureAddressForConsole(const ResourceDesc& desc, const TextureLayout& layout,
+                                        unsigned plane, unsigned level, bool seriesX);
 // Copy all slices of one mip. A dropped top mip need not be present in the tiled prefix.
 bool detileTexture(const TextureAddress& address, const uint8_t* src, size_t size, uint8_t* dst,
                    size_t pitch);
@@ -23,6 +25,7 @@ class TextureComputers {
         uint16_t height, depth;
         uint32_t start;
     };
+    Host& host_;
     std::array<uint64_t, 13> slots_{};
     std::mutex lock_;
     std::unordered_map<Computer*, std::unique_ptr<Computer>> active_;

@@ -1,5 +1,6 @@
 #include "texture_computer.hpp"
 
+#include "xbox_host/game_runtime.hpp"
 #include "xbox_host/import_dispatch.hpp"
 
 #include <algorithm>
@@ -136,6 +137,7 @@ struct TextureComputers::Computer {
     TextureComputers* owner;
     ResourceDesc desc;
     TextureLayout layout;
+    bool seriesX;
 };
 TextureComputers::~TextureComputers() = default;
 uint32_t TextureComputers::create(const ResourceDesc* desc, void** out) {
@@ -149,6 +151,7 @@ uint32_t TextureComputers::create(const ResourceDesc* desc, void** out) {
     c->slots = slots_.data();
     c->owner = this;
     c->desc = *desc;
+    c->seriesX = host_.runtime().console() == GameRuntime::Console::seriesX;
     std::scoped_lock lock(lock_);
     auto* ptr = c.get();
     active_.emplace(ptr, std::move(c));
@@ -182,7 +185,7 @@ uint64_t TextureComputers::address(Computer* c, uint32_t plane, uint32_t mip, ui
     if (x > UINT32_MAX) {
         return 0;
     }
-    auto at = TextureAddress(c->desc, c->layout, plane, mip).offset(x, y, z);
+    auto at = textureAddressForConsole(c->desc, c->layout, plane, mip, c->seriesX).offset(x, y, z);
     return at == UINT64_MAX ? 0 : at;
 }
 uint32_t TextureComputers::transfer(Computer* c, uint32_t plane, uint32_t sub, uint8_t* tiled,
@@ -191,7 +194,7 @@ uint32_t TextureComputers::transfer(Computer* c, uint32_t plane, uint32_t sub, u
         return invalid;
     }
     auto level = sub % c->layout.levels, slice = sub / c->layout.levels;
-    TextureAddress a(c->desc, c->layout, plane, level);
+    auto a = textureAddressForConsole(c->desc, c->layout, plane, level, c->seriesX);
     if (!a.width) {
         return unsupported;
     }
@@ -253,7 +256,7 @@ uint32_t TextureComputers::describe(Computer* c, uint32_t* tiles, Packed* packed
     }
     return 0;
 }
-TextureComputers::TextureComputers(Host& host) {
+TextureComputers::TextureComputers(Host& host) : host_(host) {
     for (auto index : {3, 4, 5, 7, 11, 12}) {
         slots_[index] = host.method("i>w", +[](Computer*) { return unsupported; });
     }
