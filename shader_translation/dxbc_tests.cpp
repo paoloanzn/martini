@@ -242,6 +242,31 @@ void testLaneLoads() {
     crossed[7] += 16;
     rejects([&] { waterfall(crossed, 32); }, "misaligned lane descriptor loads");
 }
+size_t occurrences(std::string_view text, std::string_view part) {
+    size_t count = 0;
+    for (auto at = text.find(part); at != text.npos; at = text.find(part, at + part.size())) {
+        ++count;
+    }
+    return count;
+}
+void testLaneExchange() {
+    // v_cmp_gt_u32 vcc, 5, v0; s_and_saveexec; v_mov v1, v0; s_andn2_saveexec
+    // s4, s4; v_readfirstlane s2, v0; v_mov v2, s2.
+    constexpr std::array narrow = {0x7d880085u, 0xbe843c6au, 0x7e020300u, 0xbe843f04u,
+                                   0x7e040500u, 0x7e040202u, 0xbf810000u};
+    auto wide = narrow;
+    wide[1] = 0xbe84246a;
+    wide[3] = 0xbe842704;
+    auto one = waterfall(narrow, 32), two = waterfall(wide, 64);
+    // One SIMD group reads its own lanes. Two halves meet once per exchange:
+    // the compare and the read of the first lane.
+    check(one.source.contains("simd_ballot") && one.source.contains("simd_shuffle") &&
+          !occurrences(one.source, "threadgroup_barrier("));
+    check(occurrences(two.source, "threadgroup_barrier(") == 2);
+    for (auto& program : {one, two}) {
+        check(program.source.contains("rhs0&~old0"));
+    }
+}
 void testInferredHeaps() {
     // s9 is a declared constant, s10 the single undeclared address base.
     // Its high word consumes SCC from the same ADD. s11 supplies a sampler.
@@ -891,6 +916,7 @@ int main() {
         testDescriptorCarry();
         testInferredHeaps();
         testLaneLoads();
+        testLaneExchange();
         testRawDescriptor();
         testLoopBindings();
         testNextRecordBindings();

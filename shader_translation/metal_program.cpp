@@ -3422,9 +3422,10 @@ struct Emitter : DescriptorIndices {
         if (!old) {
             throw Error("missing saved exec");
         }
-        // WREXEC resumes only the lanes not served by this iteration. Both
-        // destinations receive the new mask, unlike SAVEEXEC.
-        auto next = retry ? combineMasks(n, x, *old) : combineMasks(n, *old, x);
+        // ANDN2 keeps the source lanes missing from EXEC: the else half of a
+        // branch, or with WREXEC the lanes not served by this iteration, where
+        // both destinations receive the new mask.
+        auto next = combineMasks(n, x, *old);
         defineMask(op, f.dst, retry ? next : *old);
         defineMask(op, exec, next);
         maskScc(op, exec);
@@ -6574,7 +6575,7 @@ struct Compute : DescriptorIndices {
         }
         for (unsigned k = 0; k < f.dst.words; k++) {
             store(f.dst, format("old{}", k), k);
-            store(exec, format("old{}{}rhs{}", k, it->second, k), k);
+            store(exec, format("rhs{0}{1}old{0}", k, it->second), k);
         }
         lines += "scc=" + any(exec) + ";}\n";
     }
