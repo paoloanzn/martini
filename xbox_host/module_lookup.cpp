@@ -7,12 +7,21 @@ namespace {
 Host& current() {
     return ThreadEnvironment::currentHost();
 }
-template <class Char> uint64_t handle(const Char* name) {
-    if (!name) {
+template <class Char> uint64_t lookup(const Char* name, bool loading, uint32_t flags) {
+    if (!name && !loading) {
         return current().address(0);
     }
+    if (!name || !*name) {
+        ThreadEnvironment::setError(126);
+        return 0;
+    }
     try {
-        auto base = *name ? current().module(std::filesystem::path(name).string()) : 0;
+        auto path = std::filesystem::path(name).string();
+        if (loading && current().diagnostic()) {
+            auto key = path.substr(path.find_last_of("/\\") + 1);
+            std::fprintf(stderr, "module request: %.128s flags=%x\n", key.c_str(), flags);
+        }
+        auto base = current().module(path);
         if (!base) {
             ThreadEnvironment::setError(126);
         }
@@ -22,16 +31,20 @@ template <class Char> uint64_t handle(const Char* name) {
         return 0;
     }
 }
+template <class Char> uint64_t handle(const Char* name) {
+    return lookup(name, false, 0);
+}
 template <class Char> uint32_t extended(uint32_t flags, const Char* name, uint64_t* out) {
-    if (!out || (flags & ~7u) || (flags & 3) == 3) {
-        ThreadEnvironment::setError(87);
+    auto base =
+        flags & 4 ? current().containingModule(reinterpret_cast<uint64_t>(name)) : handle(name);
+    if (!base || ((flags & 4) && current().moduleBytes(base).empty())) {
+        ThreadEnvironment::setError(126);
         return 0;
     }
-    *out = flags & 4 ? current().containingModule(reinterpret_cast<uint64_t>(name)) : handle(name);
-    if (!*out) {
-        ThreadEnvironment::setError(126);
+    if (out) {
+        *out = base;
     }
-    return *out != 0;
+    return 1;
 }
 template <class Char> uint32_t path(uint64_t module, Char* buffer, uint32_t count) {
     auto file = current().modulePath(module);
@@ -43,11 +56,17 @@ template <class Char> uint32_t path(uint64_t module, Char* buffer, uint32_t coun
         ThreadEnvironment::setError(122);
         return 0;
     }
+    std::ranges::replace(file, '/', '\\');
     std::basic_string<Char> text;
     if constexpr (std::is_same_v<Char, char>) {
         text = file;
     } else {
-        text = std::filesystem::path(file).u16string();
+        try {
+            text = std::filesystem::path(file).u16string();
+        } catch (...) {
+            ThreadEnvironment::setError(1113);
+            return 0;
+        }
     }
     auto copied = std::min(text.size(), size_t(count - 1));
     std::copy_n(text.data(), copied, buffer);
@@ -59,21 +78,10 @@ template <class Char> uint32_t path(uint64_t module, Char* buffer, uint32_t coun
     ThreadEnvironment::setError(0);
     return copied;
 }
-template <class Char> uint64_t load(const Char* name, uint64_t file, uint32_t flags) {
-    if (!name || file) {
-        ThreadEnvironment::setError(87);
-        return 0;
-    }
-    if (current().diagnostic()) {
-        auto path = std::filesystem::path(name).string();
-        auto key = path.substr(path.find_last_of("/\\") + 1);
-        std::fprintf(stderr, "module request: %.128s flags=%x\n", key.c_str(), flags);
-    }
-    if (flags & 0x63) {
-        ThreadEnvironment::setError(50);
-        return 0;
-    }
-    auto module = handle(name);
+template <class Char> uint64_t load(const Char* name, uint64_t, uint32_t flags) {
+    // Lookup is confined to already mapped images and host-provided DLLs.
+    // Resource/data flags never cause execution of a new image here.
+    auto module = lookup(name, true, flags);
     return current().retainModule(module, true) ? module : 0;
 }
 uint32_t release(uint64_t module) {
@@ -84,13 +92,27 @@ uint32_t release(uint64_t module) {
     return 1;
 }
 uint32_t disable(uint64_t module) {
-    if (!current().disableThreadCalls(module)) {
-        ThreadEnvironment::setError(87);
+    if (!module || current().modulePath(module).empty()) {
+        ThreadEnvironment::setError(6);
         return 0;
     }
-    return 1;
+    if (current().moduleBytes(module).empty() || current().disableThreadCalls(module)) {
+        return 1;
+    }
+    ThreadEnvironment::setError(207); // ERROR_RING2_STACK_IN_USE: static TLS requires notification.
+    return 0;
 }
 uint64_t procedure(uint64_t base, uint64_t name) {
+    if (!name) {
+        ThreadEnvironment::setError(127);
+        return 0;
+    }
+    if (!base) {
+        base = current().address(0);
+    } else if (current().modulePath(base).empty()) {
+        ThreadEnvironment::setError(126);
+        return 0;
+    }
     auto target = name <= 65535 ? current().procedure(base, {}, name)
                                 : current().procedure(base, reinterpret_cast<const char*>(name));
     if (!target) {
