@@ -369,6 +369,7 @@ GuestRegion nextRegion(uint64_t at) {
 }
 struct TextureProbe {
     TextureHash samples{}, full{};
+    uint64_t cursor = 0, residentBytes = 0;
     unsigned skipped = 0, backoff = 0, first = UINT32_MAX;
     bool loaded = false, partial = false, sparse = false;
     static bool tryRead(uint64_t source, std::span<uint8_t> bytes) {
@@ -453,8 +454,12 @@ struct TextureProbe {
         return textureHash(std::span(data).first(used));
     }
     bool changed(const ResourceDesc& desc, const TextureLayout& layout, uint64_t address,
-                 std::vector<uint8_t>& snapshot) {
-        bool whole = layout.size <= 65536 ||
+                 std::vector<uint8_t>& snapshot, bool notified = false) {
+        // XG can update a block between every sampled page. Check its journal
+        // before any sampling or size shortcut, including the first load.
+        residentBytes = layout.size;
+        bool whole = textureWrittenSince(cursor, address, layout.size) || notified ||
+                     layout.size <= 65536 ||
                      ((partial || desc.format == 65) && layout.size <= 4u * 1024 * 1024);
         bool same = loaded && !whole && samples == sample(desc, layout, address);
         if (same && ++skipped < (8u << backoff)) {
@@ -3890,7 +3895,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto& probe = data.probe;
             // A second view in this list can expose finer mips. Never let a
             // prior narrow check skip their upload, or a later view shrink it.
-            if (!checked.emplace(&data).second && probe.loaded && firstShown >= probe.first) {
+            bool repeat =
+                !checked.emplace(&data).second && probe.loaded && firstShown >= probe.first;
+            if (repeat && !textureWrittenSince(probe.cursor, data.address, probe.residentBytes)) {
                 return;
             }
             TextureLayout layout{};
@@ -3905,7 +3912,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 probe.loaded = false;
             }
             std::vector<uint8_t> snapshot;
-            if (!probe.changed(data.resource, layout, data.address, snapshot)) {
+            if (!probe.changed(data.resource, layout, data.address, snapshot, repeat)) {
                 return;
             }
             Interval timer(device.events_.get(), Stage::upload, device.frame_.load());
