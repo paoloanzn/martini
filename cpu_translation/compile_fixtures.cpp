@@ -12,6 +12,39 @@ void emit(std::ostream& out, uint32_t rva, std::initializer_list<uint8_t> instru
     }
     out << translated.source;
 }
+void orderingFixtures(std::ostream& out) {
+    auto verify = [&](uint32_t rva, std::initializer_list<uint8_t> bytes,
+                      std::initializer_list<std::string_view> expected) {
+        auto result = martini::cpu::lift({bytes.begin(), bytes.size()}, rva);
+        if (!result.failure.empty()) {
+            throw std::runtime_error("memory fixture did not lift: " + result.failure);
+        }
+        for (auto part : expected) {
+            if (!result.source.contains(part)) {
+                throw std::runtime_error("missing memory operation: " + std::string(part));
+            }
+        }
+        out << result.source;
+    };
+    // A worker updates a counter on the waiter's stack. Plain CMP/JNE optimizes to `b .`.
+    verify(0x2600, {0x83, 0x7c, 0x24, 0x38, 3, 0x75, 0xf9, 0xc3}, {"guest_acquire("});
+    // The local read after the poll is not shared.
+    verify(0x2610,
+           {0x8b, 0x44, 0x24, 0x38, 0x83, 0xf8, 3, 0x75, 0xf7, 0x8b, 0x4c, 0x24, 0x40, 0xc3},
+           {"guest_acquire(", "guest_load("});
+    // A loop doing its own increment doesn't depend on a worker.
+    verify(0x2620, {0xff, 0x44, 0x24, 0x38, 0x83, 0x7c, 0x24, 0x38, 3, 0x75, 0xf5, 0xc3},
+           {"guest_load(", "guest_store("});
+    verify(0x2630, {0xf3, 0x90, 0x89, 0x11, 0x8b, 0x01, 0xc3},
+           {"\"yield\" ::: \"memory\"", "guest_release(", "guest_acquire("});
+    verify(0x2640, {0xc5, 0xfa, 0x10, 0x01, 0xc5, 0xfa, 0x11, 0x02, 0xc3},
+           {"guest_acquire(", "guest_release("});
+    out << "const GuestEntry ordering[]={";
+    for (unsigned i = 0x2600; i <= 0x2640; i += 16) {
+        out << "{" << i << ",fn_" << i << "},";
+    }
+    out << "};\n";
+}
 void chainedFixture(std::ostream& out) {
     // JMP RCX transfers to one of two noncontiguous fragments of the same function.
     constexpr std::array<uint8_t, 2> jump = {0xff, 0xe1};
@@ -27,6 +60,7 @@ void chainedFixture(std::ostream& out) {
 }
 void generate(std::ostream& out) {
     out << "#include \"cpu_translation/vector_lanes.h\"\n";
+    orderingFixtures(out);
     chainedFixture(out);
     // QueryApiImpl through the import table; initialize and read through a COM vtable.
     emit(out, 0x2500, {0xff, 0x25, 0xfa, 0x02, 0, 0});

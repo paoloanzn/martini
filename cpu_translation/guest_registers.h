@@ -90,6 +90,50 @@ static inline uint64_t guest_load(uint64_t p, unsigned bits) {
 static inline void guest_store(uint64_t p, unsigned bits, uint64_t value) {
     memcpy((void*)(uintptr_t)p, &value, bits / 8);
 }
+// x86 orders scalar accesses to shared memory. Arm acquire/release instructions
+// require natural alignment; use a fence on the unaligned memcpy path instead.
+static inline uint64_t guest_acquire(uint64_t p, unsigned bits) {
+    if (__builtin_expect((p & (bits / 8 - 1)) != 0, 0)) {
+        uint64_t result = guest_load(p, bits);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        return result;
+    }
+    switch (bits) {
+    case 8:
+        return __atomic_load_n((const uint8_t*)p, __ATOMIC_ACQUIRE);
+    case 16:
+        return __atomic_load_n((const uint16_t*)p, __ATOMIC_ACQUIRE);
+    case 32:
+        return __atomic_load_n((const uint32_t*)p, __ATOMIC_ACQUIRE);
+    case 64:
+        return __atomic_load_n((const uint64_t*)p, __ATOMIC_ACQUIRE);
+    default:
+        __builtin_unreachable();
+    }
+}
+static inline void guest_release(uint64_t p, unsigned bits, uint64_t value) {
+    if (__builtin_expect((p & (bits / 8 - 1)) != 0, 0)) {
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        guest_store(p, bits, value);
+        return;
+    }
+    switch (bits) {
+    case 8:
+        __atomic_store_n((uint8_t*)p, (uint8_t)value, __ATOMIC_RELEASE);
+        break;
+    case 16:
+        __atomic_store_n((uint16_t*)p, (uint16_t)value, __ATOMIC_RELEASE);
+        break;
+    case 32:
+        __atomic_store_n((uint32_t*)p, (uint32_t)value, __ATOMIC_RELEASE);
+        break;
+    case 64:
+        __atomic_store_n((uint64_t*)p, value, __ATOMIC_RELEASE);
+        break;
+    default:
+        __builtin_unreachable();
+    }
+}
 static inline void guest_enter(GuestCpu* c, unsigned bytes, unsigned level) {
     c->r[4] -= 8;
     guest_store(c->r[4], 64, c->r[5]);

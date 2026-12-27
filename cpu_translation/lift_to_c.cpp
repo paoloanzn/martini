@@ -54,6 +54,9 @@ string address(const Operand& arg, uint32_t next) {
     }
     return "(" + result + ")";
 }
+bool sharedMemory(const Operand& arg) {
+    return arg.mem.base != ZYDIS_REGISTER_RSP && arg.mem.segment != ZYDIS_REGISTER_GS;
+}
 string read(const Operand& arg, uint32_t next) {
     require(arg.size <= 64 && arg.size > 0);
     switch (arg.type) {
@@ -62,7 +65,8 @@ string read(const Operand& arg, uint32_t next) {
     case ZYDIS_OPERAND_TYPE_IMMEDIATE:
         return literal(arg.imm.value.u);
     case ZYDIS_OPERAND_TYPE_MEMORY:
-        return format("guest_load({},{})", address(arg, next), arg.size);
+        return format("{}({},{})", sharedMemory(arg) ? "guest_acquire" : "guest_load",
+                      address(arg, next), arg.size);
     default:
         throw Unsupported{};
     }
@@ -70,7 +74,8 @@ string read(const Operand& arg, uint32_t next) {
 string write(const Operand& arg, uint32_t next, string_view value) {
     require(arg.size <= 64 && arg.size > 0);
     if (arg.type == ZYDIS_OPERAND_TYPE_MEMORY) {
-        return format("guest_store({},{},{});", address(arg, next), arg.size, value);
+        return format("{}({},{},{});", sharedMemory(arg) ? "guest_release" : "guest_store",
+                      address(arg, next), arg.size, value);
     }
     require(arg.type == ZYDIS_OPERAND_TYPE_REGISTER);
     auto reg = reg64(arg.reg.value);
@@ -126,7 +131,7 @@ struct VectorEmitter {
     bool vex, wideLength;
     string source(unsigned i) const {
         const auto& arg = args[i];
-        if (arg.type == ZYDIS_OPERAND_TYPE_MEMORY) {
+        if (arg.type == ZYDIS_OPERAND_TYPE_MEMORY && arg.size > 64) {
             require(arg.size <= 256 && arg.size % 8 == 0);
             return format("vector_memory({},{})", address(arg, next), arg.size / 8);
         }
@@ -138,7 +143,7 @@ struct VectorEmitter {
     string dest(string expr) const {
         const auto& arg = args[0];
         require(arg.size <= 256);
-        if (arg.type == ZYDIS_OPERAND_TYPE_MEMORY) {
+        if (arg.type == ZYDIS_OPERAND_TYPE_MEMORY && arg.size > 64) {
             return format("vector_store({},{},{});", address(arg, next), arg.size / 8, expr);
         }
         if (!isVector(arg)) {
@@ -150,8 +155,7 @@ struct VectorEmitter {
     string halfMove() const {
         bool hi = op == "movhps" || op == "movhpd";
         if (args[0].type == ZYDIS_OPERAND_TYPE_MEMORY) {
-            return format("guest_store({},64,{}.low.q[{}]);", address(args[0], next), source(1),
-                          hi ? 1 : 0);
+            return write(args[0], next, format("{}.low.q[{}]", source(1), hi ? 1 : 0));
         }
         return format("{{Pair256 v={};v.low.q[{}]={}.low.q[0];{}}}", source(n - 2), hi ? 1 : 0,
                       source(n - 1), dest("v"));
@@ -811,9 +815,9 @@ struct Emitter {
         if (locked) {
             return code + atomicBit(mode, bits);
         }
-        code += format("r=guest_bit(guest_load(a,{0}),b,{0},{1},&flags);", bits, mode);
+        code += format("r=guest_bit(guest_acquire(a,{0}),b,{0},{1},&flags);", bits, mode);
         if (mode) {
-            code += format("guest_store(a,{},r);", bits);
+            code += format("guest_release(a,{},r);", bits);
         }
         return code;
     }
@@ -1117,7 +1121,7 @@ struct Emitter {
         case ZYDIS_MNEMONIC_XCHG:
             return move();
         case ZYDIS_MNEMONIC_PAUSE:
-            return "__asm__ volatile(\"yield\");";
+            return "__asm__ volatile(\"yield\" ::: \"memory\");";
         case ZYDIS_MNEMONIC_NOP:
         case ZYDIS_MNEMONIC_ENDBR64:
             return ";";
@@ -1146,8 +1150,62 @@ struct Emitter {
         }
     }
 };
+// Only another thread can make progress in a short load/compare/branch loop.
+// A counter handed to workers by address is shared even when it lives on RSP.
+struct PollWindow {
+    size_t first = 0;
+    static bool candidate(const Instruction& ins) {
+        switch (ins.op.mnemonic) {
+        case ZYDIS_MNEMONIC_MOV:
+        case ZYDIS_MNEMONIC_MOVZX:
+        case ZYDIS_MNEMONIC_MOVSX:
+        case ZYDIS_MNEMONIC_MOVSXD:
+            return ins.args[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                   ins.args[1].type == ZYDIS_OPERAND_TYPE_MEMORY;
+        case ZYDIS_MNEMONIC_CMP:
+        case ZYDIS_MNEMONIC_TEST:
+        case ZYDIS_MNEMONIC_NOP:
+            return true;
+        default:
+            return (ins.op.meta.category == ZYDIS_CATEGORY_COND_BR ||
+                    ins.op.meta.category == ZYDIS_CATEGORY_UNCOND_BR) &&
+                   ins.args[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE;
+        }
+    }
+    static bool stackSlot(const Operand& arg) {
+        return arg.type == ZYDIS_OPERAND_TYPE_MEMORY && arg.mem.base == ZYDIS_REGISTER_RSP &&
+               arg.mem.index == ZYDIS_REGISTER_NONE;
+    }
+    struct Line {
+        uint32_t pc;
+        string code;
+        bool stackRead;
+    };
+    void observe(const Instruction& ins, std::vector<Line>& lines) {
+        if (!candidate(ins)) {
+            first = lines.size();
+            return;
+        }
+        auto& current = lines.back();
+        current.stackRead = stackSlot(ins.args[0]) || stackSlot(ins.args[1]);
+        const auto target = ins.target(current.pc);
+        if (!target || target >= current.pc) {
+            return;
+        }
+        auto window = std::span(lines).last(std::min<size_t>(16, lines.size() - first));
+        auto begin = std::ranges::find(window, target, &Line::pc);
+        for (auto it = begin; it != window.end(); ++it) {
+            if (it->stackRead) {
+                auto at = it->code.find("guest_load(");
+                if (at != string::npos) {
+                    it->code.replace(at, string_view("guest_load").size(), "guest_acquire");
+                }
+            }
+        }
+    }
+};
 struct Body {
-    std::vector<std::pair<uint32_t, string>> lines;
+    std::vector<PollWindow::Line> lines;
     std::set<uint32_t> targets;
     bool indirect = false;
     // A PE unwind range may own an RVA table after the last return. Only
@@ -1159,7 +1217,7 @@ struct Body {
         return first != targets.end() && *first < uint64_t(pc) + size;
     }
     bool isLabel(uint32_t rva) const {
-        return std::ranges::any_of(lines, [rva](const auto& line) { return line.first == rva; });
+        return std::ranges::any_of(lines, [rva](const auto& line) { return line.pc == rva; });
     }
     size_t selectorBytes(uint32_t pc, size_t remaining) const {
         auto next = tables.upper_bound(pc);
@@ -1219,6 +1277,7 @@ struct Body {
     }
     void append(Fragment fragment, std::span<const Fragment> parts, string_view& problem) {
         Instruction ins;
+        PollWindow poll{lines.size()};
         auto pc = fragment.start;
         auto bytes = fragment.bytes;
         require(!bytes.empty() && uint64_t(pc) + bytes.size() <= UINT32_MAX);
@@ -1229,7 +1288,8 @@ struct Body {
             problem = ZydisMnemonicGetString(ins.op.mnemonic);
             Emitter emitter{ins,   ins.args, pc,      pc + ins.op.length,
                             parts, indirect, targets, problem};
-            lines.emplace_back(pc, emitter.emit());
+            lines.push_back({pc, emitter.emit(), false});
+            poll.observe(ins, lines);
             bytes = bytes.subspan(ins.op.length);
             pc += ins.op.length;
             if (ins.terminal() && trailingData(bytes, pc)) {
@@ -1240,16 +1300,16 @@ struct Body {
             if (std::ranges::any_of(parts,
                                     [&](const Fragment& part) { return part.start == pc; })) {
                 targets.insert(pc);
-                lines.back().second += format("goto pc_{};", pc);
+                lines.back().code += format("goto pc_{};", pc);
             } else {
-                lines.back().second += format("return d->call(d,c,{});", imageAddress(pc));
+                lines.back().code += format("return d->call(d,c,{});", imageAddress(pc));
             }
         }
     }
     string resolver() const {
         string result = "resolve_target: switch(a-(uint64_t)d->image){\n";
         for (const auto& item : lines) {
-            result += format("case {0}ULL:goto pc_{0};\n", item.first);
+            result += format("case {0}ULL:goto pc_{0};\n", item.pc);
         }
         return result + "default:return d->call(d,c,a); }\n";
     }
@@ -1262,11 +1322,11 @@ struct Body {
             out += format("goto pc_{};\n", entry);
         }
         out += "(void)d;(void)c;(void)a;(void)b;(void)r;(void)flags;\n";
-        for (auto& [pc, line] : lines) {
-            if (targets.erase(pc) || indirect) {
-                out += format("pc_{}: ", pc);
+        for (auto& line : lines) {
+            if (targets.erase(line.pc) || indirect) {
+                out += format("pc_{}: ", line.pc);
             }
-            out += line;
+            out += line.code;
             out += '\n';
         }
         require(targets.empty());
