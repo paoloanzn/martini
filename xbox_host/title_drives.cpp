@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <copyfile.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <fnmatch.h>
@@ -349,6 +350,101 @@ class TitleDrives {
         }
         return 1;
     }
+    static uint32_t seekWords(uint64_t id, int32_t low, uint32_t* high, uint32_t origin) {
+        int64_t delta = high ? int64_t((uint64_t(*high) << 32) | uint32_t(low)) : low;
+        uint64_t position = 0;
+        if (!seek(id, delta, &position, origin)) {
+            return UINT32_MAX;
+        }
+        if (high) {
+            *high = position >> 32;
+        }
+        ThreadEnvironment::setError(0);
+        return position;
+    }
+    static uint32_t sizeWords(uint64_t id, uint32_t* high) {
+        uint64_t length = 0;
+        if (!size(id, &length)) {
+            return UINT32_MAX;
+        }
+        if (high) {
+            *high = length >> 32;
+        }
+        ThreadEnvironment::setError(0);
+        return length;
+    }
+    struct ByHandle {
+        uint32_t attributes;
+        std::array<uint32_t, 2> created, accessed, written;
+        uint32_t volume, high, low, links, indexHigh, indexLow;
+    };
+    static_assert(sizeof(ByHandle) == 52);
+    static uint32_t information(uint64_t id, ByHandle* out) {
+        if (!out) {
+            return error(87);
+        }
+        auto item = current().lookup(id);
+        if (!item) {
+            return 0;
+        }
+        struct stat st{};
+        if (fstat(item->data.fd, &st)) {
+            return failure();
+        }
+        auto data = describe(st, false);
+        *out = {data.attributes,
+                data.created,
+                data.accessed,
+                data.written,
+                1,
+                data.high,
+                data.low,
+                uint32_t(st.st_nlink),
+                uint32_t(st.st_ino >> 32),
+                uint32_t(st.st_ino)};
+        return 1;
+    }
+    static uint32_t space(uint64_t, uint64_t* availableBytes, uint64_t* total,
+                          uint64_t* freeBytes) {
+        constexpr uint64_t capacity = 1ULL << 40;
+        if (availableBytes) {
+            *availableBytes = capacity / 2;
+        }
+        if (total) {
+            *total = capacity;
+        }
+        if (freeBytes) {
+            *freeBytes = capacity / 2;
+        }
+        return 1;
+    }
+    static uint32_t clusters(uint64_t, uint32_t* sectors, uint32_t* bytes, uint32_t* left,
+                             uint32_t* total) {
+        if (sectors) {
+            *sectors = 8;
+        }
+        if (bytes) {
+            *bytes = 4096;
+        }
+        if (left) {
+            *left = 16 << 20;
+        }
+        if (total) {
+            *total = 32 << 20;
+        }
+        return 1;
+    }
+    static constexpr uint64_t endOfFile = 0xc0000011;
+    static uint32_t overlappedResult(uint64_t, const Overlapped* request, uint32_t* count,
+                                     uint32_t) {
+        if (!request) {
+            return error(87);
+        }
+        if (count) {
+            *count = request->bytes;
+        }
+        return request->status == endOfFile ? error(38) : 1;
+    }
     static ssize_t perform(int fd, void* data, uint32_t count, Overlapped* request, bool writing) {
         ssize_t result;
         do {
@@ -360,6 +456,17 @@ class TitleDrives {
             }
         } while (result < 0 && errno == EINTR);
         return result;
+    }
+    static uint32_t complete(const File& file, Overlapped& request, ssize_t n, bool eof) {
+        if (!file.overlapped) {
+            lseek(file.data.fd, request.offset + n, SEEK_SET);
+        }
+        request.bytes = n;
+        request.status = eof ? endOfFile : 0;
+        if (request.event) {
+            ThreadEnvironment::currentHost().signalFileEvent(request.event & ~1ULL);
+        }
+        return eof ? error(38) : 1;
     }
     template <bool writing>
     static uint32_t transfer(uint64_t id, void* data, uint32_t count, uint32_t* done,
@@ -383,17 +490,7 @@ class TitleDrives {
         if (done) {
             *done = n;
         }
-        if (request) {
-            if (!item->overlapped) {
-                lseek(fd, request->offset + n, SEEK_SET);
-            }
-            request->bytes = n;
-            request->status = 0;
-            if (request->event) {
-                ThreadEnvironment::currentHost().signalFileEvent(request->event & ~1ULL);
-            }
-        }
-        return 1;
+        return request ? complete(*item, *request, n, !writing && count && !n) : 1;
     }
     static uint32_t truncateFile(uint64_t id) {
         auto item = current().lookup(id);
@@ -684,6 +781,61 @@ class TitleDrives {
         }
         return create(utf8(name), access, how, extra ? extra->attributes | extra->flags : 0);
     }
+    static uint32_t copyFile(const char16_t* from, const char16_t* to, const uint32_t* params) {
+        auto& self = current();
+        auto lastError = []() {
+            return 0x80070000u | uint32_t(guest_load(Binding::caller().gs + 0x68, 32));
+        };
+        Descriptor source(self.descriptor(utf8(from), O_RDONLY, nullptr));
+        if (source.fd < 0) {
+            return lastError();
+        }
+        struct stat src{}, dst{};
+        if (fstat(source.fd, &src) || !S_ISREG(src.st_mode)) {
+            return 0x80070057;
+        }
+        bool exclusive = params && params[0] >= 8 && (params[1] & 1);
+        Descriptor target(
+            self.descriptor(utf8(to), O_WRONLY | O_CREAT | (exclusive ? O_EXCL : 0), nullptr));
+        if (target.fd < 0) {
+            return lastError();
+        }
+        if (fstat(target.fd, &dst) || (src.st_dev == dst.st_dev && src.st_ino == dst.st_ino)) {
+            return 0x80070005;
+        }
+        if (ftruncate(target.fd, 0) || fcopyfile(source.fd, target.fd, nullptr, COPYFILE_DATA)) {
+            failure();
+            auto code = lastError();
+            if (exclusive) {
+                modify<0>(to);
+            }
+            return code;
+        }
+        return 0;
+    }
+    static void bindFileInfo(Host& host) {
+        host.bind("GetFileSize", "ii>w", sizeWords);
+        host.bind("SetFilePointer", "iwiw>w", seekWords);
+        host.bind("GetOverlappedResult", "iiiw>w", overlappedResult);
+        host.bind("GetFileInformationByHandle", "ii>w", information);
+        host.bind("GetDiskFreeSpaceExW", "iiii>w", space);
+        host.bind("GetDiskFreeSpaceW", "iiiii>w", clusters);
+        host.bind("CopyFile2", "iii>w", copyFile);
+        // BareMetalVI acknowledges guest metadata changes without mutating
+        // host permissions or timestamps. Links and named pipes are unsupported.
+        host.bind(
+            "SetFileTime", "iiii>w", +[](uint64_t, uint64_t, uint64_t, uint64_t) { return 1u; });
+        host.bind("SetFileAttributesW", "iw>w", +[](uint64_t, uint32_t) { return 1u; });
+        host.bind(
+            "CreateHardLinkW", "iii>w", +[](uint64_t, uint64_t, uint64_t) { return error(50); });
+        host.bind(
+            "CreateSymbolicLinkW", "iiw>b",
+            +[](uint64_t, uint64_t, uint32_t) { return uint8_t(error(50)); });
+        host.bind(
+            "SetNamedPipeHandleState", "iiii>w",
+            +[](uint64_t, uint64_t, uint64_t, uint64_t) { return error(6); });
+        host.bind("WaitNamedPipeW", "iw>w", +[](uint64_t, uint32_t) { return error(2); });
+    }
     static void bindFilesystem(Host& host) {
         host.bind("_wstat64", "ii>w", metadata);
         host.bind(
@@ -719,6 +871,7 @@ class TitleDrives {
     }
     explicit TitleDrives(Host& host) {
         bindFilesystem(host);
+        bindFileInfo(host);
         bindSearch(host);
         host.bind("CreateFileW", "iwwiwwi>i", wide);
         host.bind("CreateFileA", "iwwiwwi>i", ascii);

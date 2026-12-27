@@ -292,11 +292,11 @@ void Host::registerModules(std::span<const Import> imports) {
 }
 std::string Host::modulePath(uint64_t base) const {
     if (!base || base == address(0)) {
-        return program_;
+        return program_.contains(':') ? program_ : "G:\\" + program_;
     }
     for (auto& [key, lib] : libraries_) {
         if (reinterpret_cast<uint64_t>(lib.memory.data()) == base) {
-            return key;
+            return "G:\\" + key;
         }
     }
     for (auto& [key, header] : systemModules_) {
@@ -642,6 +642,44 @@ struct ImportHistory {
             }
         }
     }
+    static std::string label(size_t index, const auto& names, const auto& methods) {
+        if (auto method = methods.find(index); method != methods.end()) {
+            return method->second;
+        }
+        auto entry =
+            std::ranges::find_if(names, [index](auto& pair) { return pair.second == index; });
+        return entry != names.end() ? entry->first : std::to_string(index);
+    }
+    void progress(const GuestCpu& cpu, const auto& names, const auto& methods) {
+        static const bool enabled = std::getenv("MARTINI_TRACE_PROGRESS") != nullptr;
+        if (!enabled || cursor % 128 != 1) {
+            return;
+        }
+        using Clock = std::chrono::steady_clock;
+        static const auto start = Clock::now();
+        thread_local Clock::time_point next{};
+        auto now = Clock::now();
+        if (now < next) {
+            return;
+        }
+        next = now + std::chrono::seconds(4);
+        std::string recent;
+        size_t previous = SIZE_MAX;
+        for (size_t i = cursor > calls.size() ? cursor - calls.size() : 0; i < cursor; ++i) {
+            auto [index, nz] = calls[i % calls.size()];
+            if (previous == index) {
+                continue;
+            }
+            previous = index;
+            recent += " ";
+            recent += label(index, names, methods);
+            recent += nz ? '+' : '-';
+        }
+        std::fprintf(
+            stderr, "guest progress t=%lld tid=%u calls=%zu:%s\n",
+            (long long)std::chrono::duration_cast<std::chrono::seconds>(now - start).count(),
+            uint32_t(guest_load(cpu.gs + 0x48, 32)), cursor, recent.c_str());
+    }
     void push(size_t index, bool nonzero) {
         calls[cursor++ % calls.size()] = {index, nonzero};
     }
@@ -719,6 +757,7 @@ int Host::dispatchOther(GuestCpu& cpu, uint64_t target) {
         bindings_[target - thunkBase].invoke(cpu);
         if (diagnose_) {
             history.record(target - thunkBase, cpu.r[0], methodNames_);
+            history.progress(cpu, names_, methodNames_);
         }
         cpu.r[4] += 8;
         return exitCode() ? -1 : 0;

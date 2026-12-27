@@ -56,6 +56,7 @@ template <class Char> uint32_t path(uint64_t module, Char* buffer, uint32_t coun
         ThreadEnvironment::setError(122);
         return count;
     }
+    ThreadEnvironment::setError(0);
     return copied;
 }
 template <class Char> uint64_t load(const Char* name, uint64_t file, uint32_t flags) {
