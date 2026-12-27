@@ -214,6 +214,7 @@ def candidate(label,start,diagnostic=False):
         # Match tools/macos/run-native.sh for normal play. A probe must still
         # stop on the first unimplemented import to identify missing behavior.
         if not diagnostic: cmd.extend(['--unimplemented','zero'])
+        if diagnostic and os.getenv('MARTINI_PROBE_WINDOW')=='1': cmd.append('--window')
         env=dict(os.environ,MARTINI_KEYS=','.join(keys),BAREMETAL_TITLE_ASYNC='0')
         # Match the Series S launcher: let the title supply typed shader stages.
         env.setdefault('BAREMETAL_CONSOLE_PIPELINES','0')

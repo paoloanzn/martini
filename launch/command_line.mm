@@ -5,6 +5,7 @@
 #include "xbox_host/game_runtime.hpp"
 #include "xbox_host/import_dispatch.hpp"
 #include "xbox_host/mouse_look.hpp"
+#include "xbox_host/thread_environment.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -461,11 +462,14 @@ struct GuestLaunch {
         GameMouse mouse(window);
         auto display = std::make_shared<PresentPlanes>();
         display->attach((CAMetalLayer*)window.contentView.layer.sublayers.firstObject);
-        auto game = std::async(std::launch::async, [&] {
+        // The translated title needs the same native stack as its other workers.
+        std::packaged_task<int()> run([&] {
             @autoreleasepool {
                 return execute(events, start, display);
             }
         });
+        auto game = run.get_future();
+        xbox::TranslatedWorker worker([&run] { run(); });
         while (game.wait_for(std::chrono::milliseconds(2)) != std::future_status::ready) {
             @autoreleasepool {
                 if (!pump_window(window)) {
