@@ -7,6 +7,7 @@
 #include <functional>
 #include <list>
 #include <thread>
+#include <utility>
 namespace martini::xbox {
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -18,7 +19,7 @@ class GameRuntime::TaskQueues {
     enum Mode : uint32_t { manual, parallel, serial, immediate };
     struct Port {
         Mode mode;
-        bool busy = false;
+        bool started = false;
     };
     using Route = std::shared_ptr<Port>;
     struct Monitor {
@@ -36,6 +37,7 @@ class GameRuntime::TaskQueues {
         Handle owner;
         uint32_t index;
         Callback execute;
+        uint64_t submitted = 0;
         Route port() const {
             return owner->ports[index];
         }
@@ -49,7 +51,7 @@ class GameRuntime::TaskQueues {
     Handle process_;
     std::list<Job> ready_;
     std::multimap<Clock::time_point, Job> delayed_;
-    std::list<TranslatedWorker> pool_;
+    std::list<TranslatedWorker> pool_, serialWorkers_;
     size_t active_ = 0;
     bool closing_ = false;
     Handle find(uint64_t id) {
@@ -86,7 +88,6 @@ class GameRuntime::TaskQueues {
         auto q = j.owner;
         auto index = j.index;
         auto now = j.port()->mode == immediate;
-        std::map<uint64_t, Monitor> monitors;
         Callback direct;
         bool canceled;
         {
@@ -98,66 +99,83 @@ class GameRuntime::TaskQueues {
             if (canceled || now) {
                 direct = std::move(j.execute);
             }
-            if (!canceled) {
-                monitors = q->monitors;
-                if (!now) {
-                    ready_.push_back(std::move(j));
-                    wake();
+            if (!canceled && !now) {
+                auto port = j.port();
+                if (port->mode == serial && !std::exchange(port->started, true)) {
+                    serialWorkers_.emplace_back([this, port] { worker(port); });
                 }
+                ready_.push_back(std::move(j));
+                wake();
             }
         }
         if (direct) {
             direct(canceled);
         }
         if (!canceled) {
+            std::map<uint64_t, Monitor> monitors;
+            {
+                std::lock_guard guard(lock_);
+                monitors = q->monitors;
+            }
             for (auto& [_, m] : monitors) {
                 call(m.callback, {m.context, q->id, index});
             }
         }
     }
     void wake() {
-        if (active_ >= pool_.size() && pool_.size() < 8) {
+        // As in XTaskQueue's pool, a callback waiting on another callback
+        // must not use up the worker needed to run it. Count only ready work.
+        size_t demand = !delayed_.empty();
+        for (const auto& job : ready_) {
+            if (job.port()->mode == parallel) {
+                ++demand;
+            }
+        }
+        if (active_ + demand > pool_.size()) {
             pool_.emplace_back([this] { worker(); });
         }
         changed_.notify_all();
     }
-    Callback take() {
+    Callback take(const Route& port) {
         auto it = delayed_.begin();
-        if (it != delayed_.end() && it->first <= Clock::now()) {
+        if (!port && it != delayed_.end() && it->first <= Clock::now()) {
             auto node = delayed_.extract(it);
             return [this, j = std::move(node.mapped())](bool) mutable { deliver(std::move(j)); };
         }
-        auto ready = std::ranges::find_if(
-            ready_, [](const Job& j) { return j.port()->mode != manual && !j.port()->busy; });
+        auto ready = std::ranges::find_if(ready_, [&](const Job& j) {
+            return port ? j.port() == port : j.port()->mode == parallel;
+        });
         if (ready == ready_.end()) {
             return {};
         }
-        auto p = ready->port();
-        p->busy = p->mode == serial;
-        auto job = std::move(*ready);
+        auto task = std::move(ready->execute);
         ready_.erase(ready);
-        return [this, job = std::move(job), p](bool) {
-            job.execute(false);
-            std::lock_guard guard(lock_);
-            p->busy = false;
-            changed_.notify_all();
-        };
+        return task;
     }
-    void worker() {
+    Callback nextJob(std::unique_lock<std::mutex>& lock, const Route& port) {
+        while (!closing_) {
+            if (auto task = take(port)) {
+                return task;
+            }
+            if (port) {
+                if (port.use_count() == 1) {
+                    return {};
+                }
+                changed_.wait_for(lock, std::chrono::seconds(1));
+            } else if (delayed_.empty()) {
+                changed_.wait(lock);
+            } else {
+                auto due = delayed_.begin()->first;
+                changed_.wait_until(lock, due);
+            }
+        }
+        return {};
+    }
+    void worker(const Route& port = {}) {
         bool initialized = false;
         std::unique_lock lock(lock_);
-        while (!closing_) {
-            auto fn = take();
-            if (!fn) {
-                if (delayed_.empty()) {
-                    changed_.wait(lock);
-                } else {
-                    auto due = delayed_.begin()->first;
-                    changed_.wait_until(lock, due);
-                }
-                continue;
-            }
-            ++active_;
+        while (auto fn = nextJob(lock, port)) {
+            active_ += !port;
             lock.unlock();
             try {
                 if (!initialized) {
@@ -172,7 +190,7 @@ class GameRuntime::TaskQueues {
                 host_.requestExit(0xc0000017);
             }
             lock.lock();
-            --active_;
+            active_ -= !port;
         }
         lock.unlock();
         if (initialized) {
@@ -196,6 +214,7 @@ class GameRuntime::TaskQueues {
     void shutdown() {
         interrupt();
         pool_.clear();
+        serialWorkers_.clear();
     }
     uint32_t create(uint32_t a, uint32_t b, uint64_t* out) {
         if (a > 3 || b > 3 || !out) {
@@ -280,6 +299,7 @@ class GameRuntime::TaskQueues {
         }
         Job j{q, index, std::move(fn)};
         if (delay) {
+            j.submitted = next_++;
             delayed_.emplace(Clock::now() + Delay(delay), std::move(j));
             wake();
         } else {
@@ -346,18 +366,35 @@ class GameRuntime::TaskQueues {
         }
         q->terminated = true;
         std::vector<Callback> canceled;
-        auto drop = [&](Job& job) {
+        // A composite shares the actual port. Termination drains each manual
+        // or serial port, but does not pull tasks back out of the thread pool.
+        for (const auto& port : q->ports) {
+            if (port->mode == parallel) {
+                continue;
+            }
+            ready_.remove_if([&](Job& job) {
+                if (job.port() != port) {
+                    return false;
+                }
+                canceled.push_back(std::move(job.execute));
+                return true;
+            });
+        }
+        std::map<uint64_t, Callback> waiting;
+        std::erase_if(delayed_, [&](auto& pair) {
+            auto& job = pair.second;
             if (job.owner != q) {
                 return false;
             }
-            canceled.push_back(std::move(job.execute));
+            waiting.emplace(job.submitted, std::move(job.execute));
             return true;
-        };
-        ready_.remove_if(drop);
-        std::erase_if(delayed_, [&](auto& pair) { return drop(pair.second); });
+        });
         lock.unlock();
         changed_.notify_all();
         for (auto& task : canceled) {
+            task(true);
+        }
+        for (auto& [_, task] : waiting) {
             task(true);
         }
         if (fn) {
@@ -384,10 +421,30 @@ void GameRuntime::stopQueues() {
 }
 // A zeroed block can reuse the address of an abandoned completed call.
 // A pending block or a block with unconsumed bytes still belongs to its provider.
-bool GameRuntime::occupied(AsyncBlock* b) const {
-    return dialogs_.contains(b) ||
-           (results_.contains(b) &&
-            std::ranges::any_of(b->internal, [](auto x) { return x != 0; }));
+bool GameRuntime::prepare(AsyncBlock* b, std::unique_lock<std::mutex>& guard) {
+    if (dialogs_.contains(b)) {
+        return false;
+    }
+    auto it = calls_.find(b);
+    if (it == calls_.end() && !results_.contains(b)) {
+        return true;
+    }
+    if (std::ranges::any_of(b->internal, [](auto x) { return x != 0; })) {
+        return false;
+    }
+    if (it == calls_.end()) {
+        results_.erase(b);
+        return true;
+    }
+    if (!it->second->done) {
+        return false;
+    }
+    auto prior = it->second;
+    calls_.erase(it);
+    guard.unlock();
+    invoke(prior, 4, b);
+    guard.lock();
+    return !calls_.contains(b) && !dialogs_.contains(b) && !results_.contains(b);
 }
 void GameRuntime::postCompletion(Completion target) {
     if (!target.callback) {
@@ -395,12 +452,15 @@ void GameRuntime::postCompletion(Completion target) {
     }
     // The title can recycle the block as soon as it sees completion. Never
     // fetch a callback or a queue from its new contents.
-    queues_->submit(target.queue, 1, 0, [this, target](bool) {
+    auto deliver = [this, target](bool) {
         if (!host_.invokeAddress(target.callback,
                                  std::array{reinterpret_cast<uint64_t>(target.block)})) {
             host_.requestExit(0xc0000005);
         }
-    });
+    };
+    if (queues_->submit(target.queue, 1, 0, deliver) != 0) {
+        deliver(true);
+    }
 }
 namespace {
 constexpr uint32_t pending = 0x8000000a;
@@ -411,12 +471,11 @@ uint32_t GameRuntime::textEntry(AsyncBlock* b, TextRequest input) {
     }
     auto request = std::make_shared<TextRequest>(std::move(input));
     {
-        std::lock_guard guard(lock_);
-        if (calls_.contains(b) || occupied(b)) {
+        std::unique_lock guard(lock_);
+        if (!prepare(b, guard)) {
             return invalid;
         }
         dialogs_.emplace(b, request);
-        results_.erase(b);
         b->internal[1] = pending;
         b->internal[2] = 0;
     }
@@ -479,27 +538,14 @@ uint32_t GameRuntime::begin(AsyncBlock* b, uint64_t ctx, uint64_t identity, uint
         return invalid;
     }
     auto call = std::make_shared<AsyncCall>(ctx, identity, provider, work);
-    Call prior;
     {
-        std::lock_guard guard(lock_);
-        if (occupied(b)) {
+        std::unique_lock guard(lock_);
+        if (!prepare(b, guard)) {
             return invalid;
         }
-        auto& currentCall = calls_[b];
-        if (currentCall) {
-            if (!currentCall->done ||
-                std::ranges::any_of(b->internal, [](auto x) { return x != 0; })) {
-                return invalid;
-            }
-            prior = currentCall;
-        }
-        currentCall = call;
-        results_.erase(b);
+        calls_.emplace(b, call);
         b->internal[1] = pending;
         b->internal[2] = 0;
-    }
-    if (prior) {
-        invoke(prior, 4, b);
     }
     auto status = invoke(call, 0, b);
     if (int32_t(status) < 0) {
@@ -597,7 +643,7 @@ uint32_t GameRuntime::result(AsyncBlock* b, uint64_t identity, size_t n, uint64_
     }
     auto it = calls_.find(b);
     if (it == calls_.end()) {
-        return 0x8000000e;
+        return results_.contains(b) ? invalid : 0x8000000e;
     }
     if (it->second->identity != identity) {
         return invalid;

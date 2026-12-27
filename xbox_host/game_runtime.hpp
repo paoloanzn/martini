@@ -178,7 +178,7 @@ class GameRuntime {
         AsyncBlock* block;
         uint64_t queue, callback;
     };
-    bool occupied(AsyncBlock*) const;
+    bool prepare(AsyncBlock*, std::unique_lock<std::mutex>&);
     void postCompletion(Completion);
     void bindUser();
     void userServices();

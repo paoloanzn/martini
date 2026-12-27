@@ -865,16 +865,14 @@ uint32_t GameRuntime::complete(AsyncBlock* block, Result result) {
     }
     Completion target{};
     {
-        std::lock_guard lock(lock_);
-        if (calls_.contains(block) || occupied(block)) {
+        std::unique_lock lock(lock_);
+        if (!prepare(block, lock)) {
             return invalid;
         }
         target = {block, block->queue, block->callback};
         block->internal[1] = uint32_t(result.status);
         block->internal[2] = result.data.size();
-        if (result.data.empty() || int32_t(result.status) < 0) {
-            results_.erase(block);
-        } else {
+        if (!result.data.empty() && int32_t(result.status) >= 0) {
             results_.insert_or_assign(block, std::move(result));
         }
     }
@@ -895,7 +893,7 @@ uint32_t GameRuntime::finish(AsyncBlock* block, Operation op, size_t size, uint8
     }
     auto found = results_.find(block);
     if (found == results_.end()) {
-        return 0x8000000eu;
+        return calls_.contains(block) ? invalid : 0x8000000eu;
     }
     auto& result = found->second;
     if (result.op != op) {

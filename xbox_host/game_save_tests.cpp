@@ -220,6 +220,105 @@ void testCleanupOrder(SaveInterface& api, uint64_t q) {
     check(events.blockStatus == 0x8000000a && events.callbacks == 1,
           "cleanup before status, completion from original block");
 }
+void testAbandonedResult(SaveInterface& api) {
+    uint64_t cleanups = 0, block[7]{}, user = 0;
+    auto b = ptr(block);
+    auto provider = api.host.method(
+        "wi>w", +[](uint32_t op, uint64_t* args) {
+            if (op == 4) {
+                ++*reinterpret_cast<uint64_t*>(args[3]);
+            }
+            return 0u;
+        });
+    check(!api.method(7, {b, ptr(&cleanups), 97, 0, provider}), "begin abandoned result");
+    api.method(10, {b, 0, 1});
+    auto tasks = api.area;
+    constexpr uint64_t id[] = {0x476391f901acd177, 0xe032ce55bbcc8ea3};
+    check(!api.host.invoke(0x2500, std::array{ptr(id), ptr(id), ptr(&api.area)}).value().r[0],
+          "user lookup for block reuse");
+    check(api.method(8, {b, ptr(&user)}) == 0x80070057 && api.method(7, {0, b}) == 0x80070057 &&
+              !cleanups,
+          "reject mismatched provider and block reuse");
+    std::ranges::fill(block, 0);
+    check(!api.method(7, {0, b}) && cleanups == 1, "zeroed provider reused for built-in call");
+    auto users = api.area;
+    api.area = tasks;
+    check(api.method(11, {b, 97, 8, ptr(&user), 0}) == 0x80070057, "built-in identity mismatch");
+    api.area = users;
+    check(!api.method(8, {b, ptr(&user)}) && user, "take reused result");
+    api.area = tasks;
+}
+void testMonitorOrder(SaveInterface& api, uint64_t q) {
+    struct Listener {
+        SaveInterface* api;
+        uint64_t queue, token = 0, calls = 0;
+    } listener{&api, q};
+    auto notify = api.host.method("iiw>v", +[](Listener* l, uint64_t, uint32_t) { ++l->calls; });
+    auto remove = api.host.method(
+        "ib>v", +[](Listener* l, uint8_t) { l->api->method(24, {l->queue, l->token}); });
+    check(!api.method(23, {q, ptr(&listener), notify, ptr(&listener.token)}) && listener.token &&
+              !api.method(18, {q, 1, ptr(&listener), remove}) && !listener.calls,
+          "immediate callback unregisters before queue notification");
+}
+void testPoolGrowth(SaveInterface& api) {
+    struct Group {
+        std::counting_semaphore<10> started{0}, finished{0}, release{0};
+    } group;
+    auto wait = api.host.method(
+        "ib>v", +[](Group* data, uint8_t) {
+            data->started.release();
+            data->release.acquire();
+            data->finished.release();
+        });
+    uint64_t q = 0;
+    check(!api.method(12, {1, 1, ptr(&q)}), "pool ports");
+    for (int i = 0; i < 9; ++i) {
+        check(!api.method(18, {q, 0, ptr(&group), wait}), "queue blocking job");
+    }
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    unsigned ready = 0;
+    while (ready < 9 && group.started.try_acquire_until(deadline)) {
+        ++ready;
+    }
+    group.release.release(9);
+    for (int i = 0; i < 9; ++i) {
+        group.finished.acquire();
+    }
+    check(ready == 9, "a blocked pool starts a worker for dependent callbacks");
+}
+void testQueueTermination(SaveInterface& api) {
+    struct Order {
+        unsigned value = 0;
+    };
+    struct Item {
+        Order* order;
+        unsigned index;
+    };
+    Order order;
+    Item first{&order, 1}, second{&order, 2}, shared{&order, 3};
+    uint64_t q = 0, work = 0, alias = 0;
+    check(!api.method(12, {0, 0, ptr(&q)}) && !api.method(14, {q, 0, ptr(&work)}) &&
+              !api.method(13, {work, work, ptr(&alias)}),
+          "manual shared ports");
+    auto callback = api.host.method(
+        "ib>v", +[](Item* item, uint8_t canceled) {
+            item->order->value = item->order->value * 10 + (canceled ? item->index : 9);
+        });
+    check(!api.method(19, {q, 0, 60000, ptr(&first), callback}) &&
+              !api.method(19, {q, 0, 30000, ptr(&second), callback}) &&
+              !api.method(18, {alias, 0, ptr(&shared), callback}),
+          "queue delayed and shared work");
+    check(!api.method(22, {q, 0, 0, 0}) && order.value == 312 && !api.method(16, {alias, 0, 0}),
+          "drain shared port then cancel delays in submission order");
+    auto fn = api.host.method("i>w", +[](uint64_t*) { return 0u; });
+    auto complete = api.host.method("i>v", +[](uint64_t* block) { ++block[1]; });
+    uint64_t block[] = {q, 0, complete, 0, 0, 0, 0};
+    check(!api.method(6, {ptr(block), fn}) && api.method(3, {ptr(block), 1}) == 0x80004004 &&
+              block[1] == 1,
+          "completion fallback after queue refusal");
+    api.method(17, {alias});
+    api.method(17, {q});
+}
 void testTaskQueues() {
     Workspace tmp;
     SaveInterface api(tmp.dir, "");
@@ -230,6 +329,10 @@ void testTaskQueues() {
     check(!api.method(12, {0, 3, ptr(&q)}) && q, "task queue");
     testProvider(api, q);
     testCleanupOrder(api, q);
+    testAbandonedResult(api);
+    testMonitorOrder(api, q);
+    testPoolGrowth(api);
+    testQueueTermination(api);
     check(!api.method(14, {q, 0, ptr(&work)}) && !api.method(14, {q, 1, ptr(&done)}) &&
               !api.method(13, {done, work, ptr(&composite)}),
           "composite ports");
