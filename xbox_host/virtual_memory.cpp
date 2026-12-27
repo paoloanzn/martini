@@ -353,7 +353,7 @@ class VirtualMemory {
         std::atomic<uint32_t> pending = 0;
         uint32_t keep = 0, maximum = 0, pages = 0, all = 0, limit = 0, attempts = 0;
         uint64_t floor = 0;
-        bool goOn = false;
+        bool goOn = false, measureLevels = false;
         std::array<uint64_t, 10> original{};
         GuestFunction originalPass[2]{};
         Time since{}, fed{}, report{};
@@ -400,10 +400,12 @@ class VirtualMemory {
         struct Site {
             uint32_t start, length, crc;
         };
-        static bool matches(Bytes image, std::span<const Site> sites) {
+        static bool matches(Bytes image, std::span<const Site> sites, const char* setting) {
             for (auto [start, length, crc] : sites) {
                 if (start + length > image.size() ||
                     crc32(0, image.data() + start, length) != crc) {
+                    std::fprintf(stderr, "%s disabled: unexpected streaming code at title+%#x\n",
+                                 setting, start);
                     return false;
                 }
             }
@@ -423,21 +425,43 @@ class VirtualMemory {
             static constexpr Site squeeze[]{{0x3e446e0, 0x11e, 0x01a09f7b},
                                             {0x3e44840, 0x176, 0x66722a82},
                                             {0x5097550, 0xe, 0x649358e0}};
-            if (image.size() < held + 80 || !matches(image, books)) {
+            const auto* requested = std::getenv("BAREMETAL_STREAM_POOL_MB");
+            if (image.size() < held + 80) {
+                if (requested) {
+                    std::fprintf(stderr, "BAREMETAL_STREAM_POOL_MB disabled: short title image\n");
+                }
                 return;
             }
             uint64_t ram = 0;
             size_t len = sizeof(ram);
             bool small = !sysctlbyname("hw.memsize", &ram, &len, nullptr, 0) && ram < (24ULL << 30);
-            const auto* requested = std::getenv("BAREMETAL_STREAM_POOL_MB");
-            std::tie(keep, maximum) = range(requested ? requested : (small ? "2000" : "0"));
-            if (!keep || image.size() <= forced || !matches(image, stop)) {
+            if (!requested && !small) {
                 return;
             }
+            auto [first, last] = range(requested ? requested : "2000");
+            if (!first) {
+                std::fprintf(stderr, "BAREMETAL_STREAM_POOL_MB disabled: expected MB or MB-MB\n");
+                return;
+            }
+            if (!matches(image, books, "BAREMETAL_STREAM_POOL_MB")) {
+                return;
+            }
+            keep = first;
+            maximum = last;
+            configurePasses(image, small, stop, squeeze);
+        }
+        void configurePasses(Bytes image, bool small, std::span<const Site> stop,
+                             std::span<const Site> squeeze) {
             const auto* enabled = std::getenv("BAREMETAL_STREAM_POOL_GO_ON");
-            goOn = enabled ? std::string_view(enabled) == "1" : small;
-            if (matches(image, squeeze)) {
-                const auto* value = std::getenv("BAREMETAL_STREAM_SQUEEZE_FLOOR_MB");
+            const auto* value = std::getenv("BAREMETAL_STREAM_SQUEEZE_FLOOR_MB");
+            bool requested = enabled ? std::string_view(enabled) == "1" : small;
+            if ((!requested && !value && !small) || image.size() <= forced ||
+                !matches(image, stop, "streaming regulator")) {
+                return;
+            }
+            goOn = requested;
+            measureLevels = matches(image, squeeze, "BAREMETAL_STREAM_SQUEEZE_FLOOR_MB");
+            if (measureLevels) {
                 floor = uint64_t(value ? number(value) : (small ? 256 : 0)) << 20;
             }
         }
@@ -673,8 +697,11 @@ class VirtualMemory {
             return pool.originalPass[I](d, cpu);
         }
         void install(AlignedTargets& targets) {
-            if ((!goOn && !floor) || originalPass[0] || !targets.find(passes[0]) ||
-                !targets.find(passes[1])) {
+            if ((!goOn && !measureLevels) || originalPass[0]) {
+                return;
+            }
+            if (!targets.find(passes[0]) || !targets.find(passes[1])) {
+                std::fprintf(stderr, "streaming regulator disabled: missing translated pass\n");
                 return;
             }
             originalPass[0] = targets.replace(passes[0], pass<0>);
