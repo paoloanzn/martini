@@ -29,6 +29,26 @@ static_assert(offsetof(Context, floating) == 0x100 && offsetof(Context, xmm) == 
 struct Entry {
     uint32_t begin, end, unwind;
 };
+struct ExceptionRecord {
+    uint32_t code, flags;
+    uint64_t parent, address;
+    uint32_t count, padding;
+    uint64_t values[15];
+};
+struct ExceptionPointers {
+    ExceptionRecord* record;
+    Context* context;
+};
+struct DispatcherContext {
+    uint64_t pc, base, entry, frame, target;
+    Context* context;
+    uint64_t handler, data, history;
+    uint32_t scope, padding;
+};
+static_assert(sizeof(ExceptionRecord) == 0x98 && offsetof(ExceptionRecord, values) == 0x20);
+static_assert(sizeof(ExceptionPointers) == 16 && sizeof(DispatcherContext) == 80);
+static_assert(offsetof(DispatcherContext, context) == 40 &&
+              offsetof(DispatcherContext, scope) == 72);
 struct InvalidFrame {};
 Host& current() {
     return ThreadEnvironment::currentHost();
@@ -104,9 +124,17 @@ struct Table {
     }
 };
 } // namespace
-class FunctionTables {
+class ExceptionDispatch;
+ExceptionDispatch& currentExceptionDispatch();
+class ExceptionDispatch {
     std::mutex lock_;
     std::vector<Table> added_;
+    std::atomic<uint64_t> unhandled_{};
+    struct Handler {
+        uint64_t token, address;
+    };
+    std::vector<Handler> handlers_;
+    uint64_t nextHandler_ = 0x71000000;
 
   public:
     uint32_t add(uint64_t entries, uint32_t count, uint64_t base) {
@@ -131,11 +159,53 @@ class FunctionTables {
         }
         return 0;
     }
+    static uint64_t installHandler(uint32_t first, uint64_t address) {
+        if (!address) {
+            return 0;
+        }
+        auto& self = currentExceptionDispatch();
+        std::scoped_lock lock(self.lock_);
+        Handler handler{self.nextHandler_++, address};
+        auto& h = self.handlers_;
+        h.insert(first ? h.begin() : h.end(), handler);
+        return handler.token;
+    }
+    static uint32_t removeHandler(uint64_t token) {
+        auto& self = currentExceptionDispatch();
+        std::scoped_lock lock(self.lock_);
+        return std::erase_if(self.handlers_, [&](Handler item) { return item.token == token; });
+    }
+    static bool dispatchHandlers(uint64_t info) {
+        auto& self = currentExceptionDispatch();
+        std::vector<Handler> handlers;
+        {
+            std::scoped_lock lock(self.lock_);
+            handlers = self.handlers_;
+        }
+        auto& host = ThreadEnvironment::currentHost();
+        for (auto& h : handlers) {
+            auto result = host.invokeAddress(h.address, std::array{info});
+            if (result && uint32_t(result->r[0]) == UINT32_MAX) {
+                return true;
+            }
+        }
+        return false;
+    }
+    static uint32_t filter(uint64_t info) {
+        auto callback = currentExceptionDispatch().unhandled_.load();
+        if (!callback) {
+            return 0;
+        }
+        auto result = ThreadEnvironment::currentHost().invokeAddress(callback, std::array{info});
+        return result ? uint32_t(result->r[0]) : 0;
+    }
+    static uint64_t setFilter(uint64_t callback) {
+        return currentExceptionDispatch().unhandled_.exchange(callback);
+    }
 };
-std::shared_ptr<FunctionTables> makeFunctionTables() {
-    return std::make_shared<FunctionTables>();
+std::shared_ptr<ExceptionDispatch> makeExceptionDispatch() {
+    return std::make_shared<ExceptionDispatch>();
 }
-FunctionTables& currentFunctionTables();
 namespace {
 uint64_t mappedEntry(uint64_t pc, uint64_t base) {
     auto bytes = current().moduleBytes(base);
@@ -157,7 +227,7 @@ uint64_t lookup(uint64_t pc, uint64_t* out, uint64_t) {
             entry = mappedEntry(pc, base);
         }
         if (!entry) {
-            entry = currentFunctionTables().find(pc, base);
+            entry = currentExceptionDispatch().find(pc, base);
         }
     } catch (const InvalidFrame&) {
         entry = 0;
@@ -167,11 +237,21 @@ uint64_t lookup(uint64_t pc, uint64_t* out, uint64_t) {
     }
     return entry;
 }
+struct StackBounds {
+    uint64_t low = 0, high = UINT64_MAX;
+    template <class T> T load(uint64_t address) const {
+        if (address < low || address > high || sizeof(T) > high - address) {
+            throw InvalidFrame{};
+        }
+        return stack<T>(address);
+    }
+};
 struct Unwind {
     Bytes bytes;
     uint64_t base;
     Context& c;
     uint64_t frame;
+    StackBounds bounds{};
     bool machine = false;
     uint64_t handler = 0, data = 0;
     uint64_t locations[32]{};
@@ -189,7 +269,7 @@ struct Unwind {
             return read<Entry>(bytes, at - base);
         }
         uint64_t owner = 0;
-        if (!at || currentFunctionTables().find(pc, owner) != at || owner != base) {
+        if (!at || currentExceptionDispatch().find(pc, owner) != at || owner != base) {
             throw InvalidFrame{};
         }
         return stack<Entry>(at);
@@ -198,11 +278,11 @@ struct Unwind {
         return c.gpr[4];
     }
     void restore(unsigned reg, uint64_t address) {
-        c.gpr[reg] = stack<uint64_t>(address);
+        c.gpr[reg] = bounds.load<uint64_t>(address);
         locations[16 + reg] = address;
     }
     void pop() {
-        c.ip = stack<uint64_t>(rsp());
+        c.ip = bounds.load<uint64_t>(rsp());
         rsp() += 8;
     }
     void execute(unsigned op, unsigned reg, uint8_t fp, uint32_t extra) {
@@ -230,12 +310,12 @@ struct Unwind {
         case 8:
         case 9:
             locations[reg] = rsp() + extra * (op == 8 ? 16 : 1);
-            c.xmm[reg] = stack<Lane128>(locations[reg]);
+            c.xmm[reg] = bounds.load<Lane128>(locations[reg]);
             break;
         case 10: {
             auto top = rsp() + (reg ? 8 : 0);
-            c.ip = stack<uint64_t>(top);
-            rsp() = stack<uint64_t>(top + 24);
+            c.ip = bounds.load<uint64_t>(top);
+            rsp() = bounds.load<uint64_t>(top + 24);
             machine = true;
             break;
         }
@@ -402,18 +482,96 @@ uint64_t unwind(uint32_t kind, uint64_t base, uint64_t pc, uint64_t entry, void*
     }
     return state.handler;
 }
-} // namespace
-void captureExceptionContext(void* out) {
-    capture(out);
+// A return PC in a caller may be exactly one byte past its protected range.
+// Find the caller by the call site while passing the real return PC to the handler.
+bool visitFrame(Context& cursor, ExceptionPointers& info, bool first, StackBounds bounds) {
+    auto frameContext = cursor;
+    auto pc = first ? cursor.ip : cursor.ip - 1;
+    uint64_t base = 0;
+    auto entry = lookup(pc, &base, 0);
+    if (!entry) {
+        if (!imageBase(pc, nullptr)) {
+            throw InvalidFrame{};
+        }
+        cursor.ip = bounds.load<uint64_t>(cursor.gpr[4]);
+        cursor.gpr[4] += 8;
+        return false;
+    }
+    Unwind state{current().moduleBytes(base), base, cursor, cursor.gpr[4], bounds};
+    state.walk(state.function(entry, pc), pc, 1);
+    if (!state.handler) {
+        return false;
+    }
+    auto* pass = first ? info.context : &frameContext;
+    DispatcherContext dc{frameContext.ip, base,       entry, state.frame, 0, pass,
+                         state.handler,   state.data, 0,     0,           0};
+    std::array args{reinterpret_cast<uint64_t>(info.record), state.frame,
+                    reinterpret_cast<uint64_t>(pass), reinterpret_cast<uint64_t>(&dc)};
+    auto result = current().invokeAddress(state.handler, args);
+    return result && uint32_t(result->r[0]) == 0;
 }
+bool searchFrames(ExceptionPointers& info) {
+    auto gs = Binding::caller().gs;
+    StackBounds bounds{guest_load(gs + 16, 64), guest_load(gs + 8, 64)};
+    auto cursor = *info.context;
+    try {
+        for (size_t depth = 0; cursor.ip && depth < 4096; ++depth) {
+            auto rsp = cursor.gpr[4];
+            if (rsp < bounds.low || rsp > bounds.high || bounds.high - rsp < 8) {
+                return false;
+            }
+            if (visitFrame(cursor, info, depth == 0, bounds)) {
+                return true;
+            }
+            cursor.flags |= 0x20000000; // CONTEXT_UNWOUND_TO_CALL
+        }
+    } catch (const InvalidFrame&) {
+        return false;
+    }
+    return false;
+}
+void raiseException(uint32_t code, uint32_t flags, uint32_t count, const uint64_t* values) {
+    Context context;
+    capture(&context);
+    auto returnAddress = context.ip;
+    ExceptionRecord record{code, flags, 0, returnAddress, std::min(count, 15u), 0, {}};
+    if (values) {
+        std::memcpy(record.values, values, record.count * sizeof(uint64_t));
+    }
+    ExceptionPointers info{&record, &context};
+    auto ptr = reinterpret_cast<uint64_t>(&info);
+    if (!ExceptionDispatch::dispatchHandlers(ptr) && !searchFrames(info) &&
+        ExceptionDispatch::filter(ptr) != UINT32_MAX) {
+        current().requestExit(code);
+        return;
+    }
+    if (record.flags & 1) {
+        current().requestExit(0xc0000025);
+        return;
+    }
+    auto& cpu = Binding::caller();
+    if (context.ip != returnAddress || context.gpr[4] != cpu.r[4] + 8) {
+        current().requestExit(0xc0000028);
+        return;
+    }
+    std::memcpy(cpu.r, context.gpr, sizeof cpu.r);
+    cpu.r[4] -= 8; // The binding pops its own return address.
+    std::memcpy(cpu.x, context.xmm, sizeof cpu.x);
+}
+} // namespace
 void bindUnwinding(Host& host) {
+    host.bind("AddVectoredExceptionHandler", "wi>i", ExceptionDispatch::installHandler);
+    host.bind("RemoveVectoredExceptionHandler", "i>w", ExceptionDispatch::removeHandler);
+    host.bind("RaiseException", "wwwi>v", raiseException);
+    host.bind("UnhandledExceptionFilter", "i>w", ExceptionDispatch::filter);
+    host.bind("SetUnhandledExceptionFilter", "i>i", ExceptionDispatch::setFilter);
     host.bind(
         "RtlAddFunctionTable", "iwi>w", +[](uint64_t entries, uint32_t count, uint64_t base) {
-            return currentFunctionTables().add(entries, count, base);
+            return currentExceptionDispatch().add(entries, count, base);
         });
     host.bind(
         "RtlDeleteFunctionTable", "i>w",
-        +[](uint64_t entries) { return currentFunctionTables().remove(entries); });
+        +[](uint64_t entries) { return currentExceptionDispatch().remove(entries); });
     host.bind("RtlLookupFunctionEntry", "iii>i", lookup);
     host.bind("RtlCaptureContext", "i>v", capture);
     host.bind("RtlVirtualUnwind", "wiiiiiii>i", unwind);

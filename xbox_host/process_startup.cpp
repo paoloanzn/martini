@@ -406,15 +406,14 @@ void bindClock(Host& host) {
 }
 } // namespace
 extern thread_local int guestErrno;
-void captureExceptionContext(void* out);
-class FunctionTables;
-std::shared_ptr<FunctionTables> makeFunctionTables();
+class ExceptionDispatch;
+std::shared_ptr<ExceptionDispatch> makeExceptionDispatch();
 class ProcessStartup {
-    std::shared_ptr<FunctionTables> functionTables_ = makeFunctionTables();
+    std::shared_ptr<ExceptionDispatch> exceptions_ = makeExceptionDispatch();
     ExitTable pending_{}, quick_{};
     std::atomic<uint64_t> threadExit_{};
     std::recursive_mutex lock_;
-    std::atomic<uint64_t> invalid_{}, pure_{}, math_{}, unhandled_{};
+    std::atomic<uint64_t> invalid_{}, pure_{}, math_{};
     std::atomic<uint64_t> newHandler_{}, terminate_{};
     uint64_t cookie_ = uint64_t(arc4random()) << 32 | arc4random();
     static ProcessStartup& current() {
@@ -439,85 +438,6 @@ class ProcessStartup {
         execute(&self.pending_);
     }
 
-    struct Handler {
-        uint64_t token, address;
-    };
-    std::vector<Handler> handlers_;
-    uint64_t nextHandler_ = 0x71000000;
-    static uint64_t installHandler(uint32_t first, uint64_t address) {
-        if (!address) {
-            return 0;
-        }
-        auto& self = current();
-        std::scoped_lock lock(self.lock_);
-        Handler handler{self.nextHandler_++, address};
-        auto& h = self.handlers_;
-        h.insert(first ? h.begin() : h.end(), handler);
-        return handler.token;
-    }
-    static uint32_t removeHandler(uint64_t token) {
-        auto& self = current();
-        std::scoped_lock lock(self.lock_);
-        return std::erase_if(self.handlers_, [&](Handler item) { return item.token == token; });
-    }
-    static bool dispatchHandlers(uint64_t info) {
-        auto& self = current();
-        std::vector<Handler> handlers;
-        {
-            std::scoped_lock lock(self.lock_);
-            handlers = self.handlers_;
-        }
-        auto& host = ThreadEnvironment::currentHost();
-        for (auto& h : handlers) {
-            auto result = host.invokeAddress(h.address, std::array{info});
-            if (result && uint32_t(result->r[0]) == UINT32_MAX) {
-                return true;
-            }
-        }
-        return filter(info) == UINT32_MAX;
-    }
-    struct ExceptionRecord {
-        uint32_t code, flags;
-        uint64_t parent, address;
-        uint32_t count, padding;
-        uint64_t values[15];
-    };
-    static_assert(sizeof(ExceptionRecord) == 152);
-    static void raise(uint32_t code, uint32_t flags, uint32_t count, const uint64_t* values) {
-        alignas(16) std::array<uint64_t, 154> context{};
-        captureExceptionContext(context.data());
-        ExceptionRecord record{code, flags & 1, 0, context[31], values ? std::min(count, 15u) : 0,
-                               0,    {}};
-        if (record.count) {
-            std::copy_n(values, record.count, record.values);
-        }
-        uint64_t info[] = {reinterpret_cast<uint64_t>(&record),
-                           reinterpret_cast<uint64_t>(context.data())};
-        if (!dispatchHandlers(reinterpret_cast<uint64_t>(info))) {
-            stop(code);
-            return;
-        }
-        if (record.flags & 1) {
-            stop(0xc0000025);
-            return;
-        }
-        auto& cpu = Binding::caller();
-        if (context[31] != record.address || context[19] != cpu.r[4] + 8) {
-            stop(0xc0000028);
-            return;
-        }
-        std::memcpy(cpu.r, context.data() + 15, sizeof cpu.r);
-        cpu.r[4] -= 8;
-        std::memcpy(cpu.x, context.data() + 52, sizeof cpu.x);
-    }
-    static uint32_t filter(uint64_t info) {
-        auto callback = current().unhandled_.load();
-        if (!callback) {
-            return 0;
-        }
-        auto result = ThreadEnvironment::currentHost().invokeAddress(callback, std::array{info});
-        return result ? uint32_t(result->r[0]) : 0;
-    }
     static int newHandler(uint64_t size) {
         auto callback = current().newHandler_.load();
         if (!callback) {
@@ -634,10 +554,6 @@ class ProcessStartup {
         host.bind(
             "DecodePointer", "i>i",
             +[](uint64_t n) { return std::rotl(n, 17) ^ current().cookie_; });
-        host.bind("AddVectoredExceptionHandler", "wi>i", installHandler);
-        host.bind("RemoveVectoredExceptionHandler", "i>w", removeHandler);
-        host.bind("RaiseException", "wwwi>v", raise);
-        host.bind("UnhandledExceptionFilter", "i>w", filter);
         host.bind(
             "_set_new_handler", "i>i",
             +[](uint64_t n) { return current().newHandler_.exchange(n); });
@@ -667,8 +583,8 @@ class ProcessStartup {
         }
         return error;
     }
-    static FunctionTables& tables() {
-        return *current().functionTables_;
+    static ExceptionDispatch& exceptions() {
+        return *current().exceptions_;
     }
     explicit ProcessStartup(Host& host) {
         bindClock(host);
@@ -701,9 +617,6 @@ class ProcessStartup {
             "_set_invalid_parameter_handler", "i>i",
             +[](uint64_t f) { return current().invalid_.exchange(f); });
         host.bind("__setusermatherr", "i>v", +[](uint64_t f) { current().math_.store(f); });
-        host.bind(
-            "SetUnhandledExceptionFilter", "i>i",
-            +[](uint64_t f) { return current().unhandled_.exchange(f); });
     }
     ~ProcessStartup() {
         std::free(pending_.first);
@@ -713,8 +626,8 @@ class ProcessStartup {
 int invalidProcessParameter(int error) {
     return ProcessStartup::badParameter(error);
 }
-FunctionTables& currentFunctionTables() {
-    return ProcessStartup::tables();
+ExceptionDispatch& currentExceptionDispatch() {
+    return ProcessStartup::exceptions();
 }
 std::shared_ptr<ProcessStartup> bindStartup(Host& host) {
     return std::make_shared<ProcessStartup>(host);
