@@ -107,6 +107,7 @@ struct Switches {
     int compared = 16;
     uint64_t immediate = 0;
     bool newBlock = false;
+    bool keepTailCalls = false;
     Index& index(int reg) {
         if (!indices[reg].id) {
             indices[reg].id = ++nextId;
@@ -266,7 +267,7 @@ struct Switches {
                 if (tables) {
                     tables->insert(table.table);
                 }
-                enumerate(image, table, start, limit, 4, report);
+                enumerate(image, table, start, limit, 4, report, keepTailCalls);
             }
         } else if (operand.type == ZYDIS_OPERAND_TYPE_MEMORY && operand.mem.scale == 8) {
             auto base = bases[general(operand.mem.base)];
@@ -299,30 +300,33 @@ struct Switches {
         }
         return uint32_t(value - image.base);
     }
+    static unsigned caseLimit(const Image& image, JumpTable table, uint32_t start, uint32_t limit,
+                              unsigned stride) {
+        if (table.count) {
+            return std::min(4096u, table.count);
+        }
+        // Without a range check, require at least two consecutive local cases.
+        auto second = caseAddress(image, table, 1, stride);
+        return second && *second >= start && *second < limit ? 4096u : 0u;
+    }
     template <class Report>
     static void enumerate(const Image& image, JumpTable table, uint32_t start, uint32_t limit,
-                          unsigned stride, Report report) {
-        // Without a range check, require at least two consecutive local cases.
-        if (!table.count) {
-            auto second = caseAddress(image, table, 1, stride);
-            if (!second || *second < start || *second >= limit) {
-                return;
-            }
-        }
-        const auto count = table.count ? std::min(4096u, table.count) : 4096u;
+                          unsigned stride, Report report, bool keepTailCalls = false) {
+        auto count = caseLimit(image, table, start, limit, stride);
         for (unsigned i = 0; i < count; ++i) {
             auto target = caseAddress(image, table, i, stride);
             if (!target) {
                 break;
             }
-            // Checked tables may contain external tail calls between local cases.
-            if (*target < start || *target >= limit) {
-                if (table.count && image.executable(*target)) {
-                    continue;
-                }
+            // A checked external case must not extend the function. The lifter
+            // still needs its address to emit the corresponding tail call.
+            const bool local = *target >= start && *target < limit;
+            if (!local && (!table.count || !image.executable(*target))) {
                 break;
             }
-            report(*target);
+            if (local || keepTailCalls) {
+                report(*target);
+            }
         }
     }
 };
@@ -812,6 +816,7 @@ struct InteriorSearch {
     };
     std::vector<Step> code;
     std::vector<std::pair<uint32_t, uint32_t>> cases;
+    bool keepTailCalls = false;
     void absoluteTables(const Function& f, const Instruction& ins, uint32_t pc) {
         std::set<uint32_t> unique;
         auto base = ins.args[0].mem.base;
@@ -847,6 +852,7 @@ struct InteriorSearch {
         Instruction ins;
         Switches sw;
         sw.tables = &tables;
+        sw.keepTailCalls = keepTailCalls;
         auto pc = f.begin;
         while (!data.empty() && ins.decode(data)) {
             auto next = pc + ins.op.length;
@@ -877,7 +883,7 @@ struct InteriorSearch {
         for (const auto& part : parts) {
             decode(part, bounds);
         }
-        if (!parts.empty()) {
+        if (!parts.empty() && !keepTailCalls) {
             std::erase_if(cases, [&](auto item) {
                 auto contains = [pc = item.second](const Function& f) {
                     return pc >= f.begin && pc < f.end;
@@ -981,6 +987,7 @@ RecoveryTargets recoveryTargets(const Image& image, const Function& owner,
     RecoveryTargets result;
     result.continuations = landingPads(image, owner);
     InteriorSearch scan{{image, {}, {}, {}}, {}, {}, {}, {}, {}, {}, {}};
+    scan.keepTailCalls = true;
     scan.decodeGroup(owner, parts);
     for (auto [pc, target] : scan.cases) {
         result.cases[pc].push_back(target);

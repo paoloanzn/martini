@@ -8,7 +8,7 @@ namespace martini::cpu {
 struct Translation {
     std::string source;
     std::string failure;
-    size_t instructions = 0;
+    size_t instructions = 0, descriptorStores = 0;
 };
 struct Fragment {
     xbox::Bytes bytes;
@@ -19,9 +19,19 @@ struct Fragment {
 };
 Translation lift(std::span<const Fragment> parts);
 Translation lift(xbox::Bytes bytes, uint32_t start);
+// Exhaustive audit of one function, including its cold fragments. Unlike a
+// normal lift this collects all bad instructions, even in unreachable code.
+struct LiftDiagnostics {
+    std::set<uint32_t> reachable;
+    std::map<uint32_t, std::string> unsupported;
+    std::vector<uint32_t> fallOffs;
+};
+LiftDiagnostics inspectLift(std::span<const Fragment> parts, const RecoveryTargets& targets,
+                            std::span<const xbox::Function> functions = {});
 struct Coverage {
     size_t total = 0, lifted = 0, instructions = 0, additional = 0;
     std::map<std::string, size_t> failures;
+    size_t descriptorStores = 0;
 };
 Coverage translate(const xbox::Image& image, std::span<const xbox::Function> functions,
                    std::ostream* output, bool innerOnly = false);

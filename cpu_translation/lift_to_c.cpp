@@ -1,6 +1,7 @@
 #include "cpu_translation/lift_to_c.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <format>
 #include <ostream>
@@ -40,7 +41,8 @@ string address(const Operand& arg, uint32_t next) {
     require(arg.type == ZYDIS_OPERAND_TYPE_MEMORY);
     const auto& m = arg.mem;
     require(m.segment != ZYDIS_REGISTER_FS);
-    string result = m.segment == ZYDIS_REGISTER_GS ? "c->gs" : "0ULL";
+    string result =
+        m.segment == ZYDIS_REGISTER_GS && m.base != ZYDIS_REGISTER_RIP ? "c->gs" : "0ULL";
     if (m.base == ZYDIS_REGISTER_RIP) {
         result += "+" + imageAddress(next);
     } else if (m.base != ZYDIS_REGISTER_NONE) {
@@ -658,11 +660,25 @@ struct VectorEmitter {
         return packed();
     }
 };
+// Keep the static fn_<rva> entry expected by both the C unit and the split
+// builder. Only linked bodies use external linkage, so a call can declare
+// exactly the one callee it needs in the current translation unit.
+string directTransfer(uint32_t rva, bool tail) {
+    auto call = format("run_{}(d,guest)", rva);
+    auto transfer =
+        tail ? "/*exit*/return " + call + ";" : "/*call*/if(" + call + ")return -1;/*reload*/";
+    return format("{{int run_{}(GuestDispatch*,GuestCpu*);{}}}", rva, transfer);
+}
+bool functionStart(std::span<const xbox::Function> functions, uint32_t pc) {
+    auto it = std::ranges::lower_bound(functions, pc, {}, &xbox::Function::begin);
+    return it != functions.end() && it->begin == pc && !it->parent;
+}
 struct Emitter {
     const Instruction& ins;
     const Operand* args;
     uint32_t pc, next;
     std::span<const Fragment> parts;
+    std::span<const xbox::Function> linked;
     bool& indirect;
     std::set<uint32_t>& targets;
     string_view mnemonic;
@@ -718,7 +734,7 @@ struct Emitter {
             if (args[0].type == ZYDIS_OPERAND_TYPE_REGISTER ||
                 args[0].mem.index != ZYDIS_REGISTER_NONE) {
                 indirect = true;
-                return format("a={};goto resolve_target;", value(0));
+                return format("a={};", value(0));
             }
             return format("return d->call(d,c,{});", value(0));
         }
@@ -726,6 +742,8 @@ struct Emitter {
         if (std::ranges::any_of(parts, [&](const Fragment& f) { return f.contains(dest); })) {
             targets.insert(dest);
             jump = format("goto pc_{};", dest);
+        } else if (functionStart(linked, dest)) {
+            jump = directTransfer(dest, true);
         } else {
             jump = format("return d->call(d,c,{});", imageAddress(dest));
         }
@@ -735,10 +753,13 @@ struct Emitter {
         return format("if({}){{{}}}", condition(mnemonic.substr(1)), jump);
     }
     string call() const {
-        const auto target =
-            args[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE ? imageAddress(ins.target(pc)) : value(0);
-        return format("a={};c->r[4]-=8;guest_store(c->r[4],64,{});if(d->call(d,c,a))return -1;",
-                      target, imageAddress(next));
+        auto push = format("c->r[4]-=8;guest_store(c->r[4],64,{});", imageAddress(next));
+        bool direct = args[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE;
+        if (direct && functionStart(linked, ins.target(pc))) {
+            return push + directTransfer(ins.target(pc), false);
+        }
+        auto target = direct ? imageAddress(ins.target(pc)) : value(0);
+        return "a=" + target + ";" + push + "/*call*/if(d->call(d,guest,a))return -1;/*reload*/";
     }
     string arithmetic() const {
         switch (ins.op.mnemonic) {
@@ -914,8 +935,9 @@ struct Emitter {
                                 mnemonic == "pdep" ? 1 : 0));
         }
         if (mnemonic == "bsf" || mnemonic == "bsr") {
-            return store(format("guest_scan({},{},{},&flags)", value(1), value(0),
-                                mnemonic == "bsr" ? 1 : 0));
+            return format(
+                "a={};flags=a?0:GUEST_ZERO;if(a){{{}}}", value(1),
+                store(mnemonic == "bsr" ? "63-__builtin_clzll(a)" : "__builtin_ctzll(a)"));
         }
         if (mnemonic == "clwb" || mnemonic == "clflush" || mnemonic == "clflushopt") {
             return "__atomic_thread_fence(__ATOMIC_SEQ_CST);";
@@ -991,10 +1013,10 @@ struct Emitter {
     }
     string divide() const {
         const auto sign = mnemonic == "idiv" ? 1 : 0;
-        if (args[0].size == 8) {
-            return format("if(guest_divide_byte(c,{},{}))return -4;", value(0), sign);
-        }
-        return format("if(guest_divide(c,{},{},{}))return -4;", value(0), args[0].size, sign);
+        auto check = args[0].size == 8 ? format("guest_divide_byte(c,b,{})", sign)
+                                       : format("guest_divide(c,b,{},{})", args[0].size, sign);
+        return format("b={};if({}){{/*divide*/return guest_divide_fault(d,guest,{},b!=0);}}",
+                      value(0), check, imageAddress(pc));
     }
     string integerExtension() const {
         const auto bits = args[0].size;
@@ -1134,6 +1156,10 @@ struct Emitter {
         if (mnemonic == "xadd") {
             return exchangeAdd();
         }
+        if (mnemonic == "cmpxchg8b") {
+            return format("a={};if(!a)return -5;guest_compare_dwords(c,a,&flags);",
+                          address(args[0], next));
+        }
         if (mnemonic == "cmpxchg16b") {
             return format("if(guest_compare_pair(c,{},&flags))return -5;", address(args[0], next));
         }
@@ -1228,7 +1254,7 @@ struct Emitter {
 // RBP is a general register outside a proven stack frame. Accept a setup in
 // the entry block and only straight-line restores directly before a return.
 struct FrameProof {
-    enum Phase { Entry, Frame, Restoring, Done } phase = Entry;
+    enum Phase { Entry, Frame, Restoring } phase = Entry;
     static bool stackBase(const Operand& arg) {
         return arg.type == ZYDIS_OPERAND_TYPE_MEMORY && arg.mem.base == ZYDIS_REGISTER_RSP &&
                arg.mem.index == ZYDIS_REGISTER_NONE;
@@ -1293,28 +1319,50 @@ struct FrameProof {
         }
         if (phase == Restoring) {
             if (ins.op.mnemonic == ZYDIS_MNEMONIC_RET) {
-                phase = Done;
+                phase = Frame;
                 return true;
             }
             return ins.op.mnemonic == ZYDIS_MNEMONIC_NOP || ins.op.mnemonic == ZYDIS_MNEMONIC_ADD ||
                    ins.op.mnemonic == ZYDIS_MNEMONIC_POP || ins.op.mnemonic == ZYDIS_MNEMONIC_LEA;
         }
-        return phase == Frame || ins.op.mnemonic == ZYDIS_MNEMONIC_INT3 ||
-               ins.op.mnemonic == ZYDIS_MNEMONIC_NOP;
+        return true;
     }
-    bool check(xbox::Bytes data) {
+    // Reject a branch into the setup or the straight-line restore sequence.
+    // A restore may end in a tail call, never in a jump back into this frame.
+    bool check(Fragment part) {
         Instruction ins;
-        while (!data.empty()) {
-            if (!ins.decode(data) || !observe(ins)) {
+        auto bytes = part.bytes;
+        auto pc = part.start;
+        std::set<uint32_t> forbidden, labels;
+        while (!bytes.empty()) {
+            if (!ins.decode(bytes)) {
                 return false;
             }
-            data = data.subspan(ins.op.length);
+            if (pc != part.start && phase != Frame) {
+                forbidden.insert(pc);
+            }
+            if (ins.op.meta.category == ZYDIS_CATEGORY_COND_BR ||
+                ins.op.meta.category == ZYDIS_CATEGORY_UNCOND_BR) {
+                labels.insert(ins.target(pc));
+            }
+            if (phase == Restoring && ins.op.mnemonic == ZYDIS_MNEMONIC_JMP &&
+                ins.args[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                !part.contains(ins.target(pc))) {
+                phase = Frame;
+            } else if (!observe(ins)) {
+                return false;
+            }
+            pc += ins.op.length;
+            bytes = bytes.subspan(ins.op.length);
         }
-        return phase == Frame || phase == Done;
+        return phase == Frame && std::ranges::none_of(forbidden, [&](auto target) {
+                   return labels.contains(target);
+               });
     }
 };
 struct MemoryPolicy {
     const xbox::Image* image = nullptr;
+    std::span<const xbox::Function> functions{};
     bool allowFrame = true;
     std::optional<bool> frame{};
     bool immutable(const Operand& arg, uint32_t next) const {
@@ -1344,10 +1392,9 @@ struct MemoryPolicy {
             if (arg.type != ZYDIS_OPERAND_TYPE_MEMORY || arg.size > 64) {
                 continue;
             }
-            if (arg.mem.base == ZYDIS_REGISTER_RBP && arg.mem.index == ZYDIS_REGISTER_NONE &&
-                allowFrame) {
+            if (arg.mem.base == ZYDIS_REGISTER_RBP && allowFrame) {
                 if (!frame.has_value()) {
-                    frame = FrameProof{}.check(part.bytes);
+                    frame = FrameProof{}.check(part);
                 }
                 if (*frame) {
                     plain(code, "guest_acquire(", "guest_load(");
@@ -1357,6 +1404,104 @@ struct MemoryPolicy {
                        immutable(arg, pc + ins.op.length)) {
                 plain(code, "guest_acquire(", "guest_load(");
             }
+        }
+    }
+};
+// The guest ABI has three 16-register banks. Track what the emitted C actually
+// touches: e.g. a legacy XMM write preserves the upper half, a VEX write does not.
+using Registers = uint64_t;
+struct RegisterUse {
+    static constexpr Registers low = 1ull << 16, high = 1ull << 32;
+    Registers reads = 0, writes = 0, kills = 0;
+    static unsigned number(string_view& code) {
+        unsigned n = unsigned(code.front() - '0');
+        code.remove_prefix(1);
+        if (code.front() >= '0' && code.front() <= '9') {
+            n = n * 10 + unsigned(code.front() - '0');
+            code.remove_prefix(1);
+        }
+        require(n < 16);
+        return n;
+    }
+    void integers(string_view code) {
+        for (auto at = code.find("c->r["); at != code.npos; at = code.find("c->r[")) {
+            bool decrement = code.substr(0, at).ends_with("--");
+            code.remove_prefix(at + 5);
+            auto bit = 1ull << number(code);
+            code.remove_prefix(1); // ]
+            if (code.starts_with('=') && !code.starts_with("==")) {
+                writes |= bit;
+            } else {
+                reads |= bit;
+                if (decrement || code.starts_with("+=") || code.starts_with("-=")) {
+                    writes |= bit;
+                }
+            }
+        }
+    }
+    void vectors(string_view code, bool vex) {
+        if (code.contains("memset(c->high,")) {
+            writes |= high * 0xffff;
+        }
+        if (code.contains("memset(c->x,")) {
+            writes |= low * 0xffff;
+        }
+        if (auto at = code.find("vector_write(c,"); at != code.npos) {
+            auto tail = code.substr(at + string_view("vector_write(c,").size());
+            writes |= (vex ? low | high : low) << number(tail);
+        }
+        for (auto at = code.find("vector_read(c,"); at != code.npos;
+             at = code.find("vector_read(c,")) {
+            code.remove_prefix(at + string_view("vector_read(c,").size());
+            reads |= (low | high) << number(code);
+        }
+    }
+    void helpers(const Instruction& ins) {
+        switch (ins.op.mnemonic) {
+        case ZYDIS_MNEMONIC_CPUID:
+            reads |= 3; // leaf and subleaf
+            writes |= 15;
+            break;
+        case ZYDIS_MNEMONIC_ENTER:
+            reads |= 0x30;
+            writes |= 0x30;
+            break;
+        case ZYDIS_MNEMONIC_CMPXCHG8B:
+        case ZYDIS_MNEMONIC_CMPXCHG16B:
+            reads |= 15;
+            writes |= 5;
+            break;
+        case ZYDIS_MNEMONIC_DIV:
+        case ZYDIS_MNEMONIC_IDIV:
+            reads |= ins.args[0].size == 8 ? 1 : 5;
+            writes |= ins.args[0].size == 8 ? 1 : 5;
+            break;
+        case ZYDIS_MNEMONIC_MUL:
+        case ZYDIS_MNEMONIC_IMUL:
+            if (ins.op.operand_count_visible == 1) {
+                reads |= ins.args[0].size == 8 ? 1 : 5;
+                writes |= ins.args[0].size == 8 ? 1 : 5;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    void scan(const Instruction& ins, string_view code) {
+        integers(code);
+        bool vex = ins.op.encoding == ZYDIS_INSTRUCTION_ENCODING_VEX;
+        vectors(code, vex);
+        helpers(ins);
+        if (code.contains("guest_compare_strings(c,")) {
+            reads |= 5;
+            writes |= string_view(ZydisMnemonicGetString(ins.op.mnemonic)).ends_with('m') ? low : 2;
+        }
+        // A guarded assignment (BSF/BSR, REP with count zero) can leave the
+        // previous value live. Arithmetic ternaries still write both ways.
+        if (code.contains("if(") || code.contains("while(")) {
+            reads |= writes;
+        } else {
+            kills = writes;
         }
     }
 };
@@ -1390,7 +1535,37 @@ struct PollWindow {
     struct Line {
         uint32_t pc;
         string code;
-        bool stackRead;
+        bool stackRead = false;
+        RegisterUse regs{};
+        enum class Jump { None, Register, Memory } jump = Jump::None;
+        std::vector<uint32_t> successors{};
+        bool exits = false, call = false, indirectCall = false, mark = false, divide = false;
+        void edges(const Instruction& ins) {
+            using enum Jump;
+            const auto category = ins.op.meta.category;
+            const bool direct = ins.args[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE;
+            call = category == ZYDIS_CATEGORY_CALL;
+            indirectCall = call && !direct;
+            divide =
+                ins.op.mnemonic == ZYDIS_MNEMONIC_DIV || ins.op.mnemonic == ZYDIS_MNEMONIC_IDIV;
+            exits = category == ZYDIS_CATEGORY_RET;
+            if (category != ZYDIS_CATEGORY_COND_BR && category != ZYDIS_CATEGORY_UNCOND_BR) {
+                return;
+            }
+            if (direct) {
+                if (code.contains("goto pc_")) {
+                    successors.push_back(ins.target(pc));
+                } else {
+                    exits = true;
+                }
+            } else if (ins.args[0].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                jump = Register;
+            } else if (ins.args[0].mem.index != ZYDIS_REGISTER_NONE) {
+                jump = Memory;
+            } else {
+                exits = true;
+            }
+        }
     };
     void observe(const Instruction& ins, std::vector<Line>& lines) {
         if (!candidate(ins)) {
@@ -1415,10 +1590,222 @@ struct PollWindow {
         }
     }
 };
+// Keep guest register accesses local. The forward pass tracks which fields
+// differ from the host copy. Backwards liveness determines the loads at every
+// entry, resume point and call return, including paths around a write.
+struct RegisterFlow {
+    using Line = PollWindow::Line;
+    struct State {
+        Registers dirty = 0, spill = 0, live = 0, after = 0;
+    };
+    std::span<Line> lines;
+    std::vector<State> states;
+    Registers dispatchSpill = 0;
+    explicit RegisterFlow(std::span<Line> block) : lines(block), states(block.size()) {
+        std::unordered_map<uint32_t, uint32_t> indices;
+        indices.reserve(lines.size());
+        for (size_t i = 0; i < lines.size(); ++i) {
+            indices.emplace(lines[i].pc, i);
+        }
+        for (auto& line : lines) {
+            for (auto& pc : line.successors) {
+                auto found = indices.find(pc);
+                require(found != indices.end());
+                pc = found->second;
+            }
+        }
+        dirtyRegisters();
+        liveness();
+        if (pruneScratch()) {
+            liveness();
+        }
+    }
+    void dirtyRegisters() {
+        bool changed;
+        do {
+            changed = false;
+            for (size_t i = 0; i < lines.size(); ++i) {
+                auto& state = states[i];
+                state.spill = state.dirty | lines[i].regs.writes;
+                if (lines[i].call) {
+                    continue;
+                }
+                for (auto next : lines[i].successors) {
+                    auto& dirty = states[next].dirty;
+                    changed |= (state.spill & ~dirty) != 0;
+                    dirty |= state.spill;
+                }
+            }
+        } while (changed);
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (lines[i].code.contains("goto resolve_target;")) {
+                dispatchSpill |= states[i].spill;
+            }
+        }
+    }
+    Registers liveAfter(size_t i) const {
+        const auto& line = lines[i];
+        Registers result = line.exits && !line.call ? states[i].spill : 0;
+        if (line.code.contains("goto resolve_target;")) {
+            result |= dispatchSpill;
+        }
+        for (auto next : line.successors) {
+            result |= states[next].live;
+        }
+        return result;
+    }
+    void liveness() {
+        for (auto& state : states) {
+            state.live = 0;
+        }
+        bool changed;
+        do {
+            changed = false;
+            for (size_t i = lines.size(); i-- > 0;) {
+                auto& state = states[i];
+                const auto& line = lines[i];
+                state.after = liveAfter(i);
+                Registers live = line.regs.reads;
+                live |= line.call ? state.spill : state.after & ~line.regs.kills;
+                if (line.mark || line.divide) {
+                    live |= state.dirty;
+                }
+                changed |= state.live != live;
+                state.live = live;
+            }
+        } while (changed);
+    }
+    bool pruneScratch() {
+        // The dead Win64 scratch registers are neither arguments nor needed
+        // for unwind. Never drop modified nonvolatile or vectorcall inputs.
+        constexpr Registers scratch = (1ull << 10) | (1ull << 11) | (0xffc0ull << 32);
+        bool changed = false;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            auto& state = states[i];
+            if (lines[i].indirectCall) {
+                auto dead = scratch & state.spill & ~state.after;
+                state.spill &= ~dead;
+                changed |= dead != 0;
+            }
+        }
+        return changed;
+    }
+    static string transfer(Registers bits, bool load = false) {
+        static constexpr string_view banks[] = {"r", "x", "high"};
+        string result;
+        while (bits) {
+            auto bit = std::countr_zero(bits);
+            auto field = format("{}[{}]", banks[bit / 16], bit % 16);
+            result +=
+                load ? format("c->{0}=guest->{0};", field) : format("guest->{0}=c->{0};", field);
+            bits &= bits - 1;
+        }
+        return result;
+    }
+    string loads(uint32_t entry, const std::set<uint32_t>& resume) const {
+        Registers load = states.front().live;
+        bool gs = false;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            gs |= lines[i].code.contains("c->gs");
+            if (lines[i].pc == entry || resume.contains(lines[i].pc)) {
+                load |= states[i].live;
+            }
+        }
+        return (gs ? "c->gs=guest->gs;" : "") + transfer(load, true);
+    }
+    static void substitute(string& code, string_view marker, const string& value) {
+        size_t at = 0;
+        while ((at = code.find(marker, at)) != string::npos) {
+            code.replace(at, marker.size(), value);
+            at += value.size();
+        }
+    }
+    void materialize() {
+        for (size_t i = 0; i < lines.size(); ++i) {
+            auto& line = lines[i];
+            auto& code = line.code;
+            const auto& state = states[i];
+            if (line.mark) {
+                code.insert(0, transfer(state.dirty));
+            }
+            if (line.divide) {
+                substitute(code, "/*divide*/", transfer(state.dirty));
+            }
+            if (line.call) {
+                substitute(code, "/*call*/", transfer(state.spill));
+                substitute(code, "/*reload*/", transfer(state.after, true));
+            }
+            if (line.exits) {
+                auto spill = line.call ? string{} : transfer(state.spill);
+                substitute(code, "/*exit*/", spill);
+                substitute(code, "return d->call(d,c,", spill + "return d->call(d,guest,");
+                substitute(code, "return 0;", spill + "return 0;");
+            }
+        }
+    }
+};
+// A plain 32-byte descriptor copy bypasses device calls. Only the exact
+// mask/load/store chain can report a write to the shader-visible heap.
+struct DescriptorCopy {
+    ZydisRegister offset = ZYDIS_REGISTER_NONE, source = ZYDIS_REGISTER_NONE;
+    static bool mask(const Instruction& ins) {
+        return ins.op.mnemonic == ZYDIS_MNEMONIC_AND &&
+               ins.args[0].type == ZYDIS_OPERAND_TYPE_REGISTER && ins.args[0].size == 32 &&
+               ins.args[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+               ins.args[1].imm.value.u == 0x7fe0;
+    }
+    bool observe(const Instruction& ins) {
+        const auto& dst = ins.args[0];
+        const auto& src = ins.args[1];
+        if (mask(ins)) {
+            offset = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, dst.reg.value);
+            source = ZYDIS_REGISTER_NONE;
+            return false;
+        }
+        if (offset == ZYDIS_REGISTER_NONE) {
+            return false;
+        }
+        const bool copy = ins.op.mnemonic == ZYDIS_MNEMONIC_VMOVUPS &&
+                          ins.op.encoding == ZYDIS_INSTRUCTION_ENCODING_VEX && dst.size == 256;
+        if (copy && source == ZYDIS_REGISTER_NONE && src.type == ZYDIS_OPERAND_TYPE_MEMORY) {
+            source = dst.reg.value;
+            return false;
+        }
+        bool match = copy && dst.type == ZYDIS_OPERAND_TYPE_MEMORY && src.reg.value == source &&
+                     (dst.mem.base == offset || dst.mem.index == offset);
+        offset = ZYDIS_REGISTER_NONE;
+        return match;
+    }
+};
+bool faultSite(const Instruction& ins) {
+    switch (ins.op.mnemonic) {
+    case ZYDIS_MNEMONIC_LEA:
+    case ZYDIS_MNEMONIC_NOP:
+        return false;
+    case ZYDIS_MNEMONIC_DIV:
+    case ZYDIS_MNEMONIC_IDIV:
+        return true;
+    default:
+        return std::ranges::any_of(
+            std::span(ins.args, ins.op.operand_count_visible),
+            [](const auto& a) { return a.type == ZYDIS_OPERAND_TYPE_MEMORY; });
+    }
+}
+string functionHead(uint32_t entry, bool linked, bool noInline) {
+    auto out = format("static int fn_{}(GuestDispatch* d,GuestCpu* guest){{\n", entry);
+    if (linked) {
+        out += format("int run_{0}(GuestDispatch*,GuestCpu*);return run_{0}(d,guest); }}\n"
+                      "{1}int run_{0}(GuestDispatch* d,GuestCpu* guest){{\n",
+                      entry, noInline ? "__attribute__((noinline)) " : "");
+    }
+    return out;
+}
 struct Body {
     std::vector<PollWindow::Line> lines;
     std::set<uint32_t> targets;
-    bool indirect = false;
+    std::set<uint32_t> continuations, dispatchLabels;
+    size_t descriptorStores = 0;
+    bool indirect = false, noInline = false;
     // A PE unwind range may own an RVA table after the last return. Only
     // accept a whole suffix of known local instruction starts; the guest
     // indirect jump still reads the original table through the image.
@@ -1486,10 +1873,32 @@ struct Body {
         }
         return trailingTable(bytes, pc);
     }
+    void annotate(const Instruction& ins, DescriptorCopy& copy, uint32_t pc) {
+        auto& code = lines.back().code;
+        if (copy.observe(ins)) {
+            ++descriptorStores;
+            code +=
+                format("guest_mark_descriptor(d,{});", address(ins.args[0], pc + ins.op.length));
+        }
+        noInline |= faultSite(ins) || lines.back().call ||
+                    ins.op.meta.category == ZYDIS_CATEGORY_STRINGOP ||
+                    ins.op.meta.category == ZYDIS_CATEGORY_PUSH ||
+                    ins.op.meta.category == ZYDIS_CATEGORY_POP ||
+                    ins.op.mnemonic == ZYDIS_MNEMONIC_ENTER ||
+                    ins.op.mnemonic == ZYDIS_MNEMONIC_LEAVE ||
+                    ins.op.mnemonic == ZYDIS_MNEMONIC_CLZERO || code.contains("return -2;");
+        if (!continuations.empty() && faultSite(ins)) {
+            continuations.insert(pc);
+            lines.back().mark = true;
+            code.insert(0, format("guest->rip={};__asm__ volatile(\"\" ::: \"memory\");",
+                                  imageAddress(pc)));
+        }
+    }
     void append(Fragment fragment, std::span<const Fragment> parts, string_view& problem,
                 MemoryPolicy& memory) {
         Instruction ins;
         PollWindow poll{lines.size()};
+        DescriptorCopy copy;
         auto pc = fragment.start;
         auto bytes = fragment.bytes;
         require(!bytes.empty() && uint64_t(pc) + bytes.size() <= UINT32_MAX);
@@ -1498,53 +1907,152 @@ struct Body {
             require(ins.decode(bytes));
             selection(ins);
             problem = ZydisMnemonicGetString(ins.op.mnemonic);
-            Emitter emitter{ins,   ins.args, pc,      pc + ins.op.length,
-                            parts, indirect, targets, problem};
-            lines.push_back({pc, emitter.emit(), false});
+            Emitter emitter{ins,      ins.args, pc,     pc + ins.op.length, parts, memory.functions,
+                            indirect, targets,  problem};
+            lines.push_back({pc, emitter.emit()});
+            lines.back().edges(ins);
+            lines.back().regs.scan(ins, lines.back().code);
             memory.simplify(ins, fragment, pc, lines.back().code);
             poll.observe(ins, lines);
+            annotate(ins, copy, pc);
             bytes = bytes.subspan(ins.op.length);
             pc += ins.op.length;
             if (ins.terminal() && trailingData(bytes, pc)) {
                 return;
             }
+            fallThrough(ins, pc, bytes.empty(), parts, memory);
         }
-        if (!ins.terminal()) {
-            if (std::ranges::any_of(parts,
-                                    [&](const Fragment& part) { return part.start == pc; })) {
-                targets.insert(pc);
-                lines.back().code += format("goto pc_{};", pc);
+    }
+    void fallThrough(const Instruction& ins, uint32_t pc, bool end, std::span<const Fragment> parts,
+                     const MemoryPolicy& memory) {
+        if (ins.terminal() || ins.op.mnemonic == ZYDIS_MNEMONIC_HLT ||
+            ins.op.mnemonic == ZYDIS_MNEMONIC_INT || ins.op.mnemonic == ZYDIS_MNEMONIC_INT1) {
+            return;
+        }
+        auto& line = lines.back();
+        if (!end) {
+            line.successors.push_back(pc);
+        } else if (std::ranges::any_of(parts, [pc](auto& part) { return part.start == pc; })) {
+            line.successors.push_back(pc);
+            targets.insert(pc);
+            line.code += format("goto pc_{};", pc);
+        } else if (functionStart(memory.functions, pc)) {
+            line.exits = true;
+            line.code += directTransfer(pc, true);
+        } else {
+            line.code += "return -3;";
+        }
+    }
+    // Register switch tables are closed sets. Address tables share one local
+    // dispatch switch and may also jump to a different guest function.
+    void registerSwitch(PollWindow::Line& line, const std::set<uint32_t>& cases,
+                        std::span<const Fragment> parts) {
+        string body;
+        for (auto dest : cases) {
+            if (isLabel(dest)) {
+                targets.insert(dest);
+                line.successors.push_back(dest);
+                body += format("case {0}ULL:goto pc_{0};", dest);
+            } else if (std::ranges::none_of(parts,
+                                            [dest](auto& part) { return part.contains(dest); })) {
+                line.exits = true;
+                body += format("case {}ULL:return d->call(d,c,a);", dest);
+            }
+        }
+        if (body.empty()) {
+            line.exits = true;
+            line.code += "return d->call(d,c,a);";
+        } else {
+            line.code += "switch(a-(uint64_t)d->image){" + body + "default:return -3;}";
+        }
+    }
+    void resolveSwitches(const RecoveryTargets* recovered, std::span<const Fragment> parts) {
+        using Jump = PollWindow::Line::Jump;
+        for (auto& line : lines) {
+            if (line.jump == Jump::None) {
+                continue;
+            }
+            std::set<uint32_t> cases;
+            if (!recovered) {
+                // Raw fragments carry no PE switch metadata.
+                for (auto& item : lines) {
+                    cases.insert(item.pc);
+                }
+            } else if (auto it = recovered->cases.find(line.pc); it != recovered->cases.end()) {
+                cases.insert(it->second.begin(), it->second.end());
+            }
+            if (line.jump == Jump::Register && recovered) {
+                registerSwitch(line, cases, parts);
             } else {
-                lines.back().code += format("return d->call(d,c,{});", imageAddress(pc));
+                addressSwitch(line, cases);
             }
         }
     }
-    string resolver() const {
-        string result = "resolve_target: switch(a-(uint64_t)d->image){\n";
-        for (const auto& item : lines) {
-            result += format("case {0}ULL:goto pc_{0};\n", item.pc);
+    void addressSwitch(PollWindow::Line& line, const std::set<uint32_t>& cases) {
+        for (auto dest : cases) {
+            if (isLabel(dest)) {
+                dispatchLabels.insert(dest);
+                targets.insert(dest);
+                line.successors.push_back(dest);
+            }
         }
-        return result + "default:return d->call(d,c,a); }\n";
+        line.exits = true;
+        line.code += line.successors.empty() ? "return d->call(d,c,a);" : "goto resolve_target;";
     }
-    string finish(uint32_t start, uint32_t entry) {
-        string out = format("static int fn_{}(GuestDispatch* d,GuestCpu* c){{\nuint64_t "
-                            "a=0,b=0,r=0;unsigned flags=0;\n",
-                            entry);
+    string resolver(Registers dirty) const {
+        string result = "resolve_target: switch(a-(uint64_t)d->image){\n";
+        for (auto dest : dispatchLabels) {
+            result += format("case {0}ULL:goto pc_{0};\n", dest);
+        }
+        return result + "default:" + RegisterFlow::transfer(dirty) +
+               "return d->call(d,guest,a); }\n";
+    }
+    // Keep the frame wrapper and its body in a single emission group. The
+    // split-image builder cuts the stream at a standalone closing brace.
+    string prologue(uint32_t entry, const RegisterFlow& flow, bool linked) {
+        auto out = functionHead(entry, linked, noInline || !continuations.empty());
+        if (!continuations.empty()) {
+            out += format("int body_{0}(GuestDispatch*,GuestCpu*,uint64_t);"
+                          "if(d->services && d->services->frame)"
+                          "return d->services->frame(d,guest,body_{0});"
+                          "return body_{0}(d,guest,0); }}\n"
+                          "int body_{0}(GuestDispatch* d,GuestCpu* guest,uint64_t resume){{\n",
+                          entry);
+        }
+        out += "GuestCpu local;GuestCpu* const c=&local;(void)guest;"
+               "uint64_t a=0,b=0,r=0;unsigned flags=0;\n";
+        out += flow.loads(entry, continuations) + "\n";
+        if (!continuations.empty()) {
+            out += "if(resume)switch(resume-(uint64_t)d->image){\n";
+            for (auto pc : continuations) {
+                if (isLabel(pc)) {
+                    targets.insert(pc);
+                    out += format("case {0}ULL:goto pc_{0};\n", pc);
+                }
+            }
+            out += "default:return GUEST_NOT_CONTINUATION; }\n";
+        }
+        return out;
+    }
+    string finish(uint32_t start, uint32_t entry, bool linked) {
+        RegisterFlow flow(lines);
+        string out = prologue(entry, flow, linked);
+        flow.materialize();
         if (start != entry) {
             targets.insert(entry);
             out += format("goto pc_{};\n", entry);
         }
         out += "(void)d;(void)c;(void)a;(void)b;(void)r;(void)flags;\n";
         for (auto& line : lines) {
-            if (targets.erase(line.pc) || indirect) {
+            if (targets.erase(line.pc)) {
                 out += format("pc_{}: ", line.pc);
             }
             out += line.code;
             out += '\n';
         }
         require(targets.empty());
-        if (indirect) {
-            out += resolver();
+        if (!dispatchLabels.empty()) {
+            out += resolver(flow.dispatchSpill);
         }
         return out + "return -3;\n}\n";
     }
@@ -1629,9 +2137,10 @@ Translation lift(xbox::Bytes bytes, uint32_t start) {
     const Fragment fragment{bytes, start};
     return lift(std::span(&fragment, 1));
 }
-static Translation linearLift(std::span<const Fragment> parts, uint32_t entry,
-                              MemoryPolicy memory) {
+static Translation linearLift(std::span<const Fragment> parts, uint32_t entry, MemoryPolicy memory,
+                              std::span<const uint32_t> pads, auto& recovery) {
     Body body;
+    body.continuations.insert(pads.begin(), pads.end());
     string_view problem = "decode";
     try {
         require(!parts.empty());
@@ -1639,20 +2148,33 @@ static Translation linearLift(std::span<const Fragment> parts, uint32_t entry,
             body.append(fragment, parts, problem, memory);
         }
         problem = "branch boundary";
-        return {body.finish(parts.front().start, entry), {}, body.lines.size()};
+        if (body.indirect) {
+            body.resolveSwitches(memory.image ? &recovery() : nullptr, parts);
+        }
+        return {body.finish(parts.front().start, entry, !memory.functions.empty()),
+                {},
+                body.lines.size(),
+                body.descriptorStores};
     } catch (const Unsupported&) {
         return {{}, string(problem), body.lines.size()};
     }
 }
 static Translation liftAt(std::span<const Fragment> parts, uint32_t entry, auto&& recovery,
-                          MemoryPolicy memory = {}) {
+                          MemoryPolicy memory = {}, std::span<const uint32_t> pads = {}) {
     memory.allowFrame &= parts.size() == 1;
-    auto original = linearLift(parts, entry, memory);
+    std::optional<RecoveryTargets> targets;
+    auto recover = [&]() -> const RecoveryTargets& {
+        if (!targets) {
+            targets = recovery();
+        }
+        return *targets;
+    };
+    auto original = linearLift(parts, entry, memory, pads, recover);
     if (original.failure.empty() || parts.empty()) {
         return original;
     }
     try {
-        ReachableCode active{parts, recovery()};
+        ReachableCode active{parts, recover()};
         active.targets.continuations.push_back(entry);
         auto filtered = active.runs();
         if (filtered.size() == parts.size() &&
@@ -1661,7 +2183,8 @@ static Translation liftAt(std::span<const Fragment> parts, uint32_t entry, auto&
             })) {
             return original;
         }
-        auto pruned = linearLift(filtered, entry, {memory.image, false});
+        memory.allowFrame = false;
+        auto pruned = linearLift(filtered, entry, memory, pads, recover);
         if (pruned.failure.empty()) {
             return pruned;
         }
@@ -1672,6 +2195,93 @@ static Translation liftAt(std::span<const Fragment> parts, uint32_t entry, auto&
 }
 Translation lift(std::span<const Fragment> parts) {
     return liftAt(parts, parts.empty() ? 0 : parts.front().start, [] { return RecoveryTargets{}; });
+}
+namespace {
+struct LiftAudit {
+    struct Step {
+        uint32_t next, branch;
+        bool terminal, indirect, ignoreEnd;
+    };
+    std::span<const Fragment> parts;
+    LiftDiagnostics result{};
+    std::map<uint32_t, Step> instructions{};
+    std::set<uint32_t> labels{};
+    void check(const Instruction& ins, uint32_t pc) {
+        auto op = ZydisMnemonicGetString(ins.op.mnemonic);
+        bool indirect = false;
+        try {
+            Emitter emitter{ins, ins.args, pc, pc + ins.op.length, parts, {}, indirect, labels, op};
+            emitter.emit();
+        } catch (const Unsupported&) {
+            result.unsupported.emplace(pc, op);
+        }
+    }
+    void decode(Fragment part) {
+        Instruction ins;
+        bool afterCall = false;
+        auto pc = part.start;
+        while (!part.bytes.empty()) {
+            if (!ins.decode(part.bytes)) {
+                result.unsupported.emplace(pc, "decode");
+                break;
+            }
+            check(ins, pc);
+            auto kind = ins.op.meta.category;
+            auto m = ins.op.mnemonic;
+            bool branch = kind == ZYDIS_CATEGORY_COND_BR || kind == ZYDIS_CATEGORY_UNCOND_BR;
+            bool call = kind == ZYDIS_CATEGORY_CALL;
+            bool terminal = ins.terminal() || m == ZYDIS_MNEMONIC_HLT || m == ZYDIS_MNEMONIC_INT ||
+                            m == ZYDIS_MNEMONIC_INT1;
+            instructions[pc] = {pc + ins.op.length, branch ? ins.target(pc) : 0, terminal,
+                                branch && ins.args[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE,
+                                call || (afterCall && m == ZYDIS_MNEMONIC_NOP)};
+            afterCall = call;
+            part.bytes = part.bytes.subspan(ins.op.length);
+            pc += ins.op.length;
+        }
+    }
+    void visit(const RecoveryTargets& targets) {
+        auto work = targets.continuations;
+        for (auto part : parts) {
+            work.push_back(part.start);
+        }
+        while (!work.empty()) {
+            auto pc = work.back();
+            work.pop_back();
+            auto it = instructions.find(pc);
+            if (it == instructions.end() || !result.reachable.insert(pc).second) {
+                continue;
+            }
+            const auto& step = it->second;
+            if (step.indirect) {
+                if (auto cases = targets.cases.find(pc); cases != targets.cases.end()) {
+                    work.insert(work.end(), cases->second.begin(), cases->second.end());
+                }
+            } else if (step.branch) {
+                work.push_back(step.branch);
+            }
+            if (!step.terminal) {
+                work.push_back(step.next);
+            }
+        }
+    }
+};
+} // namespace
+LiftDiagnostics inspectLift(std::span<const Fragment> parts, const RecoveryTargets& targets,
+                            std::span<const xbox::Function> functions) {
+    LiftAudit audit{parts};
+    for (auto part : parts) {
+        audit.decode(part);
+    }
+    audit.visit(targets);
+    for (auto pc : audit.result.reachable) {
+        const auto& step = audit.instructions.at(pc);
+        if (!step.terminal && !step.ignoreEnd && !audit.instructions.contains(step.next) &&
+            !functionStart(functions, step.next)) {
+            audit.result.fallOffs.push_back(step.next);
+        }
+    }
+    return std::move(audit.result);
 }
 using Children = std::map<uint32_t, std::vector<xbox::Function>>;
 static Children chainedFunctions(std::span<const xbox::Function> functions) {
@@ -1696,7 +2306,9 @@ static Children chainedFunctions(std::span<const xbox::Function> functions) {
     return children;
 }
 static Translation group(const xbox::Image& image, const xbox::Function& f,
-                         const Children& children, uint32_t entry, const InnerEntries& inside) {
+                         const Children& children, uint32_t entry, const InnerEntries& inside,
+                         std::span<const uint32_t> pads,
+                         std::span<const xbox::Function> functions) {
     auto first = image.bytes(f.begin, f.end - f.begin);
     auto it = children.find(f.begin);
     std::span<const xbox::Function> extra;
@@ -1713,16 +2325,14 @@ static Translation group(const xbox::Image& image, const xbox::Function& f,
     };
     if (extra.empty()) {
         const Fragment fragment{first, f.begin};
-        auto unwind = f.unwind ? image.bytes(f.unwind & ~1u, 1) : xbox::Bytes{};
-        bool frame =
-            !inside.contains(f.begin) && (!f.unwind || (!unwind.empty() && !(unwind[0] & 24)));
-        return liftAt({&fragment, 1}, entry, recovery, {&image, frame});
+        bool frame = !inside.contains(f.begin) && pads.empty();
+        return liftAt({&fragment, 1}, entry, recovery, {&image, functions, frame}, pads);
     }
     std::vector<Fragment> parts = {{first, f.begin}};
     for (auto& child : extra) {
         parts.push_back({image.bytes(child.begin, child.end - child.begin), child.begin});
     }
-    return liftAt(parts, entry, recovery, {&image, false});
+    return liftAt(parts, entry, recovery, {&image, functions, false}, pads);
 }
 static void emitTable(std::ostream* output, const std::vector<uint32_t>& entries) {
     if (output) {
@@ -1736,17 +2346,38 @@ static void emitTable(std::ostream* output, const std::vector<uint32_t>& entries
 struct Emission {
     const xbox::Image& image;
     std::ostream* output;
+    std::span<const xbox::Function> functions;
     Children children;
     InnerEntries inside;
     Coverage report;
     std::vector<uint32_t> entries;
+    std::set<uint32_t> emittedPads;
+    void emitPads(std::span<const uint32_t> pads, uint32_t start) {
+        for (auto pad : pads) {
+            if (pad == start || !emittedPads.insert(pad).second) {
+                continue;
+            }
+            ++report.additional;
+            if (output) {
+                *output << format("static int fn_{}(GuestDispatch* d,GuestCpu* c){{\n"
+                                  "if(!d->services || !d->services->resume)return -6;\n"
+                                  "return d->services->resume(d,c,{});\n}}\n",
+                                  pad, imageAddress(pad));
+                entries.push_back(pad);
+            }
+        }
+    }
     void emit(const xbox::Function& f, uint32_t pc) {
-        auto result = group(image, f, children, pc, inside);
+        auto pads = landingPads(image, f);
+        emitPads(pads, f.begin);
+        auto result = group(image, f, children, pc, inside, pads, functions);
+        report.descriptorStores += result.descriptorStores;
         if (!result.failure.empty()) {
             ++report.failures[result.failure];
-            return;
-        }
-        if (pc != f.begin) {
+            // Failed lifts still own their address, including interior entries.
+            result.source =
+                functionHead(pc, !functions.empty(), true) + "(void)d;(void)guest;return -2;\n}\n";
+        } else if (pc != f.begin) {
             ++report.additional;
         } else {
             ++report.lifted;
@@ -1760,8 +2391,12 @@ struct Emission {
 };
 Coverage translate(const xbox::Image& image, std::span<const xbox::Function> functions,
                    std::ostream* output, bool innerOnly) {
-    Emission unit{image, output, chainedFunctions(functions), innerEntries(image, functions),
-                  {},    {}};
+    Emission unit{
+        image, output, functions, chainedFunctions(functions), innerEntries(image, functions),
+        {},    {},     {}};
+    if (innerOnly) {
+        unit.functions = {};
+    }
     if (output) {
         *output << "#include \"cpu_translation/vector_lanes.h\"\n";
     }
@@ -1780,6 +2415,7 @@ Coverage translate(const xbox::Image& image, std::span<const xbox::Function> fun
             }
         }
     }
+    std::ranges::sort(unit.entries);
     emitTable(output, unit.entries);
     return std::move(unit.report);
 }

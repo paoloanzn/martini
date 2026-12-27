@@ -88,6 +88,11 @@ void verifySwitches() {
     test.put(0x2304, 0x1000u - 0x2300); // External tail call between two local cases.
     test.put(0x2308, 0x1241u - 0x2300);
     verify(0x1243);
+    auto image = martini::xbox::Image::parse(test.bytes);
+    auto targets = martini::cpu::recoveryTargets(image, {0x1201, 0x1243}, {});
+    if (targets.cases[0x1214] != std::vector<uint32_t>{0x1221, 0x1000, 0x1241}) {
+        throw std::runtime_error("register switch lost external tail call");
+    }
     test.put(0x2304, 0x2000u - 0x2300); // Non-code terminates even a checked table.
     verify(0x1223);
     test.put(0x2304, 0x1231u - 0x2300);
@@ -99,6 +104,33 @@ void verifySwitches() {
     verify(0x1233);
     test.code(0x120d, {0x0f, 0xb7, 0x04, 0x8a, 0x48, 0x01, 0xd0, 0xff, 0xe0});
     verify(0x1243);
+}
+void verifySplitSwitch() {
+    // Synthetic MSVC layout: the bounded dispatch, cases and final return are
+    // separate chained .pdata entries. The table tails the last range.
+    DiscoveryImage test;
+    test.code(0x1100, {0x83, 0xf9, 2, 0x77, 0x13, 0x48, 0x8d, 0x15});
+    test.put(0x1108, 0u - 0x110c);
+    test.code(0x110c, {0x8b, 0x84, 0x8a, 0x40, 0x11, 0, 0, 0x48, 1, 0xd0, 0xff, 0xe0, 0xc3});
+    test.code(0x1120, {0x31, 0xc0, 0xc3});
+    test.code(0x1130, {0xff, 0xc0, 0xc3});
+    test.code(0x1138, {0x31, 0xd2, 0xc3, 0x06}); // Unreachable padding must not hide the owner.
+    test.put(0x1140, 0x1120);
+    test.put(0x1144, 0x1130);
+    test.put(0x1148, 0x1138);
+    auto image = martini::xbox::Image::parse(test.bytes);
+    image.functions = {{0x1100, 0x1119},
+                       {0x1120, 0x1123, 0, 0x1100},
+                       {0x1130, 0x1133, 0, 0x1100},
+                       {0x1138, 0x114c, 0, 0x1130}};
+    auto targets = martini::cpu::recoveryTargets(image, image.functions.front(),
+                                                 std::span(image.functions).subspan(1));
+    std::ostringstream unit;
+    auto report = martini::cpu::translate(image, image.functions, &unit);
+    if (targets.cases[0x1116] != std::vector<uint32_t>{0x1120, 0x1130, 0x1138} ||
+        report.lifted != 1 || !unit.str().contains("{4352,fn_4352}")) {
+        throw std::runtime_error("chained switch lost its function or cold cases");
+    }
 }
 void verifyContinuations() {
     DiscoveryImage test;
@@ -119,10 +151,91 @@ void verifyContinuations() {
     verify(0); // An unsupported instruction at the SEH landing pad must stay live.
     test.put(0x2058, 0x1004);
     verify(1);
+    test.code(0x1000, {0x8b, 0x01, 0x90, 0xc3, 0xc3}); // Faultable load with an SEH continuation.
+    auto image = martini::xbox::Image::parse(test.bytes);
+    std::ostringstream unit;
+    auto report = martini::cpu::translate(image, image.functions, &unit);
+    auto code = unit.str();
+    if (report.lifted != 1 || !code.contains("body_4096") || !code.contains("guest->rip=") ||
+        !code.contains("case 4100ULL:goto pc_4100;") || !code.contains("fn_4100(")) {
+        throw std::runtime_error("missing resumable landing pad");
+    }
+    test.code(0x1000, {0xc3, 0x90, 0xd9, 0xe8, 0xc3});
     test.put(0x2058, 0);
     test.bytes[0x1001] = 0xd9;
     test.bytes[0x1002] = 0xe8;
     verify(0); // A non-padding orphan immediately after RET has its own entry.
+}
+void verifyDiscoveryEdges() {
+    // The sweep must cross a return and an invalid byte. The local branch and
+    // non-code LEA are not escapes; the call enters another function midway.
+    DiscoveryImage test;
+    test.code(0x1100, {0xeb, 0x00, 0xc3, 0x06, 0xe8});
+    test.put(0x1105, 0x1005u - 0x1109);
+    test.code(0x1109, {0x48, 0x8d, 0x05});
+    test.put(0x110c, 0x2000 - 0x1110);
+    test.code(0x1110, {0x48, 0x8d, 0x05});
+    test.put(0x1113, 0x11a3 - 0x1117);
+    test.code(0x1117, {0xe9});
+    test.put(0x1118, 0x1000u - 0x111c);
+    auto image = martini::xbox::Image::parse(test.bytes);
+    auto targets = martini::cpu::sweep(image, 0x1100, 0x111c);
+    const std::array<martini::xbox::Function, 2> extents{{{0x1100, 0x111c}, {0x1000, 0x100d}}};
+    auto edges = martini::cpu::escapingTargets(image, extents);
+    if (targets != std::vector<uint32_t>{0x1102, 0x1005, 0x11a3, 0x1000} ||
+        edges.interior != std::set<uint32_t>{0x1005} ||
+        edges.uncovered != std::set<uint32_t>{0x1091, 0x10a1, 0x11a3}) {
+        throw std::runtime_error("linear sweep lost an instruction or misclassified a target");
+    }
+}
+void verifyDiscoveryAddressSize() {
+    DiscoveryImage test;
+    test.code(0x1100, {0x67, 0x48, 0x8d, 0x05});
+    test.put(0x1104, 0x1171 - 0x1108);
+    test.code(0x1108, {0xe9});
+    test.put(0x1109, 0u - 0x110d);
+    auto image = martini::xbox::Image::parse(test.bytes);
+    auto low = martini::cpu::sweep(image, 0x1100, 0x110d);
+    image.base += 1ull << 32;
+    auto high = martini::cpu::sweep(image, 0x1100, 0x110d);
+    if (low != std::vector<uint32_t>{0x1171, 0} || high != std::vector<uint32_t>{0}) {
+        throw std::runtime_error("incorrect EIP-relative address or zero direct target");
+    }
+}
+void verifyDiscoverySources() {
+    DiscoveryImage test;
+    test.code(0x1151, {0xc3});
+    test.code(0x1161, {0xc3});
+    test.code(0x1171, {0xc3});
+    test.code(0x1181, {0x06});
+    test.put(0x2320, 0x401171);
+    test.put(0x2328, 0x401181);
+    test.put(0x2330, 0x401191);
+    auto image = martini::xbox::Image::parse(test.bytes);
+    image.callbacks.push_back(0x1151);
+    image.exports.push_back({"leaf", 0x1161, 1, {}});
+    image.relocations = {0x2320, 0x2328, 0x2330};
+    image.functions.push_back(image.functions.front());
+    auto functions = martini::cpu::discoverSeeds(image);
+    if (functions.size() != 9 || functions[6].begin != 0x1151 || functions[7].begin != 0x1161 ||
+        functions[8].begin != 0x1171 || martini::cpu::plausibleStart(image, 0x1181) ||
+        martini::cpu::plausibleStart(image, 0x1191)) {
+        throw std::runtime_error("TLS/export/DIR64 discovery or duplicate pdata filtering failed");
+    }
+}
+void verifyDiscoveryPadding() {
+    DiscoveryImage test;
+    std::fill(test.bytes.begin() + 0x1101, test.bytes.begin() + 0x1140, 0xcc);
+    test.code(0x110e, {0x66, 0x90, 0x31, 0xc0, 0xc3});
+    test.code(0x1120, {0xff, 0xe0});
+    test.code(0x1130, {0x75, 0x02, 0xc3, 0xcc, 0xc3}); // Skipped INT3 still spoils a clean gap.
+    test.bytes[0x1fff] = 0xc3;
+    auto image = martini::xbox::Image::parse(test.bytes);
+    const std::array<martini::xbox::Function, 2> extents{{{0x1100, 0x1101}, {0x1140, 0x1141}}};
+    if (martini::cpu::paddingStarts(image, extents) != std::vector<uint32_t>{0x1110, 0x1120} ||
+        !martini::cpu::plausibleStart(image, 0x1fff)) {
+        throw std::runtime_error("padding walk crossed a dirty gap or missed a clean function");
+    }
 }
 void verifyDiscovery() {
     auto image = martini::xbox::Image::parse(DiscoveryImage{}.bytes);
@@ -154,6 +267,115 @@ void emit(std::ostream& out, uint32_t rva, std::initializer_list<uint8_t> instru
         throw std::runtime_error("fixture did not lift: " + translated.failure);
     }
     out << translated.source;
+}
+void verifyDescriptorCopy() {
+    // AND EAX,7fe0; VMOVUPS YMM0,[RCX]; VMOVUPS [RDX+RAX],YMM0; RET.
+    std::array<uint8_t, 15> bytes{0x25, 0xe0, 0x7f, 0,    0,    0xc5, 0xfc, 0x10,
+                                  0x01, 0xc5, 0xfc, 0x11, 0x04, 0x02, 0xc3};
+    auto verify = [&](bool mark) {
+        auto translation = martini::cpu::lift(bytes, 0x1000);
+        auto call = translation.source.find("guest_mark_descriptor(");
+        if (!translation.failure.empty() || translation.descriptorStores != size_t(mark) ||
+            (call != std::string::npos) != mark ||
+            (mark && translation.source.find("vector_store(") >= call)) {
+            throw std::runtime_error("incorrect shader-visible descriptor store");
+        }
+    };
+    verify(true);
+    bytes[1] = 0xc0;
+    verify(false);
+    bytes[1] = 0xe0;
+    bytes[12] = 0x0c; // Store from a different YMM register.
+    verify(false);
+}
+void verifyRegisterFlow() {
+    // Keep RBX and the arguments across a vtable call. R10 only supplies the
+    // call address, so it is neither spilled nor reloaded after the call.
+    constexpr std::array<uint8_t, 29> bytes{
+        0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xcb, 0x4c, 0x8b, 0x11, 0xba, 7,    0,   0,
+        0,    0x41, 0xff, 0x52, 0x40, 0x03, 0x43, 8,    0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3};
+    auto code = martini::cpu::lift(bytes, 0x1000).source;
+    auto at = code.find("if(d->call(d,guest,a))return -1;");
+    if (at == code.npos) {
+        throw std::runtime_error("missing indirect call");
+    }
+    auto before = code.substr(0, at);
+    auto after = code.substr(at, code.find('\n', at) - at);
+    if (!before.contains("guest->r[3]=c->r[3];") || !before.contains("guest->r[4]=c->r[4];") ||
+        !before.contains("guest->r[2]=c->r[2];") || before.contains("guest->r[10]=") ||
+        !after.contains("c->r[0]=guest->r[0];") || !after.contains("c->r[3]=guest->r[3];") ||
+        !after.contains("c->r[4]=guest->r[4];") || after.contains("guest->r[10]") ||
+        after.contains("guest->r[1]") || after.contains("guest->r[2]")) {
+        throw std::runtime_error("incorrect call spill or reload set");
+    }
+}
+void verifyLiftAudit() {
+    // Both unreachable FLD1s are diagnosed. The fall-through at the end
+    // is reachable only from the branch and is legal only with a successor.
+    constexpr std::array<uint8_t, 9> bytes{0xeb, 4, 0xd9, 0xe8, 0xd9, 0xe8, 0x83, 0xc0, 2};
+    const std::array<martini::cpu::Fragment, 1> parts{{{bytes, 0x1000}}};
+    auto audit = martini::cpu::inspectLift(parts, {});
+    if (audit.reachable != std::set<uint32_t>{0x1000, 0x1006} || audit.unsupported.size() != 2 ||
+        !audit.unsupported.contains(0x1002) || !audit.unsupported.contains(0x1004) ||
+        audit.fallOffs != std::vector<uint32_t>{0x1009}) {
+        throw std::runtime_error("incorrect unsupported or fall-through audit");
+    }
+    const std::array<martini::xbox::Function, 1> known{{{0x1009, 0x100a}}};
+    if (!martini::cpu::inspectLift(parts, {}, known).fallOffs.empty()) {
+        throw std::runtime_error("tail call reported as fall-through");
+    }
+}
+void verifyFaultSpills(const std::string& code) {
+    auto start = code.find("int body_7744(GuestDispatch* d,");
+    if (start == code.npos) {
+        throw std::runtime_error("missing guarded function");
+    }
+    auto body = code.substr(start);
+    auto fault = body.find("guest->rip=");
+    if (fault == body.npos || body.find("guest->r[0]=c->r[0];") > fault ||
+        body.find("guest->r[2]=c->r[2];") > fault ||
+        !body.contains("guest_divide_fault(d,guest,") ||
+        !body.contains("case 7755ULL:goto pc_7755;") ||
+        !body.contains("case 7762ULL:goto pc_7762;")) {
+        throw std::runtime_error("divide did not publish its input state before the fault");
+    }
+}
+void verifyLinkedUnit(std::ostream& out) {
+    DiscoveryImage test;
+    // Unknown fall-through is a trap. A known successor is a direct tail call.
+    test.code(0x1e00, {0xb8, 1, 0, 0, 0, 0x83, 0xc0, 2, 0xc3});
+    test.code(0x1e10, {0xe8, 0xeb, 0xff, 0xff, 0xff, 0xc3});
+    test.code(0x1e20, {0xd9, 0xe8, 0xc3}); // Unsupported FLD1 retains its table entry.
+    test.code(0x1e30, {0x48, 0x8d, 0x15, 0xc9, 4, 0, 0, 0xff, 0x24, 0xca, 0x90, 0xc3, 0xc3});
+    test.put(0x2300, 0x401e3b);
+    test.put(0x2308, 0x401e3c);
+    // Guarded 100 / ECX, with an alternate landing pad returning 777.
+    test.code(0x1e40, {0x48, 0x83, 0xec, 0x20, 0xb8, 100, 0, 0, 0, 0x31, 0xd2, 0xf7, 0xf1, 0x48,
+                       0x83, 0xc4, 0x20, 0xc3, 0xb8, 9,   3, 0, 0, 0x48, 0x83, 0xc4, 0x20, 0xc3});
+    test.put(0x2048, 1);
+    test.put(0x204c, 0x1e40);
+    test.put(0x2050, 0x1e4d);
+    test.put(0x2054, 1);
+    test.put(0x2058, 0x1e52);
+    auto image = martini::xbox::Image::parse(test.bytes);
+    image.functions = {{0x1e00, 0x1e08}, {0x1e08, 0x1e09}, {0x1e10, 0x1e16},
+                       {0x1e20, 0x1e23}, {0x1e30, 0x1e3d}, {0x1e40, 0x1e5c, 0x2040}};
+    std::ostringstream single;
+    martini::cpu::translate(image, std::span(image.functions).first(1), &single);
+    if (single.str().contains("run_7688") || !single.str().contains("return -3;")) {
+        throw std::runtime_error("unknown fall-through was not trapped");
+    }
+    std::ostringstream unit;
+    auto report = martini::cpu::translate(image, image.functions, &unit);
+    auto code = unit.str();
+    verifyFaultSpills(code);
+    if (report.lifted != 5 || !code.contains("return run_7688(d,guest);") ||
+        !code.contains("if(run_7680(d,guest))") || !code.contains("{7712,fn_7712}") ||
+        !code.contains("goto resolve_target;") || !code.contains("case 7739ULL:goto pc_7739;") ||
+        !code.contains("case 7740ULL:goto pc_7740;") || code.contains("case 7738ULL:")) {
+        throw std::runtime_error("incorrect split calls, failed entry or address switch");
+    }
+    out << code;
 }
 void verifyImageLoads() {
     DiscoveryImage test;
@@ -337,10 +559,19 @@ void chainedFixture(std::ostream& out) {
 void generate(std::ostream& out) {
     out << "#include \"cpu_translation/vector_lanes.h\"\n";
     verifyDiscovery();
+    verifyDiscoverySources();
+    verifyDiscoveryAddressSize();
+    verifyDiscoveryEdges();
+    verifyDiscoveryPadding();
     verifyContinuations();
     recoveryFixtures(out);
     verifySwitches();
+    verifySplitSwitch();
     verifyImageLoads();
+    verifyDescriptorCopy();
+    verifyRegisterFlow();
+    verifyLiftAudit();
+    verifyLinkedUnit(out);
     orderingFixtures(out);
     integerFixtures(out);
     simdFixtures(out);
