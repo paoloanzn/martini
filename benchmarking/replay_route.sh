@@ -154,6 +154,24 @@ def inspect(path,timed):
         result[name+'_sampled_peak_mib']=max(row[index] for row in mem)
         result[name+'_growth_mib_per_min']=60*(mem[-1][index]-mem[0][index])/(mem[-1][0]-mem[0][0])
     return result
+def unpack_shader_batch(batch):
+    # Respect the same size limit as native-sweep. A truncated capture must
+    # never turn into a shader that is reported as a translation failure.
+    if not batch.is_file() or batch.is_symlink():return
+    count=0
+    with batch.open('rb') as src:
+        while header:=src.read(8):
+            size=int.from_bytes(header,'little')
+            if len(header)!=8 or not 0<size<=256*1024**2:break
+            data=src.read(size)
+            if len(data)!=size:break
+            with (batch.parent/f'queued-{count:05}.bin').open('xb') as dst:dst.write(data)
+            count+=1
+        else:
+            print(f'Captured {count} queued shaders for native-sweep',file=sys.stderr)
+            return
+    print(f'Incomplete shader batch after {count} shaders',file=sys.stderr)
+
 def candidate(label,start,diagnostic=False):
     report=out/(label+'.jsonl')
     build=Path(os.environ['MARTINI_BUILD']).resolve()
@@ -165,11 +183,12 @@ def candidate(label,start,diagnostic=False):
     seconds=int(os.environ.get('MARTINI_PROBE_SECONDS',60)) if diagnostic else start+210
     with TemporaryDirectory(dir=out,prefix='isolated-save-') as tmp:
         restore(Path(tmp))
-        # Only probes may retain a failing shader pair, under their private output path.
+        # Only probes may retain shader captures, under their private output path.
         failed=out/'failed.dxbc' if diagnostic and os.getenv('MARTINI_CAPTURE_FAILURE','1')=='1' else None
+        batch=out/'failed.dxbc.batch' if failed else None
         snapshot=out/'final.ppm' if diagnostic and os.getenv('MARTINI_READBACK')=='1' else None
-        sandbox=['/usr/bin/sandbox-exec','-D','SNAPSHOT='+str(snapshot or report),'-D','FAILED='+str(failed if failed else report),'-D','PIXEL='+str(failed if failed else report)+('.ps' if failed else ''),'-D','SAVES='+str(Path(tmp).resolve()),'-D','REPORT='+str(report.resolve()),
-                 '-p','(version 1)(allow default)(deny network-outbound)(deny file-write*)(allow file-write* (subpath (param "SAVES")) (literal (param "REPORT")) (literal (param "FAILED")) (literal (param "PIXEL")) (literal (param "SNAPSHOT")))']
+        sandbox=['/usr/bin/sandbox-exec','-D','SNAPSHOT='+str(snapshot or report),'-D','FAILED='+str(failed if failed else report),'-D','BATCH='+str(batch or report),'-D','PIXEL='+str(failed if failed else report)+('.ps' if failed else ''),'-D','SAVES='+str(Path(tmp).resolve()),'-D','REPORT='+str(report.resolve()),
+                 '-p','(version 1)(allow default)(deny network-outbound)(deny file-write*)(allow file-write* (subpath (param "SAVES")) (literal (param "REPORT")) (literal (param "FAILED")) (literal (param "PIXEL")) (literal (param "BATCH")) (literal (param "SNAPSHOT")))']
         cmd=sandbox+[build/'martini','probe-entry' if diagnostic else 'guest',exe,unit,units,
                      '--title-data',Path(tmp)/'7952987A','--seconds',str(seconds),
                      '--telemetry','light','--jsonl',report]
@@ -178,14 +197,18 @@ def candidate(label,start,diagnostic=False):
         if not diagnostic: cmd.extend(['--unimplemented','zero'])
         env=dict(os.environ,MARTINI_KEYS=','.join(keys),BAREMETAL_TITLE_ASYNC='0')
         env.pop('MARTINI_FAILED_SHADER',None)
+        env.pop('MARTINI_FAILED_BATCH',None)
         env.pop('MARTINI_FINAL_FRAME',None)
         if snapshot:env['MARTINI_FINAL_FRAME']=str(snapshot)
-        if failed:env['MARTINI_FAILED_SHADER']=str(failed)
+        if failed:
+            env['MARTINI_FAILED_SHADER']=str(failed)
+            env['MARTINI_FAILED_BATCH']=str(batch)
         with (out/(label+'.log')).open('xb') as log:
             try:
                 res=subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT,env=env,timeout=seconds+(15 if diagnostic else 90))
             except subprocess.TimeoutExpired:
                 raise SystemExit(f'Guest did not terminate after the deadline; see {label}.log')
+        if batch:unpack_shader_batch(batch)
         if res.returncode:raise SystemExit(f'Guest failed: {res.returncode}; see {label}.log')
         # Match the launcher policy for execution, but never certify a route
         # that relied on a fallback for an unimplemented host function.

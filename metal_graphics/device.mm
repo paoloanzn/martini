@@ -4252,6 +4252,41 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 std::fputc('\n', stderr);
             }
         }
+        // A failed command list can already contain the next several shader
+        // variants. Preserve them in order without executing later commands.
+        static bool savePrograms(std::FILE* file, const Pipeline& pipeline,
+                                 std::set<const PipelineShader*>& saved) {
+            for (const auto& part : pipeline.shaders) {
+                if (!part || !saved.insert(part.get()).second) {
+                    continue;
+                }
+                uint64_t size = part->container.size();
+                if (std::fwrite(&size, sizeof(size), 1, file) != 1 ||
+                    std::fwrite(part->container.data(), 1, size, file) != size) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        static void saveBatch(const ListRecord& list) {
+            auto path = std::getenv("MARTINI_FAILED_BATCH");
+            auto* file = path ? std::fopen(path, "wbx") : nullptr;
+            if (!file) {
+                return;
+            }
+            std::set<const PipelineShader*> saved;
+            for (const auto& op : list.operations) {
+                auto* work = std::get_if<ShaderWork>(&op);
+                if (work && work->pipeline && work->pipeline->data().program &&
+                    !savePrograms(file, *work->pipeline->data().program, saved)) {
+                    break;
+                }
+            }
+            bool failed = std::ferror(file);
+            failed |= std::fclose(file) != 0;
+            std::fprintf(stderr, "shader batch: distinct=%zu incomplete=%d\n", saved.size(),
+                         failed);
+        }
         static void saveShader(const PipelineShader& part) {
             auto path = std::getenv("MARTINI_FAILED_SHADER");
             if (!path) {
@@ -4399,6 +4434,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             for (auto& op : list.operations) {
                 if (!std::visit([&](auto& item) { return encode(item); }, op)) {
+                    if (device.host_.diagnostic()) {
+                        saveBatch(list);
+                    }
                     return false;
                 }
             }
