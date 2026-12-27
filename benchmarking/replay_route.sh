@@ -3,25 +3,39 @@
 set -euo pipefail
 umask 077
 if (( $# < 5 )); then
-    echo 'usage: replay_route.sh REFERENCE_CHECKOUT MEASUREMENTS GAME_EXE POST_STORY_ZIP SETTINGS_XML [collect|time|validate|diagnose|probe|candidate|hybrid|hybrid-play]' >&2
+    echo 'usage: replay_route.sh play|probe|candidate OUTPUT GAME_EXE POST_STORY_ZIP SETTINGS_XML' >&2
+    echo '       replay_route.sh REFERENCE_CHECKOUT OUTPUT GAME_EXE POST_STORY_ZIP SETTINGS_XML [collect|time|validate|diagnose]' >&2
     exit 2
 fi
-ref=$(cd "$1" && pwd -P)
+mode=${6:-time}
+case "$1" in play|probe|candidate) mode=$1 ;; esac
+ref=''; lift=''
 mkdir -p "$2"
 out=$(cd "$2" && pwd -P)
-source "$ref/tools/macos/native-binary.sh"
 export BAREMETAL_OUTPUT=1920x1080 BAREMETAL_RENDER_SCALE=0.6667 BAREMETAL_UPSCALER=6 BAREMETAL_NO_HANG_WATCHDOG=1
-lift=$(default_lift_dir "$3")
-test -f "$lift/.inputs"
-test "$(cat "$lift/.settings")" = "$(lift_settings)"
-export BAREMETAL_CACHE_DIR="${MARTINI_CACHE:-$out/shader-cache}" BAREMETAL_FIRST_DRIVE=0 BAREMETAL_TRACE_FRAME_TIME=3
+case "$mode" in
+    play|probe|candidate)
+        : "${MARTINI_BUILD:?Set MARTINI_BUILD to the build directory}"
+        : "${MARTINI_UNIT:?Set MARTINI_UNIT to the translated executable}"
+        : "${MARTINI_DLLS:?Set MARTINI_DLLS to the translated DLL directory}"
+        ;;
+    collect|time|validate|diagnose)
+        ref=$(cd "$1" && pwd -P)
+        source "$ref/tools/macos/native-binary.sh"
+        lift=$(default_lift_dir "$3")
+        test -f "$lift/.inputs"
+        test "$(cat "$lift/.settings")" = "$(lift_settings)"
+        export BAREMETAL_CACHE_DIR="${MARTINI_CACHE:-$out/shader-cache}" BAREMETAL_FIRST_DRIVE=0 BAREMETAL_TRACE_FRAME_TIME=3
+        ;;
+    *) echo 'Unknown benchmark mode' >&2; exit 2 ;;
+esac
 if [[ -n $(env | grep -E '^(MTL_HUD_ENABLED|MTL_CAPTURE_ENABLED|BAREMETAL_(DUMP|TRACE_MEMORY|PRESENT_INTERPOLATION))' || true) ]]; then
     echo 'Trace, dump or frame generation flags already set' >&2; exit 2
 fi
 runner=(/usr/bin/lockf -k /tmp/baremetal-game.lock /usr/bin/lockf -k /tmp/martini-diagnostic.lock nice -n 10)
-if [[ ${6:-time} == probe ]]; then runner=(/usr/bin/lockf -k /tmp/martini-diagnostic.lock nice -n 10); fi
-if [[ ${6:-time} == validate ]]; then runner=(/usr/bin/env); fi
-exec "${runner[@]}" python3 - "$ref" "$out" "$lift" "$3" "$4" "$5" "${6:-time}" <<'PY'
+if [[ $mode == probe ]]; then runner=(/usr/bin/lockf -k /tmp/martini-diagnostic.lock nice -n 10); fi
+if [[ $mode == validate ]]; then runner=(/usr/bin/env); fi
+exec "${runner[@]}" python3 - "$ref" "$out" "$lift" "$3" "$4" "$5" "$mode" <<'PY'
 from pathlib import Path
 from datetime import datetime
 from tempfile import TemporaryDirectory
@@ -29,7 +43,6 @@ from zipfile import ZipFile
 import json, math, os, re, shutil, signal, statistics, subprocess, sys
 ref,out,lift,exe,archive,settings=map(lambda s:Path(s).resolve(),sys.argv[1:7]); mode=sys.argv[7]
 if out.is_relative_to(Path.cwd()) or out.is_relative_to(ref): raise SystemExit('Use an out-of-tree measurements folder')
-if mode not in ('collect','time','validate','diagnose','probe','candidate','hybrid','hybrid-play'): raise SystemExit('Unknown benchmark mode')
 profile=Path.home()/'Library/Application Support/martini'
 launcher=Path.home()/'Library/Application Support/BareMetalVI'
 policy='(version 1)(allow default)(deny network-outbound (remote ip "*:*"))(deny file-write* '+' '.join(f'(subpath (param "R{i}"))' for i in range(5))+')'
@@ -38,9 +51,10 @@ for i,path in enumerate((exe.parent,archive.parent,settings.parent,profile,launc
     protect+=['-D',f'R{i}={path}']
 protect+=['-p',policy]
 script='tools/macos/run-native.sh'
-source=(ref/script).read_text()
-if 'BAREMETAL_TRACE_MEMORY=30 ' not in source: raise SystemExit('Unexpected reference launcher')
-source=source.replace('BAREMETAL_TRACE_MEMORY=30 ','')
+if mode in ('collect','time','diagnose'):
+    source=(ref/script).read_text()
+    if 'BAREMETAL_TRACE_MEMORY=30 ' not in source: raise SystemExit('Unexpected reference launcher')
+    source=source.replace('BAREMETAL_TRACE_MEMORY=30 ','')
 route=[(0,'W',15),(15,'D',4),(19,'W',15),(34,'A',4),(38,'S',15),(53,'D',4),(57,'W',15),(72,'A',4),(76,'W',10),(86,'D',4),(90,'S',15),(105,'A',4),(109,'W',11)]
 
 def restore(data):
@@ -75,28 +89,6 @@ def restore(data):
         check=Path(os.environ['MARTINI_BUILD'])/'game-save-tests'
         subprocess.run([check,root,unquote(configs.pop())],check=True)
 
-def hybrid_lift(stage):
-    # Use the reference main translation, host and GPU with Martini DLLs.
-    # Never modify the reference lift or put this result in reference.jsonl.
-    modules=Path(os.environ['MARTINI_DLLS']).resolve(strict=True)
-    stage.mkdir()
-    for item in lift.iterdir():
-        name=item.name
-        if name in ('.inputs','.settings','rt','input',exe.stem.lower()):
-            (stage/name).symlink_to(item)
-            continue
-        if not (item/f'lib{name}.dylib').is_file(): continue
-        if not re.fullmatch(r'[A-Za-z0-9._-]+',name): raise SystemExit('Invalid DLL name')
-        unit=(modules/f'{name}.dll.dylib').resolve(strict=True)
-        folder=stage/name;folder.mkdir()
-        subprocess.run(['/usr/bin/clang','-arch','arm64','-O2','-std=c17','-dynamiclib',
-                        '-Wl,-undefined,dynamic_lookup','-I',Path.cwd(),'-isystem',lift/'rt',
-                        '-DMARTINI_DLL_NAME='+json.dumps(name),
-                        '-DMARTINI_DLL_PATH='+json.dumps(str(unit),ensure_ascii=False),
-                        '-o',folder/f'lib{name}.dylib','-x','c','-'],
-                       input=b'#include "cpu_translation/translated_unit.h"\n',check=True)
-    return stage
-
 def launch(label,start):
     dest=out/(label+'.log')
     if dest.exists(): raise SystemExit('Use a new measurements path for new results')
@@ -116,7 +108,7 @@ def launch(label,start):
         elif mode=='collect':
             corpus=out/'shader-corpus';corpus.mkdir(exist_ok=True)
             env.update(BAREMETAL_DUMP_ALL_SHADERS='1',BAREMETAL_DUMP_REFUSED=str(corpus))
-        duration=when+9 if mode=='diagnose' else start+(132 if mode=='hybrid' else 210)
+        duration=when+9 if mode=='diagnose' else start+210
         cmd=protect+['/bin/bash','-c',source,script,'--hardware-rays','--console','series-s','--headless','--lifted',lift,'--seconds',str(duration),exe]
         # A stuck launcher must not hold either timing lock indefinitely. Give
         # it a private process group and preserve the log even on failed runs.
@@ -307,7 +299,7 @@ elif mode=='candidate':
                    env=dict(os.environ,MARTINI_DISPLAY_ONLY='1'),check=True)
     os.environ['MARTINI_DISPLAY_UNIT']=str(display)
     compare_runs()
-elif mode=='hybrid-play':
+elif mode=='play':
     # Interactive play is opt-in. Keep the copied profile, with any progress,
     # out of the scratch directory used by the timed route.
     data=out/'play-profile'
@@ -319,27 +311,18 @@ elif mode=='hybrid-play':
             fresh.rename(data)
     elif not (data/'7952987A'/'saves').is_dir() or any(p.is_symlink() for p in data.rglob('*')):
         raise SystemExit('Existing play profile is incomplete or linked; refusing to overwrite it')
-    env=dict(os.environ,BAREMETAL_DATA_DIR=str(data))
-    env.pop('BAREMETAL_KEYS',None)
-    env.pop('BAREMETAL_TRACE_FRAME_TIME',None)
-    print('Hybrid: reference executable, host and GPU; Martini translated DLLs',flush=True)
-    print('Playing from copied save:',data,flush=True)
-    with TemporaryDirectory(dir=out,prefix='session-') as tmp:
-        stage=hybrid_lift(Path(tmp)/'lift')
-        # The 16 GB preset otherwise enables memory dumps and frame logging.
-        play_source=source.replace('BAREMETAL_TRACE_FRAME_TIME=3','')
-        cmd=protect+['/bin/bash','-c',play_source,script,'--hardware-rays','--console','series-s','--lifted',stage,exe]
-        raise SystemExit(subprocess.run(cmd,cwd=ref,env=env).returncode)
-elif mode=='hybrid':
-    lift=hybrid_lift(out/'hybrid-lift')
-    print('Hybrid: reference executable, host and GPU; Martini translated DLLs',flush=True)
-    log=launch('hybrid',240)
-    loaded=re.findall(r'^Martini DLL: (\S+) entries=',log.read_text(errors='replace'),re.M)
-    if not loaded: raise SystemExit('No Martini DLLs loaded')
-    metrics=inspect(log,True)
-    metrics.update(mode='hybrid',route_start_s=240,translated_dlls=sorted(set(loaded)))
-    with (out/'hybrid.jsonl').open('x') as outlog:
-        print(json.dumps(metrics),file=outlog);print(json.dumps(metrics))
+    env=dict(os.environ,BAREMETAL_TITLE_ASYNC='0')
+    env.setdefault('BAREMETAL_CONSOLE_PIPELINES','0')
+    for key in ('MARTINI_KEYS','MARTINI_FAILED_SHADER','MARTINI_FAILED_BATCH','MARTINI_FINAL_FRAME'):
+        env.pop(key,None)
+    build=Path(env['MARTINI_BUILD']).resolve(strict=True)
+    unit=Path(env['MARTINI_UNIT']).resolve(strict=True)
+    units=Path(env['MARTINI_DLLS']).resolve(strict=True)
+    cmd=['/usr/bin/sandbox-exec','-D','SAVES='+str(data),'-p',
+         '(version 1)(allow default)(deny network-outbound)(deny file-write*)(allow file-write* (subpath (param "SAVES")))',
+         build/'martini','guest',exe,unit,units,'--title-data',data/'7952987A','--window','--telemetry','off']
+    print('Martini: playing from copied save:',data,flush=True)
+    raise SystemExit(subprocess.run(cmd,env=env).returncode)
 elif mode=='diagnose':
     launch('diagnostic',0)
     if not (out/'diagnostic.ppm').is_file(): raise SystemExit('No diagnostic capture')
