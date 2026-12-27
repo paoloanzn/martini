@@ -15,7 +15,7 @@ class PresentPlanes {
     mutable std::mutex lock_;
     std::atomic_bool hidden_ = false;
     std::shared_ptr<std::atomic_bool> shown_ = std::make_shared<std::atomic_bool>(false);
-    std::atomic_uint64_t frames_ = 0;
+    std::atomic_uint64_t frames_ = 0, requests_ = 0, last_ = 0, worst_ = 0;
     std::atomic_bool closed_ = false;
     id<MTLRenderPipelineState> base_ = nil, overlay_ = nil, premultiplied_ = nil;
     id<MTLTexture> output_ = nil;
@@ -53,6 +53,21 @@ class PresentPlanes {
     }
     bool firstWindowDrawablePresented() const {
         return *shown_;
+    }
+    // Guest PresentX cadence is independent of drawable availability and generated frames.
+    void requested(uint64_t stamp) {
+        requests_.fetch_add(1, std::memory_order_relaxed);
+        auto previous = last_.exchange(stamp, std::memory_order_relaxed);
+        if (previous && stamp > previous) {
+            auto delta = stamp - previous;
+            auto peak = worst_.load(std::memory_order_relaxed);
+            while (delta > peak &&
+                   !worst_.compare_exchange_weak(peak, delta, std::memory_order_relaxed)) {}
+        }
+    }
+    std::pair<uint64_t, double> frameStats() {
+        return {requests_.load(std::memory_order_relaxed),
+                worst_.exchange(0, std::memory_order_relaxed) / 1e6};
     }
     uint64_t frames() const {
         return frames_.load();

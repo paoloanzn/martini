@@ -10,7 +10,312 @@
 #include <semaphore>
 #include <system_error>
 #include <utility>
+#include <set>
+#include <objc/runtime.h>
+#include <sys/sysctl.h>
+#include <sys/statvfs.h>
+#include <map>
+#include <string_view>
+
+// A command can outlive the guest queue and the device which recorded it.
+// Retain the counters and event in the handler, never the device or queue.
+@interface MartiniQueueSerial : NSObject {
+  @public
+    id<MTLSharedEvent> order;
+    std::atomic_bool ordered;
+    std::atomic_uint64_t submitted, pending;
+}
+@end
+@implementation MartiniQueueSerial
+@end
 namespace martini::xbox {
+namespace {
+std::atomic_uint64_t queuesMade = 0;
+MartiniQueueSerial* serialFor(id<MTLCommandQueue> queue) {
+    return objc_getAssociatedObject(queue, &queuesMade);
+}
+struct MetalFlights {
+    std::mutex lock;
+    uint64_t next = 1;
+    std::set<uint64_t> unfinished;
+    std::deque<std::pair<uint64_t, double>> ends;
+    uint64_t begin() {
+        std::scoped_lock guard(lock);
+        unfinished.insert(next);
+        return next++;
+    }
+    void finish(uint64_t serial, id<MTLCommandBuffer> command) {
+        static const bool trace = std::getenv("BAREMETAL_TRACE_EARLY_REUSE") ||
+                                  std::getenv("BAREMETAL_TRACE_DRAW_TABLES");
+        std::scoped_lock guard(lock);
+        if (trace) {
+            if (ends.size() == 512) {
+                ends.pop_front();
+            }
+            auto end = command.GPUEndTime;
+            ends.emplace_back(serial, end > 0 ? end : double(now()) / 1e9);
+        }
+        unfinished.erase(serial);
+    }
+};
+const auto flights = std::make_shared<MetalFlights>();
+} // namespace
+uint64_t MetalQueue::made() {
+    return queuesMade.load(std::memory_order_relaxed);
+}
+id<MTLCommandQueue> MetalQueue::make(id<MTLDevice> device, bool ordered) {
+    auto queue = [device newCommandQueueWithMaxCommandBufferCount:256] ?: [device newCommandQueue];
+    if (!queue) {
+        return nil;
+    }
+    auto n = ++queuesMade;
+    if (n >= 64 && !(n & (n - 1))) {
+        std::fprintf(stderr, "Metal command queues made: %llu\n", n);
+    }
+    auto state = [MartiniQueueSerial new];
+    state->order = [device newSharedEvent];
+    if (!state->order) {
+        return nil;
+    }
+    state->ordered = ordered;
+    objc_setAssociatedObject(queue, &queuesMade, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return queue;
+}
+void MetalQueue::committing(id<MTLCommandBuffer> command) {
+    if (!command) {
+        return;
+    }
+    auto owner = serialFor(command.commandQueue);
+    if (owner) {
+        ++owner->pending;
+        if (owner->ordered) {
+            [command encodeSignalEvent:owner->order value:++owner->submitted];
+        }
+    }
+    auto work = flights;
+    auto serial = work->begin();
+    [command addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        work->finish(serial, done);
+        if (owner) {
+            --owner->pending;
+        }
+    }];
+}
+std::optional<std::pair<uint64_t, uint64_t>> MetalQueue::progress(id<MTLCommandQueue> queue) {
+    auto owner = serialFor(queue);
+    if (!owner || !owner->ordered) {
+        return {};
+    }
+    return std::pair{owner->submitted.load(), owner->order.signaledValue};
+}
+uint64_t MetalQueue::inFlight(id<MTLCommandQueue> queue) {
+    if (auto pair = progress(queue)) {
+        return pair->first - std::min(pair->first, pair->second);
+    }
+    auto owner = serialFor(queue);
+    return owner ? owner->pending.load() : 0;
+}
+uint64_t MetalQueue::workMark() {
+    std::scoped_lock guard(flights->lock);
+    return flights->next;
+}
+bool MetalQueue::workDone(uint64_t before) {
+    std::scoped_lock guard(flights->lock);
+    return flights->unfinished.empty() || *flights->unfinished.begin() >= before;
+}
+size_t MetalQueue::unfinished(uint64_t begin, uint64_t end) {
+    if (begin >= end) {
+        return 0;
+    }
+    std::scoped_lock guard(flights->lock);
+    return std::distance(flights->unfinished.lower_bound(begin), flights->unfinished.lower_bound(end));
+}
+std::optional<double> MetalQueue::lastEnd(uint64_t begin, uint64_t end) {
+    std::scoped_lock guard(flights->lock);
+    std::optional<double> latest;
+    for (auto [serial, time] : flights->ends) {
+        if (begin <= serial && serial < end) {
+            latest = std::max(latest.value_or(0), time);
+        }
+    }
+    return latest;
+}
+uint64_t MetalQueue::globalInFlight() {
+    std::scoped_lock guard(flights->lock);
+    return flights->unfinished.size();
+}
+namespace {
+std::string_view trimmed(const char* setting) {
+    constexpr std::string_view space = " \t\n\v\r\f";
+    std::string_view text(setting ? setting : "");
+    auto first = text.find_first_not_of(space);
+    return first == text.npos ? std::string_view{} : text.substr(first, text.find_last_not_of(space) - first + 1);
+}
+bool metalOption(const char* key) {
+    auto text = trimmed(std::getenv(key));
+    if (text.starts_with('-') || text.starts_with('+')) {
+        text.remove_prefix(1);
+    }
+    return text.find_first_not_of("0123456789") == text.npos && text.find_first_not_of('0') != text.npos;
+}
+uint64_t unsignedValue(std::string_view text) {
+    if (text.empty()) {
+        return 0;
+    }
+    uint64_t value = 0;
+    auto end = text.data() + text.size();
+    auto [rest, error] = std::from_chars(text.data(), end, value);
+    return rest == end && error == std::errc{} ? value : 0;
+}
+uint64_t pretendMemory() {
+    static auto size = unsignedValue(trimmed(std::getenv("BAREMETAL_PRETEND_MEMORY_GB")));
+    return size <= 1024 ? size << 30 : 0;
+}
+std::atomic_uint64_t evictions = 0, outsideBuffers = 0;
+} // namespace
+struct MetalResidency {
+    std::mutex lock;
+    id<MTLResidencySet> pool = nil;
+    bool request = metalOption("BAREMETAL_METAL_REQUEST_RESIDENCY");
+    MetalBackend::Counts counts;
+    std::unordered_map<uint64_t, std::string> fills;
+};
+uint64_t MetalBuffer::evicted() {
+    return evictions.load(std::memory_order_relaxed);
+}
+uint64_t MetalBuffer::outside() {
+    return outsideBuffers.load(std::memory_order_relaxed);
+}
+MetalBuffer::MetalBuffer(id<MTLBuffer> memory, bool isPool)
+    : buffer(memory), base(reinterpret_cast<uint64_t>(memory.contents)), length(memory.length), pool(isPool) {}
+uint64_t MetalBuffer::address(uint64_t location) const {
+    auto start = gpu.load(std::memory_order_relaxed);
+    if (!start) {
+        start = buffer.gpuAddress;
+        gpu.store(start, std::memory_order_relaxed);
+    }
+    auto offset = location - base;
+    if (offset >= length) {
+        ++outsideBuffers;
+    }
+    return start + offset;
+}
+MetalBackend::Mode MetalBackend::residencyMode(const char* setting, bool supported, uint64_t bytes) {
+    if (!supported) {
+        return {};
+    }
+    if (!setting) {
+        return {true, bytes >= (48ull << 30)};
+    }
+    std::string_view mode(setting);
+    if (mode == "0") {
+        return {};
+    }
+    return {true, mode == "pool" || (mode != "heap" && bytes > (16ull << 30))};
+}
+uint64_t MetalBackend::physicalMemory() {
+    if (auto size = pretendMemory()) {
+        return size;
+    }
+    uint64_t bytes = 0;
+    size_t size = sizeof(bytes);
+    return sysctlbyname("hw.memsize", &bytes, &size, nullptr, 0) ? 0 : bytes;
+}
+std::optional<uint32_t> MetalBackend::freeMemory(uint64_t plainBytes) const {
+    if (auto bytes = pretendMemory()) {
+        auto available = bytes - std::min<uint64_t>(bytes, 5ull << 30);
+        available -= std::min(available, plainBytes);
+        available -= std::min(available, allocatedBytes());
+        return uint32_t(available * 100 / bytes);
+    }
+    uint32_t level = 0;
+    size_t size = sizeof(level);
+    if (sysctlbyname("kern.memorystatus_level", &level, &size, nullptr, 0)) {
+        return {};
+    }
+    return level;
+}
+std::optional<uint64_t> MetalBackend::freeDisk(const char* path) {
+    struct statvfs space{};
+    if (!path || statvfs(path, &space)) {
+        return {};
+    }
+    return uint64_t(space.f_bavail) * space.f_frsize;
+}
+uint64_t MetalBackend::workingSet() const {
+    uint64_t bytes = device_.recommendedMaxWorkingSetSize;
+    return pretendMemory() ? std::min(bytes, pretendMemory() / 100 * 74) : bytes;
+}
+size_t MetalBackend::passLimit(std::optional<size_t> explicitCount, bool overlap, size_t passes) {
+    return explicitCount.value_or(overlap && passes >= 16 ? passes / 2 + passes % 2 : 0);
+}
+size_t MetalBackend::passesPerBuffer(size_t passes) const {
+    return passLimit(passes_, overlap_ && MetalQueue::globalInFlight() < 20, passes);
+}
+size_t MetalBackend::alignment(MTLPixelFormat format, size_t element) {
+    auto index = size_t(format);
+    if (index >= alignments_.size()) {
+        return std::max<size_t>(element, [device_ minimumTextureBufferAlignmentForPixelFormat:format]);
+    }
+    auto& cached = alignments_[index];
+    if (auto value = cached.load(std::memory_order_relaxed)) {
+        return std::max<size_t>(element, value);
+    }
+    size_t value = [device_ minimumTextureBufferAlignmentForPixelFormat:format];
+    if (value <= UINT16_MAX) {
+        cached.store(std::max<size_t>(value, 1), std::memory_order_relaxed);
+    }
+    return std::max(element, value);
+}
+void MetalBackend::readOptions() {
+    if (auto passes = std::getenv("BAREMETAL_PASSES_PER_BUFFER")) {
+        passes_ = unsignedValue(passes);
+    }
+    overlap_ = trimmed(std::getenv("BAREMETAL_FRAME_OVERLAP")) == "1" && !metalOption("BAREMETAL_PASS_TIMING");
+    auto trace = std::getenv("BAREMETAL_TRACE_GPU_FAILS");
+    auto text = trimmed(trace);
+    auto slash = text.find('/');
+    auto mode = text.substr(0, slash);
+    if (mode == "times" || mode == "encoders") {
+        every_ = slash == text.npos ? 1 : std::max<uint64_t>(1, unsignedValue(text.substr(slash + 1)));
+        status_ = mode == "encoders";
+    } else {
+        fails_ = trace != nullptr;
+        status_ = text != "names";
+    }
+}
+bool MetalBackend::traceFails(uint64_t frame, bool status) const {
+    return (!status || status_) && (fails_ || (every_ && frame % every_ == 0));
+}
+bool MetalBackend::open(id<MTLDevice> device) {
+    device_ = device;
+    bool supported = [device respondsToSelector:@selector(newResidencySetWithDescriptor:error:)];
+    mode_ = residencyMode(std::getenv("BAREMETAL_METAL_RESIDENCY_SETS"), supported, physicalMemory());
+    sets_ = std::make_shared<MetalResidency>();
+    readOptions();
+    if (metalOption("BAREMETAL_TRACE_GATE")) {
+        gateStats_ = [device newBufferWithLength:10 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        if (gateStats_) {
+            std::memset(gateStats_.contents, 0, gateStats_.length);
+        }
+    }
+    defaultDepth_ = [device newDepthStencilStateWithDescriptor:[MTLDepthStencilDescriptor new]];
+    return defaultDepth_ != nil;
+}
+id<MTLCommandQueue> MetalBackend::makeQueue() const {
+    return MetalQueue::make(device_, mode_.heaps && !mode_.pool);
+}
+MetalBackend::Counts MetalBackend::counts() const {
+    std::scoped_lock guard(sets_->lock);
+    return sets_->counts;
+}
+void MetalBackend::noteFill(uint64_t address, std::string name) {
+    std::scoped_lock guard(sets_->lock);
+    if (sets_->fills.size() >= 4096) {
+        sets_->fills.clear();
+    }
+    sets_->fills[address] = std::move(name);
+}
 MetalFence::MetalFence(id<MTLSharedEvent> event, uint64_t initial) : original_(event) {
     event.signaledValue = initial;
     epochs_.push_back({event, 0, initial, initial});
@@ -427,6 +732,7 @@ void QueueDependencies::issue(const Step& step, bool first) {
         auto count = backlog(step.command.commandQueue);
         ++*count;
         [step.command addCompletedHandler:^(id<MTLCommandBuffer>) { --*count; }];
+        MetalQueue::committing(step.command);
         [step.command commit];
     }
 }
@@ -597,6 +903,7 @@ void QueueDependencies::finish() {
                 if (step.prepare) {
                     step.prepare();
                 }
+                MetalQueue::committing(step.command);
                 [step.command commit];
             }
         }

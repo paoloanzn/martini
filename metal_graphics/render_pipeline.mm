@@ -16,6 +16,8 @@
 #include <format>
 #include <fstream>
 #include <optional>
+#include <pthread.h>
+#include <pthread/qos.h>
 #include <set>
 #include <string_view>
 #include <sys/file.h>
@@ -58,6 +60,7 @@ bool archiveFlag(const char* name) {
     return value.find_first_not_of('0') != value.npos;
 }
 struct CompilerClock {
+    std::atomic_uint64_t started = 0;
     std::mutex lock;
     uint64_t stamp = 0, total = 0, running = 0;
     std::atomic_uint64_t overdue = 0;
@@ -847,9 +850,11 @@ struct ColdCompilation {
 template <class Desc, class Make> auto coldPipeline(Desc* d, PipelineArchive archive, Make make) {
     using State = decltype(make(MTLPipelineOptionNone, nullptr));
     auto job = std::make_shared<ColdCompilation>();
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    auto compile = dispatch_block_create_with_qos_class(DISPATCH_BLOCK_ENFORCE_QOS_CLASS,
+                                                        QOS_CLASS_DEFAULT, -15, ^{
         @autoreleasepool {
             NSError* __autoreleasing error = nil;
+            ++compilerClock.started;
             compilerClock.advance(1);
             job->result = make(MTLPipelineOptionNone, &error);
             compilerClock.advance(-1);
@@ -862,6 +867,7 @@ template <class Desc, class Make> auto coldPipeline(Desc* d, PipelineArchive arc
             dispatch_semaphore_signal(job->done);
         }
     });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), compile);
     job->wait();
     return (State)job->result;
 }
@@ -1215,11 +1221,17 @@ void RenderPipeline::bind(id<MTLRenderCommandEncoder> enc, const GraphicsSetting
 namespace {
 using Duration = FrameBudget::Duration;
 std::optional<unsigned> positiveNumber(const char* key) {
-    auto text = std::getenv(key);
+    const char* text = std::getenv(key);
     if (!text) {
         return {};
     }
-    auto end = text + std::strlen(text);
+    constexpr std::string_view space = " \t\n\v\r\f";
+    std::string_view input(text);
+    if (auto first = input.find_first_not_of(space); first != input.npos) {
+        input = input.substr(first, input.find_last_not_of(space) - first + 1);
+    }
+    text = input.data();
+    auto end = text + input.size();
     unsigned n = 0;
     auto [rest, ec] = std::from_chars(text, end, n);
     if (ec != std::errc{} || rest != end) {
@@ -1227,14 +1239,14 @@ std::optional<unsigned> positiveNumber(const char* key) {
     }
     return n;
 }
-unsigned poolSize() {
+unsigned poolSize(bool prewarm = false) {
     auto total = std::max(1u, std::thread::hardware_concurrency());
     unsigned fast = total;
     size_t size = sizeof(fast);
     if (sysctlbyname("hw.perflevel0.physicalcpu", &fast, &size, nullptr, 0) != 0) {
         fast = total;
     }
-    auto count = positiveNumber("BAREMETAL_PREWARM_WORKERS").value_or(0);
+    auto count = prewarm ? positiveNumber("BAREMETAL_PREWARM_WORKERS").value_or(0) : 0;
     return std::min(total, count ? count : std::max(4u, fast) - 2);
 }
 bool screenStages(const Pipeline& pipeline) {
@@ -1279,7 +1291,7 @@ struct PipelineJob {
     };
     std::map<RenderVariant, Variant> variants;
     bool scheduled = false;
-    uint64_t serial = 0;
+    bool parked = false;
     bool ready(const RenderVariant& key) const {
         return !failure.empty() || variants.contains(key);
     }
@@ -1312,7 +1324,28 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
     std::condition_variable changed;
     FrameBudget budget, graphics;
     std::optional<unsigned> cap = positiveNumber("BAREMETAL_GRAPHICS_BUDGET_MS");
-    unsigned workers = poolSize(), active = 0;
+    unsigned workers = poolSize(), warmers = poolSize(true), extra = 0, active = 0;
+    size_t open = 0;
+    bool behind = false;
+    using ComputeKey = std::pair<ShaderDigest, std::vector<uint8_t>>;
+    std::map<ComputeKey, std::weak_ptr<PipelineJob>> computing;
+    std::map<ComputeKey, std::shared_ptr<PipelineJob>> ahead;
+    std::shared_ptr<PipelineJob> lookup(const std::shared_ptr<const Pipeline>& pipeline) {
+        if (auto stage = pipeline->compute ? pipeline->computeShader() : nullptr) {
+            ComputeKey key{stage->digest, pipeline->root};
+            if (auto made = ahead.extract(key)) {
+                return std::move(made.mapped());
+            }
+            auto& current = computing[key];
+            if (auto found = current.lock()) {
+                return found;
+            }
+            auto created = std::make_shared<PipelineJob>(pipeline);
+            current = created;
+            return created;
+        }
+        return std::make_shared<PipelineJob>(pipeline);
+    }
     size_t completed = 0, refused = 0;
     bool stopped = false, past = false;
     uint64_t pastFrame = 0;
@@ -1344,13 +1377,25 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
     size_t pending() const {
         return demanded.size() + deferred.size() + previous.size() + registered.size();
     }
+    unsigned limit() {
+        behind = deferred.size() > 32 || (behind && !deferred.empty());
+        if (!demanded.empty()) {
+            return workers + extra + unsigned(cap.has_value());
+        }
+        return deferred.empty() ? warmers : workers + (behind ? extra : 0);
+    }
     void schedule() {
-        unsigned limit = workers + unsigned(!demanded.empty());
-        auto count = std::min<size_t>(limit, active + pending());
+        auto available = limit();
+        auto count = std::min<size_t>(available, active + pending());
         while (!stopped && active < count) {
             ++active;
             auto pool = shared_from_this();
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ pool->run(); });
+            try {
+                std::thread([pool] { pool->run(); }).detach();
+            } catch (const std::system_error&) {
+                --active;
+                break;
+            }
         }
     }
     // metal.rs::next_job uses the newest awaited request first. Translation
@@ -1365,9 +1410,15 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
         return task;
     }
     void run() {
-        parkCompiler = [this](bool parked) {
+        pthread_setname_np("pipeline-compile");
+        pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, -15);
+        PipelineJob* compiling = nullptr;
+        parkCompiler = [this, &compiling](bool parked) {
             std::scoped_lock guard(lock);
             if (parked) {
+                compiling->parked = true;
+                --open;
+                changed.notify_all();
                 --active;
                 schedule();
             } else {
@@ -1375,8 +1426,9 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
             }
         };
         std::unique_lock guard(lock);
-        while (!stopped && pending() && (active <= workers || !demanded.empty())) {
+        while (!stopped && pending() && active <= limit()) {
             auto request = next();
+            compiling = request.job.get();
             guard.unlock();
             @autoreleasepool {
                 compile(request);
@@ -1411,7 +1463,7 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
             }
         }
     }
-    void submitRequest(const std::shared_ptr<PipelineJob>& job, const RenderVariant& key,
+    bool submitRequest(const std::shared_ptr<PipelineJob>& job, const RenderVariant& key,
                        uint64_t frame, bool waiting) {
         if (!job->scheduled || promote(job)) {
             for (auto& part : job->program->shaders) {
@@ -1420,12 +1472,29 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
             job->scheduled = true;
             auto& queue = waiting ? demanded : deferred;
             queue.push_front({job, key, frame});
+            ++open;
             schedule();
+            return true;
         }
+        return false;
+    }
+    bool waitForCompile(std::unique_lock<std::mutex>& guard, std::unique_lock<std::mutex>* lookupLock,
+                        std::chrono::steady_clock::time_point end, auto done) {
+        if (lookupLock) {
+            lookupLock->unlock();
+        }
+        bool ready = changed.wait_until(guard, end, done);
+        // Reacquire in caller order. No lookup can be blocked on us here.
+        if (lookupLock) {
+            guard.unlock();
+            lookupLock->lock();
+            guard.lock();
+        }
+        return ready;
     }
     void compile(const Request& request);
-    CompiledWork acquire(const std::shared_ptr<PipelineJob>& job, uint64_t frame,
-                         const RenderVariant& key);
+    CompiledWork acquire(std::shared_ptr<PipelineJob> job, uint64_t frame,
+                         const RenderVariant& key, std::unique_lock<std::mutex>* lookupLock);
 };
 void PipelineCompiler::Pool::compile(const Request& request) {
     auto& job = *request.job;
@@ -1461,6 +1530,10 @@ void PipelineCompiler::Pool::compile(const Request& request) {
         variant.error = e.what();
     }
     std::scoped_lock guard(lock);
+    if (!job.parked) {
+        --open;
+    }
+    job.parked = false;
     noteResult(job, variant, frame, bool(render) || program.compute);
     ++completed;
     job.render = std::move(render);
@@ -1468,27 +1541,42 @@ void PipelineCompiler::Pool::compile(const Request& request) {
     job.scheduled = false;
     changed.notify_all();
 }
-CompiledWork PipelineCompiler::Pool::acquire(const std::shared_ptr<PipelineJob>& job,
-                                             uint64_t frame, const RenderVariant& key) {
+namespace {
+bool compileOfflock(bool compute) {
+    static auto on = [](const char* key) {
+        const char* text = std::getenv(key);
+        return !text || std::string_view(text) != "0";
+    };
+    static const bool computeWait = on("BAREMETAL_COMPUTE_COMPILE_OFFLOCK");
+    static const bool renderWait = on("BAREMETAL_RENDER_COMPILE_OFFLOCK");
+    return compute ? computeWait : renderWait;
+}
+} // namespace
+CompiledWork PipelineCompiler::Pool::acquire(std::shared_ptr<PipelineJob> job,
+                                             uint64_t frame, const RenderVariant& key,
+                                             std::unique_lock<std::mutex>* lookupLock) {
     std::unique_lock guard(lock);
-    if (job->program->firstBind.exchange(false, std::memory_order_relaxed)) {
-        archive.bound(*job->program);
-    }
     if (job->ready(key)) {
         return job->result(key);
     }
     auto wait = waitFor(frame, essential(*job->program, key));
+    auto capture = compileOfflock(job->program->compute) ? lookupLock : nullptr;
+    bool awaited = !cap || wait > std::chrono::milliseconds(*cap);
     auto end = std::chrono::steady_clock::now() + wait;
     while (!stopped && !job->ready(key)) {
-        submitRequest(job, key, frame, wait.count() != 0);
-        if (wait.count() == 0 || !changed.wait_until(guard, end, [&] {
-                return stopped || !job->scheduled || job->ready(key);
-            })) {
-            if (pastFrame == frame && budget.left(frame, now()).count() == 0) {
-                past = true;
-            }
+        bool started = submitRequest(job, key, frame, awaited);
+        if ((!started && !capture) || !wait.count() || job->parked) {
             break;
         }
+        bool ready = waitForCompile(guard, capture, end, [&] {
+            return stopped || !job->scheduled || job->parked || job->ready(key);
+        });
+        if (!ready) {
+            break;
+        }
+    }
+    if (!job->ready(key) && pastFrame == frame && !budget.left(frame, now()).count()) {
+        past = true;
     }
     return job->result(key);
 }
@@ -1537,19 +1625,64 @@ void PipelineCompiler::prewarm(std::shared_ptr<PipelineJob>& job,
     if (pool.stopped || job) {
         return;
     }
-    job = std::make_shared<PipelineJob>(pipeline);
+    job = pool.lookup(pipeline);
+    if (job->scheduled || !job->variants.empty()) {
+        return;
+    }
     job->scheduled = true;
     (previous ? pool.previous : pool.registered).push_back({job, std::nullopt, frame});
     pool.schedule();
 }
 CompiledWork PipelineCompiler::acquire(std::shared_ptr<PipelineJob>& job,
                                        const std::shared_ptr<const Pipeline>& pipeline,
-                                       uint64_t frame, const RenderVariant& variant) {
-    if (!job) {
-        job = std::make_shared<PipelineJob>(pipeline);
-    }
+                                       uint64_t frame, const RenderVariant& variant,
+                                       std::unique_lock<std::mutex>* lookupLock) {
     auto handle = current();
-    return handle ? handle->acquire(job, frame, variant) : CompiledWork{};
+    if (!handle) {
+        return {};
+    }
+    if (pipeline->firstBind.exchange(false, std::memory_order_relaxed)) {
+        handle->archive.bound(*pipeline);
+    }
+    if (!job) {
+        std::scoped_lock guard(handle->lock);
+        job = handle->lookup(pipeline);
+    }
+    return handle->acquire(job, frame, variant, lookupLock);
+}
+size_t PipelineCompiler::compilesOpen() {
+    if (auto pool = current()) {
+        std::scoped_lock guard(pool->lock);
+        return pool->open;
+    }
+    return 0;
+}
+void PipelineCompiler::moreCompilers(unsigned threads) {
+    if (auto pool = current()) {
+        std::scoped_lock guard(pool->lock);
+        pool->extra = threads - std::min(pool->workers, threads);
+        pool->schedule();
+    }
+}
+bool PipelineCompiler::makeAhead(const std::shared_ptr<const Pipeline>& pipeline, bool threadCounts) {
+    auto pool = current();
+    auto stage = pipeline->computeShader();
+    if (!pool || !stage) {
+        return false;
+    }
+    auto before = compilerClock.started.load();
+    auto made = std::make_shared<ComputePipeline>(pool->device, *pipeline, pool->events.get(), 0,
+                                                  &pool->archive, threadCounts);
+    std::scoped_lock guard(pool->lock);
+    if (!pool->stopped) {
+        auto job = pool->lookup(pipeline);
+        RenderVariant variant;
+        variant.threadCounts = threadCounts;
+        job->variants[variant].compute = std::move(made);
+        pool->ahead[{stage->digest, pipeline->root}] = job;
+        pool->changed.notify_all();
+    }
+    return compilerClock.started.load() != before;
 }
 void PipelineCompiler::interrupt() {
     std::shared_ptr<Pool> pool;
@@ -1563,6 +1696,7 @@ void PipelineCompiler::interrupt() {
     }
     std::scoped_lock guard(pool->lock);
     pool->stopped = true;
+    pool->open -= pool->demanded.size() + pool->deferred.size();
     pool->changed.notify_all();
     for (auto* q : {&pool->demanded, &pool->deferred, &pool->registered, &pool->previous}) {
         q->clear();

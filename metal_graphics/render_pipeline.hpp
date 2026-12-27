@@ -101,7 +101,11 @@ class PipelineCompiler {
                  uint64_t frame, bool priority);
     CompiledWork acquire(std::shared_ptr<PipelineJob>& job,
                          const std::shared_ptr<const Pipeline>& pipeline, uint64_t frame,
-                         const RenderVariant& variant = {});
+                         const RenderVariant& variant = {},
+                         std::unique_lock<std::mutex>* lookup = nullptr);
+    size_t compilesOpen();
+    void moreCompilers(unsigned threads);
+    bool makeAhead(const std::shared_ptr<const Pipeline>& pipeline, bool threadCounts = false);
     void interrupt();
     void finish();
 };
