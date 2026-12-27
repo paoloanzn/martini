@@ -6,9 +6,7 @@
 #include <copyfile.h>
 #include <dirent.h>
 #include <fcntl.h>
-#include <fnmatch.h>
 #include <sys/stat.h>
-#include <sys/statvfs.h>
 #include <unistd.h>
 #include <utility>
 
@@ -23,25 +21,41 @@ uint32_t error(uint32_t code) {
     ThreadEnvironment::setError(code);
     return 0;
 }
-uint32_t failure() {
-    switch (errno) {
+constexpr std::optional<uint32_t> windowsError(int code) {
+    switch (code) {
     case ENOENT:
-        return error(2);
-    case ENOTDIR:
-        return error(3);
+        return 2;
+    case EMFILE:
+    case ENFILE:
+        return 4;
+    case EACCES:
+    case EPERM:
+        return 5;
     case EBADF:
-        return error(6);
+        return 6;
+    case ENOMEM:
+        return 8;
+    case EXDEV:
+        return 17;
     case EEXIST:
-        return error(183);
-    case ENOSPC:
-        return error(112);
-    case ENOTEMPTY:
-        return error(145);
+        return 80;
     case EINVAL:
-        return error(87);
+        return 87;
+    case ENOSPC:
+        return 112;
+    case ENOTEMPTY:
+        return 145;
     default:
-        return error(5);
+        return {};
     }
+}
+static_assert(windowsError(ENOENT) == 2 && windowsError(EMFILE) == 4 && windowsError(ENFILE) == 4 &&
+              windowsError(EACCES) == 5 && windowsError(EPERM) == 5 && windowsError(EBADF) == 6 &&
+              windowsError(ENOMEM) == 8 && windowsError(EXDEV) == 17 &&
+              windowsError(EEXIST) == 80 && windowsError(EINVAL) == 87 &&
+              windowsError(ENOSPC) == 112 && windowsError(ENOTEMPTY) == 145 && !windowsError(EIO));
+uint32_t failure() {
+    return error(windowsError(errno).value_or(5));
 }
 struct Descriptor {
     explicit Descriptor(int value) : fd(value) {}
@@ -69,9 +83,11 @@ struct Parent {
 };
 struct File {
     Descriptor data;
-    bool overlapped;
+    bool writable, append;
     std::mutex lock;
-    File(int fd, bool async) : data(fd), overlapped(async) {}
+    int64_t position = 0;
+    File(int fd, uint32_t access)
+        : data(fd), writable(access & 0x50000006), append((access & 0x50000006) == 4) {}
 };
 std::string utf8(const char16_t* path) {
     if (!path) {
@@ -207,22 +223,20 @@ class TitleDrives {
         return Parent{std::move(here), std::move(leaf), root.writable};
     }
     static int flags(uint32_t access, unsigned mode) {
-        bool reading = access & 0x80000001, writing = access & 0x40000006;
+        bool reading = access & 0x90000001, writing = access & 0x50000006;
         int flags = writing ? (reading ? O_RDWR : O_WRONLY) : O_RDONLY;
-        if ((access & 4) && !(access & 2)) {
-            flags |= O_APPEND;
-        }
         switch (mode) {
         case 1:
             return flags | O_CREAT | O_EXCL;
         case 2:
-            return writing ? flags | O_TRUNC | O_CREAT : -1;
+            // The host needs write permission to truncate, not the returned guest handle.
+            return (writing ? flags : O_RDWR) | O_TRUNC | O_CREAT;
         case 3:
             return flags;
         case 4:
             return flags | O_CREAT;
         case 5:
-            return writing ? flags | O_TRUNC : -1;
+            return (access & 0x50000000) ? flags | O_TRUNC : -1;
         default:
             return -1;
         }
@@ -272,7 +286,7 @@ class TitleDrives {
         }
         return fd;
     }
-    static uint64_t create(std::string path, uint32_t access, uint32_t how, uint32_t attributes) {
+    static uint64_t create(std::string path, uint32_t access, uint32_t how) {
         int mode = flags(access, how);
         if (mode < 0) {
             error(87);
@@ -284,21 +298,19 @@ class TitleDrives {
         if (fd < 0) {
             return invalid;
         }
-        if (how == 2 || how == 4) {
-            ThreadEnvironment::setError(found ? 183 : 0);
-        }
+        ThreadEnvironment::setError(found && (how == 2 || how == 4) ? 183 : 0);
         std::scoped_lock guard(self.lock_);
         auto handle = self.next_++;
-        self.files_.emplace(handle, std::make_shared<File>(fd, attributes & 0x40000000));
+        self.files_.emplace(handle, std::make_shared<File>(fd, access));
         return handle;
     }
     static uint64_t wide(const char16_t* name, uint32_t access, uint32_t, uint64_t, uint32_t how,
-                         uint32_t options, uint64_t) {
-        return create(utf8(name), access, how, options);
+                         uint32_t, uint64_t) {
+        return create(utf8(name), access, how);
     }
     static uint64_t ascii(const char* name, uint32_t access, uint32_t, uint64_t, uint32_t how,
-                          uint32_t options, uint64_t) {
-        return create(narrow(name), access, how, options);
+                          uint32_t, uint64_t) {
+        return create(narrow(name), access, how);
     }
     static uint32_t size(uint64_t id, uint64_t* out) {
         auto item = current().lookup(id);
@@ -341,10 +353,16 @@ class TitleDrives {
             return error(87);
         }
         std::scoped_lock guard(item->lock);
-        auto pos = lseek(item->data.fd, delta, int(origin));
-        if (pos < 0) {
+        struct stat st{};
+        if (origin == SEEK_END && fstat(item->data.fd, &st)) {
             return failure();
         }
+        auto base = origin == SEEK_CUR ? item->position : st.st_size;
+        int64_t pos;
+        if (__builtin_add_overflow(base, delta, &pos) || pos < 0) {
+            return error(87);
+        }
+        item->position = pos;
         if (out) {
             *out = pos;
         }
@@ -445,52 +463,83 @@ class TitleDrives {
         }
         return request->status == endOfFile ? error(38) : 1;
     }
-    static ssize_t perform(int fd, void* data, uint32_t count, Overlapped* request, bool writing) {
-        ssize_t result;
-        do {
-            if (!request) {
-                result = writing ? write(fd, data, count) : read(fd, data, count);
-            } else {
-                result = writing ? pwrite(fd, data, count, request->offset)
-                                 : pread(fd, data, count, request->offset);
+    static ssize_t perform(int fd, void* data, uint32_t count, uint64_t offset, bool writing) {
+        auto* bytes = static_cast<uint8_t*>(data);
+        uint32_t done = 0;
+        while (done < count) {
+            if (offset > INT64_MAX - uint64_t(done)) {
+                return -1;
             }
-        } while (result < 0 && errno == EINTR);
-        return result;
-    }
-    static uint32_t complete(const File& file, Overlapped& request, ssize_t n, bool eof) {
-        if (!file.overlapped) {
-            lseek(file.data.fd, request.offset + n, SEEK_SET);
+            // Darwin limits a single transfer to INT_MAX bytes.
+            auto length = std::min(count - done, uint32_t(INT_MAX));
+            auto n = writing ? pwrite(fd, bytes + done, length, offset + done)
+                             : pread(fd, bytes + done, length, offset + done);
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n <= 0) {
+                return n < 0 || writing ? -1 : ssize_t(done);
+            }
+            done += n;
         }
+        return done;
+    }
+    static uint32_t complete(Overlapped& request, uint32_t n, bool eof) {
+        auto event = request.event & ~1ULL;
         request.bytes = n;
         request.status = eof ? endOfFile : 0;
-        if (request.event) {
-            ThreadEnvironment::currentHost().signalFileEvent(request.event & ~1ULL);
+        if (event) {
+            ThreadEnvironment::currentHost().signalFileEvent(event);
         }
         return eof ? error(38) : 1;
+    }
+    static ssize_t transferAt(File& file, void* data, uint32_t count, Overlapped* request,
+                              bool writing) {
+        // An OVERLAPPED selects its own position regardless of the open flags.
+        // Append-only writes serialize the size lookup with the write.
+        std::unique_lock lock(file.lock, std::defer_lock);
+        bool append = writing && file.append;
+        if (!request || append) {
+            lock.lock();
+        }
+        uint64_t offset = request ? request->offset : file.position;
+        if (append) {
+            struct stat st{};
+            if (fstat(file.data.fd, &st)) {
+                return -1;
+            }
+            offset = st.st_size;
+        }
+        auto n = perform(file.data.fd, data, count, offset, writing);
+        if (!request && n >= 0) {
+            file.position = offset + n;
+        }
+        return n;
     }
     template <bool writing>
     static uint32_t transfer(uint64_t id, void* data, uint32_t count, uint32_t* done,
                              Overlapped* request) {
-        if (done) {
+        if (writing && done) {
             *done = 0;
         }
         auto item = current().lookup(id);
         if (!item) {
             return 0;
         }
-        if ((!data && count) || (!request && item->overlapped)) {
+        if (writing && !item->writable) {
+            return error(5);
+        }
+        if (!data && count) {
             return error(87);
         }
-        std::scoped_lock guard(item->lock);
-        int fd = item->data.fd;
-        auto n = perform(fd, data, count, request, writing);
+        auto n = transferAt(*item, data, count, request, writing);
         if (n < 0) {
-            return failure();
+            return error(5);
         }
         if (done) {
             *done = n;
         }
-        return request ? complete(*item, *request, n, !writing && count && !n) : 1;
+        return request ? complete(*request, n, !writing && count && !n) : 1;
     }
     static uint32_t truncateFile(uint64_t id) {
         auto item = current().lookup(id);
@@ -499,7 +548,10 @@ class TitleDrives {
         }
         std::scoped_lock guard(item->lock);
         int fd = item->data.fd;
-        return ftruncate(fd, lseek(fd, 0, SEEK_CUR)) ? failure() : 1;
+        if (!item->writable || item->append) {
+            return error(5);
+        }
+        return ftruncate(fd, item->position) ? failure() : 1;
     }
     static uint32_t flush(uint64_t id) {
         auto item = current().lookup(id);
@@ -542,7 +594,10 @@ class TitleDrives {
         auto fd = where->folder.fd;
         auto leaf = where->leaf.c_str();
         if constexpr (op == 1) {
-            return mkdirat(fd, leaf, 0700) ? failure() : 1;
+            if (mkdirat(fd, leaf, 0700) == 0) {
+                return 1;
+            }
+            return errno == EEXIST ? error(183) : failure();
         }
         return unlinkat(fd, leaf, op == 2 ? AT_REMOVEDIR : 0) ? failure() : 1;
     }
@@ -554,6 +609,9 @@ class TitleDrives {
         }
         int result = renameatx_np(src->folder.fd, src->leaf.c_str(), dst->folder.fd,
                                   dst->leaf.c_str(), (options & 1) ? 0 : RENAME_EXCL);
+        if (result && errno == EEXIST) {
+            return error(183);
+        }
         return result ? failure() : 1;
     }
 
@@ -779,7 +837,7 @@ class TitleDrives {
             error(87);
             return invalid;
         }
-        return create(utf8(name), access, how, extra ? extra->attributes | extra->flags : 0);
+        return create(utf8(name), access, how);
     }
     static uint32_t copyFile(const char16_t* from, const char16_t* to, const uint32_t* params) {
         auto& self = current();
