@@ -1105,6 +1105,20 @@ void testDescriptorHandoff() {
     pending.drain(consume);
     pending.drain(consume);
     check(order.size() == 5 && order.back() == 4096, "retired heap no longer coalesces copies");
+    uint64_t slots[3][4]{};
+    auto base = pointer(slots);
+    Views views;
+    pending.watch(base, 3);
+    views.record(base, view);
+    views.record(base + 64, view);
+    pending.batch(views, base, 3);
+    views.record(base + 32, view);
+    slots[0][0] = 0;
+    slots[2][1] ^= 1; // Change only the generation, not the descriptor index.
+    pending.batch(views, base, 3);
+    order.clear();
+    pending.drain(consume);
+    check(order == std::vector<uint64_t>{base + 32}, "batch removes null and stale copies");
 }
 void testViewSlots() {
     xbox::DescriptorViews views;

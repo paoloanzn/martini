@@ -3775,13 +3775,21 @@ kernel void untile(device const uchar* src [[buffer(0)]], device uchar* dst [[bu
     }
     void copiedViews(uint64_t at, uint32_t count) {
         markDescriptors(at, count);
+        static const char* mode = std::getenv("BAREMETAL_MIRROR_BATCH");
+        if (count > 1 && (!mode || std::string_view(mode) != "0")) {
+            pendingViews_.batch(views_, at, count);
+            if (!deferMirrors()) {
+                drainViews();
+            }
+            return;
+        }
         for (uint32_t n = 0; n < count; ++n) {
             auto handle = at + uint64_t(n) * 32;
             auto view = views_.lookup(handle);
             pendingViews_.write(handle, view ? &*view : nullptr, false);
-        }
-        if (!deferMirrors()) {
-            drainViews();
+            if (!deferMirrors()) {
+                drainViews();
+            }
         }
     }
     std::atomic_uint64_t twinGeneration_ = 0;

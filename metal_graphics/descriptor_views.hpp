@@ -389,23 +389,20 @@ class DescriptorViews {
                 return;
             }
             std::scoped_lock lock(mutex_);
-            auto end = heaps_.upper_bound(handle);
-            bool heap =
-                end != heaps_.begin() && handle - std::prev(end)->first < std::prev(end)->second;
-            if (heap && !copied_.empty()) {
-                auto pos = copied_.find(handle);
-                if (pos != copied_.end()) {
-                    changes_[pos->second].handle = 0;
-                    copied_.erase(pos);
-                }
-            }
-            if (!view || !view->placed() || view->words[0] < 2 || view->words[0] > 4) {
+            writeLocked(handle, view, created);
+        }
+        // CopyDescriptors has already copied contiguous 32-byte records. Resolve their
+        // generations together so a replacement (including a null) cannot be lost.
+        void batch(DescriptorViews& views, uint64_t start, uint32_t count) {
+            if (!start || !count || (count - 1) > (UINT64_MAX - start) / 32) {
                 return;
             }
-            if (heap && !created) {
-                copied_.emplace(handle, changes_.size());
+            std::scoped_lock lock(mutex_, views.lock_);
+            for (uint32_t n = 0; n < count; ++n) {
+                auto at = start + uint64_t(n) * 32;
+                auto view = views.lookupLocked(at);
+                writeLocked(at, view ? &*view : nullptr, false);
             }
-            changes_.push_back({handle, *view, created});
         }
         template <class Apply> void drain(Apply apply) {
             // Serialize swapping and applying batches; producers never wait on Metal work.
@@ -427,6 +424,25 @@ class DescriptorViews {
         }
 
       private:
+        void writeLocked(uint64_t handle, const View* view, bool created) {
+            auto end = heaps_.upper_bound(handle);
+            bool heap =
+                end != heaps_.begin() && handle - std::prev(end)->first < std::prev(end)->second;
+            if (heap && !copied_.empty()) {
+                auto pos = copied_.find(handle);
+                if (pos != copied_.end()) {
+                    changes_[pos->second].handle = 0;
+                    copied_.erase(pos);
+                }
+            }
+            if (!view || !view->placed() || view->words[0] < 2 || view->words[0] > 4) {
+                return;
+            }
+            if (heap && !created) {
+                copied_.emplace(handle, changes_.size());
+            }
+            changes_.push_back({handle, *view, created});
+        }
         std::mutex mutex_, drainOrder_;
         std::vector<Update> changes_, scratch_;
         std::map<uint64_t, uint64_t> heaps_;
