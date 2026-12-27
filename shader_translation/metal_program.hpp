@@ -110,7 +110,7 @@ struct FixedRead {
 };
 struct MetalProgram {
     // The encoder and generated MSL must agree on view and format representations.
-    static constexpr bool packedBufferFormats = false, heightOneTextures = false;
+    static constexpr bool packedBufferFormats = true, heightOneTextures = true;
     std::vector<BufferBinding> buffers;
     std::vector<ImageBinding> images;
     std::vector<std::array<uint32_t, 4>> samplers;

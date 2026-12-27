@@ -176,6 +176,55 @@ MetalProgram translated(std::initializer_list<uint32_t> words,
     std::memcpy(p.code.data(), words.begin(), p.code.size());
     return computeProgram(p, buildValues(p.code, false, 8));
 }
+void testImageViewControls() {
+    // s[16:23] is a direct image. Mips follow the last address component,
+    // not the extra Y coordinate used to represent Metal height-one views.
+    auto image = [](uint32_t operation, uint32_t operands = 0x00040400u) {
+        return translated({0xf40c0404, 0xfa000000, operation, operands, 0xbf810000},
+                          {{3, 0, 1, 0, 8, 0}});
+    };
+    auto line = image(0xf0040100);
+    check(line.source.contains("texture2d<float,access::read>") &&
+          line.source.contains("tex0.read(uint2(v[0],0u),v[1])"));
+    auto array = image(0xf0040120);
+    check(array.source.contains("texture2d_array<float,access::read>") &&
+          array.source.contains("tex0.read(uint2(v[0],0u),v[1],v[2])"));
+    auto size = image(0xf0380f20);
+    check(size.imageWords && size.source.contains("tex0.get_array_size()") &&
+          size.source.contains("imageWords[0].w&0x100000u"));
+    auto store = image(0xf0200520, 0x80040400);
+    check(store.source.contains("float(as_type<half2>(v[4])[1])") &&
+          store.source.contains("uint2(v[0],0u),v[1]"));
+    rejects([&] { image(0xf0200020); }, "an image store of no channel");
+    auto volume = image(0xf0000110);
+    if (volume.imageWords) {
+        check(volume.source.contains("imageWords[viewCount+0u].x") &&
+              volume.source.contains("pos.z<bounds.y") &&
+              volume.source.contains("pos.z+=bounds.x"));
+    }
+}
+void testSamplingOperands() {
+    // s[16:23] texture, s[24:27] sampler. v0 is either a packed texel
+    // displacement or the first gradient. Coordinates occupy the next VGPRs.
+    auto sample = [](uint32_t op, uint32_t addr, uint32_t first = 0x7e000281u) {
+        return translated(
+            {0xf40c0404, 0xfa000000, 0xf4080604, 0xfa000020, first, op, addr, 0xbf810000},
+            {{3, 0, 1, 0, 8, 0}});
+    };
+    auto line = sample(0xf09c0100, 0x00c40400);
+    check(line.imageWords && line.source.contains(",0.5f),level(max(0.0f,") &&
+          line.source.contains("imageWords[viewCount+0u].x"));
+    auto offset = sample(0xf0dc0108, 0x00c40400);
+    check(offset.source.contains("int2(1,0)") && offset.source.contains("as_type<float>(v[1])"));
+    rejects([&] { sample(0xf0dc0108, 0x00c40400, 0x7e000288); }, "a sample offset past -8..7");
+    auto grad = sample(0xf08c0108, 0x40c40600);
+    check(grad.source.contains("gradient2d(float2(as_type<float>(v[0])") &&
+          grad.source.contains("min_lod_clamp(float(as_type<half2>(v[5])[0]))"));
+    auto layer = sample(0xf09c1120, 0x00c40400);
+    check(layer.source.contains("/float(tex0.get_width())") &&
+          !layer.source.contains("/float(tex0.get_height())") &&
+          layer.source.contains("toUnsigned(rint(as_type<float>(v[1])))"));
+}
 void testMemoryInputs() {
     // s[10:11] are root constants containing a guest pointer; the first load
     // returns the pointer used by the second. Neither address is a heap index.
@@ -259,6 +308,22 @@ MetalProgram waterfall(std::span<const uint32_t> words, unsigned wave) {
     p.code.resize(words.size_bytes());
     std::memcpy(p.code.data(), words.data(), words.size_bytes());
     return computeProgram(p, buildValues(p.code, wave == 64, 32));
+}
+// emit/lower.rs: the volumetric reduction uses pairs of 32-bit registers.
+// A non-nearest MODE may not be silently treated as round-to-nearest-even.
+void testDoubleSums() {
+    constexpr uint32_t add = 0xd5640005u, inputs = 0x02020701u, convert = 0x7e001f05u,
+                       end = 0xbf810000u;
+    auto sum = waterfall(std::array{add, inputs, convert, end}, 64);
+    check(sum.source.contains("ulong pair=add64bits("));
+    check(sum.source.contains("bits64to32(((ulong(v[6])<<32u)|ulong(v[5])))"));
+    constexpr uint32_t zero = 0xbfa4000cu, nearest = 0xbfa40000u;
+    auto restored = waterfall(std::array{zero, nearest, add, inputs, convert, end}, 64);
+    check(restored.source.contains("ulong pair=add64bits("));
+    rejects([&] { waterfall(std::array{zero, add, inputs, convert, end}, 64); },
+            "a double sum rounded other than to nearest even");
+    rejects([&] { waterfall(std::array{add | 0x8000u, inputs, convert, end}, 64); },
+            "64-bit float output modifiers");
 }
 void testLaneLoads() {
     // resource.rs WATERFALL_FETCHED: each lane fetches the two halves of one
@@ -740,10 +805,13 @@ int main() {
         testDecoder();
         testDescriptorPaths();
         testDescriptorData();
+        testImageViewControls();
+        testSamplingOperands();
         testDescriptorSelection();
         testDescriptorCarry();
         testInferredHeaps();
         testLaneLoads();
+        testDoubleSums();
         testBuiltMemory();
         testImplicitTable();
         testMemoryInputs();
