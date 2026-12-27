@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 if (( $# < 5 )); then
-    echo 'usage: replay_route.sh REFERENCE_CHECKOUT MEASUREMENTS GAME_EXE POST_STORY_ZIP SETTINGS_XML [collect|time|validate|diagnose|probe|candidate|hybrid]' >&2
+    echo 'usage: replay_route.sh REFERENCE_CHECKOUT MEASUREMENTS GAME_EXE POST_STORY_ZIP SETTINGS_XML [collect|time|validate|diagnose|probe|candidate|hybrid|hybrid-play]' >&2
     exit 2
 fi
 ref=$(cd "$1" && pwd -P)
@@ -29,7 +29,7 @@ from zipfile import ZipFile
 import json, math, os, re, shutil, signal, statistics, subprocess, sys
 ref,out,lift,exe,archive,settings=map(lambda s:Path(s).resolve(),sys.argv[1:7]); mode=sys.argv[7]
 if out.is_relative_to(Path.cwd()) or out.is_relative_to(ref): raise SystemExit('Use an out-of-tree measurements folder')
-if mode not in ('collect','time','validate','diagnose','probe','candidate','hybrid'): raise SystemExit('Unknown benchmark mode')
+if mode not in ('collect','time','validate','diagnose','probe','candidate','hybrid','hybrid-play'): raise SystemExit('Unknown benchmark mode')
 profile=Path.home()/'Library/Application Support/martini'
 launcher=Path.home()/'Library/Application Support/BareMetalVI'
 policy='(version 1)(allow default)(deny network-outbound (remote ip "*:*"))(deny file-write* '+' '.join(f'(subpath (param "R{i}"))' for i in range(5))+')'
@@ -306,6 +306,19 @@ elif mode=='candidate':
                    env=dict(os.environ,MARTINI_DISPLAY_ONLY='1'),check=True)
     os.environ['MARTINI_DISPLAY_UNIT']=str(display)
     compare_runs()
+elif mode=='hybrid-play':
+    # Interactive play is opt-in. Keep the copied profile, with any progress,
+    # out of the scratch directory used by the timed route.
+    lift=hybrid_lift()
+    data=out/'play-profile';data.mkdir()
+    restore(data)
+    env=dict(os.environ,BAREMETAL_DATA_DIR=str(data))
+    env.pop('BAREMETAL_KEYS',None)
+    env.pop('BAREMETAL_TRACE_FRAME_TIME',None)
+    print('Hybrid: reference executable, host and GPU; Martini translated DLLs',flush=True)
+    print('Playing from copied save:',data,flush=True)
+    cmd=protect+['/bin/bash',script,'--hardware-rays','--console','series-s','--lifted',lift,exe]
+    raise SystemExit(subprocess.run(cmd,cwd=ref,env=env).returncode)
 elif mode=='hybrid':
     lift=hybrid_lift()
     print('Hybrid: reference executable, host and GPU; Martini translated DLLs',flush=True)
