@@ -3,6 +3,7 @@
 #include "xbox_host/thread_environment.hpp"
 
 #include <array>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -14,13 +15,33 @@ uint32_t error(uint32_t code) {
     ThreadEnvironment::setError(code);
     return 0;
 }
+// WinHTTP copies lossy UTF-16. Each unmatched surrogate consumes exactly one
+// code unit, so offsets into this snapshot still index the guest's original URL.
+std::u16string wide(Text input) {
+    std::u16string result(input);
+    for (size_t i = 0; i < result.size(); ++i) {
+        char16_t unit = result[i];
+        if (unit < 0xd800 || unit > 0xdfff) {
+            continue;
+        }
+        if (unit < 0xdc00 && i + 1 < result.size() && result[i + 1] >= 0xdc00 &&
+            result[i + 1] <= 0xdfff) {
+            ++i;
+        } else {
+            result[i] = 0xfffd;
+        }
+    }
+    return result;
+}
 struct Component {
     char16_t* text;
     uint32_t length, number;
-    bool put(Text part) {
+    bool put(Text part, Text snapshot, const char16_t* original) {
         if (!text) {
             if (length) {
-                text = part.empty() ? nullptr : const_cast<char16_t*>(part.data());
+                text = part.empty()
+                           ? nullptr
+                           : const_cast<char16_t*>(original + (part.data() - snapshot.data()));
                 length = uint32_t(part.size());
             }
             return true;
@@ -30,7 +51,7 @@ struct Component {
             return false;
         }
         if (!part.empty()) {
-            std::memmove(text, part.data(), 2 * part.size());
+            std::memcpy(text, part.data(), sizeof(char16_t) * part.size());
         }
         text[part.size()] = 0;
         length = uint32_t(part.size());
@@ -44,7 +65,8 @@ struct Components {
 static_assert(sizeof(Components) == 104);
 struct Url {
     Text scheme, host, user, password, path, extra;
-    uint32_t type = 0, port = 0;
+    uint32_t type = 0;
+    uint16_t port = 0;
     bool server(Text address) {
         auto colon = address.rfind(u':');
         if (address.starts_with(u'[')) {
@@ -71,16 +93,20 @@ struct Url {
         return parsePort(address.substr(colon + 1));
     }
     bool parsePort(Text digits) {
-        port = 0;
+        if (digits.starts_with(u'+')) {
+            digits.remove_prefix(1);
+        }
+        unsigned value = 0;
         for (auto c : digits) {
             if (c < u'0' || c > u'9') {
                 return false;
             }
-            port = port * 10 + c - u'0';
-            if (port > 65535) {
+            value = value * 10 + c - u'0';
+            if (value > UINT16_MAX) {
                 return false;
             }
         }
+        port = uint16_t(value);
         return !digits.empty();
     }
     bool authority(Text text) {
@@ -128,25 +154,36 @@ struct Url {
         }
         return 0;
     }
-    bool fill(Components& c) const {
-        return c.scheme.put(scheme) && c.host.put(host) && c.user.put(user) &&
-               c.password.put(password) && c.path.put(path) && c.extra.put(extra);
+    bool fill(Components& c, Text snapshot, const char16_t* original) const {
+        return c.scheme.put(scheme, snapshot, original) && c.host.put(host, snapshot, original) &&
+               c.user.put(user, snapshot, original) &&
+               c.password.put(password, snapshot, original) &&
+               c.path.put(path, snapshot, original) && c.extra.put(extra, snapshot, original);
     }
 };
-uint32_t crackUrl(const char16_t* address, uint32_t length, uint32_t, Components* out) {
-    if (!address || !out || out->size != sizeof(*out)) {
+uint32_t crackUrl(const char16_t* address, uint32_t length, uint32_t, void* out) {
+    if (!address || !out) {
         return error(87);
     }
+    Components parts;
+    std::memcpy(&parts.size, out, sizeof(parts.size));
+    if (parts.size != sizeof(parts)) {
+        return error(87);
+    }
+    auto snapshot = wide(length ? Text(address, length) : Text(address));
     Url url;
-    if (auto code = url.parse(length ? Text(address, length) : Text(address))) {
+    if (auto code = url.parse(snapshot)) {
         return error(code);
     }
-    if (!url.fill(*out)) {
-        return error(122);
+    std::memcpy(&parts, out, sizeof(parts));
+    bool filled = url.fill(parts, snapshot, address);
+    if (filled) {
+        parts.scheme.number = url.type;
+        std::memcpy(&parts.host.number, &url.port, sizeof(url.port));
     }
-    out->scheme.number = url.type;
-    std::memcpy(&out->host.number, &url.port, 2);
-    return 1;
+    // Even on failure publish the first short field's required capacity.
+    std::memcpy(out, &parts, sizeof(parts));
+    return filled ? 1 : error(122);
 }
 } // namespace
 class OfflineHttp {
@@ -156,7 +193,10 @@ class OfflineHttp {
         uint64_t callback = 0, context = 0;
         uint32_t flags = 0;
         std::map<uint32_t, std::vector<uint8_t>> options{};
-        std::array<uint32_t, 4> timeouts{};
+        std::array<int32_t, 4> timeouts{0, 60000, 30000, 30000};
+        uint64_t parent = 0;
+        std::u16string server{};
+        uint16_t port = 0;
         std::u16string headers{};
     };
     std::mutex lock_;
@@ -177,7 +217,8 @@ class OfflineHttp {
         }
         return &it->second;
     }
-    static uint64_t create(Kind kind, uint64_t parent = 0, const char16_t* server = nullptr) {
+    static uint64_t create(Kind kind, uint64_t parent = 0, const char16_t* server = nullptr,
+                           uint16_t port = 0) {
         auto& self = current();
         std::scoped_lock lock(self.lock_);
         Object object{kind};
@@ -186,9 +227,14 @@ class OfflineHttp {
             if (!source) {
                 return 0;
             }
-            if (kind == connection && (!server || !*server)) {
-                return error(87);
+            if (kind == connection) {
+                if (!server || !*server) {
+                    return error(87);
+                }
+                object.server = wide(server);
+                object.port = port;
             }
+            object.parent = parent;
             object.callback = source->callback;
             object.context = source->context;
             object.flags = source->flags;
@@ -209,6 +255,14 @@ class OfflineHttp {
         if (context) {
             obj->context = context;
         }
+        if (ThreadEnvironment::currentHost().diagnostic()) {
+            auto connectionIt = self.objects_.find(obj->parent);
+            if (connectionIt != self.objects_.end()) {
+                const auto& endpoint = connectionIt->second;
+                std::fprintf(stderr, "WinHTTP: offline, server length=%zu port=%u\n",
+                             endpoint.server.size(), unsigned(endpoint.port));
+            }
+        }
         return error(12029);
     }
     static uint32_t notSent(uint64_t h) {
@@ -226,11 +280,11 @@ class OfflineHttp {
         if (!data) {
             return error(87);
         }
-        obj->headers.append(!n || n == UINT32_MAX ? Text(data) : Text(data, n));
+        obj->headers.append(wide(!n || n == UINT32_MAX ? Text(data) : Text(data, n)));
         obj->headers += u"\r\n";
         return 1;
     }
-    static uint32_t timeouts(uint64_t h, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+    static uint32_t timeouts(uint64_t h, int32_t a, int32_t b, int32_t c, int32_t d) {
         auto& self = current();
         std::scoped_lock lock(self.lock_);
         auto* obj = self.find(h);
@@ -325,8 +379,9 @@ class OfflineHttp {
             "WinHttpOpen", "iwiiw>i",
             +[](uint64_t, uint32_t, uint64_t, uint64_t, uint32_t) { return create(session); });
         host.bind(
-            "WinHttpConnect", "iihw>i", +[](uint64_t h, const char16_t* name, uint16_t, uint32_t) {
-                return create(connection, h, name);
+            "WinHttpConnect", "iihw>i",
+            +[](uint64_t h, const char16_t* name, uint16_t port, uint32_t) {
+                return create(connection, h, name, port);
             });
         host.bind(
             "WinHttpOpenRequest", "iiiiiiw>i",
@@ -334,10 +389,17 @@ class OfflineHttp {
                 return create(request, h);
             });
         host.bind("WinHttpSendRequest", "iiwiwwi>w", send);
-        for (auto name : {"WinHttpReceiveResponse", "WinHttpQueryDataAvailable", "WinHttpReadData",
-                          "WinHttpWriteData", "WinHttpQueryHeaders"}) {
-            host.bind(name, "i>w", notSent);
-        }
+        auto receive = +[](uint64_t h, uint64_t) { return notSent(h); };
+        auto transfer = +[](uint64_t h, uint64_t, uint32_t, uint64_t) { return notSent(h); };
+        host.bind("WinHttpReceiveResponse", "ii>w", receive);
+        host.bind("WinHttpQueryDataAvailable", "ii>w", receive);
+        host.bind("WinHttpReadData", "iiwi>w", transfer);
+        host.bind("WinHttpWriteData", "iiwi>w", transfer);
+        host.bind(
+            "WinHttpQueryHeaders", "iwiiii>w",
+            +[](uint64_t h, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t) {
+                return notSent(h);
+            });
         host.bind("WinHttpAddRequestHeaders", "iiww>w", headers);
         host.bind("WinHttpSetTimeouts", "iwwww>w", timeouts);
         host.bind("WinHttpSetOption", "iwiw>w", setOption);
