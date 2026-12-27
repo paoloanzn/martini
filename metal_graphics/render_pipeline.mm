@@ -1020,6 +1020,12 @@ const shader::MetalProgram& RenderPipeline::stage(bool fragment) const {
     static const shader::MetalProgram empty{};
     return stages_[fragment] ? stages_[fragment]->program : empty;
 }
+std::span<const id<MTLSamplerState>> RenderPipeline::samplers(bool fragment) const {
+    if (auto& stage = stages_[fragment]) {
+        return stage->samplers;
+    }
+    return {};
+}
 // emit::link: compile the consumer first if the declared mesh signature
 // exceeds Metal's 32 KiB limit. Narrow the producer to the channels actually
 // read, never the packing of the original PARAM or ATTR instructions.
@@ -1159,19 +1165,6 @@ id<MTLRenderPipelineState> RenderPipeline::variant(id<MTLDevice> device,
 }
 void RenderPipeline::bind(id<MTLRenderCommandEncoder> enc, const GraphicsSettings& settings) const {
     auto& p = settings.raster;
-    if (auto& fragment = stages_[1]) {
-        for (size_t i = 0; i < fragment->samplers.size(); i++) {
-            [enc setFragmentSamplerState:fragment->samplers[i] atIndex:i];
-        }
-    }
-    auto& samplers = stages_[0]->samplers;
-    for (size_t i = 0; i < samplers.size(); i++) {
-        if (meshThreads()) {
-            [enc setMeshSamplerState:samplers[i] atIndex:i];
-        } else {
-            [enc setVertexSamplerState:samplers[i] atIndex:i];
-        }
-    }
     [enc setDepthStencilState:depth_];
     [enc setCullMode:MTLCullMode(p[1] ? index(p[1], 3) : 0)];
     [enc setFrontFacingWinding:p[2] ? MTLWindingCounterClockwise : MTLWindingClockwise];

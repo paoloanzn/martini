@@ -55,6 +55,7 @@ class RenderPipeline {
   public:
     unsigned meshThreads() const;
     const shader::MetalProgram& stage(bool fragment) const;
+    std::span<const id<MTLSamplerState>> samplers(bool fragment) const;
     RenderPipeline(id<MTLDevice> device, const Pipeline& pipeline, Events* events, uint64_t frame);
     id<MTLRenderPipelineState> variant(id<MTLDevice> device, const GraphicsSettings& settings,
                                        const RenderVariant& variant, Events* events, uint64_t frame,
@@ -62,6 +63,7 @@ class RenderPipeline {
     bool ready(const RenderVariant& key) const {
         return states_.contains(key);
     }
+    // Fixed state only. Samplers are bindings like any other.
     void bind(id<MTLRenderCommandEncoder> enc, const GraphicsSettings& settings) const;
 };
 struct PipelineJob;

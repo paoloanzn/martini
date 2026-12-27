@@ -1,12 +1,14 @@
 #pragma once
 #include "resource_footprints.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 #ifdef __OBJC__
@@ -132,8 +134,243 @@ struct ClearTarget {
     std::optional<unsigned> twinPlane;
     std::vector<TargetRect> rects;
 #ifdef __OBJC__
+    // The attachment is renderable and no part of it lies outside the clear.
+    bool covers(id<MTLTexture> texture) const;
     bool encode(id<MTLCommandBuffer> command, id<MTLTexture> texture) const;
 #endif
+};
+// The console starts work in order and waits only where the title asks. Giving
+// every draw and dispatch its own Metal encoder instead makes an Apple GPU store
+// and reload whole tiles between two draws, and drain between two dispatches.
+//
+// This decides what may share an encoder. Pending work always runs in the order
+//   compute, one render pass, clears not yet absorbed by a pass
+// so a dispatch may join the compute group ahead of a pass that is still open.
+// D3D12 leaves work between two barriers unordered, except for the attachments
+// of successive draws, which one render pass keeps in order. Everything else
+// that could observe a different order submits the pending work first.
+class PassPlanner {
+  public:
+    using Texture = const void*;
+    using Table = std::unordered_set<Texture>;
+    struct Access {
+        // Named by a descriptor of this work, for reading or writing.
+        std::vector<Texture> textures{};
+        // All that a computed heap index could name. The title must place a
+        // barrier between writing such a texture and reading it this way.
+        std::vector<const Table*> tables{};
+        // The shader writes memory or textures itself.
+        bool stores = false;
+        bool names(Texture texture) const {
+            return std::ranges::find(textures, texture) != textures.end();
+        }
+        bool reaches(Texture texture) const {
+            return std::ranges::any_of(tables, [&](auto* t) { return t->contains(texture); });
+        }
+    };
+    static constexpr size_t depthSlot = 8, stencilSlot = 9;
+    struct Target {
+        Texture view = nullptr, texture = nullptr;
+        bool written = false;
+    };
+    struct Targets {
+        std::array<Target, 10> slots{};
+        // The attachment's full extent is drawn, so its load can clear it.
+        bool whole = false;
+        uint64_t layers = 0, samples = 0;
+        bool holds(Texture texture) const {
+            return std::ranges::find(slots, texture, &Target::texture) != slots.end();
+        }
+        void write(Texture texture) {
+            for (auto& slot : slots) {
+                slot.written |= slot.texture == texture;
+            }
+        }
+        bool matches(const Targets& other) const {
+            return layers == other.layers && samples == other.samples &&
+                   std::ranges::equal(slots, other.slots, {}, &Target::view, &Target::view);
+        }
+    };
+    struct Clear {
+        unsigned id;
+        Texture view, texture;
+        // Bits of depth (1) and stencil (2), or zero for colour.
+        unsigned planes;
+        uint64_t layers;
+        // Covers the whole view, so an attachment load can replace it.
+        bool foldable;
+        uint64_t epoch = 0;
+    };
+    struct Step {
+        // Encode what is pending, then the early clears, then this work.
+        bool submit = false;
+        // A draw starts a new pass. A dispatch waits for the ones before it.
+        bool begin = false;
+        std::vector<unsigned> early{};
+        // Clears that become the load action of the new pass.
+        std::vector<unsigned> folded{};
+        uint64_t oldest = UINT64_MAX;
+    };
+
+  private:
+    struct Pass {
+        Targets targets;
+        // The first draw, and the oldest clear that its load actions absorbed.
+        uint64_t first, oldest;
+        std::array<bool, 10> sampled{};
+        std::vector<const Table*> tables{};
+        bool stores = false;
+    };
+    uint64_t epoch_ = 0;
+    std::optional<Pass> pass_;
+    std::optional<uint64_t> compute_;
+    std::vector<Clear> clears_;
+
+    bool observes(const Access& access, const Clear& clear) const {
+        return access.names(clear.texture) ||
+               (clear.epoch < epoch_ && access.reaches(clear.texture));
+    }
+    // An earlier draw of the pass reads the attachment from memory. Its tiles
+    // may be stored before a neighbouring tile of that draw has run.
+    bool overwritesSampled(const Targets& targets, size_t slot, bool barrier) const {
+        auto& target = targets.slots[slot];
+        if (!target.written || pass_->targets.slots[slot].written) {
+            return false;
+        }
+        auto reaches = [&](auto* table) { return table->contains(target.texture); };
+        return pass_->sampled[slot] || (barrier && std::ranges::any_of(pass_->tables, reaches));
+    }
+    bool joins(const Targets& targets, const Access& access) const {
+        if (!pass_ || !targets.matches(pass_->targets)) {
+            return false;
+        }
+        if (pass_->first < epoch_ && (access.stores || pass_->stores)) {
+            return false;
+        }
+        bool barrier = pass_->oldest < epoch_;
+        for (size_t i = 0; i < targets.slots.size(); ++i) {
+            auto& drawn = pass_->targets.slots[i];
+            bool reads = access.names(drawn.texture) || (barrier && access.reaches(drawn.texture));
+            if ((drawn.written && reads) || overwritesSampled(targets, i, barrier)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    static bool folds(const Clear& clear, const Targets& targets) {
+        auto same = [&](size_t slot) { return targets.slots[slot].view == clear.view; };
+        if (!clear.foldable || !targets.whole || clear.layers != targets.layers) {
+            return false;
+        }
+        if (clear.planes) {
+            return (!(clear.planes & 1) || same(depthSlot)) &&
+                   (!(clear.planes & 2) || same(stencilSlot));
+        }
+        return std::ranges::count(targets.slots, clear.view, &Target::view) == 1 &&
+               !same(depthSlot);
+    }
+    // Clears of one texture stay in order. They become load actions together
+    // or not at all, because a pass cannot start with one and end with another.
+    void settle(Step& step, Targets* targets, const Access& access) {
+        std::vector<Clear> kept;
+        for (auto& clear : clears_) {
+            bool drawn = targets && targets->holds(clear.texture);
+            if (!drawn && !observes(access, clear)) {
+                kept.push_back(clear);
+                continue;
+            }
+            bool fold =
+                drawn && !observes(access, clear) && std::ranges::all_of(clears_, [&](auto& other) {
+                    return other.texture != clear.texture || folds(other, *targets);
+                });
+            (fold ? step.folded : step.early).push_back(clear.id);
+            if (fold) {
+                step.oldest = std::min(step.oldest, clear.epoch);
+                targets->write(clear.texture);
+            }
+        }
+        clears_ = std::move(kept);
+    }
+    bool touches(const Targets* targets, const Access& access) const {
+        return std::ranges::any_of(clears_, [&](auto& clear) {
+            return (targets && targets->holds(clear.texture)) || observes(access, clear);
+        });
+    }
+    void add(const Targets& targets, const Access& access) {
+        for (size_t i = 0; i < targets.slots.size(); ++i) {
+            auto& slot = targets.slots[i];
+            pass_->targets.slots[i].written |= slot.written;
+            pass_->sampled[i] = pass_->sampled[i] || (slot.texture && access.names(slot.texture));
+        }
+        pass_->stores |= access.stores;
+        for (auto* table : access.tables) {
+            if (std::ranges::find(pass_->tables, table) == pass_->tables.end()) {
+                pass_->tables.push_back(table);
+            }
+        }
+    }
+    // Without a barrier since the pass began, no draw in it can depend on this
+    // dispatch, or the reverse. Textures named outright are checked regardless.
+    bool precedesPass(const Access& access) const {
+        if (!pass_) {
+            return true;
+        }
+        return pass_->oldest == epoch_ && std::ranges::none_of(access.textures, [&](auto t) {
+                   return pass_->targets.holds(t);
+               });
+    }
+
+  public:
+    void barrier() {
+        ++epoch_;
+    }
+    bool pending() const {
+        return pass_ || compute_;
+    }
+    Step draw(const Targets& targets, const Access& access) {
+        Step step;
+        if (touches(&targets, access) || !joins(targets, access)) {
+            auto drawn = targets;
+            settle(step, &drawn, access);
+            step.begin = true;
+            step.submit = pass_ || (compute_ && !step.early.empty());
+            if (step.submit) {
+                compute_.reset();
+            }
+            pass_ = Pass{drawn, epoch_, std::min(epoch_, step.oldest)};
+        }
+        add(targets, access);
+        return step;
+    }
+    Step dispatch(const Access& access) {
+        Step step;
+        if (touches(nullptr, access) || !precedesPass(access)) {
+            settle(step, nullptr, access);
+            step.submit = pending();
+            submitted();
+        }
+        step.begin = compute_ && *compute_ < epoch_;
+        compute_ = epoch_;
+        return step;
+    }
+    void clear(Clear clear) {
+        clear.epoch = epoch_;
+        clears_.push_back(clear);
+    }
+    // Pending compute and draws were encoded. Clears may still wait.
+    void submitted() {
+        pass_.reset();
+        compute_.reset();
+    }
+    // Something outside the planner is about to look at the textures.
+    std::vector<unsigned> takeClears() {
+        std::vector<unsigned> ids;
+        for (auto& clear : clears_) {
+            ids.push_back(clear.id);
+        }
+        clears_.clear();
+        return ids;
+    }
 };
 #ifdef __OBJC__
 MTLPixelFormat pixelFormat(uint32_t format);
