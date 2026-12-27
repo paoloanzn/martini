@@ -126,6 +126,13 @@ uint64_t number(std::string_view name) {
     auto result = std::from_chars(name.data() + 1, end, value);
     return result.ec == std::errc{} && result.ptr == end ? value : 0;
 }
+void readFile(const fs::path& path, std::span<uint8_t> data) {
+    std::ifstream input(path, std::ios::binary);
+    input.exceptions(std::ios::badbit | std::ios::failbit);
+    if (!data.empty()) {
+        input.read(reinterpret_cast<char*>(data.data()), data.size());
+    }
+}
 std::vector<uint8_t> bytes(const fs::path& path, uint64_t limit) {
     if (!fs::is_regular_file(fs::symlink_status(path))) {
         throw SaveStatus::denied;
@@ -135,11 +142,7 @@ std::vector<uint8_t> bytes(const fs::path& path, uint64_t limit) {
         throw SaveStatus::denied;
     }
     std::vector<uint8_t> data(size);
-    std::ifstream input(path, std::ios::binary);
-    input.exceptions(std::ios::badbit | std::ios::failbit);
-    if (size) {
-        input.read(reinterpret_cast<char*>(data.data()), size);
-    }
+    readFile(path, data);
     return data;
 }
 std::string field(std::span<const uint8_t>& rest) {
@@ -263,12 +266,10 @@ size_t bytesNeeded(const Version& v, std::span<const size_t> indices) {
     }
     return needed;
 }
-void copyBlobs(const Version& v, std::span<const size_t> indices, std::span<uint8_t> out,
-               uint64_t base) {
+// Build the whole reply before touching guest memory. Async replies retain relative offsets.
+std::vector<uint8_t> layout(const Version& v, std::span<const size_t> indices, uint64_t base) {
+    std::vector<uint8_t> out(bytesNeeded(v, indices));
     size_t cursor = indices.size() * sizeof(Record);
-    if (out.size() < bytesNeeded(v, indices)) {
-        throw SaveStatus::bufferSmall;
-    }
     size_t entry = 0;
     for (auto index : indices) {
         const auto& [name, size] = v.slot.blobs[index];
@@ -278,15 +279,10 @@ void copyBlobs(const Version& v, std::span<const size_t> indices, std::span<uint
         entry += sizeof(record);
         std::memcpy(out.data() + cursor, name.c_str(), name.size() + 1);
         cursor += name.size() + 1;
-        auto data = bytes(v.file(index), size);
-        if (data.size() != size) {
-            throw SaveStatus::denied;
-        }
-        if (size) {
-            std::memcpy(out.data() + cursor, data.data(), size);
-            cursor += size;
-        }
+        readFile(v.file(index), std::span(out).subspan(cursor, size));
+        cursor += size;
     }
+    return out;
 }
 SaveStatus guarded(auto operation) {
     try {
@@ -576,10 +572,11 @@ SaveStatus GameSaves::read(std::string_view name, const char* const* requested, 
             throw SaveStatus::missing;
         }
         auto indices = selection(v->slot, requested, count);
-        if (!buffer.data()) {
+        auto reply = layout(*v, indices, reinterpret_cast<uint64_t>(buffer.data()));
+        if (!buffer.data() || buffer.size() < reply.size()) {
             throw SaveStatus::bufferSmall;
         }
-        copyBlobs(*v, indices, buffer, reinterpret_cast<uint64_t>(buffer.data()));
+        std::ranges::copy(reply, buffer.begin());
         count = indices.size();
     });
 }
@@ -591,8 +588,7 @@ SaveStatus GameSaves::snapshot(std::string_view name, const char* const* request
             throw SaveStatus::missing;
         }
         auto indices = selection(v->slot, requested, count);
-        data.resize(bytesNeeded(*v, indices));
-        copyBlobs(*v, indices, data, 0);
+        data = layout(*v, indices, 0);
     });
 }
 SaveStatus GameSaves::erase(std::string_view name) {

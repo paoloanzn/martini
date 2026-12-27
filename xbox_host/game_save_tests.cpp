@@ -1059,6 +1059,9 @@ void testSaveEnumeration() {
           "prefix enumeration reads only the selected container");
 }
 void testSaveNames() {
+    check(GameSaves::text("é\xe2\x82X") == "é\xef\xbf\xbdX" &&
+              GameSaves::text("\xf0\x9f\x8e\xae") == "\xf0\x9f\x8e\xae",
+          "lossy guest UTF-8");
     for (auto bad : {"a b", "", "a/", "a.", "a..b", "a.b/c", "a-b/c"}) {
         check(!GameSaves::valid(bad), "invalid container accepted");
     }
@@ -1080,6 +1083,26 @@ void testSaveNames() {
     uint32_t count = 1;
     check(store.read("Profile/Slot_1", nullName, count, {}) == SaveStatus::missing,
           "null blob name means empty name");
+}
+void testSaveReadFailure() {
+    Workspace tmp;
+    GameSaves store(tmp.dir, "");
+    check(store.update("Slot", {}, {{"a", Bytes{1}}, {"b", Bytes{2}}}) == SaveStatus::ok,
+          "seed read failure");
+    auto root = tmp.dir / "saves/0009000000000001/default";
+    auto last = fs::directory_iterator(root)->path() / "v1/1";
+    fs::permissions(last, fs::perms::none);
+    if (access(last.c_str(), R_OK) == 0) {
+        return; // A privileged test runner can still read a mode-000 file.
+    }
+    uint32_t count = 7;
+    Bytes layout(54, 0xaa);
+    check(store.read("Slot", nullptr, count, layout) == SaveStatus::denied && count == 7 &&
+              layout == Bytes(54, 0xaa),
+          "failed reads cannot partially fill the guest buffer");
+    Bytes snapshot;
+    check(store.snapshot("Slot", nullptr, 0, snapshot) == SaveStatus::denied && snapshot.empty(),
+          "failed async read has no result data");
 }
 void testSaveQuota() {
     Workspace tmp;
@@ -1246,6 +1269,7 @@ int main(int argc, char** argv) {
         if (argc == 1) {
             testSaveNames();
             testSaveEnumeration();
+            testSaveReadFailure();
             testSaveQuota();
             testLegacySaves();
             testInterruptedCommit();
