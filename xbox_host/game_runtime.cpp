@@ -808,8 +808,9 @@ void GameRuntime::userServices() {
         });
     m[24] = networkMethods_[9];
     m[25] = host_.method(
-        "iiiiii>w", +[](Area* a, AsyncBlock* b, uint64_t, uint64_t, uint64_t, uint64_t) {
-            return a->owner->finish(b, Operation::token, 0, nullptr);
+        "iiiiii>w", +[](Area* a, AsyncBlock* b, size_t size, uint8_t* out, uint64_t, size_t*) {
+            // Offline requests complete with an error; leave result and length untouched.
+            return a->owner->finish(b, Operation::token, size, out);
         });
 }
 GameRuntime::GameRuntime(Host& host, const std::filesystem::path& title)

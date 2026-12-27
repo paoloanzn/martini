@@ -265,6 +265,61 @@ void testUser() {
               api.method(24, {ptr(block), ptr(&n)}) == 0x89245111 && n == 7,
           "offline token");
 }
+void testUserInterfaces() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    constexpr uint64_t provider[] = {0x476391f901acd177, 0xe032ce55bbcc8ea3},
+                       iid[] = {0x4d8218dceb9bf948, 0xc0c409a8e040ccbb},
+                       tag[] = {0x4a947676cef4fac0, 0x745bebf9434c19a1};
+    auto open = [&](auto& source, auto& target) {
+        check(!api.host.invoke(0x2500, std::array{ptr(source), ptr(target), ptr(&api.area)})
+                   .value()
+                   .r[0],
+              "user provider");
+    };
+    open(provider, iid);
+    uint64_t user = 0, local = 0, copy = 0, block[7]{}, length = 17, token = 0;
+    check(!api.method(7, {0, ptr(block)}) && !api.method(8, {ptr(block), ptr(&user)}) && user,
+          "default user");
+    check(!api.method(9, {user, ptr(&local)}) && local == 1 &&
+              !api.method(10, {local, ptr(&copy)}) && !api.method(5, {user, copy}) &&
+              api.method(5, {user, 0}) == 1,
+          "local user");
+    uint32_t detail = 1;
+    uint8_t flag = 1;
+    check(!api.method(13, {user, ptr(&flag)}) && !flag && !api.method(14, {user, ptr(&detail)}) &&
+              !detail && !api.method(19, {user, ptr(&detail)}) && detail == 3,
+          "signed-in adult");
+    check(!api.method(20, {user, 0, 1, ptr(&flag), ptr(&detail)}) && flag == 1 && !detail &&
+              !api.method(21, {user, 0, 1, ptr(block)}) && !api.method(22, {ptr(block)}),
+          "local privilege");
+    check(!api.method(23, {user, 0, 0, 0, 0, 0, 0, 0, ptr(block)}) &&
+              api.method(25, {ptr(block), 8, ptr(&copy), 0, ptr(&length)}) == 0x89245111 &&
+              copy == user && length == 17,
+          "no offline token result");
+    check(!api.method(33, {0, 0, 1, ptr(&token)}) && token && api.method(34, {token, 1}),
+          "change event");
+    auto components = [&](unsigned slot) {
+        for (auto part : {0u, 1u, 2u, 3u}) {
+            char name[7]{};
+            check(!api.method(slot, {user, part, sizeof name, ptr(name), ptr(&length)}) &&
+                      std::string_view(name) == (part == 2 ? "" : "Player") &&
+                      length == std::strlen(name) + 1,
+                  "gamertag component");
+        }
+    };
+    components(15);
+    open(provider, tag);
+    components(3);
+    constexpr uint64_t devices[] = {0x45ab10dc7d824997, 0xf10b7c763727b786},
+                       deviceIid[] = {0x4fdfe7e10cc6a956, 0xc8eb49a65d9d4193};
+    open(devices, deviceIid);
+    copy = 0;
+    check(api.method(3, {0, ptr(&copy)}) == 0x89245104 && !copy, "unassociated device");
+    check(!api.method(4, {0, 0, 1, ptr(&copy)}) && copy && copy != token &&
+              api.method(5, {copy, 0}),
+          "device association event");
+}
 void testOfflineCatalog() {
     Workspace tmp;
     SaveInterface api(tmp.dir, "");
@@ -786,6 +841,7 @@ int main(int argc, char** argv) {
             testNetwork();
             testNetworkSubscriptions();
             testUser();
+            testUserInterfaces();
             testTaskQueues();
             testStorageMount();
             testStorageLetters();
