@@ -1005,6 +1005,82 @@ void testSaveReadResults() {
               api.method(22, {block, 0, 0, 0}) == uint32_t(SaveStatus::missing),
           "read error precedence");
 }
+void testSaveEnumeration() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    GameSaves store(tmp.dir, "");
+    for (auto name : {"save", "SAVE/CON.x", "Save", "Player"}) {
+        check(store.update(name, "label", {{"header", Bytes{1}}, {"data", Bytes{2, 3}}}) ==
+                  SaveStatus::ok,
+              "case-sensitive slot creation");
+    }
+    struct Seen {
+        SaveInterface& api;
+        std::vector<std::string> names;
+        bool correct = true;
+    } seen{api, {}};
+    auto callback = api.host.method(
+        "ii>w", +[](const uint64_t* info, Seen* result) {
+            auto name = reinterpret_cast<const char*>(info[0]);
+            auto display = reinterpret_cast<const char*>(info[1]);
+            result->names.emplace_back(name);
+            uint64_t slot = 0;
+            auto opened = result->api.method(16, {result->api.provider, ptr(name), ptr(&slot)});
+            result->correct &= !opened && slot && std::string_view(display) == "label" &&
+                               uint32_t(info[2]) == 2 && info[3] == 3 && info[4] &&
+                               !uint8_t(info[5]);
+            result->api.method(17, {slot});
+            return 1u;
+        });
+    check(!api.method(14, {api.provider, ptr(&seen), callback}) && seen.correct &&
+              seen.names == std::vector<std::string>{"Player", "SAVE/CON.x", "Save", "save"},
+          "four offline slots in order and reentrant callbacks");
+    seen.names.clear();
+    check(!api.method(13, {api.provider, ptr("absent"), ptr(&seen), callback}) &&
+              seen.names.empty(),
+          "absent container has no callback");
+    check(!api.method(13, {api.provider, ptr("save"), ptr(&seen), callback}) &&
+              seen.names == std::vector<std::string>{"save"},
+          "container exact match");
+    auto stop = api.host.method(
+        "ii>w", +[](uint64_t, unsigned* calls) {
+            ++*calls;
+            return 0x100u;
+        });
+    unsigned calls = 0;
+    check(!api.method(14, {api.provider, ptr(&calls), stop}) && calls == 1, "stop on low byte");
+    auto slot = api.open("Player");
+    check(!api.method(19, {slot, 0, ptr(&calls), stop}) && calls == 2, "stop blob enumeration");
+    auto root = tmp.dir / "saves/0009000000000001/default";
+    fs::create_directory(root / "Unrelated");
+    uint64_t summary[2] = {};
+    check(!api.method(19, {slot, ptr("he"), ptr(summary), api.host.address(0x2540)}) &&
+              summary[0] == 1 && summary[1] == 1 && fs::is_directory(root / "Unrelated"),
+          "prefix enumeration reads only the selected container");
+}
+void testSaveNames() {
+    for (auto bad : {"a b", "", "a/", "a.", "a..b", "a.b/c", "a-b/c"}) {
+        check(!GameSaves::valid(bad), "invalid container accepted");
+    }
+    check(GameSaves::valid(std::string(256, 'x')) && !GameSaves::valid(std::string(257, 'x')),
+          "container name length");
+    Workspace tmp;
+    GameSaves store(tmp.dir, "");
+    SaveChanges changes{{"A", Bytes{1}},
+                        {"a", Bytes{2}},
+                        {"CON", Bytes{3}},
+                        {"nul.txt", Bytes{4}},
+                        {"x/y:z*?\"<>|", Bytes{5}},
+                        {std::string(300, 'n'), Bytes{6}},
+                        {"end. ", Bytes{7}}};
+    check(store.update("Profile/Slot_1", {}, changes) == SaveStatus::ok &&
+              readBack(store, store.list().at(0)) == changes,
+          "exact blob names");
+    const char* nullName[] = {nullptr};
+    uint32_t count = 1;
+    check(store.read("Profile/Slot_1", nullName, count, {}) == SaveStatus::missing,
+          "null blob name means empty name");
+}
 void testSaveQuota() {
     Workspace tmp;
     GameSaves store(tmp.dir, "");
@@ -1168,6 +1244,8 @@ void testCopies(const fs::path& title, std::string_view config) {
 int main(int argc, char** argv) {
     try {
         if (argc == 1) {
+            testSaveNames();
+            testSaveEnumeration();
             testSaveQuota();
             testLegacySaves();
             testInterruptedCommit();

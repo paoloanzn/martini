@@ -31,6 +31,8 @@ class GameSaves {
   public:
     explicit GameSaves(const std::filesystem::path& title, std::string_view config);
     static bool valid(std::string_view name);
+    static std::string text(const char* value);
+    std::optional<SlotInfo> info(std::string_view name) const;
     std::vector<SlotInfo> list() const;
     uint64_t remaining() const;
     // Null requested list means all blobs. An empty non-null list means none.

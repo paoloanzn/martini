@@ -86,6 +86,8 @@ class GameRuntime {
     uint32_t complete(AsyncBlock* block, Result result);
     uint32_t finish(AsyncBlock* block, Operation op, size_t size, uint8_t* out,
                     uint32_t* count = nullptr);
+    std::optional<Slot> saveSlot(uint64_t handle);
+    std::shared_ptr<GameSaves> saveProvider(uint64_t handle);
     void enumerationMethods();
     uint32_t reportSlots(uint64_t provider, const char* name, uint64_t context, uint64_t callback);
     uint32_t reportBlobs(uint64_t container, const char* prefix, uint64_t context,

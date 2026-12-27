@@ -973,6 +973,19 @@ void GameRuntime::asyncMethods() {
         "XAsyncGetResultSize", "ii>w",
         +[](AsyncBlock* block, uint64_t* size) { return current().asyncSize(block, size); });
 }
+// Copy handles under the runtime lock. File I/O and guest callbacks only need the retained store.
+std::optional<GameRuntime::Slot> GameRuntime::saveSlot(uint64_t handle) {
+    std::lock_guard lock(lock_);
+    if (auto slot = slots_.find(handle); slot != slots_.end()) {
+        return slot->second;
+    }
+    return {};
+}
+std::shared_ptr<GameSaves> GameRuntime::saveProvider(uint64_t handle) {
+    std::lock_guard lock(lock_);
+    auto store = providers_.find(handle);
+    return store == providers_.end() ? nullptr : store->second;
+}
 void GameRuntime::enumerationMethods() {
     methods_[13] = host_.method(
         "iiiii>w",
@@ -1003,17 +1016,12 @@ uint32_t GameRuntime::reportSlots(uint64_t provider, const char* name, uint64_t 
         uint64_t sync;
     };
     static_assert(sizeof(Info) == 48);
-    std::shared_ptr<GameSaves> store;
-    {
-        std::lock_guard lock(lock_);
-        auto it = providers_.find(provider);
-        if (!callback || it == providers_.end()) {
-            return invalid;
-        }
-        if (name && !GameSaves::valid(name)) {
-            return uint32_t(SaveStatus::invalidName);
-        }
-        store = it->second;
+    auto store = saveProvider(provider);
+    if (!callback || !store) {
+        return invalid;
+    }
+    if (name && !GameSaves::valid(name)) {
+        return uint32_t(SaveStatus::invalidName);
     }
     // Guest callbacks may synchronously request another slot. Do not retain locks across them.
     auto slots = store->list();
@@ -1025,6 +1033,8 @@ uint32_t GameRuntime::reportSlots(uint64_t provider, const char* name, uint64_t 
         if (name && slot.name != name) {
             continue;
         }
+        std::erase(slot.name, '\0');
+        std::erase(slot.display, '\0');
         Info info{slot.name.c_str(),
                   slot.display.c_str(),
                   uint32_t(slot.blobs.size()),
@@ -1049,24 +1059,21 @@ uint32_t GameRuntime::reportBlobs(uint64_t handle, const char* prefix, uint64_t 
         const char* name;
         uint32_t size, padding;
     };
-    Slot selected;
-    {
-        std::lock_guard lock(lock_);
-        auto it = slots_.find(handle);
-        if (!callback || it == slots_.end()) {
-            return invalid;
-        }
-        selected = it->second;
+    static_assert(sizeof(Info) == 16);
+    auto selected = saveSlot(handle);
+    if (!callback || !selected) {
+        return invalid;
     }
-    auto slots = selected.store->list();
-    auto it = std::ranges::find(slots, selected.name, &SlotInfo::name);
-    if (it == slots.end()) {
+    auto slot = selected->store->info(selected->name);
+    if (!slot) {
         return 0;
     }
-    for (auto& [name, size] : it->blobs) {
-        if (!name.starts_with(prefix)) {
+    auto filter = GameSaves::text(prefix);
+    for (auto& [name, size] : slot->blobs) {
+        if (!name.starts_with(filter)) {
             continue;
         }
+        std::erase(name, '\0');
         Info info{name.c_str(), size, 0};
         auto result =
             host_.invokeAddress(callback, std::array{reinterpret_cast<uint64_t>(&info), context});
@@ -1087,12 +1094,8 @@ void GameRuntime::bindDeletion() {
             }
             auto& self = *area->owner;
             Result result{Operation::erase, SaveStatus::invalidArgument, {}};
-            {
-                std::lock_guard guard(self.lock_);
-                auto iter = self.providers_.find(provider);
-                if (name && iter != self.providers_.end()) {
-                    result.status = iter->second->erase(name);
-                }
+            if (auto store = self.saveProvider(provider); store && name) {
+                result.status = store->erase(name);
             }
             return self.complete(block, std::move(result));
         });
@@ -1115,7 +1118,7 @@ void GameRuntime::providerMethods() {
             }
             if (!self.title_.empty()) {
                 try {
-                    auto store = std::make_shared<GameSaves>(self.title_, config ? config : "");
+                    auto store = std::make_shared<GameSaves>(self.title_, GameSaves::text(config));
                     std::lock_guard lock(self.lock_);
                     auto handle = self.next_++;
                     self.providers_.emplace(handle, std::move(store));
@@ -1145,12 +1148,9 @@ void GameRuntime::quotaMethods() {
         "iii>w", +[](Area* area, uint64_t handle, AsyncBlock* block) {
             auto& self = *area->owner;
             Result result{Operation::quota, SaveStatus::invalidArgument, {}};
-            {
-                std::lock_guard lock(self.lock_);
-                if (auto it = self.providers_.find(handle); it != self.providers_.end()) {
-                    result.status = SaveStatus::ok;
-                    result.data = word(it->second->remaining());
-                }
+            if (auto store = self.saveProvider(handle)) {
+                result.status = SaveStatus::ok;
+                result.data = word(store->remaining());
             }
             return self.complete(block, std::move(result));
         });
@@ -1163,11 +1163,14 @@ void GameRuntime::quotaMethods() {
             auto& self = *area->owner;
             std::lock_guard lock(self.lock_);
             auto it = self.providers_.find(handle);
-            if (!out || !name || it == self.providers_.end()) {
+            if (!name || it == self.providers_.end()) {
                 return invalid;
             }
             if (!GameSaves::valid(name)) {
                 return uint32_t(SaveStatus::invalidName);
+            }
+            if (!out) {
+                return invalid;
             }
             *out = self.next_++;
             self.slots_.emplace(*out, Slot{it->second, name});
@@ -1197,17 +1200,15 @@ void GameRuntime::readMethods() {
         "iiiiii>w", +[](Area* area, uint64_t handle, const char* const* names, uint32_t* count,
                         size_t size, uint8_t* out) {
             auto& self = *area->owner;
-            std::lock_guard lock(self.lock_);
-            auto it = self.slots_.find(handle);
-            if (it == self.slots_.end()) {
+            auto slot = self.saveSlot(handle);
+            if (!slot) {
                 return invalid;
             }
-            auto& slot = it->second;
             uint32_t returned = 0;
             if (count) {
                 std::memcpy(&returned, count, sizeof(returned));
             }
-            auto status = slot.store->read(slot.name, names, returned, {out, out ? size : 0});
+            auto status = slot->store->read(slot->name, names, returned, {out, out ? size : 0});
             if (self.host_.diagnostic()) {
                 std::fprintf(stderr, "XGameSave: read count=%u capacity=%zu status=%08x\n",
                              returned, size, uint32_t(status));
@@ -1219,16 +1220,11 @@ void GameRuntime::readMethods() {
                        AsyncBlock* block) {
             auto& self = *area->owner;
             Result result{Operation::read, SaveStatus::invalidArgument, {}};
-            {
-                std::lock_guard lock(self.lock_);
-                auto it = self.slots_.find(handle);
-                if (it != self.slots_.end()) {
-                    auto& slot = it->second;
-                    result.status = slot.store->snapshot(slot.name, names, count, result.data);
-                    if (self.host_.diagnostic()) {
-                        std::fprintf(stderr, "XGameSave: snapshot bytes=%zu status=%08x\n",
-                                     result.data.size(), uint32_t(result.status));
-                    }
+            if (auto slot = self.saveSlot(handle)) {
+                result.status = slot->store->snapshot(slot->name, names, count, result.data);
+                if (self.host_.diagnostic()) {
+                    std::fprintf(stderr, "XGameSave: snapshot bytes=%zu status=%08x\n",
+                                 result.data.size(), uint32_t(result.status));
                 }
             }
             return self.complete(block, std::move(result));
@@ -1251,7 +1247,7 @@ void GameRuntime::writeMethods() {
             }
             Update update{slot->second, {}, {}};
             if (display) {
-                update.display = display;
+                update.display = GameSaves::text(display);
             }
             *out = self.next_++;
             self.updates_.emplace(*out, std::move(update));
@@ -1274,7 +1270,7 @@ void GameRuntime::writeMethods() {
             if (size > 16ULL << 20) {
                 return uint32_t(SaveStatus::updateTooBig);
             }
-            auto& bytes = it->second.changes[name].emplace();
+            auto& bytes = it->second.changes[GameSaves::text(name)].emplace();
             if (size) {
                 bytes.assign(data, data + size);
             }
@@ -1291,7 +1287,7 @@ void GameRuntime::submitMethods() {
             if (!name || !*name || it == self.updates_.end()) {
                 return invalid;
             }
-            it->second.changes[name] = std::nullopt;
+            it->second.changes[GameSaves::text(name)] = std::nullopt;
             return 0u;
         });
     methods_[28] = host_.method(

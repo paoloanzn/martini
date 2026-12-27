@@ -246,7 +246,7 @@ std::vector<size_t> selection(const SlotInfo& slot, const char* const* names, ui
     }
     std::vector<size_t> indices;
     for (uint32_t i = 0; i < count; ++i) {
-        auto match = std::ranges::find(slot.blobs, std::string_view(names[i] ? names[i] : ""),
+        auto match = std::ranges::find(slot.blobs, GameSaves::text(names[i]),
                                        [](auto& blob) -> const auto& { return blob.first; });
         if (match == slot.blobs.end()) {
             throw SaveStatus::missing;
@@ -530,6 +530,31 @@ bool GameSaves::valid(std::string_view name) {
     auto inFile = [](char c) { return plain(c) || c == '.' || c == '-'; };
     return name.size() <= 256 && !file.empty() && !file.ends_with('.') && !file.contains("..") &&
            std::ranges::all_of(name.substr(0, at), inPath) && std::ranges::all_of(file, inFile);
+}
+std::string GameSaves::text(const char* value) {
+    std::string_view rest(value ? value : "");
+    const char* start = rest.data();
+    std::string result;
+    while (!rest.empty()) {
+        auto first = rest.data();
+        if (!nextUtf8(rest)) {
+            result.append(start, first);
+            result += "\xef\xbf\xbd";
+            start = rest.data();
+        }
+    }
+    result.append(start, rest.data());
+    return result;
+}
+std::optional<SlotInfo> GameSaves::info(std::string_view name) const {
+    std::optional<SlotInfo> slot;
+    guarded([&] {
+        auto v = current(root_ / folder(name));
+        if (v && v->slot.name == name) {
+            slot = std::move(v->slot);
+        }
+    });
+    return slot;
 }
 std::vector<SlotInfo> GameSaves::list() const {
     std::lock_guard lock(accessLock);
