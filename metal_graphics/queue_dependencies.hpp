@@ -5,9 +5,11 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 namespace martini::xbox {
 struct MemoryPoint {
@@ -41,6 +43,9 @@ class QueueDependencies {
 
   private:
     Pumped pumped_;
+    using Backlog = std::shared_ptr<std::atomic_uint64_t>;
+    std::unordered_map<uintptr_t, Backlog> outstanding_;
+    Backlog backlog(id<MTLCommandQueue> queue);
     std::function<uint64_t()> counter_;
     struct Pending {
         id<MTLSharedEvent> event;
