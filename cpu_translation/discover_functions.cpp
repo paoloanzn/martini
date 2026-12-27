@@ -364,7 +364,9 @@ struct Search {
         Switches switches;
         Instruction ins;
         auto pc = start, reach = start;
-        while (pc < end && ins.decode(bytes)) {
+        // Match the reference's cap on switches reached through earlier cases.
+        unsigned extensions = 0;
+        while (pc < end && extensions < 8 && ins.decode(bytes)) {
             switches.track(image, ins, pc);
             switches.targets(image, ins, start, limit,
                              [&](uint32_t t) { reach = std::max(reach, t + 1); });
@@ -372,6 +374,7 @@ struct Search {
             bytes = bytes.subspan(ins.op.length);
             if (pc == end && reach > end) {
                 end = walk(start, limit, false, reach).end;
+                ++extensions;
             }
         }
         return end;
@@ -403,7 +406,7 @@ struct Search {
                 found.push_back({t, end});
             }
         }
-        std::ranges::sort(found, {}, &Function::begin);
+        std::ranges::stable_sort(found, {}, &Function::begin);
         auto duplicate = std::ranges::unique(found, {}, &Function::begin);
         found.erase(duplicate.begin(), duplicate.end());
     }
