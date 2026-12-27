@@ -149,6 +149,39 @@ using ClearWords = std::array<uint32_t, 4>;
 using ClearColor = std::array<double, 4>;
 std::optional<uint8_t> clearByte(unsigned typedFormat, const ClearWords& words, bool fp);
 std::optional<ClearColor> clearColorBits(unsigned format, const ClearWords& words, bool fp);
+#ifdef __OBJC__
+// A residency set does not expose indirect accesses to Metal's implicit
+// hazard tracking. Chain encoders, or join the preceding barrier wave.
+class EncoderOrder {
+    id<MTLDevice> device_;
+    id<MTLFence> single_ = nil;
+    bool started_ = false;
+    std::vector<id<MTLFence>> previous_, current_;
+
+  public:
+    explicit EncoderOrder(id<MTLDevice> device);
+    void barrier();
+    void wait(auto encoder) const {
+        if (started_) {
+            [encoder waitForFence:single_];
+        }
+        for (auto fence : previous_) {
+            [encoder waitForFence:fence];
+        }
+    }
+    void finish(auto encoder) {
+        if (auto fence = next()) {
+            [encoder updateFence:fence];
+        }
+        [encoder endEncoding];
+    }
+    void wait(id<MTLRenderCommandEncoder> encoder) const;
+    void finish(id<MTLRenderCommandEncoder> encoder);
+
+  private:
+    id<MTLFence> next();
+};
+#endif
 struct ClearTarget {
     Attachment view;
     std::array<double, 4> color{};
@@ -159,7 +192,7 @@ struct ClearTarget {
     std::optional<unsigned> twinPlane;
     std::vector<TargetRect> rects;
 #ifdef __OBJC__
-    bool encode(id<MTLCommandBuffer> command, id<MTLTexture> texture) const;
+    bool encode(id<MTLCommandBuffer> command, id<MTLTexture> texture, EncoderOrder& order) const;
 #endif
 };
 #ifdef __OBJC__

@@ -470,6 +470,19 @@ struct GuestLaunch {
         });
         auto game = run.get_future();
         xbox::TranslatedWorker worker([&run] { run(); });
+        id passKey = nil;
+        if (std::getenv("BAREMETAL_TRACE_PASSES_KEY")) {
+            passKey = [NSEvent
+                addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                             handler:^NSEvent*(NSEvent* event) {
+                                                 if (event.window == window &&
+                                                     event.keyCode == 101 && !event.isARepeat) {
+                                                     display->passKey.store(
+                                                         true, std::memory_order_relaxed);
+                                                 }
+                                                 return event;
+                                             }];
+        }
         auto refreshed = now();
         uint64_t previous = 0;
         while (game.wait_for(std::chrono::milliseconds(2)) != std::future_status::ready) {
@@ -490,6 +503,9 @@ struct GuestLaunch {
                     display->close();
                 }
             }
+        }
+        if (passKey) {
+            [NSEvent removeMonitor:passKey];
         }
         [window close];
         return game.get();

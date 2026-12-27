@@ -713,7 +713,46 @@ static bool coversTarget(const std::vector<TargetRect>& rects, id<MTLTexture> te
     }
     return true;
 }
-bool ClearTarget::encode(id<MTLCommandBuffer> command, id<MTLTexture> texture) const {
+EncoderOrder::EncoderOrder(id<MTLDevice> device) : device_(device) {
+    static const auto* waves = std::getenv("BAREMETAL_FENCE_ON_BARRIER");
+    if (!waves || std::string_view(waves) != "1") {
+        single_ = [device newFence];
+    }
+}
+void EncoderOrder::barrier() {
+    if (!current_.empty()) {
+        previous_.clear();
+        previous_.swap(current_);
+    }
+}
+id<MTLFence> EncoderOrder::next() {
+    if (single_) {
+        started_ = true;
+        return single_;
+    }
+    auto fence = [device_ newFence];
+    if (fence) {
+        current_.push_back(fence);
+    }
+    return fence;
+}
+void EncoderOrder::wait(id<MTLRenderCommandEncoder> encoder) const {
+    auto stages = MTLRenderStageVertex | MTLRenderStageObject | MTLRenderStageMesh;
+    if (started_) {
+        [encoder waitForFence:single_ beforeStages:stages];
+    }
+    for (auto fence : previous_) {
+        [encoder waitForFence:fence beforeStages:stages];
+    }
+}
+void EncoderOrder::finish(id<MTLRenderCommandEncoder> encoder) {
+    if (auto fence = next()) {
+        [encoder updateFence:fence afterStages:MTLRenderStageFragment];
+    }
+    [encoder endEncoding];
+}
+bool ClearTarget::encode(id<MTLCommandBuffer> command, id<MTLTexture> texture,
+                         EncoderOrder& order) const {
     if (!texture || !(texture.usage & MTLTextureUsageRenderTarget)) {
         return false;
     }
@@ -741,7 +780,8 @@ bool ClearTarget::encode(id<MTLCommandBuffer> command, id<MTLTexture> texture) c
         if (!encoder) {
             return false;
         }
-        [encoder endEncoding];
+        order.wait(encoder);
+        order.finish(encoder);
     }
     return true;
 }

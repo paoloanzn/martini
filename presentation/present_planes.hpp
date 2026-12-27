@@ -34,6 +34,7 @@ class PresentPlanes {
 
   public:
     PresentPlanes();
+    std::atomic_bool passKey = false;
     void frameInputs(std::optional<Inputs> inputs) {
         std::scoped_lock guard(lock_);
         inputs_ = std::move(inputs);

@@ -94,7 +94,12 @@ class MetalFence {
 class MetalQueue {
   public:
     static id<MTLCommandQueue> make(id<MTLDevice> device, bool ordered);
+    static void onRetire(id<MTLCommandBuffer> command, MTLCommandBufferHandler handler);
+    static void owe(id<MTLCommandBuffer> command,id<MTLSharedEvent> event,uint64_t value);
+    static size_t recoverLost();
+    static void wakeAndDrain();
     static void committing(id<MTLCommandBuffer> command);
+    static void commit(id<MTLCommandBuffer> command);
     static uint64_t made();
     static uint64_t inFlight(id<MTLCommandQueue> queue);
     static std::optional<std::pair<uint64_t, uint64_t>> progress(id<MTLCommandQueue> queue);
@@ -144,6 +149,24 @@ class MetalBackend {
     bool open(id<MTLDevice> device);
     id<MTLCommandQueue> makeQueue() const;
     uint64_t workingSet() const;
+    bool supportsErrorSafeEventWait() const {
+        return true;
+    }
+    bool readsDispatchRanges() const;
+    static bool barrierAfter(std::string_view hash);
+    bool residencySets() const {
+        return mode_.heaps;
+    }
+    uint32_t topRefits() const;
+    static bool textureWindow(bool requested, bool unalignedTyped) {
+        return requested && unalignedTyped;
+    }
+    void withResidencySets(bool on, bool includePool = true);
+    void withRequestedResidency(bool on);
+    void withTopRefits(uint32_t count);
+    void withPassesPerBuffer(size_t count) {
+        passes_ = count;
+    }
     size_t passesPerBuffer(size_t passes) const;
     size_t alignment(MTLPixelFormat format, size_t element);
     bool traceFails(uint64_t frame, bool status) const;
@@ -158,7 +181,8 @@ class MetalBackend {
     }
     using Buffer = std::shared_ptr<MetalBuffer>;
     Buffer wrap(void* base, size_t bytes, std::shared_ptr<uint8_t> owner = {}) const;
-    id<MTLBuffer> alias(void* base, size_t bytes, std::shared_ptr<std::atomic_bool> released = {}) const;
+    id<MTLBuffer> alias(void* base, size_t bytes,
+                        std::shared_ptr<std::atomic_bool> released = {}) const;
     Buffer stitch(size_t bytes, std::span<const Piece> pieces) const;
     Buffer host(size_t bytes) const;
     bool makeResident(id<MTLCommandQueue> queue, std::span<const Buffer> buffers);
@@ -167,11 +191,20 @@ class MetalBackend {
         size_t reads = 0, writes = 0;
     };
     using Resources = std::span<const __unsafe_unretained id<MTLResource>>;
-    bool useHeap(id<MTLCommandBuffer> command, Heap& heap, id<MTLBuffer> data, Resources reads, Resources writes);
+    bool useHeap(id<MTLCommandBuffer> command, Heap& heap, id<MTLBuffer> data, Resources reads,
+                 Resources writes);
     Counts counts() const;
+    void namePipeline(uint32_t tag, std::string_view name) const;
     void noteFill(uint64_t address, std::string name);
-    bool tracesFills() const { return bool(gateStats_); }
-    id<MTLDepthStencilState> defaultDepth() const { return defaultDepth_; }
+    void encodedFill(id<MTLCommandBuffer> command, uint64_t address);
+    void encodeGate(id<MTLComputeCommandEncoder> encoder, uint32_t tag);
+    uint64_t gateDispatches() const;
+    bool tracesFills() const {
+        return bool(gateStats_);
+    }
+    id<MTLDepthStencilState> defaultDepth() const {
+        return defaultDepth_;
+    }
 
   private:
     id<MTLDevice> device_ = nil;

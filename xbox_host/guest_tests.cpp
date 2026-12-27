@@ -1577,21 +1577,53 @@ void verifyRectangle(const uint32_t* out, uint32_t expected, bool masked, uint32
         }
     }
 }
-void indirectRectangle(GuestObject root, GuestObject list, GuestObject args, unsigned offset) {
+void indirectRectangle(GuestObject root, GuestObject list, GuestObject args, unsigned offset,
+                       bool indexed = false) {
     constexpr GuestIid iid{0x4f0aec80c36a797c, 0xd1825047b2a78589};
-    uint32_t argument[4] = {};
+    uint32_t argument[4] = {unsigned(indexed)};
     struct {
         uint32_t stride, count;
         uint64_t args, nodes;
-    } desc{16, 1, pointer(argument), 0};
+    } desc{indexed ? 20u : 16u, 1, pointer(argument), 0};
     uint64_t signature = 0;
     check(!root(41, {pointer(&desc), 0, pointer(&iid), pointer(&signature)}) && signature,
           "indirect rectangle signature");
     auto buffer = args(11);
     guest_store(buffer, 64, 0x100000003ull);
     guest_store(buffer + 8, 64, 0);
+    if (indexed) {
+        guest_store(buffer + 16, 32, 1);
+    }
     list(59 + offset, {signature, 1, args.object, 0, 0, 0});
     check(!GuestObject{root.host, signature}(2), "release rectangle signature");
+}
+void submitRectangle(GuestObject root, GuestObject list, GuestObject args, unsigned offset,
+                     unsigned mode) {
+    if (mode == 2 || mode == 4) {
+        auto base = args(11) + 128;
+        constexpr std::array<uint32_t, 6> wide = {0, 1, 2, 3, 4, 0};
+        constexpr std::array<uint16_t, 3> narrow = {0, 1, 2};
+        uint64_t view[2] = {base, 0};
+        if (mode == 2) {
+            // Exactly three 16-bit indices, first + base vertex cancels.
+            std::memcpy(reinterpret_cast<void*>(base), narrow.data(), sizeof(narrow));
+            view[1] = sizeof(narrow) | (57ull << 32);
+        } else {
+            // Five wide indices and one incomplete trailing byte, as on the pin.
+            std::memcpy(reinterpret_cast<void*>(base), wide.data(), 21);
+            view[1] = 21 | (42ull << 32);
+        }
+        list(47, {pointer(view)});
+        if (mode == 2) {
+            list(13, {3, 1, 1, 0xffffffff, 0});
+            return;
+        }
+        return indirectRectangle(root, list, args, offset, true);
+    }
+    if (mode == 3) {
+        return indirectRectangle(root, list, args, offset);
+    }
+    list(12, {3, 1, 0, 0});
 }
 void meshRectangle(GuestObject root, GuestObject l, GuestObject args, unsigned offset) {
     // Synthetic covering triangle. The FSPG group offset in v5 is shifted
@@ -1756,11 +1788,7 @@ void testRectangle(GuestObject root, GuestObject queue, GuestObject fence, unsig
     if (n) {
         l(142, {0x0001000000000001ull}); // samples 0 and 3 of every pixel quad
     }
-    if (sampled == 3) {
-        indirectRectangle(root, l, vertices, n);
-    } else {
-        l(12, {3, 1, 0, 0});
-    }
+    submitRectangle(root, l, vertices, n, sampled);
     struct Location {
         uint64_t obj, type;
         xbox::PlacedFootprint footprint;
