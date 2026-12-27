@@ -849,16 +849,48 @@ std::optional<GuestCpu> Host::invoke(uint32_t rva, std::span<const uint64_t> arg
                                      uint32_t floatMask) {
     return invokeAddress(address(rva), arguments, floatMask);
 }
-std::optional<GuestCpu> Host::invokeAddress(uint64_t target, std::span<const uint64_t> arguments,
-                                            uint32_t floatMask, size_t stackSize) {
-    if (arguments.size() > 24) {
-        throw std::invalid_argument("too many guest arguments");
+namespace {
+// rt_host.c::rt_call_guest: a nested import's callbacks borrow its thread's
+// stack. Keep the parent accessible while the new guest frame is active.
+struct CallbackFrame {
+    static thread_local CallbackFrame* current;
+    CallbackFrame* previous = current;
+    GuestCpu* parent = activeCaller;
+    uint64_t slot;
+    explicit CallbackFrame(uint64_t sp) : slot(sp) {
+        current = this;
+        activeCaller = nullptr;
     }
-    std::vector<uint64_t> stack((std::clamp<size_t>(stackSize, 65536, 128 << 20) + 15) / 16 * 2);
-    ThreadEnvironment::Activation thread(*environment_, stack);
+    ~CallbackFrame() {
+        activeCaller = parent;
+        current = previous;
+    }
+};
+thread_local CallbackFrame* CallbackFrame::current;
+} // namespace
+bool Binding::callbackContext(uint64_t slot, GuestCpu& cpu, uint64_t& rip, uint64_t& rsp) {
+    for (auto* frame = CallbackFrame::current; frame; frame = frame->previous) {
+        if (frame->slot == slot && frame->parent) {
+            cpu = *frame->parent;
+            rip = guest_load(cpu.r[4], 64);
+            rsp = cpu.r[4] + 8;
+            return true;
+        }
+    }
+    return false;
+}
+std::optional<GuestCpu> Host::enterCallback(uint64_t target, std::span<const uint64_t> arguments,
+                                            uint32_t floatMask, uint64_t gs, uint64_t top) {
+    auto need = (0x28 + 8 * (arguments.size() > 4 ? arguments.size() - 4 : 0) + 15) & ~uint64_t{15};
+    top &= ~uint64_t{15};
+    if (top < need + 8 || top - need - 8 < guest_load(gs + 16, 64) + 0x1000) {
+        requestExit(0xc00000fd);
+        return std::nullopt;
+    }
     GuestCpu cpu{};
-    cpu.gs = thread.address();
-    cpu.r[4] = reinterpret_cast<uint64_t>(stack.data() + stack.size() - 33);
+    cpu.gs = gs;
+    cpu.r[4] = top - need - 8;
+    guest_store(cpu.r[4], 64, 0);
     for (size_t i = 0; i < arguments.size(); ++i) {
         if (i >= 4) {
             guest_store(cpu.r[4] + 8 * (i + 1), 64, arguments[i]);
@@ -868,9 +900,28 @@ std::optional<GuestCpu> Host::invokeAddress(uint64_t target, std::span<const uin
             cpu.r[win64[i]] = arguments[i];
         }
     }
+    CallbackFrame frame(cpu.r[4]);
     if (dispatch(cpu, target) != 0) {
         return std::nullopt;
     }
     return cpu;
+}
+std::optional<GuestCpu> Host::invokeAddress(uint64_t target, std::span<const uint64_t> arguments,
+                                            uint32_t floatMask, size_t stackSize) {
+    if (arguments.size() > 24) {
+        throw std::invalid_argument("too many guest arguments");
+    }
+    if (activeCaller && activeCaller->gs && &ThreadEnvironment::currentHost() == this) {
+        auto sp = activeCaller->r[4];
+        if (sp < 0x200 || sp > guest_load(activeCaller->gs + 8, 64)) {
+            requestExit(0xc00000fd);
+            return std::nullopt;
+        }
+        return enterCallback(target, arguments, floatMask, activeCaller->gs, sp - 0x200);
+    }
+    std::vector<uint64_t> stack((std::clamp<size_t>(stackSize, 65536, 128 << 20) + 15) / 16 * 2);
+    ThreadEnvironment::Activation thread(*environment_, stack);
+    auto top = reinterpret_cast<uint64_t>(stack.data() + stack.size());
+    return enterCallback(target, arguments, floatMask, thread.address(), top - 0x100);
 }
 } // namespace martini::xbox

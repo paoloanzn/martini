@@ -27,6 +27,7 @@ struct Binding {
     Binding& operator=(const Binding&) = delete;
     void invoke(GuestCpu& cpu);
     static GuestCpu& caller();
+    static bool callbackContext(uint64_t slot, GuestCpu& cpu, uint64_t& rip, uint64_t& rsp);
 
   private:
     ffi_cif cif_{};
@@ -177,6 +178,8 @@ class Host {
   private:
     uint64_t registerNative(std::string_view signature, NativeFunction function);
     void bindNative(std::string name, std::string_view signature, NativeFunction function);
+    std::optional<GuestCpu> enterCallback(uint64_t target, std::span<const uint64_t> arguments,
+                                          uint32_t floatMask, uint64_t gs, uint64_t top);
     int dispatch(GuestCpu& cpu, uint64_t target);
     int dispatchOther(GuestCpu& cpu, uint64_t target);
     int dispatchMissing(GuestCpu& cpu, uint64_t target);

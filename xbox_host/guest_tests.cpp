@@ -2329,6 +2329,36 @@ void testHeap() {
     guest_store(host.address(0x2000), 64, callback);
     check(call(6, 15, 2) == 17, "XMem custom allocator");
 }
+void testNestedStack() {
+    xbox::Image main;
+    main.size = 0x3000;
+    xbox::Host host(main);
+    auto child = host.method(
+        "iiiii>i", +[](uint64_t sp, uint64_t gs, uint64_t top, uint64_t base, uint64_t extra) {
+            const auto& guest = xbox::Binding::caller();
+            GuestCpu parent{};
+            uint64_t ip = 0, after = 0;
+            auto slot = guest.r[4];
+            bool bounds =
+                guest.gs == gs && guest_load(gs + 8, 64) == top && guest_load(gs + 16, 64) == base;
+            bool frame =
+                slot == ((sp - 0x200) & ~15ULL) - 0x38 && !guest_load(slot, 64) && extra == 55;
+            bool found = xbox::Binding::callbackContext(slot, parent, ip, after);
+            return uint64_t(bounds && frame && found && parent.r[4] == sp && after == sp + 8 &&
+                            ip == 0);
+        });
+    auto outer = host.method(
+        "ii>i", +[](xbox::Host* owner, uint64_t target) {
+            const auto& guest = xbox::Binding::caller();
+            auto sp = guest.r[4], gs = guest.gs;
+            std::array<uint64_t, 5> args{sp, gs, guest_load(gs + 8, 64), guest_load(gs + 16, 64),
+                                         55};
+            auto result = owner->invokeAddress(target, args);
+            return uint64_t(result && result->r[0] && xbox::Binding::caller().r[4] == sp);
+        });
+    auto result = host.invokeAddress(outer, std::array{reinterpret_cast<uint64_t>(&host), child});
+    check(result && result->r[0], "nested callback stack and parent frame");
+}
 void testCallbacks() {
     xbox::Image main;
     main.size = 0x3000;
@@ -3527,6 +3557,7 @@ int main(int argc, char** argv) {
         testReservations();
         testHostStartup();
         testWorker();
+        testNestedStack();
         testCallbacks();
         testConsoleMemory();
         testHeap();
