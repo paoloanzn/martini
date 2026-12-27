@@ -14,6 +14,11 @@ class GameRuntime {
     void interruptQueues();
     void stopQueues();
     void mountStorage(uint64_t quota);
+    using TextPrompt = std::optional<std::string> (*)(std::string_view, std::string_view,
+                                                      std::string_view, uint32_t);
+    void textPrompt(TextPrompt prompt) {
+        prompt_ = prompt;
+    }
     void storeId(std::string value) {
         storeId_ = std::move(value);
     }
@@ -104,7 +109,8 @@ class GameRuntime {
     struct Space {
         uint64_t available, free, used, total;
     };
-    std::optional<Space> space() const;
+    Space space() const;
+    char storageRoot_[4] = {0, ':', '\\', 0};
     uint64_t storageLimit_ = 0;
     bool mounted_ = false;
     void bindStorage();
@@ -117,6 +123,16 @@ class GameRuntime {
     std::array<uint64_t, 6> shellMethods_{}, captureMethods_{};
     std::array<uint64_t, 5> inviteMethods_{};
     std::array<uint64_t, 4> eventMethods_{};
+    TextPrompt prompt_ = nullptr;
+    struct TextRequest {
+        std::string title, description, initial;
+        uint32_t limit;
+        TextPrompt prompt;
+        Result ask() const;
+    };
+    std::map<AsyncBlock*, std::shared_ptr<TextRequest>> dialogs_;
+    uint32_t textEntry(AsyncBlock*, TextRequest);
+    void endDialog(AsyncBlock*, const std::shared_ptr<TextRequest>&, Result);
     std::array<uint64_t, 20> uiMethods_{};
     Area shellArea_{shellMethods_.data(), this}, captureArea_{captureMethods_.data(), this},
         inviteArea_{inviteMethods_.data(), this}, eventArea_{eventMethods_.data(), this},

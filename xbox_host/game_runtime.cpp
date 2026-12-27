@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <sys/stat.h>
 
 namespace martini::xbox {
 namespace {
@@ -21,7 +22,6 @@ constexpr Guid storageLegacy = {0xdf, 0x11, 0x94, 0xd2, 0x94, 0x07, 0x53, 0x45,
                                 0x8b, 0x27, 0x95, 0xfc, 0x02, 0xd0, 0xf7, 0x5d};
 constexpr Guid storageCurrent = {0x0c, 0xe1, 0xa4, 0x41, 0x7e, 0x5a, 0xd9, 0x41,
                                  0x8c, 0x37, 0x37, 0xbd, 0xe6, 0x2a, 0x07, 0xd6};
-constexpr char storageRoot[] = "Z:\\";
 constexpr uint32_t unsupported = 0x80070032, invalid = 0x80070057;
 uint32_t putString(std::string_view text, size_t size, char* data, size_t* used) {
     if (!data || size <= text.size()) {
@@ -212,6 +212,27 @@ void GameRuntime::bindInvites() {
     host_.requireMethods(m, "XInvites");
     host_.requireMethods(eventMethods_, "XEvents");
 }
+GameRuntime::Result GameRuntime::TextRequest::ask() const {
+    // As on the reference macOS host, no dialog provider means cancellation.
+    auto typed = prompt ? prompt(title, description, initial, limit) : std::nullopt;
+    if (!typed) {
+        return {Operation::textEntry, SaveStatus(0x80004004), {}};
+    }
+    std::vector<uint8_t> bytes;
+    uint32_t count = 0;
+    for (unsigned char ch : *typed) {
+        if ((ch & 0xc0) != 0x80 && count++ == limit) {
+            break;
+        }
+        bytes.push_back(ch);
+    }
+    bytes.push_back(0);
+    return {Operation::textEntry, SaveStatus::ok, std::move(bytes)};
+}
+static uint32_t textLimit(uint32_t scope, uint32_t maximum) {
+    constexpr uint32_t password = 31, limit = 1024;
+    return (!maximum || scope == password) ? limit : std::min(maximum, limit);
+}
 void GameRuntime::bindUI() {
     constexpr Guid provider = {0x49, 0x46, 0xcd, 0xdf, 0xf8, 0x4f, 0x43, 0x40,
                                0xba, 0x7,  0x35, 0xd6, 0x7,  0xdf, 0x98, 0xb0};
@@ -228,12 +249,12 @@ void GameRuntime::bindUI() {
         "ii>w", +[](Area* area, AsyncBlock* b) {
             return area->owner->finish(b, Operation::profileCard, 0, nullptr);
         });
-    // The macOS host has no native text-entry dialog. The game recognizes
-    // E_ABORT as user cancellation and can continue through its normal path.
     m[17] = host_.method(
-        "iiiiiww>w",
-        +[](Area* area, AsyncBlock* b, const char*, const char*, const char*, uint32_t, uint32_t) {
-            return area->owner->complete(b, {Operation::textEntry, SaveStatus(0x80004004), {}});
+        "iiiiiww>w", +[](Area* area, AsyncBlock* b, const char* title, const char* description,
+                         const char* initial, uint32_t scope, uint32_t maximum) {
+            auto count = textLimit(scope, maximum);
+            return area->owner->textEntry(b, {title ? title : "", description ? description : "",
+                                              initial ? initial : "", count, area->owner->prompt_});
         });
     m[18] = host_.method(
         "iii>w", +[](Area* area, AsyncBlock* b, uint32_t* size) {
@@ -786,33 +807,43 @@ uint32_t GameRuntime::complete(AsyncBlock* block, Result result) {
         std::lock_guard lock(lock_);
         block->internal[1] = uint32_t(result.status);
         block->internal[2] = result.data.size();
-        results_.insert_or_assign(block, std::move(result));
+        if (result.data.empty() || int32_t(result.status) < 0) {
+            results_.erase(block);
+        } else {
+            results_.insert_or_assign(block, std::move(result));
+        }
     }
     published_.notify_all();
     return postCompletion(block);
 }
 uint32_t GameRuntime::finish(AsyncBlock* block, Operation op, size_t size, uint8_t* out,
                              uint32_t* count) {
-    std::lock_guard lock(lock_);
-    auto found = results_.find(block);
-    if (found == results_.end() || found->second.op != op) {
+    if (!block) {
         return invalid;
     }
-    auto& result = found->second;
-    if (result.status == SaveStatus::ok) {
-        if (result.data.size() > size || (!out && !result.data.empty())) {
-            return uint32_t(SaveStatus::bufferSmall);
-        }
-        if (out && !result.data.empty()) {
-            std::memcpy(out, result.data.data(), result.data.size());
-        }
-        if (count) {
-            *count = relocate(out, result.data.size());
-        }
+    std::lock_guard lock(lock_);
+    const auto status = uint32_t(block->internal[1]);
+    // Errors and zero-sized results live on the block and can be queried again.
+    if (int32_t(status) < 0 || !block->internal[2]) {
+        return status;
     }
-    auto status = result.status;
+    auto found = results_.find(block);
+    if (found == results_.end()) {
+        return 0x8000000eu;
+    }
+    auto& result = found->second;
+    if (result.op != op) {
+        return invalid;
+    }
+    if (result.data.size() > size || !out) {
+        return op == Operation::read ? uint32_t(SaveStatus::bufferSmall) : 0x8007007au;
+    }
+    std::memcpy(out, result.data.data(), result.data.size());
+    if (count) {
+        *count = relocate(out, result.data.size());
+    }
     results_.erase(found);
-    return uint32_t(status);
+    return status;
 }
 uint32_t GameRuntime::asyncSize(AsyncBlock* block, uint64_t* size) {
     if (!block || !size) {
@@ -1172,63 +1203,60 @@ void GameRuntime::mountStorage(uint64_t quota) {
         if (std::filesystem::is_symlink(path)) {
             throw std::runtime_error("indirect title drive");
         }
-        host_.mountDrive(letter, path, true);
+        if (letter) {
+            host_.mountDrive(letter, path, true);
+        } else {
+            storageRoot_[0] = host_.mountStorageDrive(path);
+        }
     };
     mount('T', "temporary");
-    mount('Z', "storage");
+    mount(0, "storage");
     storageLimit_ = quota;
     mounted_ = true;
 }
-std::optional<GameRuntime::Space> GameRuntime::space() const {
+GameRuntime::Space GameRuntime::space() const {
     namespace fs = std::filesystem;
     if (!mounted_) {
         return {};
     }
-    try {
-        auto root = title_ / "storage";
-        uint64_t used = 0;
-        for (auto& item : fs::recursive_directory_iterator(root)) {
-            if (!item.is_symlink() && item.is_regular_file()) {
-                used += item.file_size();
-            }
+    std::error_code error;
+    fs::recursive_directory_iterator item(title_ / "storage",
+                                          fs::directory_options::skip_permission_denied, error);
+    uint64_t used = 0;
+    for (; item != fs::recursive_directory_iterator{}; item.increment(error)) {
+        struct stat entry{};
+        if (::lstat(item->path().c_str(), &entry) == 0 && !S_ISDIR(entry.st_mode)) {
+            used += entry.st_size;
         }
-        uint64_t left = storageLimit_ - std::min(storageLimit_, used);
-        return Space{std::min<uint64_t>(left, fs::space(root).available), left, used,
-                     storageLimit_};
-    } catch (const fs::filesystem_error&) {
-        return {};
     }
+    // BareMetalVI reports the title's quota independently of host disk usage.
+    uint64_t left = storageLimit_ - std::min(storageLimit_, used);
+    return Space{left, left, used, storageLimit_};
 }
 void GameRuntime::bindStorage() {
     auto& m = storageMethods_;
     m[1] = m[2] = methods_[1];
     m[3] = host_.method(
         "ii>w", +[](Area* area, uint64_t* out) {
+            if (!area->owner->storageRoot_[0]) {
+                return unsupported;
+            }
             if (!out) {
                 return invalid;
             }
-            if (!area->owner->mounted_) {
-                return unsupported;
-            }
-            *out = sizeof storageRoot;
+            *out = sizeof storageRoot_;
             return 0u;
         });
     m[4] = host_.method(
-        "iiii>w", +[](Area* area, uint64_t length, char* out, uint64_t* used) {
-            if (!area->owner->mounted_) {
+        "iiii>w", +[](Area* area, size_t length, char* out, size_t* used) {
+            auto& root = area->owner->storageRoot_;
+            if (!root[0]) {
                 return unsupported;
             }
-            if (length < sizeof storageRoot) {
+            if (length < sizeof root) {
                 return 0x80004005u;
             }
-            if (!out) {
-                return invalid;
-            }
-            std::memcpy(out, storageRoot, sizeof storageRoot);
-            if (used) {
-                *used = sizeof storageRoot;
-            }
-            return 0u;
+            return putString(root, length, out, used);
         });
     bindQuota();
 }
@@ -1239,20 +1267,13 @@ void GameRuntime::bindQuota() {
             if (!out) {
                 return invalid;
             }
-            auto value = area->owner->space();
-            if (!value) {
-                return unsupported;
-            }
-            *out = *value;
+            *out = area->owner->space();
             return 0u;
         });
     m[6] = host_.method(
         "iii>w", +[](Area* area, uint64_t bytes, AsyncBlock* block) {
-            auto value = area->owner->space();
-            if (!value) {
-                return unsupported;
-            }
-            auto status = bytes <= value->available ? SaveStatus::ok : SaveStatus(0x80004004);
+            auto status =
+                bytes <= area->owner->space().free ? SaveStatus::ok : SaveStatus(0x80004004);
             return area->owner->complete(block, {Operation::prompt, status, {}});
         });
     m[7] = host_.method(

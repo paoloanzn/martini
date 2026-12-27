@@ -258,6 +258,17 @@ class GameRuntime::TaskQueues {
         std::lock_guard guard(lock_);
         process_ = id ? find(id) : nullptr;
     }
+    // Host dialog work must run even when the title has a manual dispatch queue.
+    bool background(Callback fn) {
+        std::lock_guard guard(lock_);
+        if (closing_) {
+            return false;
+        }
+        auto port = std::make_shared<Port>(parallel);
+        ready_.push_back({make(port, port), 0, std::move(fn)});
+        wake();
+        return true;
+    }
     uint32_t submit(uint64_t id, uint32_t index, uint32_t delay, Callback fn) {
         std::unique_lock lock(lock_);
         auto q = find(id);
@@ -384,6 +395,43 @@ uint32_t GameRuntime::postCompletion(AsyncBlock* block) {
 namespace {
 constexpr uint32_t pending = 0x8000000a;
 }
+uint32_t GameRuntime::textEntry(AsyncBlock* b, TextRequest input) {
+    if (!b) {
+        return invalid;
+    }
+    auto request = std::make_shared<TextRequest>(std::move(input));
+    {
+        std::lock_guard guard(lock_);
+        if (calls_.contains(b) || !dialogs_.emplace(b, request).second) {
+            return invalid;
+        }
+        results_.erase(b);
+        b->internal[1] = pending;
+        b->internal[2] = 0;
+    }
+    if (!queues_->background([this, b, request](bool) { endDialog(b, request, request->ask()); })) {
+        endDialog(b, request, {Operation::textEntry, SaveStatus(aborted), {}});
+    }
+    return 0;
+}
+void GameRuntime::endDialog(AsyncBlock* b, const std::shared_ptr<TextRequest>& request,
+                            Result value) {
+    {
+        std::lock_guard guard(lock_);
+        auto found = dialogs_.find(b);
+        if (found == dialogs_.end() || found->second != request) {
+            return;
+        }
+        dialogs_.erase(found);
+        b->internal[1] = uint32_t(value.status);
+        b->internal[2] = value.data.size();
+        if (!value.data.empty()) {
+            results_.insert_or_assign(b, std::move(value));
+        }
+    }
+    published_.notify_all();
+    postCompletion(b);
+}
 uint32_t GameRuntime::asyncStatus(AsyncBlock* b, bool wait) {
     if (!b) {
         return invalid;
@@ -491,6 +539,17 @@ void GameRuntime::publish(AsyncBlock* b, uint32_t status, size_t size, Call expe
     postCompletion(b);
 }
 void GameRuntime::cancel(AsyncBlock* b) {
+    std::shared_ptr<TextRequest> dialog;
+    {
+        std::lock_guard guard(lock_);
+        if (auto it = dialogs_.find(b); it != dialogs_.end()) {
+            dialog = it->second;
+        }
+    }
+    if (dialog) {
+        endDialog(b, dialog, {Operation::textEntry, SaveStatus(aborted), {}});
+        return;
+    }
     Call call;
     {
         std::lock_guard guard(lock_);

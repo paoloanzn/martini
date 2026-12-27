@@ -135,6 +135,7 @@ class Host {
     bool threadLibraries(bool start);
     void finishThread();
     void stopThreads();
+    char mountStorageDrive(const std::filesystem::path& path);
     void mountDrive(char letter, const std::filesystem::path& path, bool writable);
     uint64_t installedBytes() const;
     int openForStreaming(const char16_t* path);

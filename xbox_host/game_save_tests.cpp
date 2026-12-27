@@ -367,6 +367,57 @@ void testDisplay() {
           "unaligned HDR calibration");
     unsetenv("BAREMETAL_REPORT_HDR");
 }
+void testDialogs() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    constexpr uint64_t provider[] = {0x40434ff8dfcd4649, 0xb098df07d63507ba},
+                       iid[] = {0x45905542eaf669df, 0xcc37f861c08da399};
+    check(
+        !api.host.invoke(0x2500, std::array{ptr(provider), ptr(iid), ptr(&api.area)}).value().r[0],
+        "game UI lookup");
+    auto block = ptr(api.block);
+    check(!api.method(7, {block, 0, 1}) && !api.method(8, {block}), "empty profile card");
+    std::binary_semaphore done(0);
+    api.block[1] = ptr(&done);
+    api.block[2] = api.host.method(
+        "i>v", +[](uint64_t* b) { reinterpret_cast<std::binary_semaphore*>(b[1])->release(); });
+    auto entry = [&](const char* start, unsigned scope, unsigned max) {
+        check(!api.method(17, {block, ptr("Type"), 0, ptr(start), scope, max}), "begin text entry");
+        check(done.try_acquire_for(std::chrono::seconds(3)), "text completion");
+    };
+    entry("", 0, 16);
+    uint32_t size = 0;
+    check(api.method(18, {block, ptr(&size)}) == 0x80004004 &&
+              api.method(19, {block, 0, 0, 0}) == 0x80004004,
+          "unavailable dialog canceled");
+    api.host.runtime().textPrompt(+[](std::string_view title, std::string_view,
+                                      std::string_view initial,
+                                      uint32_t) -> std::optional<std::string> {
+        if (!title.starts_with("Type")) {
+            return {};
+        }
+        return std::string(initial) + "typed";
+    });
+    auto answer = [&](const char* initial, unsigned scope, unsigned max,
+                      std::string_view expected) {
+        entry(initial, scope, max);
+        uint32_t used = 0;
+        check(!api.method(18, {block, ptr(&size)}) && size == expected.size() + 1,
+              "UTF-8 result size");
+        std::vector<char> text(size, '?');
+        check(api.method(19, {block, size - 1, ptr(text.data()), ptr(&used)}) == 0x8007007a,
+              "short dialog result");
+        check(!api.method(19, {block, size, ptr(text.data()), ptr(&used)}) && used == size &&
+                  !text.back() && expected == text.data(),
+              "dialog bytes");
+    };
+    answer("abc", 0, 6, "abctyp");
+    answer("étés", 0, 3, "été");
+    answer("abc", 31, 2, "abctyped");
+    std::string longText(2000, 'x');
+    answer(longText.c_str(), 0, 0, longText.substr(0, 1024));
+    answer(longText.c_str(), 0, 5000, longText.substr(0, 1024));
+}
 void testShell() {
     Workspace tmp;
     SaveInterface api(tmp.dir, "");
@@ -449,6 +500,32 @@ void testNetwork() {
               api.method(13, {ptr(block), 0, 0, 0, 0}) == 0x800704cf,
           "network information unreachable");
 }
+void testNetworkSubscriptions() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    constexpr uint64_t id[] = {0x41e82f1037e56907, 0x1a3385b1ed362fb7};
+    check(!api.host.invoke(0x2500, std::array{ptr(id), ptr(id), ptr(&api.area)}).value().r[0],
+          "legacy networking lookup");
+    uint64_t token = 0, previous = 0;
+    for (auto slot : {6, 16}) {
+        check(!api.method(slot, {0, 0, 0, ptr(&token)}) && token && token != previous,
+              "unique registration token");
+        check(api.method(slot + 1, {token, 0}) == 1, "unregister");
+        previous = token;
+    }
+    uint64_t size = 39;
+    auto block = ptr(api.block);
+    check(!api.method(8, {ptr("https://example.invalid/"), block}) &&
+              api.method(9, {block, ptr(&size)}) == 0x800704cf && size == 39,
+          "offline URL");
+    for (int i = 0; i < 2; ++i) {
+        check(api.method(10, {block, 0, 0, 0, 0}) == 0x800704cf, "network failure persists");
+    }
+    check(api.method(14, {0, 0}) == 0x800704cf, "no certificate");
+    check(!api.method(4, {block}) && !api.method(5, {block, ptr(&size)}) &&
+              api.method(5, {block, ptr(&size)}) == 0x8000000e,
+          "consume port data once");
+}
 void testIdentity() {
     Workspace tmp;
     SaveInterface api(tmp.dir, "");
@@ -498,6 +575,32 @@ void testStorageMount() {
           "persistent space");
     check(!api.method(6, {1022, ptr(api.block)}) && api.method(7, {ptr(api.block)}) == 0x80004004,
           "quota exceeded");
+}
+void testStorageLetters() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    constexpr uint64_t id[] = {0x4fce2d04f4faf4d4, 0x843e3a714a47e0b3},
+                       iid[] = {0x45530794d29411df, 0x5df7d002fc95278b};
+    check(!api.host.invoke(0x2500, std::array{ptr(id), ptr(iid), ptr(&api.area)}).value().r[0],
+          "legacy storage lookup");
+    uint64_t used = 0, space[4]{};
+    char path[4]{};
+    check(api.method(3, {ptr(&used)}) == 0x80070032 && !api.method(5, {ptr(&space)}) && !space[3],
+          "unmounted storage");
+    api.host.mountDrive('Z', tmp.dir, false);
+    api.host.runtime().mountStorage(3);
+    check(!api.method(4, {4, ptr(path), ptr(&used)}) && std::string_view(path) == "Y:\\" &&
+              used == 4,
+          "occupied drive fallback");
+    check(api.method(4, {4, 0, 0}) == 0x8007007a, "null drive string");
+    auto block = ptr(api.block);
+    check(!api.method(6, {3, block}) && !api.method(7, {block}) && !api.method(7, {block}),
+          "quota boundary persists");
+    auto nested = tmp.dir / "storage" / "nested";
+    fs::create_directory(nested);
+    std::ofstream(nested / "bytes") << "1234";
+    check(!api.method(5, {ptr(&space)}) && !space[0] && !space[1] && space[2] == 4 && space[3] == 3,
+          "saturating storage quota");
 }
 void testRecovery(const fs::path& title, GameSaves& store) {
     auto root = title / "saves/0009000000000001/default";
@@ -580,12 +683,15 @@ int main(int argc, char** argv) {
             testInstalledPackage();
             testDisplay();
             testShell();
+            testDialogs();
             testSpeech();
             testSpeechHandles();
             testNetwork();
+            testNetworkSubscriptions();
             testUser();
             testTaskQueues();
             testStorageMount();
+            testStorageLetters();
         } else if (argc == 3) {
             testCopies(argv[1], argv[2]);
         } else {

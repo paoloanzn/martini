@@ -939,6 +939,26 @@ uint64_t Host::installedBytes() const {
     auto found = drives_->mounts_.find('G');
     return found == drives_->mounts_.end() ? 0 : packageSize(found->second.root.fd, ".", 0);
 }
+char Host::mountStorageDrive(const std::filesystem::path& path) {
+    struct stat storage{};
+    if (lstat(path.c_str(), &storage) < 0 || !S_ISDIR(storage.st_mode)) {
+        return 0;
+    }
+    for (auto& [letter, drive] : drives_->mounts_) {
+        struct stat root{};
+        if (drive.writable && !fstat(drive.root.fd, &root) && storage.st_dev == root.st_dev &&
+            storage.st_ino == root.st_ino) {
+            return letter;
+        }
+    }
+    for (char letter = 'Z'; letter >= 'D'; --letter) {
+        if (!drives_->mounts_.contains(letter)) {
+            mountDrive(letter, path, true);
+            return letter;
+        }
+    }
+    return 0;
+}
 void Host::mountDrive(char letter, const std::filesystem::path& path, bool writable) {
     drives_->mount(letter, path, writable);
 }
