@@ -516,6 +516,7 @@ struct Payload {
     std::unique_ptr<RenderPipeline> render;
     std::unique_ptr<ComputePipeline> compute;
     std::atomic_flag reportedRefusal{};
+    bool preparing = false;
     std::atomic_bool translationRefused{};
     std::vector<uint8_t> blob;
     std::unique_ptr<RootSignature> reader;
@@ -719,6 +720,27 @@ class GraphicsDevice {
     std::stop_source shutdown_;
     std::unordered_map<Object*, std::shared_ptr<Object>> objects_;
     dispatch_group_t callbacks_ = dispatch_group_create();
+    // prewarm.rs::FrameBudget starts at the first new pipeline, not at present.
+    std::mutex firstBindLock_;
+    uint64_t firstBindFrame_ = 0;
+    Tick firstBindTime_ = 0;
+    std::array<dispatch_queue_t, 2> prewarm_ = {
+        dispatch_queue_create("martini.metal.first-bind.0", DISPATCH_QUEUE_SERIAL),
+        dispatch_queue_create("martini.metal.first-bind.1", DISPATCH_QUEUE_SERIAL)};
+    size_t nextWorker_ = 0;
+    dispatch_queue_t deferredQueue() {
+        std::scoped_lock lock(firstBindLock_);
+        auto frame = frame_.load();
+        auto stamp = now();
+        if (firstBindFrame_ != frame || !firstBindTime_) {
+            firstBindFrame_ = frame;
+            firstBindTime_ = stamp;
+        }
+        if (stamp - firstBindTime_ < 10'000'000'000ULL) {
+            return nullptr;
+        }
+        return prewarm_[nextWorker_++ % prewarm_.size()];
+    }
     // Compare the guest's command stream with Metal encoding. A list can
     // legally be reset before submission or executed more than once.
     struct WorkCounts {
@@ -743,7 +765,7 @@ class GraphicsDevice {
                          frame, stage, draws.load(), mesh.load(), indirect.load(),
                          dispatches.load());
         }
-    } recorded_, encoded_, refused_;
+    } recorded_, encoded_, refused_, deferred_;
     std::atomic_flag capturedBatch_;
     // A boot probe needs to distinguish an empty guest stream from missing
     // Metal commands without enabling plane readbacks on every probe.
@@ -754,6 +776,7 @@ class GraphicsDevice {
             recorded_.report(frame, "recorded");
             encoded_.report(frame, "encoded");
             refused_.report(frame, "refused");
+            deferred_.report(frame, "deferred");
         }
     }
     std::atomic_uint64_t command_{0}, frame_{0}, draws_{0};
@@ -3175,6 +3198,43 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         return filter_;
     }
+    void prepareLater(std::shared_ptr<Object> pipeline, dispatch_queue_t queue, RenderVariant key) {
+        pipeline->data().preparing = true;
+        dispatch_group_async(callbacks_, queue, ^{
+            @autoreleasepool {
+                if (!shutdown_.stop_requested()) {
+                    preparePipeline(pipeline->data(), key);
+                }
+            }
+        });
+    }
+    void preparePipeline(Payload& data, const RenderVariant& key) {
+        std::unique_ptr<RenderPipeline> render;
+        std::unique_ptr<ComputePipeline> compute;
+        auto frame = frame_.load();
+        try {
+            if (data.program->compute) {
+                compute =
+                    std::make_unique<ComputePipeline>(metal_, *data.program, events_.get(), frame);
+            } else {
+                render =
+                    std::make_unique<RenderPipeline>(metal_, *data.program, events_.get(), frame);
+                render->variant(metal_, data.program->settings, key, events_.get(), frame);
+            }
+        } catch (const shader::Error& e) {
+            if (host_.diagnostic()) {
+                std::fprintf(stderr, "deferred shader: %.230s\n", e.what());
+            }
+            // A variant failure does not invalidate the translated raster stages.
+            if (!render) {
+                data.translationRefused = true;
+            }
+        }
+        std::scoped_lock lock(data.lock);
+        data.render = std::move(render);
+        data.compute = std::move(compute);
+        data.preparing = false;
+    }
     struct Encoder {
         GraphicsDevice& device;
         id<MTLCommandBuffer> command;
@@ -4093,6 +4153,20 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
             });
         }
+        bool putOff = false;
+        bool deferPipeline(const ShaderWork& work, RenderVariant key) {
+            auto& data = work.pipeline->data();
+            if (!data.preparing) {
+                auto queue = device.deferredQueue();
+                if (!queue) {
+                    return false;
+                }
+                device.prepareLater(work.pipeline, queue, key);
+            }
+            putOff = true;
+            device.deferred_.add(work);
+            return true;
+        }
         void raster(const ShaderWork& work) {
             auto& data = work.pipeline->data();
             auto& b = work.bindings;
@@ -4102,6 +4176,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto events = device.events_.get();
             std::scoped_lock lock(data.lock);
             if (!data.render) {
+                if (deferPipeline(work, p.key)) {
+                    return;
+                }
                 try {
                     data.render = std::make_unique<RenderPipeline>(device.metal_, *data.program,
                                                                    events, frame);
@@ -5258,10 +5335,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             end();
             return images;
         }
-        void dispatchWork(const ShaderWork& work) {
-            auto& data = work.pipeline->data();
-            std::scoped_lock lock(data.lock);
+        bool computeReady(const ShaderWork& work, Payload& data) {
             if (!data.compute) {
+                if (deferPipeline(work, {})) {
+                    return false;
+                }
                 try {
                     data.compute = std::make_unique<ComputePipeline>(
                         device.metal_, *data.program, device.events_.get(), device.frame_.load());
@@ -5269,6 +5347,14 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     data.translationRefused = true;
                     throw;
                 }
+            }
+            return true;
+        }
+        void dispatchWork(const ShaderWork& work) {
+            auto& data = work.pipeline->data();
+            std::scoped_lock lock(data.lock);
+            if (!computeReady(work, data)) {
+                return;
             }
             auto& pipeline = *data.compute;
             auto images = sampledImages(work.bindings, true, pipeline.translated);
@@ -5341,6 +5427,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // Retry binding failures on later draws; only translation is immutable.
         bool encode(const ShaderWork& work) {
             end();
+            putOff = false;
             auto& data = work.pipeline->data();
             if (data.translationRefused) {
                 device.refused_.add(work);
@@ -5352,24 +5439,31 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 } else {
                     raster(work);
                 }
+                if (putOff) {
+                    return true;
+                }
                 if (device.inspectWork_) {
                     device.encoded_.add(work);
                 }
                 return true;
             } catch (const shader::Error& e) {
-                end();
-                device.refused_.add(work);
-                if (device.host_.diagnostic() && !data.reportedRefusal.test_and_set()) {
-                    std::fprintf(stderr, "shader work kind=%u topology=%u error=%.230s\n",
-                                 unsigned(work.kind), work.bindings.topology, e.what());
-                    reportBindings(work);
-                    for (const auto& part : work.pipeline->data().program->shaders) {
-                        if (part) {
-                            diagnose(*part);
-                        }
+                refuse(work, e);
+                return false;
+            }
+        }
+        void refuse(const ShaderWork& work, const shader::Error& e) {
+            auto& data = work.pipeline->data();
+            end();
+            device.refused_.add(work);
+            if (device.host_.diagnostic() && !data.reportedRefusal.test_and_set()) {
+                std::fprintf(stderr, "shader work kind=%u topology=%u error=%.230s\n",
+                             unsigned(work.kind), work.bindings.topology, e.what());
+                reportBindings(work);
+                for (const auto& part : work.pipeline->data().program->shaders) {
+                    if (part) {
+                        diagnose(*part);
                     }
                 }
-                return false;
             }
         }
         static void reportBindings(const ShaderWork& work) {
