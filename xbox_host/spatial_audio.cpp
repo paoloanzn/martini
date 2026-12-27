@@ -5,9 +5,9 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <numbers>
-#include <semaphore>
 #include <set>
 #include <thread>
 
@@ -57,7 +57,13 @@ Position position(uint32_t type) {
                                                {h, -.5f, h},
                                                {0, 0, 1}}};
     auto index = std::countr_zero(type);
-    return std::has_single_bit(type) && size_t(index) < xyz.size() ? xyz[index] : Position{};
+    if (std::has_single_bit(type) && size_t(index) < xyz.size()) {
+        return xyz[index];
+    }
+    if (type >= 512 && type <= 4096) {
+        return {0, .5f, 0};
+    }
+    return {0, type >= 8192 && type <= 65536 ? -.5f : 0.f, 0};
 }
 Stereo gains(uint32_t kind, Position xyz) {
     if (kind == 1) {
@@ -100,11 +106,8 @@ struct Source {
 };
 class Output {
     AudioUnit unit_ = nullptr;
-    std::array<Stereo, period * 8> ring_{};
+    std::array<Stereo, period * 9> ring_{};
     std::atomic_uint64_t read_ = 0, write_ = 0;
-    std::counting_semaphore<> ready_{0};
-    std::jthread notifier_;
-    unsigned progress_ = 0;
     static OSStatus pull(void* context, AudioUnitRenderActionFlags*, const AudioTimeStamp*, UInt32,
                          UInt32 frames, AudioBufferList* buffers) {
         if (!buffers || buffers->mNumberBuffers != 1) {
@@ -125,15 +128,14 @@ class Output {
         }
         std::fill(out.begin() + count, out.end(), Stereo{});
         read_.store(head + count, std::memory_order_release);
-        progress_ += out.size();
-        while (progress_ >= period) {
-            progress_ -= period;
-            ready_.release();
-        }
     }
 
   public:
-    bool open(Host& host, uint64_t event) {
+    size_t padding() const {
+        auto head = read_.load(std::memory_order_acquire);
+        return write_.load(std::memory_order_acquire) - head;
+    }
+    bool open() {
         AudioComponentDescription spec{kAudioUnitType_Output, kAudioUnitSubType_DefaultOutput,
                                        kAudioUnitManufacturer_Apple, 0, 0};
         auto component = AudioComponentFindNext(nullptr, &spec);
@@ -150,17 +152,6 @@ class Output {
             AudioUnitInitialize(unit_)) {
             return false;
         }
-        notifier_ = std::jthread([this, &host, event](std::stop_token stop) {
-            for (;;) {
-                ready_.acquire();
-                if (stop.stop_requested()) {
-                    return;
-                }
-                if (event) {
-                    host.signalFileEvent(event);
-                }
-            }
-        });
         return true;
     }
     void push(const Block& block) {
@@ -172,11 +163,7 @@ class Output {
         write_.store(tail + period, std::memory_order_release);
     }
     bool start() {
-        if (AudioOutputUnitStart(unit_)) {
-            return false;
-        }
-        ready_.release();
-        return true;
+        return AudioOutputUnitStart(unit_) == noErr;
     }
     void stop() {
         AudioOutputUnitStop(unit_);
@@ -184,16 +171,17 @@ class Output {
     void reset() {
         read_ = 0;
         write_ = 0;
-        progress_ = 0;
     }
-    ~Output() {
+    void close() {
         if (unit_) {
             stop();
             AudioUnitUninitialize(unit_);
             AudioComponentInstanceDispose(unit_);
+            unit_ = nullptr;
         }
-        notifier_.request_stop();
-        ready_.release();
+    }
+    ~Output() {
+        close();
     }
 };
 struct Stream {
@@ -202,12 +190,51 @@ struct Stream {
     uint32_t maximum = 0;
     std::vector<std::shared_ptr<Source>> sources;
     std::mutex lock;
+    uint64_t event = 0;
+    std::jthread clock;
+    // CoreAudio's 512-frame cycle can consume two 480-frame periods back to back.
+    // A guest auto-reset event coalesces those wakes, so pace the producer separately.
+    struct Tick {
+        bool signal;
+        std::chrono::microseconds wait;
+    };
+    static constexpr Tick schedule(size_t frames) {
+        return {frames < 5 * period, std::chrono::microseconds(frames < 3 * period ? 5000 : 10000)};
+    }
+    void tick(Host& host, std::stop_token stop) const {
+        using Clock = std::chrono::steady_clock;
+        std::mutex timer;
+        std::condition_variable_any wake;
+        std::unique_lock guard(timer);
+        auto next = Clock::now();
+        auto wait = schedule(output.padding()).wait;
+        while (!stop.stop_requested()) {
+            // Do not deliver a burst of missed ticks after a scheduling delay.
+            next = std::max(next + wait, Clock::now() + wait / 2);
+            wake.wait_until(guard, stop, next, [] { return false; });
+            auto due = schedule(output.padding());
+            if (!stop.stop_requested() && due.signal) {
+                host.signalFileEvent(event);
+            }
+            wait = due.wait;
+        }
+    }
+    void stop() {
+        clock = {};
+        if (running) {
+            output.stop();
+            running = false;
+        }
+    }
     uint32_t available() const {
         return maximum - std::ranges::count_if(sources, [](auto& source) {
                    return source->active && source->type == 1;
                });
     }
 };
+static_assert(Stream::schedule(3 * period - 1).wait == std::chrono::milliseconds(5));
+static_assert(Stream::schedule(3 * period).wait == std::chrono::milliseconds(10));
+static_assert(Stream::schedule(5 * period - 1).signal && !Stream::schedule(5 * period).signal);
 struct Object {
     uint64_t* methods;
     Guid id;
@@ -256,9 +283,14 @@ class SpatialAudio {
         if (n) {
             return n;
         }
-        if (object->source) {
+        if (object->stream) {
             std::scoped_lock guard(object->stream->lock);
-            object->source->active = false;
+            if (object->source) {
+                object->source->active = false;
+            } else {
+                object->stream->clock = {};
+                object->stream->output.close();
+            }
         }
         auto& self = current();
         std::scoped_lock guard(self.lock_);
@@ -440,24 +472,23 @@ class SpatialAudio {
         properties_[7] = host_.method("i>w", +[](Object*) { return 0x80070005u; });
     }
     static uint32_t format(Object*, uint64_t wave) {
-        if (!wave) {
-            return badPointer;
+        if (!wave || !guest_load(wave + 4, 32)) {
+            return badFormat;
         }
         auto tag = guest_load(wave, 16);
-        if (tag == 65534 && guest_load(wave + 16, 16) >= 22 &&
-            !std::memcmp(reinterpret_cast<void*>(wave + 24), SUBTYPE_FLOAT.data(), 16)) {
-            tag = 3;
+        if (tag == 65534 && guest_load(wave + 16, 16) >= 22) {
+            tag = guest_load(wave + 24, 16);
         }
         return tag == 3 && guest_load(wave + 2, 16) == 1 && guest_load(wave + 14, 16) == 32
                    ? 0
                    : badFormat;
     }
     static uint32_t activate(Object*, const Variant* params, const Guid* iid, Object** out) {
-        if (!iid || !out || !params) {
+        if (!out || !params) {
             return badPointer;
         }
         *out = nullptr;
-        if (*iid != IID_STREAM && *iid != IID_STREAM_BASE) {
+        if (!iid || (*iid != IID_STREAM && *iid != IID_STREAM_BASE)) {
             return noInterface;
         }
         auto blob = reinterpret_cast<uint64_t>(params->blob);
@@ -470,7 +501,8 @@ class SpatialAudio {
         auto& self = current();
         auto stream = std::make_shared<Stream>();
         stream->maximum = std::min<uint32_t>(128, guest_load(blob + 16, 32));
-        if (!stream->output.open(self.host_, guest_load(blob + 24, 64))) {
+        stream->event = guest_load(blob + 24, 64);
+        if (!stream->output.open()) {
             return badFormat;
         }
         *out = self.make(self.stream_, IID_STREAM);
@@ -502,18 +534,15 @@ class SpatialAudio {
         client_[7] = host_.method(
             "iii>w", +[](Object*, uint64_t, uint32_t* out) { return put(out, uint32_t(period)); });
         client_[8] = host_.method("ii>w", format);
-        client_[9] = host_.method(
-            "iii>w", +[](Object*, const Guid* id, uint64_t) {
-                return id && (*id == IID_STREAM || *id == IID_STREAM_BASE) ? 0u : noInterface;
-            });
+        client_[9] = host_.method("iii>w", +[](Object*, const Guid*, uint64_t) { return 0u; });
         client_[10] = host_.method("iiii>w", activate);
         formats_[3] = device_[6];
         formats_[4] = host_.method(
             "iwi>w", +[](Object*, uint32_t n, uint8_t** out) {
-                if (n || !out) {
+                if (n) {
                     return invalid;
                 }
-                return put(out, wave(true));
+                return out ? put(out, wave(true)) : badPointer;
             });
     }
     static uint32_t begin(Object* p, uint32_t* available, uint32_t* frames) {
@@ -545,7 +574,9 @@ class SpatialAudio {
             o->mix(block);
         }
         std::erase_if(s.sources, [](auto& o) { return !o->active; });
-        s.output.push(block);
+        if (s.output.padding() < 8 * period) {
+            s.output.push(block);
+        }
         return 0;
     }
     static uint32_t channel(Object* p, uint32_t type, Object** out) {
@@ -573,8 +604,16 @@ class SpatialAudio {
             return notStopped;
         }
         s.output.push({});
-        s.running = s.output.start();
-        return s.running ? 0 : badFormat;
+        if (!s.output.start()) {
+            return badFormat;
+        }
+        s.running = true;
+        if (s.event) {
+            auto& host = current().host_;
+            host.signalFileEvent(s.event);
+            s.clock = std::jthread([&s, &host](std::stop_token stop) { s.tick(host, stop); });
+        }
+        return 0;
     }
     void streams() {
         stream_[3] = host_.method(
@@ -594,8 +633,7 @@ class SpatialAudio {
             "i>w", +[](Object* p) {
                 auto& s = *p->stream;
                 std::scoped_lock guard(s.lock);
-                s.output.stop();
-                s.running = false;
+                s.stop();
                 return 0u;
             });
         stream_[7] = host_.method(
