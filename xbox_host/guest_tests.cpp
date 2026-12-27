@@ -1635,8 +1635,8 @@ void testPresentQueue(GuestObject queue, unsigned offset, uint64_t texture) {
         uint64_t token, count, resources, padding[5];
     };
     uint64_t resources[]{texture, texture};
-    Plane planes[] = {{11, 2, pointer(resources), {}}, {11, 1, pointer(resources), {}},
-                      {11, 1, 0, {}}};
+    Plane planes[] = {
+        {11, 2, pointer(resources), {}}, {11, 1, pointer(resources), {}}, {11, 1, 0, {}}};
     auto [presents, draws] = queue.host.drawn();
     check(draws && !queue(30 + offset, {3, pointer(planes), 0}), "present valid plane prefix");
     resources[1] = 0;
@@ -1729,6 +1729,69 @@ void testRectangle(GuestObject root, GuestObject queue, GuestObject fence, unsig
     }
     check(!l(2) && !a(2) && !t(2) && !dst(2) && !vertices(2) && !pipeline(2), "raster lifetime");
 }
+// Two draws with a barrier between them still belong in one pass, whose load
+// performs the clear. The later draw must win where they overlap.
+void testSharedPass(GuestObject root, GuestObject queue, GuestObject fence, unsigned n) {
+    auto dst = testBuffer(root, 3, 2048), vertices = testBuffer(root, 2),
+         pipeline = testRasterPipeline(root, 0);
+    uint64_t texture = 0, allocator = 0, list = 0;
+    uint32_t heap[] = {1, 0, 0, 1, 1};
+    xbox::ResourceDesc desc{3, 0, 8, 8, 1, 1, 28, 1, 0, 0, 1};
+    check(!root(27,
+                {pointer(heap), 0, pointer(&desc), 0, 0, pointer(&resourceId), pointer(&texture)}),
+          "shared pass target");
+    check(!root(9, {0, pointer(&allocatorId), pointer(&allocator)}) &&
+              !root(12, {1, 0, allocator, 0, pointer(&listId), pointer(&list)}),
+          "shared pass list");
+    GuestObject l{root.host, list}, a{root.host, allocator}, t{root.host, texture};
+    uint64_t view[16]{}, handle = pointer(view);
+    uint32_t rtv[] = {28, 4, 0, 0, 0, 0};
+    root(20, {texture, pointer(rtv), handle});
+    float blue[] = {0, 0, 1, 1}, viewport[] = {0, 0, 8, 8, 0, 1};
+    l(52, {handle, pointer(blue), 0, 0});
+    l(50, {1, pointer(&handle), 0, 0});
+    l(25, {pipeline.object});
+    l(20, {17});
+    l(21, {1, pointer(viewport)});
+    constexpr uint32_t colors[] = {0xff0000ff, 0xff00ff00};
+    int32_t scissors[][4] = {{1, 2, 7, 5}, {4, 0, 8, 8}};
+    uint32_t transition[8]{};
+    for (unsigned i = 0; i < 2; ++i) {
+        struct Vertex {
+            float x, y, z;
+            uint32_t rgba;
+        };
+        Vertex data[] = {{1, 1, 0, colors[i]}, {-1, 1, 0, colors[i]}, {-1, -1, 0, colors[i]}};
+        uint64_t buffer[] = {vertices(11) + 64 * i, sizeof(data) | (16ull << 32)};
+        std::memcpy(reinterpret_cast<void*>(buffer[0]), data, sizeof(data));
+        l(48, {0, 1, pointer(buffer)});
+        l(22, {1, pointer(scissors[i])});
+        l(12, {3, 1, 0, 0});
+        l(26, {1, pointer(transition)});
+    }
+    struct Location {
+        uint64_t obj, type;
+        xbox::PlacedFootprint footprint;
+    };
+    Location source{texture, 0, {0}}, dest{dst.object, 1, {0, 28, 8, 8, 1, 256}};
+    l(16, {pointer(&dest), 0, 0, 0, pointer(&source), 0});
+    check(!l(9), "shared pass recorded");
+    auto before = root.host.encoders();
+    queue(10, {1, pointer(&list)});
+    auto after = root.host.encoders();
+    check(!queue(14 + n, {fence.object, 57}) && !fence(9, {57, 0}), "shared pass fence");
+    check(after[0] == before[0] + 1 && after[1] == before[1], "one pass for two draws");
+    auto out = reinterpret_cast<uint32_t*>(dst(11));
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            bool first = x >= 1 && y >= 2 && x < 7 && y < 5;
+            auto expected = x >= 4 ? colors[1] : first ? colors[0] : 0xffff0000;
+            check(out[64 * y + x] == expected, "order inside a shared pass");
+        }
+    }
+    check(!l(2) && !a(2) && !t(2) && !dst(2) && !vertices(2) && !pipeline(2),
+          "shared pass lifetime");
+}
 void testClearValues() {
     using xbox::clearByte;
     using xbox::ClearColor;
@@ -1793,11 +1856,13 @@ void testAttachments() {
           "Depth32 SRV");
     desc.format = 53;
     check(xbox::imageViewFormat(desc, 56, true) == 55 &&
-              xbox::imageViewFormat(desc, 56, false) == 55, "Depth16 SRV");
+              xbox::imageViewFormat(desc, 56, false) == 55,
+          "Depth16 SRV");
     desc.format = 118;
     check(xbox::imageViewFormat(desc, 119, true) == 118 &&
               xbox::imageViewFormat(desc, 120, false) == 120 &&
-              !xbox::imageViewFormat(desc, 120, true), "depth/stencil SRV planes");
+              !xbox::imageViewFormat(desc, 120, true),
+          "depth/stencil SRV planes");
 }
 void verifyClear(const unsigned char* out) {
     constexpr unsigned char expected[]{255, 0, 128, 255};
@@ -2024,7 +2089,9 @@ void testDispatch(GuestObject root, GuestObject queue, GuestObject fence, unsign
     Location source{texture, 0, {0}}, dest{dst.object, 1, {0, 28, 8, 8, 1, 256}};
     l(16, {pointer(&dest), 0, 0, 0, pointer(&source), 0});
     check(!l(9), "compute recorded");
+    auto encoders = root.host.encoders()[1];
     queue(10, {1, pointer(&list)});
+    check(root.host.encoders()[1] == encoders + 1, "one encoder for filters and dispatches");
     check(!queue(14 + n, {fence.object, 48}) && !fence(9, {48, 0}), "compute fence");
     auto* out = reinterpret_cast<uint32_t*>(dst(11));
     for (unsigned y = 0; y < 8; y++) {
@@ -2080,8 +2147,7 @@ void testFirstBindBudget() {
     check(budget.left(6, 12'000'000'000) == 10s, "next frame budget");
     budget.spend(6, 12'100'000'000);
     check(budget.crashed() && budget.left(6, 12'100'000'001) == 0s, "compiler crash budget");
-    check(budget.left(7, 13'000'000'000, 20ms) == 20ms && !budget.crashed(),
-          "compiler recovery");
+    check(budget.left(7, 13'000'000'000, 20ms) == 20ms && !budget.crashed(), "compiler recovery");
     xbox::FirstBinds entries;
     entries.parse(" abcdef0123456789 \nabcdef0123456789\nnone\nnot-a-short-hash\n");
     check(entries.size() == 1 && entries.contains("abcdef0123456789"), "first bind parse");
@@ -2280,6 +2346,7 @@ void testMetalQueue(bool newer) {
     for (unsigned mode = 1; mode <= 7; mode++) {
         testRectangle(root, q, f, offset, mode);
     }
+    testSharedPass(root, q, f, offset);
     check(call(3, {wake}), "close fence event");
     testStoppedFence(q, f, offset);
     check(!f(2) && !q(2), "guest queue release");

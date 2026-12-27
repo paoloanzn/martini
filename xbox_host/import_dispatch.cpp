@@ -966,7 +966,8 @@ void Host::requireMethods(std::span<uint64_t> slots, std::string_view type) {
             traps_.push_back({std::string(type), "method " + std::to_string(i), 0});
         } else if (importIndex(slots[i]) < bindings_.size()) {
             auto index = importIndex(slots[i]);
-            auto [it, fresh] = methodNames_.try_emplace(index, std::string(type) + "." + std::to_string(i));
+            auto [it, fresh] =
+                methodNames_.try_emplace(index, std::string(type) + "." + std::to_string(i));
             if (fresh) {
                 bindings_[index].name_.store(it->second.c_str(), std::memory_order_release);
             }
