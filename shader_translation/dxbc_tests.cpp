@@ -184,6 +184,64 @@ void testRawDescriptor() {
         },
         "a descriptor changed after loading: dword 2 is a constant");
 }
+MetalProgram waterfall(std::span<const uint32_t> words, unsigned wave) {
+    Program p{};
+    p.stage = Program::cs;
+    p.waveSize = wave;
+    p.threads = {wave, 1, 1};
+    p.vectorRegisters = 32;
+    p.configuration = 1u << 15;
+    p.roots = {{3, 0, 1, 0, 0, 0}, {3, 0, 1, 0, 1, 1}};
+    p.code.resize(words.size_bytes());
+    std::memcpy(p.code.data(), words.data(), words.size_bytes());
+    return computeProgram(p, buildValues(p.code, wave == 64, 32));
+}
+void testLaneLoads() {
+    // resource.rs WATERFALL_FETCHED: each lane fetches the two halves of one
+    // descriptor, then the matching lanes sample together until EXEC empties.
+    constexpr std::array wave32 = {
+        0xbe840300u, 0xbe850380u, 0xbe860301u, 0xbe870380u, 0x34020085u, 0xdc388000u, 0x04040001u,
+        0xdc388010u, 0x08040001u, 0xf4080203u, 0xfa000000u, 0x7e040d00u, 0x7e060302u, 0xbf8c0070u,
+        0xbe94037eu, 0x7e180504u, 0x7e1a0505u, 0x7e1c0506u, 0x7e1e0507u, 0x7e200508u, 0x7e220509u,
+        0x7e24050au, 0x7e26050bu, 0xd4e20015u, 0x0002080cu, 0xd4e20016u, 0x00020c0eu, 0x87151615u,
+        0xd4e20016u, 0x00021010u, 0x87151615u, 0xd4e20016u, 0x00021412u, 0x87151615u, 0xbe953c15u,
+        0xbf800000u, 0xf09c0f08u, 0x00430c02u, 0xbf8c3f70u, 0x897e157eu, 0xbf89ffe6u, 0xbefe0314u,
+        0xd8340000u, 0x00000c00u, 0xbf810000u};
+    constexpr std::array wave64 = {
+        0xbe840300u, 0xbe850380u, 0xbe860301u, 0xbe870380u, 0x34020085u, 0xdc388000u, 0x04040001u,
+        0xdc388010u, 0x08040001u, 0xf4080203u, 0xfa000000u, 0x7e040d00u, 0x7e060302u, 0xbf8c0070u,
+        0xbe94047eu, 0x7e180504u, 0x7e1a0505u, 0x7e1c0506u, 0x7e1e0507u, 0x7e200508u, 0x7e220509u,
+        0x7e24050au, 0x7e26050bu, 0xd4e20016u, 0x0002080cu, 0xd4e20018u, 0x00020c0eu, 0x87961816u,
+        0xd4e20018u, 0x00021010u, 0x87961816u, 0xd4e20018u, 0x00021412u, 0x87961816u, 0xbe962416u,
+        0xbf800000u, 0xf09c0f08u, 0x00430c02u, 0xbf8c3f70u, 0x89fe167eu, 0xbf89ffe6u, 0xbefe0414u,
+        0xd8340000u, 0x00000c00u, 0xbf810000u};
+    for (auto& sample : {waterfall(wave32, 32), waterfall(wave64, 64)}) {
+        check(!sample.globalMemory && sample.heapSamplers && sample.heapTextures.size() == 1);
+        check(sample.constants.size() == 2 && sample.source.contains("descriptorAt") &&
+              sample.source.contains("==~0u?~0u:"));
+    }
+    auto wrong = [](auto words, unsigned wave, uint32_t from, uint32_t to, std::string_view why) {
+        auto at = std::ranges::find(words, from);
+        check(at != words.end());
+        *at = to;
+        rejects([&] { waterfall(words, wave); }, why);
+    };
+    auto retry = "incorrect waterfall retry mask";
+    auto selected = "waterfall compares do not select the access lanes";
+    wrong(wave32, 32, 0xbf89ffe6, 0xbf800000, "first lane descriptor outside a waterfall");
+    wrong(wave32, 32, 0xbe953c15, 0xbe95037e, selected);
+    wrong(wave32, 32, 0xbf800000, 0x877e6a7e, selected);
+    wrong(wave32, 32, 0x897e157e, 0xbefe0380, retry);
+    wrong(wave32, 32, 0x897e157e, 0x8a7e7e6a, retry);
+    wrong(wave64, 64, 0x89fe167e, 0x897e167e, retry);
+    wrong(wave64, 64, 0xbf800000, 0xbeff03c1, selected);
+    auto missing = wave32;
+    missing[23] = missing[24] = 0xbf800000u;
+    rejects([&] { waterfall(missing, 32); }, selected);
+    auto crossed = wave32;
+    crossed[7] += 16;
+    rejects([&] { waterfall(crossed, 32); }, "misaligned lane descriptor loads");
+}
 void testInferredHeaps() {
     // s9 is a declared constant, s10 the single undeclared address base.
     // Its high word consumes SCC from the same ADD. s11 supplies a sampler.
@@ -832,6 +890,7 @@ int main() {
         testDescriptorSelection();
         testDescriptorCarry();
         testInferredHeaps();
+        testLaneLoads();
         testRawDescriptor();
         testLoopBindings();
         testNextRecordBindings();

@@ -2,7 +2,7 @@
 #include "shader_translation/metal_program.hpp"
 #import "telemetry/frame_events.hpp"
 
-#import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #include <algorithm>
 #include <bit>
 #include <filesystem>
@@ -70,12 +70,110 @@ id<MTLTexture> solid(id<MTLDevice> device, uint32_t color) {
     [texture replaceRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0 withBytes:pair bytesPerRow:8];
     return texture;
 }
+void testHiddenWindow(id<MTLDevice> device, id<MTLTexture> source) {
+    PresentPlanes display;
+    auto layer = [CAMetalLayer layer];
+    layer.device = device;
+    layer.drawableSize = CGSizeMake(4, 4);
+    display.attach(layer);
+    display.hide(true);
+    id<CAMetalDrawable> drawable = nil;
+    for (unsigned i = 0; i < 3; ++i) {
+        expect(display.acquire(source, drawable) == PresentPlanes::Result::hidden && !drawable,
+               "hidden window skips drawable request");
+    }
+    expect(display.frames() == 3 && !display.firstWindowDrawablePresented(),
+           "hidden frames never mark the first drawable as shown");
+    display.hide(false);
+    expect(display.acquire(source, drawable) == PresentPlanes::Result::waiting &&
+               display.frames() == 3,
+           "visible window requests drawable without waiting");
+    display.close();
+    expect(display.acquire(source, drawable) == PresentPlanes::Result::failed,
+           "close stops outstanding window request");
+}
+void testPresentPair() {
+    setenv("BAREMETAL_PRESENT_INTERPOLATION", "on", 1);
+    auto device = MTLCreateSystemDefaultDevice();
+    auto queue = [device newCommandQueue];
+    constexpr unsigned width = 160, height = 90;
+    [NSApplication sharedApplication];
+    auto window = [[NSWindow alloc] initWithContentRect:NSMakeRect(32, 32, width, height)
+                                              styleMask:NSWindowStyleMaskBorderless
+                                                backing:NSBackingStoreBuffered
+                                                  defer:NO];
+    auto layer = [CAMetalLayer layer];
+    layer.device = device;
+    window.contentView.wantsLayer = YES;
+    window.contentView.layer = layer;
+    [window orderFrontRegardless];
+    layer.drawableSize = CGSizeMake(width, height);
+    layer.framebufferOnly = NO;
+    PresentPlanes display;
+    display.attach(layer);
+    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                   width:width
+                                                                  height:height
+                                                               mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    for (unsigned n = 0; n < 8; ++n) {
+        @autoreleasepool {
+            auto command = [queue commandBuffer];
+            id<MTLTexture> planes[] = {[device newTextureWithDescriptor:desc]};
+            std::vector<uint32_t> px(width * height, 0xff000000);
+            for (unsigned row = 0; row < height; ++row) {
+                std::fill_n(px.begin() + row * width + 16 + 4 * n, 16, UINT32_MAX);
+            }
+            [planes[0] replaceRegion:MTLRegionMake2D(0, 0, width, height)
+                         mipmapLevel:0
+                           withBytes:px.data()
+                         bytesPerRow:4 * width];
+            id<CAMetalDrawable> drawable = nil;
+            expect(display.compose(command, planes, drawable, nullptr, n + 1) && !drawable,
+                   "deferred frame pair");
+            [command commit];
+            [command waitUntilCompleted];
+            expect(command.status == MTLCommandBufferStatusCompleted,
+                   "generated picture GPU completion");
+            [[NSRunLoop currentRunLoop]
+                runUntilDate:[NSDate dateWithTimeIntervalSinceNow:1.0 / 30.0]];
+        }
+    }
+    auto copy = [queue commandBuffer];
+    auto read = [copy blitCommandEncoder];
+    auto data = [device newBufferWithLength:width * height * 4 options:MTLStorageModeShared];
+    [read copyFromTexture:display.offscreen()
+                     sourceSlice:0
+                     sourceLevel:0
+                    sourceOrigin:MTLOriginMake(0, 0, 0)
+                      sourceSize:MTLSizeMake(width, height, 1)
+                        toBuffer:data
+               destinationOffset:0
+          destinationBytesPerRow:width * 4
+        destinationBytesPerImage:width * height * 4];
+    [read endEncoding];
+    [copy commit];
+    [copy waitUntilCompleted];
+    auto row = static_cast<uint32_t*>(data.contents) + 45 * width;
+    expect(copy.status == MTLCommandBufferStatusCompleted && row[52] == UINT32_MAX &&
+               row[36] == 0xff000000,
+           "last real picture retained after the generated one");
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+    [window orderOut:nil];
+    std::fprintf(stderr, "pictures real=%llu ready=%llu submitted=%llu shown=%llu\n",
+                 (unsigned long long)display.frames(), (unsigned long long)display.generatedReady(),
+                 (unsigned long long)display.generatedSubmitted(),
+                 (unsigned long long)display.generatedShown());
+    expect(display.frames() == 8 && display.generatedReady() == 5,
+           "two MetalFX warm-up encodes before midpoints");
+}
 void testComposite() {
     auto device = MTLCreateSystemDefaultDevice();
     auto queue = [device newCommandQueue];
     auto command = [queue commandBuffer];
     auto buffer = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
     id<MTLTexture> planes[] = {solid(device, 0xff0000ff), solid(device, 0x80ff0000)};
+    testHiddenWindow(device, planes[0]);
     PresentPlanes display;
     id<CAMetalDrawable> drawable = nil;
     expect(display.compose(command, planes, drawable, nullptr, 1) && !drawable,
@@ -840,12 +938,16 @@ void testRender() {
     fs::remove(dir);
 }
 } // namespace
-int main() {
+int main(int argc, char** argv) {
     @autoreleasepool {
         if (!MTLCreateSystemDefaultDevice()) {
             return 77;
         }
         try {
+            if (argc == 2 && std::string_view(argv[1]) == "--present-pair") {
+                testPresentPair();
+                return 0;
+            }
             testComposite();
             testPixelProgram(false);
             testPixelProgram(true);

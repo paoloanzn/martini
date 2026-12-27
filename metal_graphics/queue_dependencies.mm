@@ -169,6 +169,13 @@ bool QueueDependencies::runnable(Step& step, size_t depth) {
     }
     return ok || broken;
 }
+QueueDependencies::Backlog QueueDependencies::backlog(id<MTLCommandQueue> queue) {
+    auto& count = outstanding_[reinterpret_cast<uintptr_t>((__bridge void*)queue)];
+    if (!count) {
+        count = std::make_shared<std::atomic_uint64_t>(0);
+    }
+    return count;
+}
 void QueueDependencies::issue(const Step& step, bool first) {
     // A fence token is retired by dropping its retained event, not GPU work.
     if (step.kind == Kind::fence) {
@@ -177,7 +184,12 @@ void QueueDependencies::issue(const Step& step, bool first) {
         pumped_.pieces += first;
         ++pumped_.segments;
     }
-    [step.command commit];
+    if (step.command) {
+        auto count = backlog(step.command.commandQueue);
+        ++*count;
+        [step.command addCompletedHandler:^(id<MTLCommandBuffer>) { --*count; }];
+        [step.command commit];
+    }
 }
 void QueueDependencies::enqueue(id<MTLCommandQueue> queue, Step step) {
     for (auto& held : held_) {
@@ -200,7 +212,9 @@ void QueueDependencies::ordered(id<MTLCommandQueue> queue, std::function<bool()>
     std::scoped_lock lock(lock_);
     if (!closed_) {
         advance();
-        enqueue(queue, {nil, std::move(action)});
+        auto count = backlog(queue);
+        enqueue(queue,
+                {nil, [count, action = std::move(action)] { return *count < 64 && action(); }});
     }
 }
 void QueueDependencies::submit(id<MTLCommandBuffer> command, std::span<const MemoryPoint> waitAfter,

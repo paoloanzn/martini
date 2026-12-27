@@ -23,6 +23,7 @@ NSWindow* create_metal_window(id<MTLDevice> device, CGSize size) {
     layer.drawableSize = size;
     layer.displaySyncEnabled = YES;
     layer.maximumDrawableCount = 3;
+    layer.framebufferOnly = NO;
     [view.layer addSublayer:layer];
     [window center];
     [window makeKeyAndOrderFront:nil];

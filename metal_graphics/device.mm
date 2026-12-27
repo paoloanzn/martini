@@ -7056,10 +7056,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (work.status != MTLCommandBufferStatusCompleted || dependencies_.failed()) {
                 commandFailed(work);
             }
+            --flights_;
             dispatch_group_leave(group);
         };
-        dependencies_.submit(command, waitAfter,
-                             [command, complete] { [command addCompletedHandler:complete]; });
+        dependencies_.submit(command, waitAfter, [this, command, complete] {
+            ++flights_;
+            [command addCompletedHandler:complete];
+        });
         encoder.reportSubmission();
         keepToBudget(frame, encoder.serial);
     }
@@ -7302,6 +7305,70 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         return {std::move(planes), token ? token : frame_.load()};
     }
+    std::atomic_uint64_t flights_ = 0;
+    struct Picture {
+        id<MTLCommandBuffer> command;
+        Planes planes;
+        uint64_t frame, draws, uploads;
+    };
+    bool tryPresent(const Picture& picture) {
+        if (presenter_->closed() || shutdown_.stop_requested() || removed_) {
+            return true;
+        }
+        if (flights_ >= 48) {
+            return false;
+        }
+
+        id<CAMetalDrawable> drawable = nil;
+        auto state = presenter_->acquire(picture.planes.front(), drawable);
+        if (state == PresentPlanes::Result::waiting) {
+            return false;
+        }
+        if (state == PresentPlanes::Result::failed) {
+            removed_ = true;
+            return true;
+        }
+        return state == PresentPlanes::Result::hidden || commitPicture(picture, drawable);
+    }
+    bool commitPicture(const Picture& picture, id<CAMetalDrawable> drawable) {
+        auto& [command, planes, frame, draws, uploads] = picture;
+        std::shared_ptr<Interval> first;
+        if (events_ && initial_.exchange(false)) {
+            first = std::make_shared<Interval>(events_.get(), Stage::firstFrame, frame);
+        }
+        Interval presentation(events_.get(), Stage::presentation, frame);
+        if (!presenter_->composeReady(command, planes, drawable, events_.get(), frame)) {
+            removed_ = true;
+            return true;
+        }
+        inspectPlanes(command, planes, frame);
+        auto seq = ++command_;
+        if (events_) {
+            trackCompletion(events_, command, drawable, frame, callbacks_, seq);
+            events_->push({Event::submitted, frame, now(), 0, 0, uploads, Stage::submission, true,
+                           seq, draws, uint32_t(planes.front().width),
+                           uint32_t(planes.front().height)});
+        }
+        if (drawable) {
+            [command presentDrawable:drawable];
+        }
+        auto group = callbacks_;
+        dispatch_group_enter(group);
+        ++flights_;
+
+        [command addCompletedHandler:^(id<MTLCommandBuffer> work) {
+            if (work.status != MTLCommandBufferStatusCompleted) {
+                commandFailed(work);
+            }
+            if (first) {
+                first->end();
+            }
+            --flights_;
+            dispatch_group_leave(group);
+        }];
+        [command commit];
+        return true;
+    }
     uint32_t presentPlanes(Object* queue, uint32_t count, const Plane* plane) {
         std::scoped_lock lock(queue->data().lock);
         if (presenter_->closed()) {
@@ -7314,43 +7381,18 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         if (planes.empty()) {
             return 0;
         }
-        std::shared_ptr<Interval> first;
-        if (events_ && initial_.exchange(false)) {
-            first = std::make_shared<Interval>(events_.get(), Stage::firstFrame, frame);
-        }
-        Interval presentation(events_.get(), Stage::presentation, frame);
-        auto command = [queue->data().queue commandBuffer];
-        id<CAMetalDrawable> drawable = nil;
-        if (!command || !presenter_->compose(command, planes, drawable, events_.get(), frame)) {
+        auto metal = queue->data().queue;
+        auto command = [metal commandBuffer];
+        if (!command) {
             return fail;
         }
-        inspectPlanes(command, planes, frame);
-        auto seq = ++command_;
         auto draws = draws_.exchange(0, std::memory_order_relaxed);
         host_.observeStreamingFrame(draws);
-        if (events_) {
-            trackCompletion(events_, command, drawable, frame, callbacks_, seq);
-            events_->push({Event::submitted, frame, now(), 0, 0, events_->takeUploads(),
-                           Stage::submission, true, seq, draws, uint32_t(planes.front().width),
-                           uint32_t(planes.front().height)});
-        }
-        if (drawable) {
-            [command presentDrawable:drawable];
-        }
-        auto group = callbacks_;
-        dispatch_group_enter(group);
-
-        [command addCompletedHandler:^(id<MTLCommandBuffer> work) {
-            if (work.status != MTLCommandBufferStatusCompleted) {
-                commandFailed(work);
-            }
-            if (first) {
-                first->end();
-            }
-            dispatch_group_leave(group);
-        }];
-        dependencies_.submit(command);
-        return 0;
+        Picture picture{command, std::move(planes), frame, draws,
+                        events_ ? events_->takeUploads() : 0};
+        dependencies_.ordered(metal,
+                              [this, work = std::move(picture)] { return tryPresent(work); });
+        return removed_ ? removed : 0;
     }
     static uint32_t present(Object* queue, uint32_t count, const Plane* plane, uint64_t) {
         @autoreleasepool {
