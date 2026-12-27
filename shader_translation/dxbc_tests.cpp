@@ -480,6 +480,28 @@ void testMipFilters() {
         check(sampler.hostFilter(false) == (i + unsigned((i & 127) == 0x54)));
     }
 }
+void testGroupDimensions() {
+    Container container{};
+    check(!container.threads());
+    std::array<uint32_t, 13> info{48};
+    info[10] = 8;
+    info[11] = 4;
+    info[12] = 2;
+    Bytes bytes{reinterpret_cast<const uint8_t*>(info.data()), sizeof(info)};
+    container.parts.push_back({"PSV0", bytes});
+    check(container.threads() == std::array{8u, 4u, 2u});
+    info[0] = 40;
+    check(!container.threads());
+    info[0] = 48;
+    for (auto& axis : std::span(info).last(3)) {
+        auto value = axis;
+        axis = 0;
+        check(!container.threads());
+        axis = value;
+    }
+    container.parts[0].data = bytes.first(51);
+    check(!container.threads());
+}
 void testMeshLayout() {
     // The FSPG metadata gives offsets relative to the mesh user-data base.
     std::array<uint32_t, 22> data = {0x47505346, 0,          24,         48, 0x2c0a0a87,
@@ -659,6 +681,7 @@ int main() {
         testStaticSamplers();
         testMipFilters();
         testMeshLayout();
+        testGroupDimensions();
         testGraphicsLayout();
         testDecoder();
         testDescriptorPaths();

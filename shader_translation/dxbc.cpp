@@ -488,22 +488,39 @@ void assignHalfSlots(const Part* signature, auto& values) {
     }
 }
 } // namespace
+std::optional<std::array<uint32_t, 3>> Container::threads() const {
+    // PSVRuntimeInfo2 stores the three dimensions at the end of its first
+    // 48 bytes, immediately after the byte count identifying the version.
+    auto* info = part("PSV0");
+    if (!info || info->data.size() < 52 || read(info->data, 0) < 48) {
+        return {};
+    }
+    std::array dimensions{read(info->data, 40), read(info->data, 44), read(info->data, 48)};
+    if (std::ranges::contains(dimensions, 0u)) {
+        return {};
+    }
+    return dimensions;
+}
 std::vector<Program> nativeStages(const Container& container, Bytes payload) {
     auto result = programs(payload);
+    auto dimensions = container.threads();
     for (auto& stage : result) {
         for (auto& patch : stage.exports) {
             std::ranges::copy(patch.bytes, stage.code.begin() + 4 * size_t(patch.offset));
         }
         assignHalfSlots(container.part("ISG1"), stage.pixelInputs);
         assignHalfSlots(container.part("OSG1"), stage.outputs);
+        if (stage.stage == Program::cs && dimensions && std::ranges::contains(stage.threads, 0u)) {
+            stage.threads = *dimensions;
+        }
         if (stage.stage != Program::ms) {
             continue;
         }
         auto& m = stage.mesh;
         m.stride = m.threads;
-        if (auto* info = container.part("PSV0"); info && read(info->data, 0) >= 48) {
-            auto x = read(info->data, 40);
-            if (!x || x > m.threads) {
+        if (dimensions) {
+            auto x = dimensions->front();
+            if (x > m.threads) {
                 throw Error("invalid mesh runtime group size");
             }
             m.stride = std::max({x, unsigned(m.vertices), unsigned(m.primitives)});

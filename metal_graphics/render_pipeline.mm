@@ -897,12 +897,15 @@ static id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string& code)
     NSError* error = nil;
     id<MTLLibrary> library = nil;
     if (code.starts_with("MTLB")) {
-        auto bytes = dispatch_data_create(code.data(), code.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        auto bytes = dispatch_data_create(code.data(), code.size(), nullptr,
+                                          DISPATCH_DATA_DESTRUCTOR_DEFAULT);
         library = [device newLibraryWithData:bytes error:&error];
     } else {
         auto options = [MTLCompileOptions new];
         options.mathMode = MTLMathModeSafe;
-        auto source = [[NSString alloc] initWithBytes:code.data() length:code.size() encoding:NSUTF8StringEncoding];
+        auto source = [[NSString alloc] initWithBytes:code.data()
+                                               length:code.size()
+                                             encoding:NSUTF8StringEncoding];
         if (source) {
             library = [device newLibraryWithSource:source options:options error:&error];
         }
@@ -913,7 +916,8 @@ static id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string& code)
     return library;
 }
 ComputePipeline::ComputePipeline(id<MTLDevice> device, const Pipeline& pipeline, Events* events,
-                                 uint64_t frame, const PipelineArchive* archive, bool threadCounts) {
+                                 uint64_t frame, const PipelineArchive* archive,
+                                 bool threadCounts) {
     auto stage = pipeline.computeShader();
     if (!stage) {
         throw Error("not a compute pipeline");
@@ -928,16 +932,20 @@ ComputePipeline::ComputePipeline(id<MTLDevice> device, const Pipeline& pipeline,
             second = std::move(other);
         }
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "Metal second form %s refused: %.230s\n", stage->hash.c_str(), e.what());
+        std::fprintf(stderr, "Metal second form %s refused: %.230s\n", stage->hash.c_str(),
+                     e.what());
     }
 }
 void ComputePipeline::compile(id<MTLDevice> device, const Pipeline& pipeline, Events* events,
-                              uint64_t frame, const PipelineArchive* archive, const MetalShader& program) {
+                              uint64_t frame, const PipelineArchive* archive,
+                              const MetalShader& program) {
     auto& cs = computeStage(pipeline);
     translated = *program;
-    auto bytes = shader::Bytes(reinterpret_cast<const uint8_t*>(translated.source.data()), translated.source.size());
-    auto label = [NSString stringWithFormat:@"compute-%016llx-%s-%s", (unsigned long long)device.registryID,
-                      programKey(cs.code).c_str(), programKey(bytes).c_str()];
+    auto bytes = shader::Bytes(reinterpret_cast<const uint8_t*>(translated.source.data()),
+                               translated.source.size());
+    auto label =
+        [NSString stringWithFormat:@"compute-%016llx-%s-%s", (unsigned long long)device.registryID,
+                                   programKey(cs.code).c_str(), programKey(bytes).c_str()];
     if ([NSUserDefaults.standardUserDefaults boolForKey:crashMarker(label)]) {
         throw Error("known Metal compiler crash on this OS build");
     }
@@ -948,7 +956,8 @@ void ComputePipeline::compile(id<MTLDevice> device, const Pipeline& pipeline, Ev
     }
     Interval timer(events, Stage::pipeline, frame);
     std::string{}.swap(translated.source);
-    auto entry = program->source.starts_with("MTLB") ? library.functionNames.firstObject : @"guest_compute";
+    auto entry =
+        program->source.starts_with("MTLB") ? library.functionNames.firstObject : @"guest_compute";
     auto function = entry ? [library newFunctionWithName:entry] : nil;
     if (!function) {
         throw Error("missing compute function");
@@ -1485,8 +1494,9 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
         if (!variant.error.empty()) {
             ++refused;
             const auto& stages = job.program->shaders;
-            shaderStats().refuse(stages.empty() ? std::string_view("pipeline") : stages.front()->hash,
-                                  variant.error);
+            shaderStats().refuse(stages.empty() ? std::string_view("pipeline")
+                                                : stages.front()->hash,
+                                 variant.error);
             if (diagnostic) {
                 std::fprintf(stderr, "deferred shader: %.230s\n", variant.error.c_str());
             }
@@ -1513,7 +1523,8 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
         }
         return false;
     }
-    bool waitForCompile(std::unique_lock<std::mutex>& guard, std::unique_lock<std::mutex>* lookupLock,
+    bool waitForCompile(std::unique_lock<std::mutex>& guard,
+                        std::unique_lock<std::mutex>* lookupLock,
                         std::chrono::steady_clock::time_point end, auto done) {
         if (lookupLock) {
             lookupLock->unlock();
@@ -1528,8 +1539,8 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
         return ready;
     }
     void compile(const Request& request);
-    CompiledWork acquire(std::shared_ptr<PipelineJob> job, uint64_t frame,
-                         const RenderVariant& key, std::unique_lock<std::mutex>* lookupLock);
+    CompiledWork acquire(std::shared_ptr<PipelineJob> job, uint64_t frame, const RenderVariant& key,
+                         std::unique_lock<std::mutex>* lookupLock);
 };
 void PipelineCompiler::Pool::compile(const Request& request) {
     auto& job = *request.job;
@@ -1552,8 +1563,8 @@ void PipelineCompiler::Pool::compile(const Request& request) {
     PipelineJob::Variant variant;
     try {
         if (program.compute) {
-            variant.compute = std::make_shared<ComputePipeline>(device, program, events.get(), frame,
-                                                              &archive, request.variant->threadCounts);
+            variant.compute = std::make_shared<ComputePipeline>(
+                device, program, events.get(), frame, &archive, request.variant->threadCounts);
         } else {
             if (!render) {
                 render = std::make_shared<RenderPipeline>(device, program, events.get(), frame);
@@ -1590,8 +1601,8 @@ bool compileOfflock(bool compute) {
     return compute ? computeWait : renderWait;
 }
 } // namespace
-CompiledWork PipelineCompiler::Pool::acquire(std::shared_ptr<PipelineJob> job,
-                                             uint64_t frame, const RenderVariant& key,
+CompiledWork PipelineCompiler::Pool::acquire(std::shared_ptr<PipelineJob> job, uint64_t frame,
+                                             const RenderVariant& key,
                                              std::unique_lock<std::mutex>* lookupLock) {
     std::unique_lock guard(lock);
     if (job->ready(key)) {
@@ -1707,7 +1718,8 @@ void PipelineCompiler::moreCompilers(unsigned threads) {
         pool->schedule();
     }
 }
-bool PipelineCompiler::makeAhead(const std::shared_ptr<const Pipeline>& pipeline, bool threadCounts) {
+bool PipelineCompiler::makeAhead(const std::shared_ptr<const Pipeline>& pipeline,
+                                 bool threadCounts) {
     auto pool = current();
     auto stage = pipeline->computeShader();
     if (!pool || !stage) {

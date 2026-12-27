@@ -146,6 +146,9 @@ struct MetalProgram {
     // Undeclared live-in SGPR pairs: seed words n,n+1 in buffer(28) from
     // this command's inline root snapshot before applying declared roots.
     std::vector<uint8_t> memoryInputs;
+    // Only for emitted hardware queries: slots 14+i and 18+i carry the
+    // places buffer and the TLAS registered to the same guest SRV.
+    std::vector<BufferBinding> querySources;
     bool needsRoots() const {
         return !constants.empty() || !memoryInputs.empty();
     }
@@ -170,6 +173,7 @@ MetalProgram computeProgram(const Program& stage, const RegisterValues& values,
 struct ComputeOptions {
     uint32_t additional = 0;
     std::optional<unsigned> rayCounters;
+    bool builder = false;
 };
 MetalProgram computeProgram(const Program& stage, const RegisterValues& values,
                             const RasterWidths* link, ComputeOptions options);

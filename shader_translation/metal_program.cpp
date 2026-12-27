@@ -78,11 +78,30 @@ struct NativeOptions {
         }
         return automatic;
     }
+    static uint32_t readBits() {
+        auto text = trimmed(option("BAREMETAL_SHADER_OPT", "1024"));
+        if (text.empty()) {
+            return 0;
+        }
+        bool hex = text.starts_with("0x");
+        uint32_t bits = 0;
+        auto end = text.data() + text.size();
+        auto [ptr, ec] = std::from_chars(text.data() + (hex ? 2 : 0), end, bits, hex ? 16 : 10);
+        return ec == std::errc{} && ptr == end ? bits : 0;
+    }
+    uint32_t shaderBits = readBits();
     bool builder = numericSwitch(option("BAREMETAL_BVH_BUILDER"));
     bool paired = trimmed(option("BAREMETAL_PAIRED_WAVES")) != "0";
     bool graphicsMemory = option("BAREMETAL_GFX_PAGE_TABLE") != "0";
     bool half = numericSwitch(option("BAREMETAL_NATIVE_F16"));
-    bool volume = numericSwitch(option("BAREMETAL_VOLUME_UAV_RANGE", "1"));
+    bool volume = option("BAREMETAL_VOLUME_UAV_RANGE") == "1";
+    bool localWaves = numericSwitch(option("BAREMETAL_SHADER_PARTICLE_LOCAL_WAVES"));
+    bool ifConvert = !numericSwitch(option("BAREMETAL_NO_IF_CONVERT"));
+    bool syncLoops = !numericSwitch(option("BAREMETAL_NO_SYNC_LOOPS"));
+    bool commWaves = !numericSwitch(option("BAREMETAL_NO_COMM_WAVES"));
+    bool wideExits = option("BAREMETAL_SHADER_WIDE_LOOP_EXITS") != "0";
+    bool waterLighting = option("BAREMETAL_SHADER_WATER_TILE_LIGHTING") != "0";
+    bool shadow = numericSwitch(option("BAREMETAL_SHADER_SHADOW_OCCLUSION"));
     bool init = numericSwitch(option("BAREMETAL_LDS_FIRST_INIT"));
     bool bounds = numericSwitch(option("BAREMETAL_LDS_BOUNDS"));
     Fence fence = barrierFence(option("BAREMETAL_BARRIER_FENCE"));
@@ -94,7 +113,11 @@ struct NativeOptions {
     uint64_t key() const {
         return uint64_t(builder) | (uint64_t(paired) << 1) | (uint64_t(graphicsMemory) << 2) |
                (uint64_t(half) << 3) | (uint64_t(volume) << 4) | (uint64_t(init) << 5) |
-               (uint64_t(bounds) << 6) | (uint64_t(fence) << 7) | (uint64_t(bvhBranch) << 9);
+               (uint64_t(bounds) << 6) | (uint64_t(fence) << 7) | (uint64_t(bvhBranch) << 9) |
+               (uint64_t(shadow) << 11) | (uint64_t(localWaves) << 12) |
+               (uint64_t(ifConvert) << 13) | (uint64_t(syncLoops) << 14) |
+               (uint64_t(commWaves) << 15) | (uint64_t(wideExits) << 16) |
+               (uint64_t(waterLighting) << 17) | (uint64_t(shaderBits) << 32);
     }
 };
 const NativeOptions& nativeOptions() {
@@ -1581,7 +1604,30 @@ void guestWrite(device const GuestSpan* spans,ulong address,uint word){
         }
         return f.neg >> i & 1 ? "(-" + x + ")" : x;
     }
-    static string halfResult(Name op, VectorAlu f, bool high, const auto& read) {
+    static string halfNative(Name op, const std::array<string, 3>& args, bool clamp) {
+        if (op == "v_fma_f32" || op == "v_fmac_f32") {
+            auto fused = format("fma(half({}),half({}),half({}))", args[0], args[1], args[2]);
+            return clamp ? "saturate(" + fused + ")" : fused;
+        }
+        if (clamp) {
+            return {};
+        }
+        if (op == "v_add_f32") {
+            return format("(half({})+half({}))", args[0], args[1]);
+        }
+        if (op == "v_mul_f32") {
+            return format("(half({})*half({}))", args[0], args[1]);
+        }
+        if (op == "v_sub_f32") {
+            return format("(half({})-half({}))", args[0], args[1]);
+        }
+        if (op == "v_subrev_f32") {
+            return format("(half({})-half({}))", args[1], args[0]);
+        }
+        return {};
+    }
+    static string halfResult(Name op, VectorAlu f, bool high, const auto& read,
+                             bool native = false) {
         if (high) {
             f.select = f.selectHigh;
             f.neg = f.negHigh;
@@ -1599,7 +1645,16 @@ void guestWrite(device const GuestSpan* spans,ulong address,uint word){
             x = format("halfTurns({}, {})", args[0], op == "v_sin_f32" ? "true" : "false");
         }
         x = outputScale(x, f.modifier);
-        return format("narrow16({},hw[1])", f.clamp ? "saturate(" + x + ")" : x);
+        auto fallback = format("narrow16({},hw[1])", f.clamp ? "saturate(" + x + ")" : x);
+        if (native && !f.modifier) {
+            auto direct = halfNative(op, args, f.clamp);
+            if (!direct.empty()) {
+                // The native fused operation rounds once. For non-default
+                // modes retain the guest's explicit narrow16 conversion.
+                return format("((hw[1]&12u)==0u?uint(as_type<ushort>({})):({}))", direct, fallback);
+            }
+        }
+        return fallback;
     }
 
     static constexpr auto textureTable = R"(
@@ -5907,11 +5962,37 @@ struct Compute : DescriptorIndices {
         lines +=
             format("pc={}u;waiting={};break;}}case {}u:{{\n", next, guest ? "true" : "false", next);
     }
+    bool fencesUav = false;
+    bool writesUav() const {
+        for (auto& block : values.bodies) {
+            for (auto& op : block.operations) {
+                bool resource = std::holds_alternative<ImageAccess>(op.fields) ||
+                                std::holds_alternative<BufferAccess>(op.fields) ||
+                                (scheduled && std::holds_alternative<FlatAccess>(op.fields));
+                auto name = op.machine.name();
+                if (resource && (name.contains("store") || name.contains("atomic"))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    string guestBarrier() const {
+        constexpr Name local = "threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+        if (!fencesUav || nativeOptions().fence == NativeOptions::lds) {
+            return string(local);
+        }
+        if (nativeOptions().fence == NativeOptions::split) {
+            return string(deviceFence) + string(local);
+        }
+        return "threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup|mem_flags::"
+               "mem_texture);\n";
+    }
     void synchronize() {
         if (scheduled) {
             pause(true);
         } else {
-            lines += "threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+            lines += guestBarrier();
         }
     }
     string scheduler() const {
@@ -5924,7 +6005,8 @@ struct Compute : DescriptorIndices {
             finished=finished&&(states[i]==2u);
             blocked=blocked&&(states[i]!=0u);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        )" + guestBarrier() +
+               R"(
         if(finished)break;
         if(blocked)waiting=false;
         }
@@ -5974,7 +6056,7 @@ struct Compute : DescriptorIndices {
         if (scheduled) {
             pause(false);
         } else {
-            synchronize();
+            lines += "threadgroup_barrier(mem_flags::mem_threadgroup);\n";
         }
     }
     // lds_bounds.rs and ds_by_m0: the first active lane performs one
@@ -6281,9 +6363,13 @@ struct Compute : DescriptorIndices {
             return !i && (f.mode == VectorAlu::row || f.mode == VectorAlu::lanes) ? string("value")
                                                                                   : operand(a);
         };
-        auto low = halfResult(op, f, false, read);
+        bool native =
+            nativeOptions().half || (stage.stage == Program::cs &&
+                                     ((options.additional | nativeOptions().shaderBits) & 65536u));
+        auto low = halfResult(op, f, false, read, native);
         if (n.starts_with("v_pk_")) {
-            return store(f.dst, format("({}|({}<<16u))", low, halfResult(op, f, true, read)));
+            return store(f.dst,
+                         format("({}|({}<<16u))", low, halfResult(op, f, true, read, native)));
         }
         store(f.dst, place16(f, low, [&] { return operand(f.dst); }));
     }
@@ -8762,9 +8848,32 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
 }
 )";
     bool usesBvh = false;
+    void emptyNode(const ImageAccess& f, bool wide) {
+        // With the structure builder off, never address an unbuilt node. The
+        // destination can overlap both the node type and the extent inputs.
+        lines += format("if(active){{uint kind={}&7u;uint4 "
+                        "hit=kind<4u?uint4(0x7f800000u,0x3f800000u,0u,0u):uint4(~0u);",
+                        component(f, 0, false));
+        if (nativeOptions().shadow) {
+            lines += format("float extent={};float t=extent*0.996f;t=t<1e38f?t:1e38f;",
+                            component(f, wide ? 2 : 1, true));
+            lines += "if(t>0.0f&&t<extent){if(kind<4u)hit=as_type<uint4>(float4(t,1.0f,0.25f,0.25f)"
+                     ");else if(kind<6u)hit.x=8u;}";
+        }
+        writeNode(f);
+    }
+    void writeNode(const ImageAccess& f) {
+        for (unsigned k = 0; k < 4; ++k) {
+            lines += format("{}=hit[{}];\n", operand(f.data, k), k);
+        }
+        lines += "}\n";
+    }
     void intersectRay(const ImageAccess& f, bool wide) {
         if (f.a16 || f.data.words != 4 || f.resource.kind != Operand::scalar) {
             throw Error("unsupported BVH intersection operands");
+        }
+        if (!nativeOptions().builder) {
+            return emptyNode(f, wide);
         }
         usesBvh = true;
         result.globalMemory = true;
@@ -8780,10 +8889,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
                         operand(f.resource), operand(f.resource, 1), component(f, 0, false),
                         wide ? component(f, 1, false) : "0u", component(f, start, true),
                         vector(start + 1), vector(start + 4), vector(start + 7));
-        for (unsigned k = 0; k < 4; ++k) {
-            lines += format("{}=hit[{}];\n", operand(f.data, k), k);
-        }
-        lines += "}\n";
+        writeNode(f);
     }
     void emit(const Operation& op, const ImageAccess& f) {
         if (!f.tfe && !f.lwe && op.machine.name().starts_with("image_bvh")) {
@@ -9039,6 +9145,32 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         return;
         )";
     }
+    static bool coherentLoad(const Operation& op) {
+        auto n = op.machine.name();
+        if (auto f = std::get_if<BufferAccess>(&op.fields)) {
+            return n.starts_with("buffer_load") && (f->cache.glc || f->cache.dlc);
+        }
+        if (auto f = std::get_if<FlatAccess>(&op.fields)) {
+            return n.starts_with("global_load") && (f->cache.glc || f->cache.dlc);
+        }
+        return false;
+    }
+    static constexpr Name deviceFence =
+        "atomic_thread_fence(mem_flags::mem_device,memory_order_acq_rel,memory_scope_device);\n";
+    void emitOperation(const Operation& op) {
+        // Builder waves can be divergent. Use a memory fence, not a group
+        // rendezvous, around their atomic accesses and before coherent loads.
+        bool builder = options.builder && nativeOptions().builder;
+        auto n = op.machine.name();
+        bool fenced = builder && (n.starts_with("buffer_atomic") || n.starts_with("global_atomic"));
+        if (fenced || (builder && coherentLoad(op))) {
+            lines += deviceFence;
+        }
+        std::visit([&](auto& f) { emit(op, f); }, op.fields);
+        if (fenced) {
+            lines += deviceFence;
+        }
+    }
     void body(size_t index) {
         const auto& block = values.flow.blocks.at(index);
         auto& ops = values.bodies.at(index).operations;
@@ -9052,7 +9184,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
             }
         }
         for (auto& op : ops) {
-            std::visit([&](auto& f) { emit(op, f); }, op.fields);
+            emitOperation(op);
             if (std::ranges::any_of(op.writes,
                                     [](const auto& w) { return w.reg == 126 || w.reg == 127; })) {
                 lines += "active=((s[126u+halfWave]>>(tid&31u))&1u)!=0u;\n";
@@ -9277,6 +9409,9 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         }
     }
     unsigned directBufferLimit() const {
+        if (!result.querySources.empty()) {
+            return 14;
+        }
         if (options.rayCounters) {
             return 22;
         }
@@ -9303,6 +9438,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
     MetalProgram run() {
         trackWords(values);
         prepare();
+        fencesUav = writesUav();
         for (auto i : values.flow.order) {
             body(i);
         }
@@ -9354,26 +9490,7 @@ bool quadMaskEnabled() {
     return enabled;
 }
 bool earlyDepthEnabled() {
-    // The pinned profile and the library's default both set bit 1024.
-    static const bool enabled = [] {
-        auto value = std::getenv("BAREMETAL_SHADER_OPT");
-        if (!value) {
-            return true;
-        }
-        Name input = value;
-        constexpr Name space = " \t\n\r";
-        if (input.find_first_not_of(space) == Name::npos) {
-            return false;
-        }
-        input.remove_prefix(input.find_first_not_of(space));
-        input = input.substr(0, input.find_last_not_of(space) + 1);
-        bool hex = input.starts_with("0x");
-        uint32_t bits = 0;
-        auto end = input.data() + input.size();
-        auto [ptr, ec] = std::from_chars(input.data() + (hex ? 2 : 0), end, bits, hex ? 16 : 10);
-        return ec == std::errc{} && ptr == end && (bits & 1024) != 0;
-    }();
-    return enabled;
+    return (nativeOptions().shaderBits & 1024u) != 0;
 }
 MetalProgram computeProgram(const Program& stage, const RegisterValues& values,
                             const RasterWidths* link) {

@@ -95,7 +95,10 @@ class MetalQueue {
   public:
     static id<MTLCommandQueue> make(id<MTLDevice> device, bool ordered);
     static void onRetire(id<MTLCommandBuffer> command, MTLCommandBufferHandler handler);
-    static void owe(id<MTLCommandBuffer> command,id<MTLSharedEvent> event,uint64_t value);
+    static void owe(id<MTLCommandBuffer> command, id<MTLSharedEvent> event, uint64_t value);
+    static void oweFill(id<MTLCommandBuffer> command, id<MTLBuffer> buffer, size_t offset,
+                        size_t length, uint8_t value);
+    static void trackEvent(id<MTLSharedEvent> event);
     static size_t recoverLost();
     static void wakeAndDrain();
     static void committing(id<MTLCommandBuffer> command);
@@ -157,6 +160,19 @@ class MetalBackend {
     bool residencySets() const {
         return mode_.heaps;
     }
+    // gfx.rs accepts opaque, already-prepared structure operations. A
+    // software BVH address alone never constitutes a Metal acceleration structure.
+    struct TopLevel {
+        uint64_t title = 0, header = 0;
+        id<MTLAccelerationStructure> structure = nil;
+        id<MTLBuffer> places = nil;
+        size_t offset = 0;
+        std::vector<id<MTLResource>> children;
+    };
+    using Prepared = std::shared_ptr<const TopLevel>;
+    bool prepareStructures(std::span<const Prepared> ops);
+    Prepared topLevel(uint64_t title) const;
+    std::optional<uint64_t> structureHeader(std::optional<uint64_t> title) const;
     uint32_t topRefits() const;
     static bool textureWindow(bool requested, bool unalignedTyped) {
         return requested && unalignedTyped;
@@ -168,6 +184,8 @@ class MetalBackend {
         passes_ = count;
     }
     size_t passesPerBuffer(size_t passes) const;
+    bool reportsPasses() const;
+    uint64_t commandBuffers() const;
     size_t alignment(MTLPixelFormat format, size_t element);
     bool traceFails(uint64_t frame, bool status) const;
     bool imageAtomics64() const {

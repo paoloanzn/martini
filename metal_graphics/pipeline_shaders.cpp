@@ -41,6 +41,15 @@ void ShaderStats::hit() {
     std::scoped_lock guard(lock_);
     ++counts_.cached;
 }
+void ShaderStats::translated(bool cached, bool form) {
+    std::scoped_lock guard(lock_);
+    if (cached) {
+        ++counts_.shaderHits;
+    } else {
+        ++counts_.shaderMisses;
+        counts_.formsLate += form;
+    }
+}
 void ShaderStats::deferred() {
     std::scoped_lock guard(lock_);
     if (std::has_single_bit(++counts_.putOff)) {
@@ -49,6 +58,11 @@ void ShaderStats::deferred() {
     }
 }
 void ShaderStats::refuse(std::string_view what, std::string_view reason) {
+    // checkMesh records the backend footprint failure separately, once. The
+    // compiler still propagates its diagnostic through the common error path.
+    if (reason == "mesh pass exceeds Metal output storage") {
+        return;
+    }
     auto key = std::format("{}: {}", what, reason);
     std::scoped_lock guard(lock_);
     auto& entries = counts_.refused;
@@ -312,6 +326,9 @@ std::string_view trimOption(std::string_view text) {
     return text.substr(first, text.find_last_not_of(spaces) - first + 1);
 }
 std::optional<uint32_t> optionNumber(std::string_view text, int base = 10) {
+    if (base == 10 && text.starts_with('+')) {
+        text.remove_prefix(1);
+    }
     if (text.empty()) {
         return {};
     }
@@ -355,7 +372,8 @@ std::optional<std::vector<std::string>> namedPrograms(std::string_view value) {
 }
 struct RayPrograms {
     std::optional<std::vector<std::string>> queries =
-        namedPrograms(option("BAREMETAL_RAY_QUERIES"));
+        option("BAREMETAL_METAL_RT") == "1" ? namedPrograms(option("BAREMETAL_RAY_QUERIES"))
+                                            : std::nullopt;
     bool alternating = queries && option("BAREMETAL_AB_SCHEDULE").contains("RAY_QUERIES");
     std::vector<std::string> counted =
         namedPrograms(option("BAREMETAL_RAY_COUNT")).value_or(std::vector<std::string>{});
@@ -366,24 +384,40 @@ struct RayPrograms {
             counted.resize(limit);
         }
     }
+    static bool matches(const ShaderDigest& digest, std::string_view prefix) {
+        if (prefix.size() > digest.size() * 2) {
+            return false;
+        }
+        constexpr std::string_view hex = "0123456789abcdef";
+        for (size_t n = 0; n < prefix.size(); ++n) {
+            auto byte = digest[n / 2];
+            if (prefix[n] != hex[(n & 1) ? byte & 15 : byte >> 4]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    bool selects(const ShaderDigest& digest) const {
+        return queries &&
+               (queries->empty() || std::ranges::any_of(*queries, [&](const auto& prefix) {
+                    return matches(digest, prefix);
+                }));
+    }
+    static uint32_t queryReach() {
+        std::string text(trimOption(option("BAREMETAL_RAY_QUERY_REACH")));
+        char* end = nullptr;
+        auto value = std::strtof(text.c_str(), &end);
+        return end == text.c_str() + text.size() && value > 0 ? std::bit_cast<uint32_t>(value) : 0;
+    }
+    const uint32_t reach = queryReach();
+    const bool seated =
+        optionNumber(trimOption(option("BAREMETAL_METAL_RT_TOP_REFIT"))).value_or(0) > 0;
     std::optional<unsigned> base(const ShaderDigest& digest, bool software) const {
         if (counted.empty()) {
             return {};
         }
-        auto match = [&](std::string_view prefix) {
-            if (prefix.size() > digest.size() * 2) {
-                return false;
-            }
-            constexpr std::string_view hex = "0123456789abcdef";
-            for (size_t n = 0; n < prefix.size(); ++n) {
-                auto byte = digest[n / 2];
-                if (prefix[n] != hex[(n & 1) ? byte & 15 : byte >> 4]) {
-                    return false;
-                }
-            }
-            return true;
-        };
-        auto it = std::ranges::find_if(counted, match);
+        auto it = std::ranges::find_if(counted,
+                                       [&](const auto& prefix) { return matches(digest, prefix); });
         if (it == counted.end()) {
             return {};
         }
@@ -417,7 +451,7 @@ struct SecondPick {
         if (byName) {
             return SecondPick{*value, 0, true, alone};
         }
-        if (*value > 20) {
+        if (!alone || *value > 20) {
             return {};
         }
         if (!*value) {
@@ -922,10 +956,18 @@ class ProgramRecord {
         fields(p->buffers, p->images, p->samplers, p->samplerIndices, p->loopBindings, p->constants,
                p->source, p->groupsPerDispatch, p->comparisonSamplers, p->quadSampleMask,
                p->attributes, p->parameters, p->targets, p->formatted, p->writableBuffers,
-               p->bufferTable, p->heapBuffers, p->heapBufferWrites, p->globalMemory, p->globalWrites,
-               p->heapSamplers, p->imageWords, p->samplerWords, p->heapTextures, p->textureReach,
-               p->textureList, p->memoryInputs);
+               p->bufferTable, p->heapBuffers, p->heapBufferWrites, p->globalMemory,
+               p->globalWrites, p->heapSamplers, p->imageWords, p->samplerWords, p->heapTextures,
+               p->textureReach, p->textureList, p->memoryInputs, p->querySources);
+        if (p->querySources.size() > 4) {
+            throw shader::Error("invalid cached ray structure count");
+        }
         if (!output_) {
+            // No producer currently registers title top levels. A hardware
+            // record from another host must miss and retranslate in software.
+            if (!p->querySources.empty()) {
+                throw shader::Error("cached ray query needs a registered top level");
+            }
             result = std::move(p);
         }
     }
@@ -951,12 +993,17 @@ fs::path cacheFile(const RetainedShaders& files, const PipelineShader& stage,
         return {};
     }
     auto settings = std::format(
-        "martini-msl-5:{}:{}:{}:{}:{}:{}:{}", stage.name(), form, shader::nativeOptionKey(),
+        "martini-msl-7:{}:{}:{}:{}:{}:{}:{}", stage.name(), form, shader::nativeOptionKey(),
         shader::earlyDepthEnabled(), shader::quadMaskEnabled(),
         shader::MetalProgram::packedBufferFormats, shader::MetalProgram::heightOneTextures);
     std::format_to(std::back_inserter(settings), ":{}:{}:{}",
                    stage.rayCounterBase().value_or(UINT32_MAX), option("BAREMETAL_SHADER_OPT"),
                    option("BAREMETAL_SHADER_OPT_B"));
+    const auto& rays = rayPrograms();
+    if (stage.stage == ShaderStage::compute && rays.selects(stage.digest)) {
+        std::format_to(std::back_inserter(settings), ":queries:{}:{}:{}", rays.reach, rays.seated,
+                       rays.alternating);
+    }
     settings.append(reinterpret_cast<const char*>(stage.digest.data()), stage.digest.size());
     if (pixel) {
         settings.append(reinterpret_cast<const char*>(pixel->digest.data()), pixel->digest.size());
@@ -1015,8 +1062,11 @@ bool writeRecord(const fs::path& file, TranslationSlot& slot) {
     fs::remove(pending, ec);
     return false;
 }
-bool loadTranslation(TranslationSlot& slot, const fs::path& file, auto make) {
-    if (!file.empty() && readRecord(file, slot)) {
+bool loadTranslation(TranslationSlot& slot, const fs::path& file, auto make, bool form = false) {
+    // A repaired cache record is a miss even if the replacement reaches disk.
+    bool hit = !file.empty() && readRecord(file, slot);
+    shaderStats().translated(hit, form);
+    if (hit) {
         return true;
     }
     try {
@@ -1061,10 +1111,50 @@ bool PipelineShader::rectReady() const {
 bool PipelineShader::threadsReady() const {
     return threads_.populated.load(std::memory_order_acquire);
 }
+static size_t nodeTests(const PipelineShader& owner) {
+    size_t count = 0;
+    for (const auto& program : owner.stages) {
+        try {
+            for (const auto& instruction : shader::decode(program.code)) {
+                count += instruction.name().starts_with("image_bvh");
+            }
+        } catch (const shader::Error&) {
+            // Optional diagnostics must never turn a valid cached entry into a refusal.
+        }
+    }
+    return count;
+}
 void PipelineShader::noteSoftware(const TranslationSlot& slot) const {
-    if (!slot.result.passes.empty() && slot.result.passes.front()->source.contains("bvhIntersect(memoryMap")) {
+    if (stage != ShaderStage::compute || slot.result.passes.empty()) {
+        return;
+    }
+    const auto& program = *slot.result.passes.front();
+    const auto& rays = rayPrograms();
+    auto branch = (shader::nativeOptionKey() >> 9) & 3;
+    if (!rays.queries && !branch) {
+        if (program.source.contains("bvhIntersect(memoryMap")) {
+            software_.store(true, relaxed);
+        }
+        return;
+    }
+    auto tests = nodeTests(*this);
+    if (!tests) {
+        return;
+    }
+    bool queries = !program.querySources.empty();
+    if (!queries) {
         software_.store(true, relaxed);
     }
+    static std::atomic_uint64_t counts[2];
+    counts[queries].fetch_add(1, relaxed);
+    auto reason = queries                 ? "host query"
+                  : !rays.selects(digest) ? "not selected by switch"
+                                          : "software walk";
+    std::fprintf(stderr,
+                 "ray program %.8s: %zu node tests, branch=%u, %s; hardware=%llu software=%llu\n",
+                 hash.c_str(), tests, unsigned(branch), reason,
+                 static_cast<unsigned long long>(counts[1].load(relaxed)),
+                 static_cast<unsigned long long>(counts[0].load(relaxed)));
 }
 MetalShader PipelineShader::standalone(bool warming) const {
     if (nativeInMemory()) {
@@ -1095,7 +1185,7 @@ MetalShader PipelineShader::standalone(bool warming) const {
         disk = loadTranslation(native_, file, [&] {
             LinkedShaders result;
             result.passes.push_back(std::make_shared<shader::MetalProgram>(
-                emitStage(program(), nullptr, {0, rayCounterBase()})));
+                emitStage(program(), nullptr, {0, rayCounterBase(), builder})));
             return result;
         });
         noteSoftware(native_);
@@ -1266,7 +1356,7 @@ void threadForm(shader::MetalProgram& result, const shader::Program& stage) {
 LinkedShaders makeForm(const PipelineShader& owner, const ShaderForm& form) {
     auto& program = owner.program();
     auto result = std::make_shared<shader::MetalProgram>(
-        emitStage(program, nullptr, {0, owner.rayCounterBase()}));
+        emitStage(program, nullptr, {0, owner.rayCounterBase(), owner.builder}));
     if (form.integer) {
         integerTargets(*result, form.integer);
     }
@@ -1320,8 +1410,9 @@ MetalShader PipelineShader::variant(TranslationSlot& slot, const ShaderForm& for
                 // A form requires the original bytes. Validate a title-memory
                 // fallback even if an earlier registration parsed the header.
                 auto source = containerAgain();
-                loadTranslation(slot, cacheFile(files_, *this, form.settings()),
-                                [&] { return makeForm(*this, form); });
+                loadTranslation(
+                    slot, cacheFile(files_, *this, form.settings()),
+                    [&] { return makeForm(*this, form); }, true);
                 noteSoftware(slot);
             } catch (const shader::Error& e) {
                 slot.refusal = e.what();
@@ -1356,11 +1447,19 @@ MetalShader PipelineShader::nativeSecond(const MetalShader& first, bool threadCo
     }
     // Bit 31 is a backend request, not a translator flag. Direct MSL already
     // owns the bounds checks and never removes the checks on dynamic writes.
-    auto other = std::make_shared<shader::MetalProgram>(
-        emitStage(program(), nullptr, {bits & 0x7fffffffu, rayCounterBase()}));
-    if (threadCounts) {
-        threadForm(*other, program());
-    }
+    TranslationSlot slot;
+    auto form = std::format("second:{}:{}", bits, threadCounts);
+    loadTranslation(slot, cacheFile(files_, *this, form), [&] {
+        auto translated = std::make_shared<shader::MetalProgram>(
+            emitStage(program(), nullptr, {bits & 0x7fffffffu, rayCounterBase(), builder}));
+        if (threadCounts) {
+            threadForm(*translated, program());
+        }
+        LinkedShaders result;
+        result.passes.push_back(std::move(translated));
+        return result;
+    });
+    auto other = slot.get().passes.front();
     if (other->source == first->source) {
         return {};
     }

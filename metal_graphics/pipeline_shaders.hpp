@@ -83,13 +83,14 @@ struct GraphicsSettings;
 struct ShaderStats {
     struct Counts {
         uint64_t pipelines = 0, cached = 0, putOff = 0, meshOverLimit = 0, refusedPastCap = 0,
-                 meshSplit = 0;
+                 meshSplit = 0, formsLate = 0, shaderHits = 0, shaderMisses = 0;
         std::vector<std::pair<std::string, uint64_t>> refused;
         uint64_t refusals() const;
     };
     void made(bool split = false);
     void hit();
     void deferred();
+    void translated(bool cached, bool form);
     void refuse(std::string_view what, std::string_view reason);
     void meshLimit(std::string_view name, unsigned bytes);
     Counts snapshot() const;

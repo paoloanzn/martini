@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -23,6 +24,7 @@ struct Container {
     std::vector<Part> parts;
     static Container parse(Bytes data);
     const Part* part(std::string_view tag) const;
+    std::optional<std::array<uint32_t, 3>> threads() const;
 };
 std::vector<uint8_t> build(std::span<const Part> parts);
 struct RootParameter {

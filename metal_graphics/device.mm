@@ -1463,7 +1463,7 @@ class GraphicsDevice {
         return 0;
     }
     void track(id<MTLCommandBuffer> command, uint64_t frame) {
-        if (!command.label && backend_.traceFails(frame, false)) {
+        if (backend_.traceFails(frame, false) && !command.label) {
             command.label = [NSString stringWithFormat:@"guest frame %llu", frame];
         }
         if (events_) {
@@ -1578,6 +1578,7 @@ class GraphicsDevice {
                 self.dependencies_.signal(command);
             } else {
                 auto point = timeline.encodeWait(value);
+                MetalQueue::trackEvent(point.event);
                 self.dependencies_.wait(command, point.event, point.raw);
             }
         }
@@ -4527,6 +4528,26 @@ kernel void untile(device const uchar* src [[buffer(0)]], device uchar* dst [[bu
         }
         return result;
     }
+    struct GateRing {
+        std::mutex lock;
+        std::vector<id<MTLBuffer>> ready;
+        id<MTLBuffer> take(size_t bytes) {
+            std::scoped_lock guard(lock);
+            auto pos = std::ranges::find_if(ready, [&](auto b) { return b.length >= bytes; });
+            if (pos == ready.end()) {
+                return nil;
+            }
+            auto result = *pos;
+            *pos = ready.back();
+            ready.pop_back();
+            return result;
+        }
+        void put(id<MTLBuffer> buffer) {
+            std::scoped_lock guard(lock);
+            ready.push_back(buffer);
+        }
+    };
+    std::shared_ptr<GateRing> gates_ = std::make_shared<GateRing>();
     std::mutex indirectLock_;
     id<MTLComputePipelineState> filter_ = nil;
     void precompileGate() {
@@ -4601,7 +4622,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         r[2] = uint(first);
     }
     for (uint w = 0; w < spec.y; ++w) {
-        result[ulong(i) * spec.y + w] = active ? r[w] : 0u;
+        result[ulong(i) * 10u + w] = active ? r[w] : 0u;
     }
 }
 )metal";
@@ -4623,23 +4644,85 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     struct Encoder {
         GraphicsDevice& device;
         id<MTLCommandBuffer> command;
-        EncoderOrder order{device.backend_.residencySets()?device.metal_:nil};
+        EncoderOrder order{device.backend_.residencySets() ? device.metal_ : nil};
         id<MTLBlitCommandEncoder> blit = nil;
         id<MTLComputeCommandEncoder> activeCompute = nil;
-        bool computeImages=false;
-        void endCompute(){
-            if(activeCompute){order.finish(activeCompute);activeCompute=nil;computeImages=false;}
+        bool computeImages = false;
+        struct ComputePolicy {
+            static bool on(const char* key) {
+                auto flag = std::getenv(key);
+                return !flag || std::string_view(flag) != "0";
+            }
+            bool concurrent = on("BAREMETAL_CONCURRENT_COMPUTE");
+            bool batchGates = on("BAREMETAL_COMPUTE_BATCH_GATES");
+            bool bufferBarriers = concurrent && on("BAREMETAL_COMPUTE_BUFFER_BARRIERS");
+            static std::string_view narrow() {
+                auto flag = std::getenv("BAREMETAL_COMPUTE_NARROW_BARRIERS");
+                return flag ? std::string_view(flag) : std::string_view{};
+            }
+            std::string_view mode = narrow();
+        };
+        static const ComputePolicy& computePolicy() {
+            static const ComputePolicy p;
+            return p;
         }
-        void endBlit(){
-            if(blit){order.finish(blit);blit=nil;order.barrier();}
+        size_t narrowCandidates = 0;
+        void computeBarrier(bool bufferOnly) {
+            const auto& policy = computePolicy();
+            if (!policy.batchGates && !policy.concurrent) {
+                return;
+            }
+            if (bufferOnly && policy.mode == "verify") {
+                ++narrowCandidates;
+            }
+            auto scope = bufferOnly && policy.mode == "1"
+                             ? MTLBarrierScopeBuffers
+                             : MTLBarrierScopeBuffers | MTLBarrierScopeTextures;
+            [activeCompute memoryBarrierWithScope:scope];
         }
-        void beginBlit(){
+        id<MTLComputeCommandEncoder> computeEncoder(bool images) {
+            endBlit();
+            if (activeCompute) {
+                computeBarrier(!computeImages && !images);
+            } else {
+                order.barrier();
+                auto dispatch =
+                    computePolicy().concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+                activeCompute = [command computeCommandEncoderWithDispatchType:dispatch];
+                if (!activeCompute) {
+                    throw shader::Error("compute encoder");
+                }
+                order.wait(activeCompute);
+            }
+            computeImages |= images;
+            return activeCompute;
+        }
+        void endCompute() {
+            if (activeCompute) {
+                order.finish(activeCompute);
+                activeCompute = nil;
+                computeImages = false;
+            }
+        }
+        void endBlit() {
+            if (blit) {
+                order.finish(blit);
+                blit = nil;
+                order.barrier();
+            }
+        }
+        void beginBlit() {
             endCompute();
             order.barrier();
-            blit=[command blitCommandEncoder];
-            if(blit){order.wait(blit);}
+            blit = [command blitCommandEncoder];
+            if (blit) {
+                order.wait(blit);
+            }
         }
-        void end(){endCompute();endBlit();}
+        void end() {
+            endCompute();
+            endBlit();
+        }
         // A command sees the newest physical plane. Defer marking a shader
         // write until it was actually encoded; rejected bindings and deferred
         // pipelines leave the last writer intact.
@@ -4833,6 +4916,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                                                               fill.length, fill.byte));
                 device.backend_.encodedFill(command, address);
             }
+            MetalQueue::oweFill(command, dest.buffer, dest.offset, fill.length, fill.byte);
             [blit fillBuffer:dest.buffer
                        range:NSMakeRange(dest.offset, fill.length)
                        value:fill.byte];
@@ -5591,6 +5675,35 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 (void)pending;
             }];
         }
+        BufferSlice gatePage{};
+        static constexpr unsigned gateStride = 40;
+        BufferSlice gateBuffer(uint32_t count) {
+            auto bytes = (size_t(count) * gateStride + 255) & ~size_t(255);
+            if (!bytes || bytes > device.metal_.maxBufferLength) {
+                throw shader::Error("gate buffer overflow");
+            }
+            if (bytes > gatePage.buffer.length - gatePage.offset) {
+                auto pool = device.gates_;
+                auto page = pool->take(bytes);
+                if (!page) {
+                    auto size = std::bit_ceil(std::max<size_t>(bytes, 65536));
+                    page = [device.metal_
+                        newBufferWithLength:std::min<size_t>(size, device.metal_.maxBufferLength)
+                                    options:MTLResourceStorageModePrivate];
+                }
+                if (!page) {
+                    throw shader::Error("indirect scratch storage");
+                }
+                countScratch(page);
+                // Only a real Metal completion makes the slab reusable. A
+                // watchdog refund does not imply the hardware stopped using it.
+                [command addCompletedHandler:^(id<MTLCommandBuffer>) { pool->put(page); }];
+                gatePage = {page, 0};
+            }
+            auto slice = gatePage;
+            gatePage.offset += bytes;
+            return slice;
+        }
         Batch records(const ShaderWork& work, unsigned multiplier = 1) {
             const auto& r = work.records;
             if (!r.args) {
@@ -5602,28 +5715,16 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 throw shader::Error("indirect argument buffer");
             }
             auto count = r.counter ? device.slice(r.counter->data(), r.countOffset, 4) : input;
-            size_t bytes = uint64_t(r.limit) * r.words * 4;
-            if (!count.buffer || bytes > device.metal_.maxBufferLength) {
+            if (!count.buffer) {
                 throw shader::Error("indirect count buffer");
             }
-            auto output = [device.metal_ newBufferWithLength:bytes
-                                                     options:MTLResourceStorageModePrivate];
-            if (!output) {
-                throw shader::Error("indirect scratch storage");
-            }
-            countScratch(output);
-            end();
-            order.barrier();
+            auto output = gateBuffer(r.limit);
             auto pipeline = device.recordFilter();
-            auto filter = [command computeCommandEncoder];
-            if (!filter) {
-                throw shader::Error("indirect count encoder");
-            }
-            order.wait(filter);
+            auto filter = computeEncoder(false);
             [filter setComputePipelineState:pipeline];
             [filter setBuffer:input.buffer offset:input.offset atIndex:0];
             [filter setBuffer:count.buffer offset:count.offset atIndex:1];
-            [filter setBuffer:output offset:0 atIndex:2];
+            [filter setBuffer:output.buffer offset:output.offset atIndex:2];
             unsigned flags =
                 unsigned(bool(r.counter)) | (unsigned(work.kind == ShaderWork::mesh) << 1) |
                 (unsigned(work.kind == ShaderWork::draw && work.bindings.topology == 17) << 2);
@@ -5636,9 +5737,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                                        uint32_t(uintptr_t(work.pipeline->data().program.get())));
             [filter dispatchThreads:MTLSizeMake(r.limit, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            order.finish(filter);
-            order.barrier();
-            return {{output, 0}, r.limit, 4 * r.words};
+            if (work.kind != ShaderWork::dispatch || !computePolicy().batchGates) {
+                endCompute();
+                order.barrier();
+            }
+            return {output, r.limit, gateStride};
         }
         static MTLPrimitiveType indirectTopology(id<MTLRenderCommandEncoder> enc,
                                                  const ShaderWork& work) {
@@ -8526,7 +8629,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!program.heapTextures.empty()) {
                 referencedTextures(slots, mirror, bindings, program, compute, fragment);
                 textureTable(mirror, slots, program.heapTextures);
-                end();
+                endBlit();
             }
             if (program.heapBuffers) {
                 bufferTable(mirror, count,
@@ -8712,7 +8815,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
             }
             // Resolving a placed texture can begin a blit, including on the first draw.
-            end();
+            endBlit();
             return images;
         }
         static const ComputePipeline& selectCompute(const ComputePipeline& primary,
@@ -8721,6 +8824,40 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return *primary.second;
             }
             return primary;
+        }
+        uint64_t queryTitle(const Bindings& bindings, const shader::MetalProgram& program,
+                            const shader::BufferBinding& source) {
+            if (!source.direct) {
+                auto location = bindingAddress(bindings, true, program, source);
+                auto v = device.views_.lookup(location);
+                if (v && v->structureLocation()) {
+                    return v->structureLocation();
+                }
+            }
+            return resolveBuffer(bindings, true, program, source).address;
+        }
+        void bindStructures(id<MTLComputeCommandEncoder> enc, const Bindings& bindings,
+                            const shader::MetalProgram& program) {
+            if (program.querySources.empty()) {
+                return;
+            }
+            if (program.querySources.size() > 4 || !device.metal_.supportsRaytracing) {
+                throw shader::Error("unsupported acceleration structure query");
+            }
+            unsigned slot = 0;
+            for (const auto& source : program.querySources) {
+                auto title = queryTitle(bindings, program, source);
+                auto top = device.backend_.topLevel(title);
+                if (!top) {
+                    throw shader::Error("missing top-level acceleration structure");
+                }
+                [enc setAccelerationStructure:top->structure atBufferIndex:18 + slot];
+                [enc setBuffer:top->places offset:top->offset atIndex:14 + slot];
+                for (auto child : top->children) {
+                    [enc useResource:child usage:MTLResourceUsageRead];
+                }
+                ++slot;
+            }
         }
         void bindCounts(id<MTLComputeCommandEncoder> enc, const ShaderRef& stage) {
             if (!stage || !stage->rayCounterBase()) {
@@ -8748,16 +8885,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             auto heap = prepareHeap(work.bindings, pipeline.translated, true, false, groups);
             auto batch = records(work, pipeline.translated.groupsPerDispatch);
-            auto enc = [command computeCommandEncoder];
-            if (!enc) {
-                throw shader::Error("compute encoder");
-            }
-            struct Finish {
-                id<MTLComputeCommandEncoder> enc;
-                ~Finish() {
-                    [enc endEncoding];
-                }
-            } finish{enc};
+            auto enc = computeEncoder(!images.empty() || !pipeline.translated.heapTextures.empty());
             device.labelWork(enc, *data.program);
             [enc setComputePipelineState:pipeline.state];
             for (size_t i = 0; i < pipeline.samplers.size(); ++i) {
@@ -8769,15 +8897,27 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                         });
             computeResources(enc, work, pipeline.translated);
             bindCounts(enc, stage);
+            bindStructures(enc, work.bindings, pipeline.translated);
             bindComputeHeap(enc, heap, pipeline.translated);
             bindGlobalMemory(enc, pipeline.translated);
             for (size_t i = 0; i < images.size(); ++i) {
                 [enc setTexture:images[i] atIndex:i];
             }
+            launchBatch(enc, pipeline, work, batch);
+            publishTwins();
+            if (stage && MetalBackend::barrierAfter(stage->hash)) {
+                endCompute();
+            }
+        }
+        void launchBatch(id<MTLComputeCommandEncoder> enc, const ComputePipeline& pipeline,
+                         const ShaderWork& work, const Batch& batch) {
             if (batch.count) {
                 auto t = pipeline.translated.groupsPerDispatch > 1 ? MTLSizeMake(64, 1, 1)
                                                                    : pipeline.group;
                 for (unsigned i = 0; i < batch.count; i++) {
+                    if (i) {
+                        computeBarrier(!computeImages && computePolicy().bufferBarriers);
+                    }
                     [enc dispatchThreadgroupsWithIndirectBuffer:batch.args.buffer
                                            indirectBufferOffset:batch.args.offset +
                                                                 size_t(i) * batch.stride
@@ -8786,7 +8926,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             } else {
                 launchGroups(enc, pipeline, work);
             }
-            publishTwins();
         }
         static void launchGroups(id<MTLComputeCommandEncoder> enc, const ComputePipeline& pipeline,
                                  const ShaderWork& work) {
@@ -8809,7 +8948,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // A refused title pipeline drops its own work, not the command list.
         // Retry binding failures on later draws; only translation is immutable.
         bool encode(const ShaderWork& work) {
-            end();
+            endBlit();
             twinWrites.clear();
             boundWrites.clear();
             putOff = false;
@@ -8817,6 +8956,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 if (work.kind == ShaderWork::dispatch) {
                     dispatchWork(work);
                 } else {
+                    endCompute();
                     raster(work);
                 }
                 if (putOff) {
@@ -9161,7 +9301,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         dispatch_group_enter(group);
         auto resources = encoder.pendingResources();
         MTLCommandBufferHandler complete = ^(id<MTLCommandBuffer> work) {
-            if (resources) {
+            if (work && resources) {
                 resources(work);
             }
             if (work && (work.status != MTLCommandBufferStatusCompleted || dependencies_.failed())) {
@@ -9398,7 +9538,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }];
         }
     };
-    void captureTarget(Object& object, id<MTLCommandBuffer> command, uint64_t number) {
+    void captureTarget(Object& object, id<MTLCommandBuffer> command, uint64_t number,
+                       const std::string& directory) {
         auto& payload = object.data();
         std::scoped_lock lock(payload.lock);
         auto tex = payload.texture;
@@ -9417,8 +9558,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return;
         }
         auto key = reinterpret_cast<uint64_t>(&object);
-        auto file = std::format("{}/p{}_{:x}_f{}_{}x{}.ppm", tracePasses_->directory, number, key,
-                                fmt, tex.width, tex.height);
+        auto file = std::format("{}/p{}_{:x}_f{}_{}x{}.ppm", directory, number, key, fmt, tex.width,
+                                tex.height);
         auto pitch = (tex.width * element.bytes + 255) & ~size_t(255);
         auto slices = tex.depth * tex.arrayLength;
         if (tex.textureType == MTLTextureTypeCube || tex.textureType == MTLTextureTypeCubeArray) {
@@ -9468,9 +9609,190 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         for (const auto& [_, weak] : window.targets) {
             if (auto obj = weak.lock()) {
-                captureTarget(*obj, command, n);
+                captureTarget(*obj, command, n, window.directory);
             }
         }
+    }
+    struct TargetTrace {
+        struct Stats {
+            std::weak_ptr<Object> target;
+            uint64_t draws = 0, clears = 0, drops = 0;
+        };
+        std::map<Object*, Stats> entries;
+        uint64_t refused = 0, dispatches = 0;
+        void record(const std::shared_ptr<Object>& obj, bool clear, bool ok) {
+            if (!obj) {
+                return;
+            }
+            auto& current = entries[obj.get()];
+            current.target = obj;
+            current.draws += !clear && ok;
+            current.clears += clear && ok;
+            current.drops += !ok;
+        }
+        void note(const Operation& op, bool ok) {
+            refused += !ok;
+            if (auto work = std::get_if<ShaderWork>(&op)) {
+                dispatches += work->kind == ShaderWork::dispatch;
+                for (const auto& item : work->bindings.colors) {
+                    record(item.resource, false, ok);
+                }
+                record(work->bindings.depth.resource, false, ok);
+            }
+            if (auto clear = std::get_if<ClearTarget>(&op)) {
+                record(clear->view.resource, true, ok);
+            }
+        }
+        void show(uint64_t frame, Object* first) const {
+            std::fprintf(stderr, "TARGETS frame=%llu refused=%llu dispatches=%llu\n", frame,
+                         refused, dispatches);
+            for (const auto& [key, entry] : entries) {
+                auto obj = entry.target.lock();
+                if (!obj) {
+                    continue;
+                }
+                auto& d = obj->data();
+                auto msg = std::format("{} fmt {} {}x{} at {:#x} draws {} clears {} dropped {}{}",
+                                       static_cast<void*>(key), d.resource.format, d.resource.width,
+                                       d.resource.height, d.address, entry.draws, entry.clears,
+                                       entry.drops, key == first ? " PRESENTED" : "");
+                std::fprintf(stderr, "%s\n", msg.c_str());
+            }
+        }
+    };
+    struct DumpSchedule {
+        std::string dir;
+        std::vector<uint64_t> times;
+        std::optional<uint64_t> repeat;
+        explicit DumpSchedule(const char* key, bool periodic) {
+            auto input = std::getenv(key);
+            if (!input) {
+                return;
+            }
+            auto text = std::string_view(input);
+            auto comma = text.find(',');
+            dir = text.substr(0, comma);
+            if (dir.empty()) {
+                dir = ".";
+            }
+            if (comma != text.npos) {
+                for (auto field : text.substr(comma + 1) | std::views::split(',')) {
+                    if (auto t = PassWindow::number({field.begin(), field.end()})) {
+                        times.push_back(*t);
+                    }
+                }
+            }
+            if (!periodic) {
+                return;
+            }
+            if (times.empty()) {
+                times.push_back(25);
+            }
+            if (times.size() > 1) {
+                repeat = times[1];
+                times.resize(1);
+            }
+        }
+        std::optional<uint64_t> tick(uint64_t t) {
+            auto at = std::ranges::find_if(times, [&](auto v) { return t >= v; });
+            if (at == times.end()) {
+                return {};
+            }
+            auto fire = *at;
+            if (repeat) {
+                *at = t + *repeat;
+            } else {
+                std::erase(times, fire);
+            }
+            return fire;
+        }
+    };
+    struct TargetCapture {
+        TargetTrace trace;
+        DumpSchedule title{"BAREMETAL_DUMP_TITLE", false}, gpu{"BAREMETAL_DUMP_TARGETS", true};
+        std::optional<std::chrono::steady_clock::time_point> start;
+        bool verbose =
+            std::getenv("BAREMETAL_TRACE_TARGETS") || std::getenv("BAREMETAL_TRACE_PRESENT");
+    };
+    std::unique_ptr<TargetCapture> targets_ = []() -> std::unique_ptr<TargetCapture> {
+        if (std::getenv("BAREMETAL_TRACE_TARGETS") || std::getenv("BAREMETAL_TRACE_PRESENT") ||
+            std::getenv("BAREMETAL_DUMP_TARGETS") || std::getenv("BAREMETAL_DUMP_TITLE")) {
+            return std::make_unique<TargetCapture>();
+        }
+        return {};
+    }();
+    void captureTitle(Object& object, const std::string& path) {
+        auto& payload = object.data();
+        const auto& d = payload.resource;
+        if (d.format != 28 && d.format != 29 && d.format != 87 && d.format != 91) {
+            return;
+        }
+        TextureLayout layout{};
+        if (!payload.address || !textureLayout(d, layout) || !layout.size) {
+            return;
+        }
+        auto seriesX = host_.runtime().console() == GameRuntime::Console::seriesX;
+        auto mip = textureAddressForConsole(d, layout, 0, 0, seriesX);
+        if (!mip.width || !mip.height || !mip.depth || mip.bytes != 4) {
+            return;
+        }
+        auto row = size_t(mip.width) * 4;
+        auto size = row * mip.height * mip.depth;
+        if (size > layout.size || layout.size > metal_.maxBufferLength) {
+            return;
+        }
+        auto data = [metal_ newBufferWithLength:size options:MTLResourceStorageModeShared];
+        if (!data) {
+            return;
+        }
+        std::vector<uint8_t> source(layout.size);
+        TextureProbe::read(payload.address, source);
+        if (!detileTexture(mip, source.data(), source.size(), static_cast<uint8_t*>(data.contents),
+                           row)) {
+            return;
+        }
+        PassDump{path,
+                 row,
+                 mip.width,
+                 mip.height,
+                 mip.depth,
+                 4,
+                 d.format,
+                 reinterpret_cast<uint64_t>(&object),
+                 presents_.load()}
+            .write(data);
+    }
+    void dumpTargets(id<MTLCommandBuffer> command, const std::shared_ptr<Object>& first,
+                     uint64_t frame) {
+        if (!targets_) {
+            return;
+        }
+        auto& state = *targets_;
+        if (state.verbose) {
+            state.trace.show(frame, first.get());
+        }
+        auto clock = std::chrono::steady_clock::now();
+        if (!state.start) {
+            state.start = clock;
+        }
+        auto elapsed =
+            std::chrono::duration_cast<std::chrono::seconds>(clock - *state.start).count();
+        auto host = state.title.tick(elapsed), gpu = state.gpu.tick(elapsed);
+        unsigned n = 0;
+        for (const auto& [_, stats] : state.trace.entries) {
+            auto obj = stats.target.lock();
+            if (!obj) {
+                continue;
+            }
+            if (host) {
+                captureTitle(*obj, std::format("{}/m{}_{}.ppm", state.title.dir, *host, n));
+            }
+            if (gpu) {
+                captureTarget(*obj, command, frame, state.gpu.dir);
+            }
+            ++n;
+        }
+        state.trace = {};
     }
     struct NamedImages {
         std::vector<DescriptorViews::View> views;
@@ -9739,6 +10061,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     bool tracePass(Encoder& encoder, const Recording& list, size_t i) {
         auto& op = list[i];
         auto ok = encoder.encodePass(op);
+        if (targets_) {
+            targets_->trace.note(op, ok);
+        }
         notePass(encoder, op, i, ok);
         if (!ok) {
             captureRefusal(encoder, list);
@@ -10168,7 +10493,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         auto draws = draws_.exchange(0, std::memory_order_relaxed);
         host_.observeStreamingFrame(draws);
-        presentPasses(command,keys.front());
+        presentPasses(command, keys.front());
+        dumpTargets(command, keys.front(), frame);
         Picture picture{command, std::move(planes), frame, draws,
                         events_ ? events_->takeUploads() : 0};
         dependencies_.ordered(metal,
@@ -10414,7 +10740,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         MetalQueue::wakeAndDrain();
         compiler_.finish();
         dispatch_group_wait(callbacks_, DISPATCH_TIME_FOREVER);
-        dispatch_group_wait(traceCallbacks_, dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC));
+        dispatch_group_wait(traceCallbacks_, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
         diagnosticReadback();
     }
 };
