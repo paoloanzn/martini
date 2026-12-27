@@ -1,0 +1,24 @@
+Checks: >-
+  -*,
+  clang-analyzer-core.*,
+  clang-analyzer-unix.*,
+  clang-analyzer-osx.*,
+  clang-analyzer-cplusplus.*,
+  bugprone-branch-clone,
+  bugprone-infinite-loop,
+  bugprone-sizeof-expression,
+  bugprone-use-after-move,
+  performance-for-range-copy,
+  performance-move-const-arg,
+  performance-unnecessary-copy-initialization,
+  readability-function-cognitive-complexity,
+  readability-misleading-indentation,
+  readability-redundant-control-flow,
+  modernize-use-nullptr
+WarningsAsErrors: '*'
+HeaderFilterRegex: '(^|/)(launch|presentation|metal_graphics|telemetry|shader_translation|cpu_translation|xbox_host|linting)/'
+CheckOptions:
+  readability-function-cognitive-complexity.Threshold: 15
+  readability-function-cognitive-complexity.DescribeBasicIncrements: true
+  readability-function-cognitive-complexity.IgnoreMacros: false
+FormatStyle: file

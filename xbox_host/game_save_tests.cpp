@@ -1,0 +1,553 @@
+#include "xbox_host/game_runtime.hpp"
+#include "xbox_host/game_saves.hpp"
+#include "xbox_host/import_dispatch.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <semaphore>
+#include <unistd.h>
+
+namespace {
+using namespace martini::xbox;
+namespace fs = std::filesystem;
+using Bytes = std::vector<uint8_t>;
+struct Workspace {
+    fs::path dir;
+    Workspace() {
+        auto tmp = (fs::temp_directory_path() / "martini-slot.XXXXXXXX").string();
+        if (!mkdtemp(tmp.data())) {
+            throw std::runtime_error("test folder");
+        }
+        dir = tmp;
+    }
+    ~Workspace() {
+        std::error_code ignored;
+        fs::remove_all(dir, ignored);
+    }
+};
+void check(bool valid, const char* why) {
+    if (!valid) {
+        throw std::runtime_error(why);
+    }
+}
+struct Record {
+    const char* name;
+    uint32_t size, padding;
+    const uint8_t* data;
+};
+SaveChanges readBack(const GameSaves& store, const SlotInfo& slot) {
+    size_t size = slot.size() + slot.blobs.size() * sizeof(Record);
+    for (auto& blob : slot.blobs) {
+        size += blob.first.size() + 1;
+    }
+    Bytes layout(size, 0xaa);
+    uint32_t count = 0;
+    auto shortBuffer = std::span(layout).first(layout.size() - 1);
+    check(store.read(slot.name, nullptr, count, shortBuffer) == SaveStatus::bufferSmall,
+          "short read");
+    check(!count && layout.front() == 0xaa, "partial result");
+    check(store.read(slot.name, nullptr, count, layout) == SaveStatus::ok &&
+              count == slot.blobs.size(),
+          "read all");
+    SaveChanges result;
+    auto* next = layout.data() + count * sizeof(Record);
+    for (uint32_t i = 0; i < count; ++i) {
+        Record record;
+        std::memcpy(&record, layout.data() + i * sizeof(Record), sizeof(Record));
+        auto& [name, length] = slot.blobs[i];
+        check(record.name == reinterpret_cast<char*>(next) && name == record.name,
+              "name relocation");
+        next += name.size() + 1;
+        check(record.data == next && record.size == length && !record.padding, "data relocation");
+        result.emplace(name, Bytes(record.data, record.data + length));
+        next += length;
+    }
+    check(next == layout.data() + layout.size(), "size mismatch");
+    return result;
+}
+extern "C" const GuestEntry saveCalls[5];
+uint64_t ptr(const void* p) {
+    return reinterpret_cast<uint64_t>(p);
+}
+Image runtimeImage() {
+    Image image;
+    image.size = 0x3000;
+    image.imports = {{"xgameruntime.dll", "QueryApiImpl", 0x2800},
+                     {"xgameruntime.dll", "XAsyncGetResultSize", 0x2808}};
+    return image;
+}
+struct SaveInterface {
+    Image image = runtimeImage();
+    Host host;
+    uint64_t area = 0, provider = 0;
+    uint64_t block[7] = {};
+    uint32_t method(unsigned index, std::initializer_list<uint64_t> args) {
+        std::vector<uint64_t> call{area};
+        call.insert(call.end(), args);
+        uint64_t target = guest_load(guest_load(area, 64) + 8 * index, 64);
+        return host.invokeAddress(target, call).value().r[0];
+    }
+    SaveInterface(const fs::path& title, const char* config) : host(image, title) {
+        host.attach(saveCalls);
+        check(host.link(image) == 2, "runtime import dispatch");
+        constexpr uint8_t id[] = {0x58, 0x3f, 0x4c, 0x70, 0x29, 0xe6, 0xc2, 0x4c,
+                                  0xb1, 0x97, 0x30, 0x51, 0x1b, 0x99, 0x6f, 0xe2};
+        constexpr uint8_t iid[] = {0xaf, 0xf3, 0xff, 0x1b, 0x4a, 0xf1, 0xa3, 0x40,
+                                   0x8e, 0x35, 0x9a, 0xda, 0x90, 0x65, 0x93, 0xf9};
+        auto query = host.invoke(0x2500, std::array{ptr(id), ptr(iid), ptr(&area)}).value();
+        check(query.r[0] == 0 && area, "save GUID lookup");
+        auto init =
+            host.invoke(0x2510, std::array<uint64_t, 5>{area, 0, ptr(config), 0, ptr(block)})
+                .value();
+        check(!init.r[0] && !method(5, {ptr(block), ptr(&provider)}) && provider,
+              "initialize save provider");
+    }
+    uint64_t open(const char* name) {
+        uint64_t slot = 0;
+        check(!method(16, {provider, ptr(name), ptr(&slot)}) && slot, "container handle");
+        return slot;
+    }
+    void verify(const SlotInfo& slot, const SaveChanges& expected) {
+        auto handle = open(slot.name.c_str());
+        uint64_t summary[2] = {};
+        check(!method(13, {provider, ptr(slot.name.c_str()), ptr(summary), host.address(0x2530)}) &&
+                  summary[0] == 1 && summary[1] == slot.size(),
+              "slot callback");
+        summary[0] = summary[1] = 0;
+        check(!method(19, {handle, 0, ptr(summary), host.address(0x2540)}) &&
+                  summary[0] == expected.size() && summary[1] == slot.size(),
+              "blob callbacks");
+        check(!method(21, {handle, 0, 0, ptr(block)}), "async read");
+        uint64_t size = 0;
+        auto countResult = host.invokeAddress(guest_load(host.address(0x2808), 64),
+                                              std::array{ptr(block), ptr(&size)})
+                               .value();
+        check(!countResult.r[0] && size > slot.size(), "result size");
+        Bytes data(size);
+        uint32_t count = 0;
+        check(method(22, {ptr(block), size - 1, ptr(data.data()), ptr(&count)}) ==
+                  uint32_t(SaveStatus::bufferSmall),
+              "retryable result");
+        check(!method(22, {ptr(block), size, ptr(data.data()), ptr(&count)}) &&
+                  count == expected.size(),
+              "async result");
+        checkResult(data, expected);
+        std::ranges::fill(data, 0);
+        count = 0;
+        auto immediate = host.invoke(0x2520, std::array<uint64_t, 6>{area, handle, 0, ptr(&count),
+                                                                     size, ptr(data.data())})
+                             .value();
+        check(!immediate.r[0] && count == expected.size(), "six argument synchronous read");
+        checkResult(data, expected);
+        method(17, {handle});
+        check(method(20, {handle, 0, ptr(&count), size, ptr(data.data())}) == 0x80070057,
+              "stale container");
+    }
+    static void checkResult(const Bytes& data, const SaveChanges& expected) {
+        for (size_t i = 0; i < expected.size(); ++i) {
+            Record record;
+            std::memcpy(&record, data.data() + i * sizeof(Record), sizeof(Record));
+            check(ptr(record.name) >= ptr(data.data()) &&
+                      ptr(record.data) + record.size <= ptr(data.data()) + data.size(),
+                  "guest pointers");
+            check(expected.at(record.name) == Bytes(record.data, record.data + record.size),
+                  "guest data");
+        }
+    }
+};
+void testProvider(SaveInterface& api, uint64_t q) {
+    struct Context {
+        uint32_t counts[5]{};
+        uint32_t done = 0;
+    } ctx;
+    auto callback = api.host.method(
+        "i>v", +[](uint64_t* block) { ++reinterpret_cast<Context*>(block[1])->done; });
+    auto provider = api.host.method(
+        "wi>w", +[](uint32_t op, uint64_t* args) {
+            auto& state = *reinterpret_cast<Context*>(args[3]);
+            ++state.counts[op];
+            if (op == 2) {
+                *reinterpret_cast<uint32_t*>(args[2]) = 0x14356;
+            }
+            return op == 1 ? 0x8000000au : 0u;
+        });
+    uint64_t block[] = {q, ptr(&ctx), callback, 0, 0, 0, 0};
+    auto b = ptr(block);
+    check(!api.method(7, {b, ptr(&ctx), 97, 0, provider}) && api.method(3, {b, 0}) == 0x8000000a,
+          "async begin");
+    check(!api.method(9, {b, 0}) && !ctx.counts[1] && api.method(16, {q, 0, 0}) &&
+              ctx.counts[1] == 1,
+          "scheduled provider");
+    api.method(10, {b, 0, 4});
+    uint32_t v = 0;
+    uint64_t used = 0;
+    check(ctx.done == 1 && !api.method(4, {b, ptr(&used)}) && used == 4, "provider completion");
+    check(api.method(11, {b, 96, 4, ptr(&v), 0}) == 0x80070057 &&
+              api.method(11, {b, 97, 3, ptr(&v), 0}) == 0x8007007a,
+          "provider identity and result size");
+    check(!api.method(11, {b, 97, 4, ptr(&v), ptr(&used)}) && v == 0x14356 && ctx.counts[4] == 1 &&
+              ctx.counts[2] == 1,
+          "provider result");
+    check(!api.method(7, {b, ptr(&ctx), 98, 0, provider}), "reuse block");
+    api.method(5, {b});
+    check(api.method(3, {b, 1}) == 0x80004004 && ctx.counts[3] == 1 && ctx.counts[4] == 2 &&
+              ctx.done == 2,
+          "provider canceled");
+}
+void testTaskQueues() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    constexpr uint64_t id[] = {0x40301fcf073b7dcb, 0x283462ebc9e3be94};
+    check(!api.host.invoke(0x2500, std::array{ptr(id), ptr(id), ptr(&api.area)}).value().r[0],
+          "task lookup");
+    uint64_t q = 0, work = 0, done = 0, composite = 0;
+    check(!api.method(12, {0, 3, ptr(&q)}) && q, "task queue");
+    testProvider(api, q);
+    check(!api.method(14, {q, 0, ptr(&work)}) && !api.method(14, {q, 1, ptr(&done)}) &&
+              !api.method(13, {done, work, ptr(&composite)}),
+          "composite ports");
+    struct Count {
+        unsigned calls = 0, canceled = 0;
+        std::counting_semaphore<8> signal{0};
+    } count;
+    auto fn = api.host.method(
+        "ib>v", +[](Count* c, uint8_t canceled) {
+            ++c->calls;
+            c->canceled += canceled;
+            c->signal.release();
+        });
+    check(!api.method(18, {q, 0, ptr(&count), fn}) && !count.calls &&
+              api.method(16, {composite, 1, 0}) && count.calls == 1,
+          "shared manual dispatch");
+    check(!api.method(18, {composite, 0, ptr(&count), fn}) && count.calls == 2,
+          "immediate dispatch");
+    check(!api.method(19, {q, 0, 1, ptr(&count), fn}) && api.method(16, {q, 0, 2000}) &&
+              count.calls == 3,
+          "delayed dispatch");
+    check(!api.method(19, {q, 0, 60000, ptr(&count), fn}) && !api.method(22, {q, 1, 0, 0}) &&
+              count.calls == 4 && count.canceled == 1 &&
+              api.method(18, {q, 0, ptr(&count), fn}) == 0x80004004,
+          "cancel delayed job");
+    Count async;
+    uint64_t serial = 0;
+    check(!api.method(12, {2, 1, ptr(&serial)}) && !api.method(18, {serial, 0, ptr(&async), fn}) &&
+              async.signal.try_acquire_for(std::chrono::seconds(2)) && async.calls == 1,
+          "threaded task");
+    auto waiting =
+        std::async(std::launch::async, [&] { return api.method(16, {composite, 1, UINT32_MAX}); });
+    api.host.runtime().interruptQueues();
+    check(!waiting.get(), "shutdown interrupts dispatch");
+    api.host.runtime().stopQueues();
+}
+void testUser() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    constexpr uint64_t id[] = {0x476391f901acd177, 0xe032ce55bbcc8ea3};
+    check(!api.host.invoke(0x2500, std::array{ptr(id), ptr(id), ptr(&api.area)}).value().r[0],
+          "user lookup");
+    uint64_t block[7]{}, user = 0, copy = 0, uid = 0, n = 0;
+    check(!api.method(7, {1, ptr(block)}) && !api.method(8, {ptr(block), ptr(&user)}) && user,
+          "offline user");
+    check(!api.method(3, {user, ptr(&copy)}) && copy == user, "duplicate user");
+    check(!api.method(11, {user, ptr(&uid)}) && uid == 0x9000000000001 &&
+              api.method(12, {uid + 1, ptr(&copy)}) == 0x89245104,
+          "user id");
+    char tag[7]{};
+    check(api.method(15, {user, 0, 6, ptr(tag), ptr(&n)}) == 0x8007007a &&
+              !api.method(15, {user, 1, 7, ptr(tag), ptr(&n)}) &&
+              std::string_view(tag) == "Player" && n == 7,
+          "user tag");
+    check(!api.method(23, {user, 0, 0, 0, 0, 0, 0, 0, ptr(block)}) &&
+              api.method(24, {ptr(block), ptr(&n)}) == 0x89245111 && n == 7,
+          "offline token");
+}
+void testOfflineCatalog() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    constexpr uint64_t provider[] = {0x448c7c240dd112ac, 0x0cd35bfb60392bb9},
+                       iid[] = {0x4a052414b09d803c, 0x449a9edcdf66c682};
+    api.host.runtime().titleId(0xbeef);
+    api.host.runtime().storeId("installed");
+    check(
+        !api.host.invoke(0x2500, std::array{ptr(provider), ptr(iid), ptr(&api.area)}).value().r[0],
+        "catalog interface");
+    uint64_t context = 0, query = 0, block[7]{};
+    check(!api.method(3, {0, ptr(&context)}) && context, "store context");
+    check(!api.method(5, {context, 1, 1, ptr(block)}) &&
+              api.method(6, {ptr(block), ptr(&query)}) == 0x89245301 && !query,
+          "catalog offline");
+    check(!api.method(9, {context, 1, 1, ptr(block)}) &&
+              !api.method(10, {ptr(block), ptr(&query)}) && query && !api.method(16, {query}),
+          "empty product list");
+    check(!api.method(17, {query, ptr(block)}) &&
+              api.method(18, {ptr(block), ptr(&query)}) == 0x8000000e,
+          "end of list");
+    char id[9]{};
+    check(!api.method(65, {ptr("installed"), 9, ptr(id)}) && std::string_view(id) == "0000BEEF" &&
+              api.method(65, {ptr("other"), 9, ptr(id)}) == 0x80070057,
+          "store package mapping");
+    uint32_t sentinel = 99;
+    check(!api.method(55, {context, ptr(block)}) &&
+              api.method(56, {ptr(block), ptr(&sentinel)}) == 0x89245301 && sentinel == 99,
+          "offline update check");
+    uint64_t license = 123;
+    check(!api.method(71, {context, ptr(block)}) &&
+              api.method(72, {ptr(block), ptr(&license)}) == 0x89245301 && license == 123,
+          "no offline entitlement");
+    api.method(19, {query});
+    api.method(4, {context});
+}
+void testInstalledPackage() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    constexpr uint64_t provider[] = {0x4aa8e850af406016, 0x7eac9dcb3d2f8da8},
+                       iid[] = {0x43f4ab700b9d556e, 0x40b04cac9999a0ba};
+    auto root = tmp.dir / "game";
+    fs::create_directories(root / "nested");
+    std::ofstream(root / "first") << "12345";
+    std::ofstream(root / "nested" / "second") << "sample";
+    fs::create_directory_symlink(root, root / "link");
+    api.host.mountDrive('G', root, false);
+    api.host.runtime().titleId(0xabcd);
+    check(
+        !api.host.invoke(0x2500, std::array{ptr(provider), ptr(iid), ptr(&api.area)}).value().r[0],
+        "package provider");
+    char id[9]{};
+    check(api.method(3, {8, ptr(id)}) == 0x8007007a && !api.method(3, {9, ptr(id)}) &&
+              std::string_view(id) == "0000ABCD",
+          "installation ID");
+    uint64_t monitor = 0;
+    check(!api.method(5, {ptr(id), 0, 0, 0, 0, ptr(&monitor)}) && monitor, "installation monitor");
+    uint64_t progress[4]{};
+    api.method(7, {monitor, ptr(progress)});
+    check(progress[0] == 11 && progress[1] == 11 && progress[2] == 11 &&
+              (progress[3] & 65535) == 257,
+          "installed sizes and links");
+    uint64_t block[7]{};
+    uint64_t asyncMonitor = 0;
+    check(!api.method(16, {ptr(id), 0, 0, 0, 0, ptr(block)}) &&
+              !api.method(17, {ptr(block), ptr(&asyncMonitor)}) && asyncMonitor == monitor,
+          "installed chunks");
+    check(!api.method(37, {ptr("absent"), ptr(block)}) &&
+              api.method(38, {ptr(block), ptr(&monitor)}) == 0x89245208,
+          "missing extra content");
+    check(!api.method(34, {ptr(id)}) && fs::is_regular_file(root / "first"),
+          "package uninstall denied");
+}
+void testDisplay() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    constexpr uint64_t feature[] = {0x4fe3edb98836fe87, 0x405bcdd2f005ad8d},
+                       hdr[] = {0x4e5cfdd903f0fe74, 0xc5ac479c33f930b6},
+                       iid[] = {0x4bfb706e35f07670, 0xf3ebc59807097694};
+    check(!api.host.invoke(0x2500, std::array{ptr(feature), ptr(feature), ptr(&api.area)})
+               .value()
+               .r[0],
+          "feature support");
+    for (uint32_t n = 0; n < 25; n++) {
+        check(api.method(3, {n}) == (n <= 20 && n != 17), "feature ordinal");
+    }
+    check(!api.host.invoke(0x2500, std::array{ptr(hdr), ptr(iid), ptr(&api.area)}).value().r[0],
+          "hdr provider");
+    std::array<uint32_t, 4> untouched = {1, 2, 3, 4};
+    check(api.method(4, {1, ptr(&untouched) + 1}) == 2 &&
+              untouched == std::array<uint32_t, 4>{1, 2, 3, 4},
+          "SDR mode calibration");
+}
+void testSpeech() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    constexpr uint64_t provider[] = {0x41e962373e241977, 0xf183992d2c105985},
+                       iid[] = {0x46928c4dd722b373, 0x7daa379badd6519e};
+    check(
+        !api.host.invoke(0x2500, std::array{ptr(provider), ptr(iid), ptr(&api.area)}).value().r[0],
+        "speech query");
+    uint64_t synth = 0, stream = 0, n = 0;
+    check(!api.method(9, {ptr(&synth)}) && synth &&
+              !api.method(13, {synth, ptr("sample"), ptr(&stream)}) && stream,
+          "speech stream");
+    check(!api.method(15, {stream, ptr(&n)}) && n == 44, "WAVE size");
+    std::array<uint32_t, 12> data{};
+    data[11] = 99;
+    n = 0;
+    check(api.method(16, {stream, 43, ptr(&data), ptr(&n)}) == 0x8007007a && n == 0,
+          "speech capacity");
+    check(!api.method(16, {stream, 44, ptr(&data), ptr(&n)}) && n == 44 && data[0] == 0x46464952 &&
+              data[6] == 16000 && data[10] == 0 && data[11] == 99,
+          "silent WAVE");
+    check(!api.method(14, {stream}) && !api.method(10, {synth}), "speech close");
+}
+void testNetwork() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    constexpr uint64_t id[] = {0x41e82f1037e56907, 0x1a3385b1ed362fb7},
+                       iid[] = {0x465839afbf2346b2, 0xb3837e3c7144eab5};
+    check(!api.host.invoke(0x2500, std::array{ptr(id), ptr(iid), ptr(&api.area)}).value().r[0],
+          "network lookup");
+    std::array<uint32_t, 4> hint{};
+    check(!api.method(15, {ptr(&hint)}) && hint == std::array<uint32_t, 4>{1, 0, 0, 1},
+          "initialized offline");
+    uint16_t port = 0;
+    uint64_t block[7]{};
+    check(!api.method(3, {ptr(&port)}) && port == 3074, "preferred port");
+    port = 0;
+    check(!api.method(4, {ptr(block)}) && !api.method(5, {ptr(block), ptr(&port)}) && port == 3074,
+          "asynchronous preferred port");
+    uint64_t size = 1024;
+    check(!api.method(11, {0, ptr(block)}) &&
+              api.method(12, {ptr(block), ptr(&size)}) == 0x800704cf && size == 1024 &&
+              api.method(13, {ptr(block), 0, 0, 0, 0}) == 0x800704cf,
+          "network information unreachable");
+}
+void testIdentity() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    api.host.runtime().titleId(0x1030abcd);
+    constexpr uint64_t title[] = {0x4d0f24bf973a344e, 0x292b8934c5565784},
+                       version[] = {0x4a0664192549f142, 0x342f7cab1a93b597};
+    auto resolve = [&](auto id, auto iid) {
+        return api.host.invoke(0x2500, std::array{ptr(id), ptr(iid), ptr(&api.area)})
+                   .value()
+                   .r[0] == 0;
+    };
+    uint32_t identity = 0;
+    check(resolve(title, version) && !api.method(3, {ptr(&identity)}) && identity == 0x1030abcd,
+          "title identifier");
+    constexpr uint64_t system[] = {0x4e40fc20e349bd1a, 0x9f406bcc78419cb9},
+                       current[] = {0x4834e18b1861cf2e, 0xcfb4efe6a4b4f5a9};
+    check(!resolve(title, current) && resolve(system, current), "system version check");
+    uint64_t n = 0;
+    char sandbox[8]{};
+    check(api.method(4, {6, ptr(sandbox), ptr(&n)}) == 0x8007007a && !n, "short sandbox");
+    check(!api.method(4, {7, ptr(sandbox), ptr(&n)}) && n == 7 &&
+              std::string_view(sandbox) == "RETAIL",
+          "sandbox name");
+    constexpr uint64_t analytics[] = {0x4a9cb738b884675d, 0x9b6c0c1e9a9a5d81};
+    char info[144]{};
+    check(resolve(analytics, analytics) && api.method(3, {ptr(info)}) == uint32_t(ptr(info)) &&
+              std::string_view(info + 80) == "Xbox Series S",
+          "console family");
+}
+void testStorageMount() {
+    Workspace tmp;
+    SaveInterface api(tmp.dir, "");
+    api.host.runtime().mountStorage(1024);
+    constexpr uint64_t id[] = {0x4fce2d04f4faf4d4, 0x843e3a714a47e0b3},
+                       iid[] = {0x41d95a7e41a4e10c, 0xd6072ae6bd37378c};
+    check(!api.host.invoke(0x2500, std::array{ptr(id), ptr(iid), ptr(&api.area)}).value().r[0],
+          "storage lookup");
+    char path[4]{};
+    uint64_t used = 0, space[4]{};
+    check(!api.method(3, {ptr(&used)}) && used == 4, "drive path size");
+    check(api.method(4, {3, ptr(path), ptr(&used)}) == 0x80004005, "drive short path");
+    check(!api.method(4, {4, ptr(path), ptr(&used)}) && std::string_view(path) == "Z:\\",
+          "drive path");
+    std::ofstream(tmp.dir / "storage" / "data") << "abc";
+    check(!api.method(5, {ptr(space)}) && space[0] == 1021 && space[1] == 1021 && space[2] == 3 &&
+              space[3] == 1024,
+          "persistent space");
+    check(!api.method(6, {1022, ptr(api.block)}) && api.method(7, {ptr(api.block)}) == 0x80004004,
+          "quota exceeded");
+}
+void testRecovery(const fs::path& title, GameSaves& store) {
+    auto root = title / "saves/0009000000000001/default";
+    auto dir = fs::directory_iterator(root)->path();
+    fs::create_directory(dir / "v5");
+    std::ofstream(dir / "v5/manifest") << "truncated";
+    fs::create_directory(dir / "v6.new");
+    check(store.list().size() == 1, "previous save inaccessible");
+    check(store.update("test/slot-1", {}, {{"b", std::nullopt}, {"c", Bytes{5}}}) == SaveStatus::ok,
+          "recover");
+    check(fs::exists(dir / "v6/manifest"), "version reuse");
+    auto slot = store.list().at(0);
+    check(slot.display == "Slot 1" && slot.blobs.size() == 2, "display and blob retention");
+    check(readBack(store, slot) == SaveChanges{{"a", Bytes{1, 2}}, {"c", Bytes{5}}},
+          "save contents");
+    fs::create_symlink(dir / "v6/0", dir / "v5/0");
+    fs::copy_file(dir / "v6/manifest", dir / "v5/manifest", fs::copy_options::overwrite_existing);
+    fs::copy_file(dir / "v6/1", dir / "v5/1");
+    fs::rename(dir / "v6", dir / "parked");
+    check(store.list().empty(), "invalid version accepted");
+}
+void testSynthetic() {
+    Workspace scratch;
+    GameSaves store(scratch.dir, "");
+    check(store.list().empty(), "initial storage");
+    check(store.update("test/../slot", {}, {}) == SaveStatus::invalidName, "dot path");
+    check(store.update("test/slot-1", "Slot 1", {{"b", Bytes{4}}, {"a", Bytes{1, 2}}}) ==
+              SaveStatus::ok,
+          "write");
+    check(store.remaining() == (256ULL << 20) - 3, "quota");
+    uint32_t count = 1;
+    Bytes data(27);
+    const char* names[] = {"b"};
+    check(store.read("test/slot-1", names, count, data) == SaveStatus::ok && data.back() == 4,
+          "selected blob");
+    names[0] = "absent";
+    check(store.read("test/slot-1", names, count, data) == SaveStatus::missing, "missing blob");
+    SaveInterface runtime(scratch.dir, "");
+    auto slot = store.list().at(0);
+    runtime.verify(slot, readBack(store, slot));
+    check(store.update("temporary", {}, {{"payload", Bytes{3}}}) == SaveStatus::ok,
+          "temporary save");
+    auto erase = [&](const char* name) {
+        check(!runtime.method(11, {runtime.provider, ptr(name), ptr(runtime.block)}),
+              "async deletion");
+        return runtime.method(12, {ptr(runtime.block)});
+    };
+    check(erase("..") == uint32_t(SaveStatus::invalidName) && store.list().size() == 2,
+          "delete validation");
+    check(!erase("temporary") && !erase("temporary") && store.list().size() == 1,
+          "idempotent deletion");
+    testRecovery(scratch.dir, store);
+}
+void testCopies(const fs::path& title, std::string_view config) {
+    GameSaves source(title, config);
+    SaveInterface runtime(title, std::string(config).c_str());
+    auto slots = source.list();
+    check(slots.size() == 2, "expected two post-story slots");
+    Workspace scratch;
+    GameSaves copy(scratch.dir, config);
+    uint64_t size = 0;
+    for (auto& slot : slots) {
+        auto contents = readBack(source, slot);
+        runtime.verify(slot, contents);
+        check(contents.size() == 2 && slot.size() > 0, "incomplete template");
+        check(copy.update(slot.name, slot.display, contents) == SaveStatus::ok,
+              "round-trip commit");
+        check(readBack(copy, slot) == contents, "post-story round trip");
+        size += slot.size();
+    }
+    std::cout << "Verified slots=" << slots.size() << " blob_bytes=" << size << '\n';
+}
+} // namespace
+int main(int argc, char** argv) {
+    try {
+        if (argc == 1) {
+            testSynthetic();
+            testIdentity();
+            testOfflineCatalog();
+            testInstalledPackage();
+            testDisplay();
+            testSpeech();
+            testNetwork();
+            testUser();
+            testTaskQueues();
+            testStorageMount();
+        } else if (argc == 3) {
+            testCopies(argv[1], argv[2]);
+        } else {
+            return 2;
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    } catch (SaveStatus) {
+        std::cerr << "Cannot open save root\n";
+        return 1;
+    }
+}

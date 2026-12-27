@@ -1,0 +1,798 @@
+#include "xbox_host/import_dispatch.hpp"
+#include "xbox_host/thread_environment.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <dirent.h>
+#include <fcntl.h>
+#include <fnmatch.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+#include <utility>
+
+namespace martini::xbox {
+extern thread_local int guestErrno;
+namespace {
+using Path = std::filesystem::path;
+constexpr auto invalid = UINT64_MAX;
+constexpr uint64_t fileBase = 0x50000000;
+constexpr int directory = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+uint32_t error(uint32_t code) {
+    ThreadEnvironment::setError(code);
+    return 0;
+}
+uint32_t failure() {
+    switch (errno) {
+    case ENOENT:
+        return error(2);
+    case ENOTDIR:
+        return error(3);
+    case EBADF:
+        return error(6);
+    case EEXIST:
+        return error(183);
+    case ENOSPC:
+        return error(112);
+    case ENOTEMPTY:
+        return error(145);
+    case EINVAL:
+        return error(87);
+    default:
+        return error(5);
+    }
+}
+struct Descriptor {
+    explicit Descriptor(int value) : fd(value) {}
+    Descriptor(Descriptor&& other) noexcept : fd(std::exchange(other.fd, -1)) {}
+    Descriptor& operator=(Descriptor&& other) noexcept {
+        std::swap(fd, other.fd);
+        return *this;
+    }
+    Descriptor(const Descriptor&) = delete;
+    int fd;
+    ~Descriptor() {
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
+};
+struct Drive {
+    Descriptor root;
+    bool writable;
+};
+struct Parent {
+    Descriptor folder;
+    std::string leaf;
+    bool writable;
+};
+struct File {
+    Descriptor data;
+    bool overlapped;
+    std::mutex lock;
+    File(int fd, bool async) : data(fd), overlapped(async) {}
+};
+std::string utf8(const char16_t* path) {
+    if (!path) {
+        return {};
+    }
+    try {
+        return Path(path).string();
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+std::string narrow(const char* path) {
+    return path ? path : "";
+}
+struct Parsed {
+    char letter = 'G';
+    std::vector<std::string> components;
+};
+std::optional<Parsed> parse(std::string path) {
+    std::ranges::replace(path, '\\', '/');
+    if (path.starts_with("//?/")) {
+        path.erase(0, 4);
+    }
+    if (path.empty() || path.starts_with("//")) {
+        return {};
+    }
+    Parsed parsed;
+    if (path.size() >= 2 && path[1] == ':') {
+        parsed.letter = char(std::toupper(uint8_t(path[0])));
+        path.erase(0, 2);
+    }
+    if (path.contains(':')) {
+        return {};
+    }
+    for (const auto& segment : Path(path)) {
+        if (segment == "/" || segment == "." || segment.empty()) {
+            continue;
+        }
+        if (segment != "..") {
+            parsed.components.push_back(segment.string());
+        } else if (!parsed.components.empty()) {
+            parsed.components.pop_back();
+        }
+    }
+    return parsed;
+}
+std::string caseMatch(int parent, const std::string& component) {
+    struct stat status{};
+    if (!fstatat(parent, component.c_str(), &status, AT_SYMLINK_NOFOLLOW) || errno != ENOENT) {
+        return component;
+    }
+    Descriptor copy(openat(parent, ".", directory));
+    if (auto* entries = fdopendir(copy.fd)) {
+        copy.fd = -1;
+        std::unique_ptr<DIR, decltype(&closedir)> owner(entries, closedir);
+        while (auto* next = readdir(entries)) {
+            if (!strcasecmp(next->d_name, component.c_str())) {
+                return next->d_name;
+            }
+        }
+    }
+    return component;
+}
+uint64_t ticks(timespec value) {
+    return 116444736000000000ULL + uint64_t(value.tv_sec) * 10000000 + value.tv_nsec / 100;
+}
+struct AttributeData {
+    uint32_t attributes;
+    std::array<uint32_t, 2> created, accessed, written;
+    uint32_t high, low;
+};
+static_assert(sizeof(AttributeData) == 36);
+std::array<uint32_t, 2> timeWords(timespec value) {
+    auto t = ticks(value);
+    return {uint32_t(t), uint32_t(t >> 32)};
+}
+AttributeData describe(const struct stat& st, bool readonly) {
+    uint32_t attributes = S_ISDIR(st.st_mode) ? 16 : 0;
+    if (readonly || !(st.st_mode & S_IWUSR)) {
+        attributes |= 1;
+    }
+    uint64_t size = S_ISDIR(st.st_mode) ? 0 : st.st_size;
+    return {attributes ? attributes : 128, timeWords(st.st_birthtimespec),
+            timeWords(st.st_atimespec),    timeWords(st.st_mtimespec),
+            uint32_t(size >> 32),          uint32_t(size)};
+}
+struct Overlapped {
+    uint64_t status, bytes, offset, event;
+};
+} // namespace
+class TitleDrives {
+    friend class Host;
+    std::map<char, Drive> mounts_;
+    std::mutex lock_;
+    uint64_t next_ = fileBase;
+    std::map<uint64_t, std::shared_ptr<File>> files_;
+    static TitleDrives& current() {
+        return *ThreadEnvironment::currentHost().drives_;
+    }
+    std::shared_ptr<File> lookup(uint64_t id) {
+        std::scoped_lock guard(lock_);
+        auto it = files_.find(id);
+        if (it == files_.end()) {
+            error(6);
+            return {};
+        }
+        return it->second;
+    }
+    // Walk directory descriptors so a link in any path component cannot lead
+    // out of the selected root. Mounts are fixed before guest startup.
+    std::optional<Parent> resolve(std::string path, bool writing) {
+        auto parts = parse(std::move(path));
+        if (!parts || !mounts_.contains(parts->letter)) {
+            error(3);
+            return {};
+        }
+        auto& root = mounts_.at(parts->letter);
+        if (writing && (!root.writable || parts->components.empty())) {
+            error(5);
+            return {};
+        }
+        Descriptor here(openat(root.root.fd, ".", directory));
+        auto& names = parts->components;
+        for (size_t i = 1; i < names.size(); ++i) {
+            auto name = caseMatch(here.fd, names[i - 1]);
+            here = Descriptor(openat(here.fd, name.c_str(), directory));
+            if (here.fd < 0) {
+                error(3);
+                return {};
+            }
+        }
+        auto leaf = names.empty() ? "." : caseMatch(here.fd, names.back());
+        return Parent{std::move(here), std::move(leaf), root.writable};
+    }
+    static int flags(uint32_t access, unsigned mode) {
+        bool reading = access & 0x80000001, writing = access & 0x40000006;
+        int flags = writing ? (reading ? O_RDWR : O_WRONLY) : O_RDONLY;
+        if ((access & 4) && !(access & 2)) {
+            flags |= O_APPEND;
+        }
+        switch (mode) {
+        case 1:
+            return flags | O_CREAT | O_EXCL;
+        case 2:
+            return writing ? flags | O_TRUNC | O_CREAT : -1;
+        case 3:
+            return flags;
+        case 4:
+            return flags | O_CREAT;
+        case 5:
+            return writing ? flags | O_TRUNC : -1;
+        default:
+            return -1;
+        }
+    }
+    static bool validate(int fd, int mode, bool writing) {
+        struct stat st{};
+        if (fstat(fd, &st)) {
+            return false;
+        }
+        if (!writing) {
+            return S_ISREG(st.st_mode) || S_ISDIR(st.st_mode);
+        }
+        if (!S_ISREG(st.st_mode) || st.st_nlink != 1) {
+            return false;
+        }
+        return !(mode & O_TRUNC) || ftruncate(fd, 0) == 0;
+    }
+    int descriptor(std::string path, int mode, bool* existed) {
+        bool writing = mode & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC);
+        auto where = resolve(std::move(path), writing);
+        if (!where) {
+            return -1;
+        }
+        int dir = where->folder.fd;
+        auto name = where->leaf.c_str();
+        struct stat st{};
+        bool found = !fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW);
+        if (existed) {
+            *existed = found;
+        }
+        if (found && !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) {
+            error(5);
+            return -1;
+        }
+        if (found && writing && st.st_nlink != 1) {
+            error(5);
+            return -1;
+        }
+        auto fd = openat(dir, name, (mode & ~O_TRUNC) | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+        if (fd >= 0 && !validate(fd, mode, writing)) {
+            close(fd);
+            error(5);
+            return -1;
+        }
+        if (fd < 0) {
+            failure();
+        }
+        return fd;
+    }
+    static uint64_t create(std::string path, uint32_t access, uint32_t how, uint32_t attributes) {
+        int mode = flags(access, how);
+        if (mode < 0) {
+            error(87);
+            return invalid;
+        }
+        auto& self = current();
+        bool found = false;
+        int fd = self.descriptor(std::move(path), mode, &found);
+        if (fd < 0) {
+            return invalid;
+        }
+        if (how == 2 || how == 4) {
+            ThreadEnvironment::setError(found ? 183 : 0);
+        }
+        std::scoped_lock guard(self.lock_);
+        auto handle = self.next_++;
+        self.files_.emplace(handle, std::make_shared<File>(fd, attributes & 0x40000000));
+        return handle;
+    }
+    static uint64_t wide(const char16_t* name, uint32_t access, uint32_t, uint64_t, uint32_t how,
+                         uint32_t options, uint64_t) {
+        return create(utf8(name), access, how, options);
+    }
+    static uint64_t ascii(const char* name, uint32_t access, uint32_t, uint64_t, uint32_t how,
+                          uint32_t options, uint64_t) {
+        return create(narrow(name), access, how, options);
+    }
+    static uint32_t size(uint64_t id, uint64_t* out) {
+        auto item = current().lookup(id);
+        if (!item || !out) {
+            return 0;
+        }
+        struct stat st{};
+        if (fstat(item->data.fd, &st)) {
+            return failure();
+        }
+        *out = st.st_size;
+        return 1;
+    }
+    static uint32_t times(uint64_t id, void* creation, void* access, void* write) {
+        auto item = current().lookup(id);
+        if (!item) {
+            return 0;
+        }
+        struct stat st{};
+        if (fstat(item->data.fd, &st)) {
+            return failure();
+        }
+        auto set = [](void* target, timespec ts) {
+            if (target) {
+                auto words = timeWords(ts);
+                std::memcpy(target, words.data(), 8);
+            }
+        };
+        set(creation, st.st_birthtimespec);
+        set(access, st.st_atimespec);
+        set(write, st.st_mtimespec);
+        return 1;
+    }
+    static uint32_t seek(uint64_t id, int64_t delta, uint64_t* out, uint32_t origin) {
+        auto item = current().lookup(id);
+        if (!item) {
+            return 0;
+        }
+        if (origin > 2) {
+            return error(87);
+        }
+        std::scoped_lock guard(item->lock);
+        auto pos = lseek(item->data.fd, delta, int(origin));
+        if (pos < 0) {
+            return failure();
+        }
+        if (out) {
+            *out = pos;
+        }
+        return 1;
+    }
+    static ssize_t perform(int fd, void* data, uint32_t count, Overlapped* request, bool writing) {
+        ssize_t result;
+        do {
+            if (!request) {
+                result = writing ? write(fd, data, count) : read(fd, data, count);
+            } else {
+                result = writing ? pwrite(fd, data, count, request->offset)
+                                 : pread(fd, data, count, request->offset);
+            }
+        } while (result < 0 && errno == EINTR);
+        return result;
+    }
+    template <bool writing>
+    static uint32_t transfer(uint64_t id, void* data, uint32_t count, uint32_t* done,
+                             Overlapped* request) {
+        if (done) {
+            *done = 0;
+        }
+        auto item = current().lookup(id);
+        if (!item) {
+            return 0;
+        }
+        if ((!data && count) || (!request && item->overlapped)) {
+            return error(87);
+        }
+        std::scoped_lock guard(item->lock);
+        int fd = item->data.fd;
+        auto n = perform(fd, data, count, request, writing);
+        if (n < 0) {
+            return failure();
+        }
+        if (done) {
+            *done = n;
+        }
+        if (request) {
+            if (!item->overlapped) {
+                lseek(fd, request->offset + n, SEEK_SET);
+            }
+            request->bytes = n;
+            request->status = 0;
+            if (request->event) {
+                ThreadEnvironment::currentHost().signalFileEvent(request->event & ~1ULL);
+            }
+        }
+        return 1;
+    }
+    static uint32_t truncateFile(uint64_t id) {
+        auto item = current().lookup(id);
+        if (!item) {
+            return 0;
+        }
+        std::scoped_lock guard(item->lock);
+        int fd = item->data.fd;
+        return ftruncate(fd, lseek(fd, 0, SEEK_CUR)) ? failure() : 1;
+    }
+    static uint32_t flush(uint64_t id) {
+        auto item = current().lookup(id);
+        if (!item) {
+            return 0;
+        }
+        return fsync(item->data.fd) ? failure() : 1;
+    }
+    static uint32_t attributes(std::string path, AttributeData* data = nullptr) {
+        auto where = current().resolve(std::move(path), false);
+        if (!where) {
+            return UINT32_MAX;
+        }
+        struct stat st{};
+        if (fstatat(where->folder.fd, where->leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            failure();
+            return UINT32_MAX;
+        }
+        if (S_ISLNK(st.st_mode)) {
+            error(5);
+            return UINT32_MAX;
+        }
+        auto result = describe(st, !where->writable);
+        if (data) {
+            *data = result;
+        }
+        return result.attributes;
+    }
+    static uint32_t extended(const char16_t* name, uint32_t level, AttributeData* data) {
+        if (level || !data) {
+            return error(87);
+        }
+        return attributes(utf8(name), data) != UINT32_MAX;
+    }
+    template <int op> static int modify(const char16_t* name) {
+        auto where = current().resolve(utf8(name), true);
+        if (!where) {
+            return 0;
+        }
+        auto fd = where->folder.fd;
+        auto leaf = where->leaf.c_str();
+        if constexpr (op == 1) {
+            return mkdirat(fd, leaf, 0700) ? failure() : 1;
+        }
+        return unlinkat(fd, leaf, op == 2 ? AT_REMOVEDIR : 0) ? failure() : 1;
+    }
+    static int move(const char16_t* existing, const char16_t* dest, uint32_t options) {
+        auto src = current().resolve(utf8(existing), true);
+        auto dst = current().resolve(utf8(dest), true);
+        if (!src || !dst) {
+            return 0;
+        }
+        int result = renameatx_np(src->folder.fd, src->leaf.c_str(), dst->folder.fd,
+                                  dst->leaf.c_str(), (options & 1) ? 0 : RENAME_EXCL);
+        return result ? failure() : 1;
+    }
+
+    struct Match {
+        AttributeData data;
+        uint32_t reserved[2]{};
+        char16_t name[260]{}, shortName[14]{};
+    };
+    static_assert(sizeof(Match) == 592);
+    struct Search {
+        std::unique_ptr<DIR, decltype(&closedir)> folder;
+        std::string pattern;
+        bool writable, dirs, caseSensitive;
+        static bool matches(std::string_view pattern, std::string_view name) {
+            // Win32 treats '*.*' as all names and does not give '[' a special meaning.
+            size_t p = 0, q = 0, star = std::string_view::npos, restore = 0;
+            while (q < name.size()) {
+                if (p < pattern.size() && pattern[p] == '*') {
+                    star = ++p;
+                    restore = q;
+                    continue;
+                }
+                if (p < pattern.size() && (pattern[p] == '?' || pattern[p] == name[q])) {
+                    ++p;
+                    ++q;
+                    continue;
+                }
+                if (star == std::string_view::npos) {
+                    return false;
+                }
+                p = star;
+                q = ++restore;
+            }
+            while (p < pattern.size() && pattern[p] == '*') {
+                ++p;
+            }
+            return p == pattern.size() || pattern.substr(p) == ".*";
+        }
+        static std::string lower(std::string s) {
+            for (auto& c : s) {
+                c = std::tolower(uint8_t(c));
+            }
+            return s;
+        }
+        bool candidate(const char* name, Match* out) const {
+            if (!strcmp(name, ".") || !strcmp(name, "..")) {
+                return false;
+            }
+            if (!matches(pattern, caseSensitive ? std::string(name) : lower(name))) {
+                return false;
+            }
+            struct stat st{};
+            auto fd = dirfd(folder.get());
+            if (fd < 0 || fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW)) {
+                return false;
+            }
+            if (!S_ISDIR(st.st_mode) && (dirs || !S_ISREG(st.st_mode))) {
+                return false;
+            }
+            std::u16string wide;
+            try {
+                wide = Path(name).u16string();
+            } catch (const std::exception&) {
+                return false;
+            }
+            if (wide.size() >= std::size(out->name)) {
+                return false;
+            }
+            *out = {describe(st, !writable)};
+            std::ranges::copy(wide, out->name);
+            return true;
+        }
+        bool advance(Match* out) const {
+            while (auto* item = readdir(folder.get())) {
+                if (candidate(item->d_name, out)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    };
+    std::map<uint64_t, Search> scans_;
+    static uint64_t findEx(const char16_t* name, uint32_t level, Match* out, uint32_t mode,
+                           uint64_t filter, uint32_t flags) {
+        if (!out || !name || level > 1 || mode > 1 || filter || (flags & ~7u)) {
+            error(87);
+            return invalid;
+        }
+        auto& self = current();
+        auto path = self.resolve(utf8(name), false);
+        if (!path) {
+            return invalid;
+        }
+        auto* raw = fdopendir(path->folder.fd);
+        if (!raw) {
+            failure();
+            return invalid;
+        }
+        path->folder.fd = -1;
+        bool exact = flags & 1;
+        Search lookup{{raw, closedir},
+                      exact ? path->leaf : Search::lower(path->leaf),
+                      path->writable,
+                      mode == 1,
+                      exact};
+        if (!lookup.advance(out)) {
+            error(2);
+            return invalid;
+        }
+        std::scoped_lock lock(self.lock_);
+        auto id = self.next_++;
+        self.scans_.emplace(id, std::move(lookup));
+        return id;
+    }
+    static uint32_t findNext(uint64_t id, Match* out) {
+        auto& self = current();
+        std::scoped_lock lock(self.lock_);
+        auto it = self.scans_.find(id);
+        if (it == self.scans_.end()) {
+            return error(6);
+        }
+        if (!out) {
+            return error(87);
+        }
+        return it->second.advance(out) ? 1 : error(18);
+    }
+    static void bindSearch(Host& host) {
+        host.bind(
+            "FindFirstFileW", "ii>i",
+            +[](const char16_t* name, Match* out) { return findEx(name, 0, out, 0, 0, 0); });
+        host.bind("FindFirstFileExW", "iwiwiw>i", findEx);
+        host.bind("FindNextFileW", "ii>w", findNext);
+        host.bind(
+            "FindClose", "i>w", +[](uint64_t id) {
+                auto& self = current();
+                std::scoped_lock lock(self.lock_);
+                return self.scans_.erase(id) ? 1u : error(6);
+            });
+    }
+
+    struct Stat64 {
+        uint32_t drive;
+        uint16_t ino, mode;
+        uint16_t links, uid, gid, pad;
+        uint32_t source, padding;
+        int64_t size, accessed, modified, created;
+    };
+    static_assert(sizeof(Stat64) == 56);
+    static int crtError(int code) {
+        guestErrno = code;
+        return -1;
+    }
+    static uint16_t modeBits(const struct stat& st, const std::string& path) {
+        bool folder = S_ISDIR(st.st_mode);
+        auto extension = Search::lower(Path(path).extension().string());
+        bool executable = folder || extension == ".exe" || extension == ".cmd" ||
+                          extension == ".bat" || extension == ".com";
+        return (folder ? 0x4000 : 0x8000) | 0400 | (st.st_mode & 0200) | (executable ? 0100 : 0);
+    }
+    static int metadata(const char16_t* name, Stat64* result) {
+        if (!result) {
+            return crtError(EINVAL);
+        }
+        auto path = utf8(name);
+        auto where = current().resolve(path, false);
+        if (!where) {
+            return crtError(ENOENT);
+        }
+        struct stat st{};
+        if (fstatat(where->folder.fd, where->leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW)) {
+            return crtError(errno);
+        }
+        if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) {
+            return crtError(EACCES);
+        }
+        uint32_t drive =
+            path.size() > 1 && path[1] == ':' ? std::toupper(uint8_t(path[0])) - 'A' : 2;
+        *result = {drive,
+                   0,
+                   modeBits(st, path),
+                   1,
+                   0,
+                   0,
+                   0,
+                   drive,
+                   0,
+                   S_ISDIR(st.st_mode) ? 0 : st.st_size,
+                   st.st_atime,
+                   st.st_mtime,
+                   st.st_birthtimespec.tv_sec};
+        return 0;
+    }
+    static int crtResult(int ok) {
+        if (ok) {
+            return 0;
+        }
+        return crtError(errno ? errno : EACCES);
+    }
+    static int removePath(std::string path) {
+        auto where = current().resolve(std::move(path), true);
+        if (!where) {
+            return crtError(EACCES);
+        }
+        return crtResult(!unlinkat(where->folder.fd, where->leaf.c_str(), 0));
+    }
+    static uint32_t tempPath(uint32_t capacity, char16_t* path) {
+        if (capacity < 4) {
+            return 4;
+        }
+        if (!path) {
+            return error(87);
+        }
+        std::memcpy(path, u"T:\\", 8);
+        return 3;
+    }
+    struct Extra {
+        uint32_t size, attributes, flags, security;
+        uint64_t options, templateFile;
+    };
+    static uint64_t create2(const char16_t* name, uint32_t access, uint32_t, uint32_t how,
+                            const Extra* extra) {
+        if (extra && extra->size < sizeof(Extra)) {
+            error(87);
+            return invalid;
+        }
+        return create(utf8(name), access, how, extra ? extra->attributes | extra->flags : 0);
+    }
+    static void bindFilesystem(Host& host) {
+        host.bind("_wstat64", "ii>w", metadata);
+        host.bind(
+            "_wrename", "ii>w",
+            +[](const char16_t* a, const char16_t* b) { return crtResult(move(a, b, 0)); });
+        host.bind(
+            "_wrmdir", "i>w", +[](const char16_t* name) { return crtResult(modify<2>(name)); });
+        host.bind("_wremove", "i>w", +[](const char16_t* name) { return removePath(utf8(name)); });
+        host.bind("remove", "i>w", +[](const char* name) { return removePath(narrow(name)); });
+        host.bind("GetTempPathW", "wi>w", tempPath);
+        host.bind("CreateFile2", "iwwwi>i", create2);
+    }
+
+  public:
+    static int openCrt(std::string path, int mode) {
+        errno = 0;
+        int fd = current().descriptor(std::move(path), mode, nullptr);
+        if (fd < 0) {
+            guestErrno = errno ? errno : EACCES;
+        }
+        return fd;
+    }
+    void mount(char letter, const Path& path, bool writable) {
+        Descriptor fd(open(path.c_str(), directory));
+        if (fd.fd < 0) {
+            throw std::runtime_error("cannot open title drive");
+        }
+        mounts_.insert_or_assign(letter, Drive{std::move(fd), writable});
+    }
+    bool release(uint64_t id) {
+        std::scoped_lock guard(lock_);
+        return files_.erase(id) != 0;
+    }
+    explicit TitleDrives(Host& host) {
+        bindFilesystem(host);
+        bindSearch(host);
+        host.bind("CreateFileW", "iwwiwwi>i", wide);
+        host.bind("CreateFileA", "iwwiwwi>i", ascii);
+        host.bind("ReadFile", "iiwii>w", transfer<false>);
+        host.bind("WriteFile", "iiwii>w", transfer<true>);
+        host.bind("SetFilePointerEx", "iiiw>w", seek);
+        host.bind("GetFileTime", "iiii>w", times);
+        host.bind("GetFileSizeEx", "ii>w", size);
+        host.bind("FlushFileBuffers", "i>w", flush);
+        host.bind("SetEndOfFile", "i>w", truncateFile);
+        host.bind(
+            "GetFileAttributesW", "i>w",
+            +[](const char16_t* name) { return attributes(utf8(name)); });
+        host.bind(
+            "GetFileAttributesA", "i>w",
+            +[](const char* name) { return attributes(narrow(name)); });
+        host.bind("GetFileAttributesExW", "iwi>w", extended);
+        host.bind(
+            "CreateDirectoryW", "ii>w",
+            +[](const char16_t* name, uint64_t) { return modify<1>(name); });
+        host.bind("RemoveDirectoryW", "i>w", modify<2>);
+        host.bind("DeleteFileW", "i>w", modify<0>);
+        host.bind("MoveFileExW", "iiw>w", move);
+    }
+};
+int openTitleDescriptor(std::string path, int mode) {
+    return TitleDrives::openCrt(std::move(path), mode);
+}
+int Host::openForStreaming(const char16_t* path) {
+    return drives_->descriptor(utf8(path), O_RDONLY, nullptr);
+}
+static uint64_t packageSize(int parent, const char* name, unsigned depth) {
+    if (depth > 128) {
+        return 0;
+    }
+    int fd = openat(parent, name, directory | O_NOFOLLOW);
+    if (fd < 0) {
+        return 0;
+    }
+    std::unique_ptr<DIR, decltype(&closedir)> items(fdopendir(fd), closedir);
+    if (!items) {
+        close(fd);
+        return 0;
+    }
+    uint64_t bytes = 0;
+    while (auto* next = readdir(items.get())) {
+        auto* file = next->d_name;
+        if (!std::strcmp(file, ".") || !std::strcmp(file, "..")) {
+            continue;
+        }
+        struct stat st{};
+        if (fstatat(fd, file, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            continue;
+        }
+        if (S_ISREG(st.st_mode)) {
+            bytes += st.st_size;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            bytes += packageSize(fd, file, depth + 1);
+        }
+    }
+    return bytes;
+}
+uint64_t Host::installedBytes() const {
+    auto found = drives_->mounts_.find('G');
+    return found == drives_->mounts_.end() ? 0 : packageSize(found->second.root.fd, ".", 0);
+}
+void Host::mountDrive(char letter, const std::filesystem::path& path, bool writable) {
+    drives_->mount(letter, path, writable);
+}
+bool Host::closeFile(uint64_t id) {
+    return id >= fileBase && drives_->release(id);
+}
+std::shared_ptr<TitleDrives> bindDrives(Host& host) {
+    return std::make_shared<TitleDrives>(host);
+}
+} // namespace martini::xbox

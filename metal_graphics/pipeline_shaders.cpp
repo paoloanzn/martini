@@ -1,0 +1,292 @@
+#include "pipeline_shaders.hpp"
+
+#include "resource_footprints.hpp"
+
+#include <algorithm>
+#include <cstring>
+namespace martini::xbox {
+std::vector<uint8_t> computeContainer(std::span<const Bytecode, 4> codes, shader::Bytes root) {
+    constexpr uint32_t kinds[] = {0, 1, 6, 7, 0x30535452}; // RTS0
+    uint32_t count = 4 + !root.empty();
+    std::vector<uint8_t> payload(16 + 16 * count);
+    for (uint32_t i = 0; i < count; ++i) {
+        auto part = i == 4 ? Bytecode{root.data(), root.size()} : codes[i];
+        if (!part.data || !part.size || part.size > (1u << 22)) {
+            throw shader::Error("bad compute record");
+        }
+        payload.resize((payload.size() + 15) & ~size_t(15));
+        uint32_t entry[] = {kinds[i], uint32_t(payload.size()), uint32_t(part.size), 0};
+        std::memcpy(payload.data() + 16 + i * 16, entry, sizeof(entry));
+        payload.insert(payload.end(), part.data, part.data + part.size);
+    }
+    uint32_t header[] = {0x58505346, 1, count, uint32_t(payload.size())}; // FSPX
+    std::memcpy(payload.data(), header, sizeof(header));
+    return shader::build(std::array{shader::Part{"ACCC", payload}});
+}
+PipelineShader::PipelineShader(shader::Bytes bytes) : container(bytes.begin(), bytes.end()) {
+    auto parsed = shader::Container::parse(bytes);
+    auto* part = parsed.part("DXIL");
+    if (!part) {
+        part = parsed.part("ACCC");
+    }
+    if (!part) {
+        throw shader::Error("missing shader payload");
+    }
+    for (auto& program : shader::nativeStages(parsed, part->data)) {
+        auto values =
+            shader::buildValues(program.code, program.waveSize == 64, program.vectorRegisters);
+        size_t ops = 0;
+        for (auto& block : values.bodies) {
+            ops += block.operations.size();
+        }
+        stages.push_back({std::move(program), values.bodies.size(), ops});
+    }
+    if (stages.empty()) {
+        throw shader::Error("missing native stages");
+    }
+}
+std::shared_ptr<const PipelineShader> ShaderCache::lookup(size_t hash, shader::Bytes bytes) {
+    auto [first, last] = cache_.equal_range(hash);
+    while (first != last) {
+        auto shader = first->second.lock();
+        if (!shader) {
+            first = cache_.erase(first);
+            continue;
+        }
+        if (std::ranges::equal(shader->container, bytes)) {
+            return shader;
+        }
+        ++first;
+    }
+    return {};
+}
+std::shared_ptr<const PipelineShader> ShaderCache::load(Bytecode code) {
+    if (!code.data || !code.size || code.size > (256ULL << 20)) {
+        throw shader::Error("invalid shader size");
+    }
+    shader::Bytes bytes{code.data, code.size};
+    auto hash =
+        std::hash<std::string_view>{}({reinterpret_cast<const char*>(code.data), code.size});
+    {
+        std::scoped_lock guard(lock_);
+        if (auto found = lookup(hash, bytes)) {
+            return found;
+        }
+    }
+    auto shader = std::make_shared<PipelineShader>(bytes);
+    std::scoped_lock guard(lock_);
+    if (auto found = lookup(hash, bytes)) {
+        return found;
+    }
+    cache_.emplace(hash, shader);
+    return shader;
+}
+} // namespace martini::xbox
+
+namespace martini::xbox {
+namespace {
+template <class T = uint32_t> T field(const uint8_t* bytes, size_t offset) {
+    T value;
+    std::memcpy(&value, bytes + offset, sizeof(T));
+    return value;
+}
+uint32_t pcFormat(uint32_t f) {
+    return f >= 118 && f <= 120 ? f - 98 : f;
+}
+} // namespace
+void GraphicsSettings::inputLayout(const uint8_t* data, uint32_t count) {
+    if (count > 4096 || (count && !data)) {
+        throw shader::Error("invalid pipeline inputs");
+    }
+    std::array<uint32_t, 32> next{};
+    inputs.clear();
+    for (size_t i = 0; i < count; ++i) {
+        auto* e = data + 32 * i;
+        auto* name = field<const char*>(e, 0);
+        if (!name) {
+            continue;
+        }
+        auto slot = std::min(31u, field(e, 16));
+        auto format = pcFormat(field(e, 12));
+        auto size = copyElement(format).bytes;
+        auto a = std::clamp(size, 1u, 4u);
+        uint64_t offset = field(e, 20);
+        if (offset == UINT32_MAX) {
+            offset = (uint64_t(next[slot]) + a - 1) / a * a;
+        }
+        if (offset + size > UINT32_MAX) {
+            throw shader::Error("pipeline input offset overflow");
+        }
+        next[slot] = offset + size;
+        inputs.push_back(
+            {name, field(e, 8), format, slot, uint32_t(offset), field(e, 24), field(e, 28)});
+    }
+}
+void GraphicsSettings::read(unsigned kind, shader::Bytes data) {
+    auto* p = data.data();
+    switch (kind) {
+    case 8:
+        std::memcpy(blend.data(), p, sizeof(blend));
+        break;
+    case 9:
+        sampleMask = field(p, 0);
+        break;
+    case 10:
+        std::memcpy(raster.data(), p, sizeof(raster));
+        break;
+    case 11:
+    case 21:
+        std::memcpy(depth.data(), p, kind == 11 ? 52 : 56);
+        break;
+    case 12:
+        inputLayout(field<const uint8_t*>(p, 4), field(p, 12));
+        break;
+    case 14:
+        topology = field(p, 0);
+        break;
+    case 15:
+        colorCount = std::min(field(p, 32), 8u);
+        for (size_t i = 0; i < colorCount; ++i) {
+            colors[i] = pcFormat(field(p, i * 4));
+        }
+        break;
+    case 16:
+        depthFormat = pcFormat(field(p, 0));
+        break;
+    case 17:
+        samples = std::max(field(p, 0), 1u);
+        quality = field(p, 4);
+        break;
+    }
+}
+static std::pair<uint32_t, shader::Bytes> readRecord(shader::Bytes& stream) {
+    constexpr size_t sizes[] = {16, 24, 24, 24, 24, 24, 24, 40, 336, 8,  48, 56, 24,
+                                8,  8,  40, 8,  16, 8,  24, 8,  64,  32, 24, 24};
+
+    if (stream.size() < 8) {
+        throw shader::Error("truncated pipeline record");
+    }
+    auto kind = field(stream.data(), 0);
+    if (kind >= std::size(sizes) || sizes[kind] > stream.size()) {
+        throw shader::Error("invalid pipeline record");
+    }
+    auto bytes = stream.first(sizes[kind]);
+    stream = stream.subspan(bytes.size());
+    return {kind, bytes};
+}
+PipelineStream::PipelineStream(shader::Bytes stream) {
+    while (!stream.empty()) {
+        auto [kind, bytes] = readRecord(stream);
+        if (!kind) {
+            root = field<void*>(bytes.data(), 8);
+        } else if (kind <= 6 || kind >= 23) {
+            auto index = kind == 6 ? 0 : (kind >= 23 ? kind - 18 : kind - 1);
+            codes[index] = field<Bytecode>(bytes.data(), 8);
+            compute |= kind == 6 && codes[index].size != 0;
+        } else {
+            settings.read(kind, bytes.subspan(4));
+        }
+    }
+}
+} // namespace martini::xbox
+namespace martini::xbox {
+namespace {
+void decodeBlend(uint32_t* target, uint32_t reg, uint32_t mask) {
+    target[9] = mask & 15;
+    if (!(reg & (1u << 30))) {
+        return;
+    }
+    auto alpha = reg & (1u << 29) ? reg >> 16 : reg;
+    constexpr uint32_t ops[] = {1, 2, 4, 5, 3, 0, 0, 0};
+    target[0] = 1;
+    auto set = [](uint32_t* t, uint32_t r, const uint32_t* op) {
+        t[0] = (r & 31) + 1;
+        t[1] = ((r >> 8) & 31) + 1;
+        t[2] = op[(r >> 5) & 7];
+    };
+    set(target + 2, reg, ops);
+    set(target + 5, alpha, ops);
+}
+void decodeDepth(uint32_t* target, uint32_t depth, uint32_t stencil, uint32_t mask) {
+    target[0] = (depth >> 1) & 1;
+    target[1] = (depth >> 2) & 1;
+    target[2] = ((depth >> 4) & 7) + 1;
+    target[3] = depth & 1;
+    target[4] = (mask >> 8) & 65535;
+    for (int face = 0; face < 2; ++face) {
+        bool back = face && (depth & 128);
+        auto ops = stencil >> (back ? 12 : 0);
+        auto* p = target + 5 + 4 * face;
+        constexpr unsigned table[] = {1, 2, 1, 3, 3, 4, 5, 6, 7, 8, 1, 1, 1, 1, 1, 1};
+        p[0] = table[ops & 15];
+        p[1] = table[(ops >> 8) & 15];
+        p[2] = table[(ops >> 4) & 15];
+        p[3] = ((depth >> (back ? 20 : 8)) & 7) + 1;
+    }
+}
+uint32_t registerAt(shader::Bytes image, size_t offset) {
+    return image.size() >= offset + 4 ? field(image.data(), offset) : 0;
+}
+} // namespace
+void GraphicsSettings::registers(shader::Bytes image) {
+    raster[1] = 1;
+    depth[2] = 4;
+    auto version = registerAt(image, 4);
+    if (version != 4 && version != 6) {
+        throw shader::Error("unknown graphics register layout");
+    }
+    size_t at = version == 4 ? 0xd0 : 0x124;
+    if (registerAt(image, at + 32) != UINT32_MAX) {
+        throw shader::Error("incomplete graphics register layout");
+    }
+    auto reg = [&](size_t back) { return registerAt(image, at - back); };
+    auto mode = reg(0x30);
+    raster[1] = 1 + (mode & 3);
+    raster[2] = !(mode & 4);
+    if (mode & 2048) {
+        auto bias = std::bit_cast<float>(reg(0x1c));
+        if (bias >= -2147483648.f && bias < 2147483648.f) {
+            raster[3] = int32_t(bias);
+        }
+        raster[4] = reg(0x24);
+        raster[5] = std::bit_cast<uint32_t>(std::bit_cast<float>(reg(0x20)) / 16.f);
+    }
+    decodeDepth(depth.data(), reg(0x18), reg(0x14), reg(0x10));
+    blend[1] = 1;
+    for (size_t i = 0; i < 8; ++i) {
+        decodeBlend(blend.data() + 2 + 10 * i, registerAt(image, at + 4 * i), reg(4) >> (4 * i));
+    }
+}
+std::vector<uint8_t> graphicsContainer(bool pixel, shader::Bytes code, shader::Bytes meta,
+                                       shader::Bytes image, shader::Bytes root) {
+    std::vector<uint8_t> part;
+    auto word = [&](uint32_t v) {
+        auto p = reinterpret_cast<const uint8_t*>(&v);
+        part.insert(part.end(), p, p + 4);
+    };
+    word(0x47505346);
+    word(pixel);
+    word(code.size());
+    word(meta.size());
+    part.insert(part.end(), code.begin(), code.end());
+    part.insert(part.end(), meta.begin(), meta.end());
+    bool old = registerAt(image, 4) == 4;
+    auto mask = pixel ? registerAt(image, old ? 0x58 : 0xac) : 0;
+    auto users = pixel ? (registerAt(image, old ? 0x3c : 0x50) >> 1) & 31 : 0;
+    if (mask > 65535) {
+        mask = 0;
+    }
+    if (mask || users || !root.empty()) {
+        word(mask);
+    }
+    if (users || !root.empty()) {
+        word(users);
+    }
+    if (!root.empty()) {
+        part.insert(part.end(), root.begin(), root.end());
+        word(root.size());
+        word(0x30535452);
+    }
+    return shader::build(std::array{shader::Part{"ACCC", part}});
+}
+} // namespace martini::xbox

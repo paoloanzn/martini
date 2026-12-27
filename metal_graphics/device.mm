@@ -1,0 +1,4087 @@
+#include "descriptor_views.hpp"
+#include "pipeline_shaders.hpp"
+#import "presentation/present_planes.hpp"
+#include "queue_dependencies.hpp"
+#include "render_pipeline.hpp"
+#include "render_targets.hpp"
+#include "resource_footprints.hpp"
+#include "root_signature.hpp"
+#include "shader_translation/dxbc.hpp"
+#include "shader_translation/metal_program.hpp"
+#import "telemetry/frame_events.hpp"
+#include "texture_computer.hpp"
+#include "xbox_host/import_dispatch.hpp"
+#include "xbox_host/thread_environment.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <condition_variable>
+#include <cstring>
+#include <mach/mach_time.h>
+#include <mach/mach_vm.h>
+#include <set>
+#include <thread>
+#include <utility>
+
+namespace martini::xbox {
+namespace {
+using Iid = std::array<uint8_t, 16>;
+constexpr uint32_t invalid = 0x80070057, noInterface = 0x80004002, fail = 0x80004005,
+                   removed = 0x887a0005;
+// COM interface identifiers, in the guest's little-endian memory layout.
+constexpr Iid deviceIds[] = {
+    {0xf1, 0x19, 0x98, 0x18, 0xb6, 0x1d, 0x57, 0x4b, 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85,
+     0xf7},
+    {0x80, 0xce, 0xac, 0x77, 0x8e, 0x63, 0x65, 0x4e, 0x88, 0x95, 0xc1, 0xf2, 0x33, 0x86, 0x86,
+     0x3e},
+    {0x1e, 0xa4, 0xba, 0x30, 0x5b, 0xb1, 0x5c, 0x47, 0xa0, 0xbb, 0x1a, 0xf5, 0xc5, 0xb6, 0x43,
+     0x28},
+    {0x15, 0xdc, 0xda, 0x81, 0xad, 0x2b, 0x92, 0x43, 0x93, 0xc5, 0x10, 0x13, 0x45, 0xc4, 0xaa,
+     0x98},
+    {0x17, 0xdf, 0x65, 0xe8, 0xee, 0xa9, 0xf9, 0x46, 0xa4, 0x63, 0x30, 0x98, 0x31, 0x5a, 0xa2,
+     0xe5},
+    {0x3b, 0x17, 0x4f, 0x8b, 0xea, 0x2f, 0x80, 0x4b, 0x8f, 0x58, 0x43, 0x07, 0x19, 0x1a, 0xb9,
+     0x5d},
+    {0x1b, 0x22, 0x0b, 0xc7, 0xe4, 0x40, 0x17, 0x4a, 0x89, 0xaf, 0x02, 0x5a, 0x07, 0x27, 0xa6,
+     0xdc},
+    {0x53, 0x4b, 0x01, 0x5c, 0xa1, 0x68, 0x9b, 0x4b, 0x8b, 0xd1, 0xdd, 0x60, 0x46, 0xb9, 0x35,
+     0x8b},
+    {0xa2, 0x1f, 0x8f, 0x72, 0x11, 0xea, 0x9f, 0x4a, 0x9b, 0x52, 0x9b, 0x42, 0xa4, 0x84, 0xd5,
+     0xc9},
+    {0x44, 0xc3, 0x05, 0x54, 0x57, 0xd4, 0x4e, 0x44, 0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee,
+     0x39},
+};
+constexpr Iid queueIds[] = {
+    {0xa6, 0x70, 0xc8, 0x0e, 0x7e, 0x5d, 0x22, 0x4c, 0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16,
+     0xed},
+};
+constexpr Iid fenceIds[] = {
+    {0xcf, 0x3d, 0x75, 0x0a, 0xd8, 0xc4, 0x91, 0x4b, 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a,
+     0x76},
+    {0xfe, 0x85, 0x36, 0x43, 0x2b, 0xe2, 0xa0, 0x4c, 0xa8, 0xdb, 0xb5, 0xb4, 0xf4, 0xdd, 0x0e,
+     0x4a},
+};
+constexpr Iid pageableIds[] = {
+    {0xfb, 0x58, 0xee, 0x63, 0x68, 0x12, 0x35, 0x48, 0x86, 0xda, 0xf0, 0x08, 0xce, 0x62, 0xf0,
+     0xd6},
+    {0x4b, 0xb9, 0x5d, 0x90, 0x0c, 0xa0, 0x40, 0x41, 0x9d, 0xf5, 0x2b, 0x64, 0xca, 0x9e, 0xa3,
+     0x57},
+    {0x8f, 0xc2, 0xfe, 0xc4, 0x66, 0x79, 0x95, 0x4e, 0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3,
+     0xb8},
+};
+constexpr Iid unknown{0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46};
+bool accepts(const Iid* iid, std::span<const Iid> ids) {
+    return iid && (*iid == unknown || std::ranges::contains(ids, *iid));
+}
+struct QueueDesc {
+    uint32_t kind, priority, flags, nodes;
+};
+constexpr Iid allocatorIds[] = {
+    {0xe4, 0xde, 0x02, 0x61, 0x59, 0xaf, 0x09, 0x4b, 0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b,
+     0x24},
+};
+constexpr Iid listIds[] = {
+    {0x1c, 0xd9, 0x16, 0x71, 0xe4, 0xe7, 0xce, 0x47, 0xb8, 0xc6, 0xec, 0x81, 0x68, 0xf4, 0x37,
+     0xe5},
+    {0x0f, 0x0d, 0x16, 0x5b, 0x1b, 0xac, 0x85, 0x41, 0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4,
+     0x55},
+    {0xfb, 0x03, 0x31, 0x55, 0xe7, 0x1f, 0x57, 0x45, 0xbb, 0x38, 0x94, 0x6d, 0x7d, 0x0e, 0x7c,
+     0xa7},
+    {0x85, 0xe5, 0xc3, 0x38, 0x17, 0xff, 0x2c, 0x41, 0x91, 0x50, 0x4f, 0xc6, 0xf9, 0xd7, 0x2a,
+     0x28},
+    {0xa7, 0x83, 0xda, 0x6f, 0x4c, 0xb8, 0x38, 0x4e, 0x9a, 0xc8, 0xc7, 0xbd, 0x22, 0x01, 0x6b,
+     0x3d},
+    {0x8e, 0x31, 0x54, 0x87, 0xa9, 0xd3, 0x41, 0x45, 0x98, 0xcf, 0x64, 0x5b, 0x50, 0xdc, 0x48,
+     0x74},
+    {0x59, 0x08, 0x05, 0x55, 0x24, 0x40, 0x4c, 0x47, 0x98, 0xcf, 0x64, 0x5b, 0x51, 0xdc, 0x48,
+     0x74},
+    {0x90, 0x78, 0x82, 0xc3, 0x24, 0x40, 0x4c, 0x47, 0x98, 0xcf, 0x64, 0x5b, 0x51, 0xdc, 0x48,
+     0x74},
+};
+constexpr Iid descriptorIds[] = {
+    {0x1d, 0x47, 0xfb, 0x8e, 0x6c, 0x61, 0x49, 0x4f, 0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa,
+     0x51},
+};
+// D3D guest pointers are also GPU virtual addresses: queue commands and the
+// title must refer to the very same pages, and the address must fit in 40 bits.
+struct Pages {
+    mach_vm_address_t base = 1ULL << 32;
+    size_t bytes = 0;
+    std::shared_ptr<Events> events;
+    std::unique_ptr<Allocation> token;
+    ~Pages() {
+        if (bytes) {
+            mach_vm_deallocate(mach_task_self(), base, bytes);
+        }
+    }
+};
+id<MTLBuffer> allocateBuffer(id<MTLDevice> device, const std::shared_ptr<Events>& events,
+                             Owner owner, size_t size, size_t alignment = 65536) {
+    constexpr size_t limit = 1ULL << 40;
+    if (!size || size > limit || size > device.maxBufferLength || !std::has_single_bit(alignment)) {
+        return nil;
+    }
+    auto pages = std::make_shared<Pages>();
+    auto bytes = (size + vm_page_size - 1) & ~size_t(vm_page_size - 1);
+    if (mach_vm_map(mach_task_self(), &pages->base, bytes, alignment - 1, VM_FLAGS_ANYWHERE,
+                    MACH_PORT_NULL, 0, false, VM_PROT_READ | VM_PROT_WRITE,
+                    VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE) != KERN_SUCCESS) {
+        return nil;
+    }
+    pages->bytes = bytes;
+    if (pages->base > limit - bytes) {
+        return nil;
+    }
+    if (events) {
+        pages->events = events;
+        pages->token = std::make_unique<Allocation>(*events, owner, bytes);
+    }
+    return [device newBufferWithBytesNoCopy:reinterpret_cast<void*>(pages->base)
+                                     length:bytes
+                                    options:MTLResourceStorageModeShared
+                                deallocator:^(void*, NSUInteger) { (void)pages; }];
+}
+struct DescriptorDesc {
+    uint32_t kind, count, flags, nodes;
+};
+struct Placement {
+    uint64_t address, bytes;
+};
+constexpr Iid heapIds[] = {
+    {0x02, 0x25, 0x3b, 0x6b, 0x51, 0x6e, 0xb3, 0x45, 0x90, 0xee, 0x98, 0x84, 0x26, 0x5e, 0x8d,
+     0xf3},
+};
+constexpr Iid resourceIds[] = {
+    {0xbe, 0x42, 0x64, 0x69, 0x2e, 0xa7, 0x59, 0x40, 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f,
+     0xad},
+};
+struct HeapProperties {
+    uint32_t kind = 1, pages = 0, pool = 0, creation = 1, visible = 1;
+};
+struct HeapDesc {
+    uint64_t size;
+    HeapProperties properties;
+    uint64_t alignment;
+    uint32_t flags;
+};
+static_assert(sizeof(HeapDesc) == 48 && sizeof(ResourceDesc) == 56);
+constexpr Iid rootIds[] = {
+    {0x66, 0x6b, 0x4a, 0xc5, 0xdf, 0x72, 0xe8, 0x4e, 0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92,
+     0x14},
+};
+constexpr Iid blobIds[] = {
+    {0x08, 0xfb, 0xa5, 0x8b, 0x95, 0x51, 0xe2, 0x40, 0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01,
+     0x02},
+};
+constexpr Iid readerIds[] = {
+    {0x7b, 0x64, 0xab, 0x34, 0xc8, 0x3c, 0xac, 0x46, 0x84, 0x1b, 0xc0, 0x96, 0x56, 0x45, 0xc0,
+     0x46},
+};
+constexpr Iid pipelineIds[] = {
+    {0xf3, 0x30, 0x5a, 0x76, 0x24, 0xf6, 0x6f, 0x4c, 0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24,
+     0x45},
+};
+constexpr Iid queryIds[] = {
+    {0xae, 0x58, 0x96, 0x0d, 0x45, 0xed, 0x9e, 0x46, 0xa6, 0x1d, 0x97, 0x0e, 0xc5, 0x83, 0xca,
+     0xb4},
+};
+constexpr Iid signatureIds[] = {
+    {0x7c, 0x79, 0x6a, 0xc3, 0x80, 0xec, 0x0a, 0x4f, 0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82,
+     0xd1},
+};
+} // namespace
+struct Payload;
+struct GraphicsObject {
+    uint64_t* methods = nullptr;
+    uint32_t bits = 0;
+    std::atomic_uint32_t refs{1};
+    // Queue kind or CPU-visible fence value at guest offset 0x10.
+    std::atomic_uint64_t value{0};
+    Payload& data();
+};
+struct Barrier {
+    uint32_t flags, control;
+    uint64_t address, size;
+};
+struct QueryDesc {
+    uint32_t kind, count, nodes;
+};
+using IndirectArgument = std::array<uint32_t, 4>;
+struct SignatureDesc {
+    uint32_t stride, count;
+    const IndirectArgument* arguments;
+    uint32_t nodes;
+};
+// Portable content hash from BareMetalVI native/content_hash.rs. This is a
+// change detector for live mappings, not a persistent texture identity.
+using TextureHash = std::array<uint64_t, 2>;
+TextureHash textureHash(std::span<const uint8_t> bytes) {
+    constexpr uint64_t p1 = 0x9e3779b185ebca87ull, p2 = 0xc2b2ae3d27d4eb4full,
+                       p3 = 0x165667b19e3779f9ull, p4 = 0x85ebca77c2b2ae63ull;
+    uint64_t l[] = {p1 + p2, p2, 0, 0 - p1};
+    auto block = [&](const void* at, uint64_t tail) {
+        uint64_t w[4];
+        std::memcpy(w, at, sizeof(w));
+        for (unsigned i = 0; i < 4; i++) {
+            l[i] = std::rotl(l[i] + (w[i] ^ tail) * p2, 31) * p1;
+        }
+    };
+    auto len = bytes.size() * p4;
+    while (bytes.size() >= 32) {
+        block(bytes.data(), 0);
+        bytes = bytes.subspan(32);
+    }
+    std::array<uint8_t, 32> tail{};
+    std::ranges::copy(bytes, tail.begin());
+    block(tail.data(), bytes.size() * p3);
+    auto mix = [](uint64_t x) {
+        x = (x ^ (x >> 33)) * p2;
+        x = (x ^ (x >> 29)) * p3;
+        return x ^ (x >> 32);
+    };
+    auto a = std::rotl(l[0], 1) ^ std::rotl(l[1], 7) ^ std::rotl(l[2], 12) ^ std::rotl(l[3], 18);
+    auto b = (l[0] + l[1] * p4) ^ (l[2] * p1) ^ std::rotl(l[3], 29);
+    return {mix(a ^ len), mix((b + len) ^ p3)};
+}
+struct TextureProbe {
+    TextureHash samples{}, full{};
+    unsigned skipped = 0, backoff = 0;
+    bool loaded = false, partial = false;
+    static void read(uint64_t source, std::span<uint8_t> bytes) {
+        mach_vm_size_t copied = 0;
+        if (mach_vm_read_overwrite(mach_task_self(), source, bytes.size(),
+                                   reinterpret_cast<mach_vm_address_t>(bytes.data()),
+                                   &copied) != KERN_SUCCESS ||
+            copied != bytes.size()) {
+            throw shader::Error("unmapped placed texture");
+        }
+    }
+    // native/textures.rs::probe_read: eight spread pages plus mip centers.
+    static TextureHash sample(const ResourceDesc& desc, const TextureLayout& layout,
+                              uint64_t address, std::span<const uint8_t> snapshot = {}) {
+        std::array<uint8_t, 32 * 256> data;
+        size_t used = 0;
+        std::array<size_t, 32> seen;
+        unsigned count = 0;
+        auto take = [&](size_t offset) {
+            if (offset >= layout.size || count == seen.size() ||
+                std::ranges::contains(std::span(seen).first(count), offset)) {
+                return;
+            }
+            seen[count++] = offset;
+            size_t len = std::min<size_t>(layout.size - offset, 256);
+            auto dest = std::span(data).subspan(used, len);
+            used += len;
+            if (snapshot.empty()) {
+                read(address + offset, dest);
+            } else {
+                std::memcpy(dest.data(), snapshot.data() + offset, len);
+            }
+        };
+        size_t pages = (layout.size + 4095) / 4096;
+        for (unsigned k = 0; k < 8; ++k) {
+            take(k * pages / 8 * 4096);
+        }
+        if (layout.levels > 1) {
+            for (unsigned i = 0; i < layout.levels; ++i) {
+                TextureAddress mip(desc, layout, 0, i);
+                take(mip.offset(mip.width / 2, mip.height / 2, 0) & ~size_t(255));
+            }
+        }
+        return textureHash(std::span(data).first(used));
+    }
+    bool changed(const ResourceDesc& desc, const TextureLayout& layout, uint64_t address,
+                 std::vector<uint8_t>& snapshot) {
+        bool whole = layout.size <= 65536 ||
+                     ((partial || desc.format == 65) && layout.size <= 4u * 1024 * 1024);
+        bool same = loaded && !whole && samples == sample(desc, layout, address);
+        if (same && ++skipped < (8u << backoff)) {
+            return false;
+        }
+        skipped = 0;
+        snapshot.resize(layout.size);
+        read(address, snapshot);
+        auto hash = textureHash(snapshot);
+        if (loaded && full == hash) {
+            backoff = std::min(backoff + 1, 5u);
+            return false;
+        }
+        samples = sample(desc, layout, address, snapshot);
+        full = hash;
+        backoff = 0;
+        loaded = true;
+        partial |= same;
+        return true;
+    }
+};
+struct Payload {
+    uint32_t stride = 0;
+    std::vector<IndirectArgument> arguments;
+    QueryDesc queryDesc{};
+    std::unique_ptr<Pipeline> program;
+    std::unique_ptr<RenderPipeline> render;
+    std::unique_ptr<ComputePipeline> compute;
+    std::vector<uint8_t> blob;
+    std::unique_ptr<RootSignature> reader;
+    std::shared_ptr<GraphicsObject> parentHeap;
+    uint64_t bufferOffset = 0;
+    uint64_t freeHook = 0, attributes = 0;
+    std::unique_ptr<Allocation> allocation;
+    ResourceDesc resource{};
+    HeapDesc heap{};
+    id<MTLTexture> texture = nil;
+    std::unique_ptr<Allocation> textureBytes;
+    std::atomic_bool gpuOwned = false;
+    TextureProbe probe;
+    DescriptorDesc descriptors{};
+    uint64_t address = 0;
+    id<MTLBuffer> buffer = nil;
+
+    GraphicsDevice* device = nullptr;
+    std::shared_ptr<GraphicsObject> allocator, pipeline;
+    uint64_t generation = 0, allocationCallback = 0;
+    bool closed = false, invalidCommands = false;
+    std::vector<id<MTLBuffer>> uploads;
+    std::mutex lock;
+    std::map<Iid, std::vector<uint8_t>> metadata;
+    std::u16string name;
+    QueueDesc desc{};
+    id<MTLCommandQueue> queue = nil;
+    id<MTLSharedEvent> event = nil;
+    std::multimap<uint64_t, uint64_t> waits;
+    std::condition_variable_any reached;
+};
+// The guest receives a pointer to the ABI base. Private host data precedes
+// it; only command lists need space for inline command recording after it.
+struct Record : Payload, GraphicsObject {};
+Payload& GraphicsObject::data() {
+    return static_cast<Record&>(*this);
+}
+// The pipeline's packet starts at guest byte 16, including the two words
+// already reserved by GraphicsObject::value. The guest copies all eight.
+struct PipelineRecord : Record {
+    std::array<uint32_t, 6> tail{};
+};
+static_assert(sizeof(PipelineRecord) == sizeof(Payload) + 0x30);
+struct ListBytes {
+    uint64_t put[5];
+    uint32_t reserved[64], cpu, graphics[128], compute[128], shadow[8], extended[256];
+};
+struct Argument {
+    bool table = false;
+    uint64_t address = 0;
+    std::vector<uint32_t> values;
+};
+struct StageArguments {
+    std::shared_ptr<GraphicsObject> root;
+    std::vector<Argument> args;
+};
+using Viewport = std::array<float, 6>;
+struct BufferView {
+    uint64_t address = 0;
+    uint32_t size = 0, layout = 0;
+};
+struct Bindings {
+    uint32_t rate = 0, depthOrder = 0;
+    std::array<uint32_t, 2> combiners{};
+    std::array<float, 2> bounds{0, 1};
+    uint32_t topology = 0, stencil = 0;
+    std::array<float, 4> factor{1, 1, 1, 1};
+    std::vector<Viewport> viewports;
+    std::vector<TargetRect> scissors;
+    BufferView index;
+    std::array<BufferView, 32> vertex;
+
+    std::array<std::shared_ptr<GraphicsObject>, 2> heaps;
+    StageArguments stages[2];
+    std::array<Attachment, 8> colors{};
+    Attachment depth;
+    uint64_t sampleMask = UINT64_MAX;
+};
+struct IndirectRecords {
+    std::shared_ptr<GraphicsObject> args, counter;
+    uint64_t offset = 0, countOffset = 0;
+    unsigned stride = 0, limit = 0, words = 0;
+};
+struct ShaderWork {
+    enum Kind { draw, indexed, dispatch, mesh } kind;
+    std::array<uint32_t, 5> args;
+    std::shared_ptr<GraphicsObject> pipeline;
+    Bindings bindings;
+    std::array<uint32_t, 128> inlineRoot;
+    IndirectRecords records;
+};
+struct QueryWrite {
+    std::shared_ptr<GraphicsObject> destination;
+    uint64_t offset, length;
+    uint32_t type;
+};
+struct MemoryCopy {
+    uint64_t dest, source;
+    uint32_t bytes;
+};
+struct BufferCopy {
+    std::shared_ptr<GraphicsObject> dest, source;
+    uint64_t to, from, bytes;
+};
+using Operation = std::variant<Barrier, QueryWrite, MemoryPoint, MemoryCopy, BufferCopy,
+                               ClearTarget, TextureCopy, ShaderWork>;
+struct ListRecord : Record {
+
+    ListBytes commands{};
+    Bindings bindings;
+    std::vector<Operation> operations;
+};
+static_assert(offsetof(GraphicsObject, value) == 16 && sizeof(GraphicsObject) == 24);
+static_assert(offsetof(ListBytes, shadow) + sizeof(GraphicsObject) == 0x544);
+static_assert(sizeof(Record) == sizeof(Payload) + sizeof(GraphicsObject));
+class GraphicsDevice {
+    using Object = GraphicsObject;
+    Host& host_;
+    std::mutex lock_;
+    std::array<uint64_t, 160> methods_{};
+    std::array<uint64_t, 36> queues_{}, newQueues_{};
+    std::array<uint64_t, 24> fences_{};
+    std::array<uint64_t, 24> descriptors_{};
+    std::array<uint64_t, 32> resources_{};
+    std::array<uint64_t, 24> heaps_{};
+    std::array<uint64_t, 24> roots_{};
+    std::array<uint64_t, 8> blobs_{};
+    std::array<uint64_t, 4> readers_{};
+    std::array<uint64_t, 24> pipelines_{};
+    std::array<uint64_t, 24> queries_{};
+    std::array<uint64_t, 24> signatures_{};
+    Record root_;
+    std::array<uint64_t, 24> allocators_{};
+    std::array<uint64_t, 160> lists_{}, newLists_{};
+    id<MTLDevice> metal_ = nil;
+    std::atomic_bool newer_ = false, removed_ = false;
+    std::shared_ptr<Events> events_;
+    std::shared_ptr<PresentPlanes> presenter_ = std::make_shared<PresentPlanes>();
+    std::atomic_bool initial_ = true;
+    std::stop_source shutdown_;
+    std::unordered_map<Object*, std::shared_ptr<Object>> objects_;
+    dispatch_group_t callbacks_ = dispatch_group_create();
+    std::atomic_uint64_t command_{0}, frame_{0}, draws_{0};
+    static GraphicsDevice& current() {
+        return *ThreadEnvironment::currentHost().graphics_;
+    }
+    static uint32_t retain(Object* obj) {
+        return obj == &obj->data().device->root_ ? 1 : ++obj->refs;
+    }
+    static uint32_t release(Object* obj) {
+        auto& self = *obj->data().device;
+        if (obj == &self.root_) {
+            return 1;
+        }
+        auto remaining = --obj->refs;
+        if (!remaining) {
+            if (obj->methods == self.resources_.data()) {
+                self.views_.erase(reinterpret_cast<uint64_t>(obj));
+            }
+            // A guest deallocator can reenter this device.
+            auto& data = obj->data();
+            if (data.freeHook) {
+                data.buffer = nil;
+                self.host_.invokeAddress(data.freeHook, std::array{data.address, data.attributes});
+            }
+            std::scoped_lock guard(self.lock_);
+            self.objects_.erase(obj);
+        }
+        return remaining;
+    }
+    std::shared_ptr<Object> keep(Object* obj) {
+        std::scoped_lock guard(lock_);
+        auto it = objects_.find(obj);
+        return it == objects_.end() ? nullptr : it->second;
+    }
+    uint32_t expose(std::shared_ptr<Object> obj, uint64_t* methods, Object** out) {
+        obj->methods = methods;
+        obj->data().device = this;
+        std::scoped_lock guard(lock_);
+        *out = obj.get();
+        objects_.emplace(*out, std::move(obj));
+        return 0;
+    }
+    static bool supports(Object* obj, const Iid* iid) {
+        auto& self = *obj->data().device;
+        if (obj == &self.root_) {
+            return accepts(iid, deviceIds);
+        }
+        if (obj->methods == self.roots_.data()) {
+            return accepts(iid, rootIds) || accepts(iid, std::span(pageableIds).subspan(1));
+        }
+        if (obj->methods == self.blobs_.data()) {
+            return accepts(iid, blobIds);
+        }
+        if (obj->methods == self.readers_.data()) {
+            return accepts(iid, readerIds);
+        }
+        if (obj->methods == self.lists_.data() || obj->methods == self.newLists_.data()) {
+            return accepts(iid, listIds) || accepts(iid, std::span(pageableIds).subspan(1));
+        }
+        return accepts(iid, pageableIds) || accepts(iid, self.pageableInterfaces(obj));
+    }
+    std::span<const Iid> pageableInterfaces(Object* obj) const {
+        if (obj->methods == descriptors_.data()) {
+            return descriptorIds;
+        }
+        if (obj->methods == resources_.data()) {
+            return resourceIds;
+        }
+        if (obj->methods == heaps_.data()) {
+            return heapIds;
+        }
+        if (obj->methods == allocators_.data()) {
+            return allocatorIds;
+        }
+        if (obj->methods == fences_.data()) {
+            return fenceIds;
+        }
+        if (obj->methods == pipelines_.data()) {
+            return pipelineIds;
+        }
+        if (obj->methods == queries_.data()) {
+            return queryIds;
+        }
+        if (obj->methods == signatures_.data()) {
+            return signatureIds;
+        }
+        return queueIds;
+    }
+    static uint32_t query(Object* obj, const Iid* iid, Object** out) {
+        if (!out || !iid) {
+            return invalid;
+        }
+        if (!supports(obj, iid)) {
+            *out = nullptr;
+            return noInterface;
+        }
+        retain(obj);
+        *out = obj;
+        return 0;
+    }
+    static uint32_t parent(Object* obj, const Iid* iid, Object** out) {
+        return query(&obj->data().device->root_, iid, out);
+    }
+    static uint32_t create(uint64_t, const uint32_t* params, const Iid* iid, Object** out) {
+        if (!params || !iid) {
+            return invalid;
+        }
+        if (!accepts(iid, deviceIds)) {
+            return noInterface;
+        }
+        if (!out) {
+            return 1;
+        }
+        auto& self = current();
+        std::scoped_lock guard(self.lock_);
+        if (!self.metal_) {
+            self.metal_ = MTLCreateSystemDefaultDevice();
+        }
+        if (!self.metal_) {
+            return fail;
+        }
+        self.newer_ = *iid == deviceIds[9];
+        *out = &self.root_;
+        if (self.host_.diagnostic()) {
+            std::fprintf(stderr, "Metal guest device (new queue layout=%u)\n",
+                         unsigned(self.newer_.load()));
+        }
+        return 0;
+    }
+    static uint32_t featureLevels(uint32_t* words) {
+        uint64_t address = uint64_t(words[2]) | (uint64_t(words[3]) << 32);
+        if (!address || words[0] > 65536) {
+            return invalid;
+        }
+        std::optional<uint32_t> highest;
+        for (uint32_t i = 0; i < words[0]; ++i) {
+            uint32_t level = 0;
+            if (!readGuest(address + 4 * i, level)) {
+                return invalid;
+            }
+            if (level <= 0xc200) {
+                highest = std::max(highest.value_or(0), level);
+            }
+        }
+        if (!highest) {
+            return 0x887a0004;
+        }
+        words[4] = *highest;
+        return 0;
+    }
+    static uint32_t featureSupport(Object*, uint32_t feature, void* data, uint32_t size) {
+        // Series S guest capabilities, not measurements of the host Metal device.
+        static constexpr unsigned sizes[] = {64, 16, 24, 12, 16, 0, 0, 4, 24};
+        unsigned expected = feature < std::size(sizes) ? sizes[feature] : feature == 23 ? 12 : 0;
+        if (!expected) {
+            return 0x80004001;
+        }
+        if (!data || size != expected) {
+            return invalid;
+        }
+        std::array<uint32_t, 16> fields{};
+        std::memcpy(fields.data(), data, size);
+        auto status = featureFields(feature, fields);
+        if (!status) {
+            std::memcpy(data, fields.data(), size);
+        }
+        return status;
+    }
+    static uint32_t featureFields(uint32_t feature, std::array<uint32_t, 16>& fields) {
+        switch (feature) {
+        case 0:
+            fields = {1, 1, 2, 3, 3, 1, 1, 1, 3, 40, 0, 0, 0, 0, 1, 2};
+            break;
+        case 1:
+            if (fields[0]) {
+                return invalid;
+            }
+            fields = {0, 0, 1, 1};
+            break;
+        case 2:
+            return featureLevels(fields.data());
+        case 3:
+            fields[1] = 0x7fffffff;
+            fields[2] = 0xffff;
+            break;
+        case 4:
+            fields[3] = std::has_single_bit(fields[1]) && fields[1] <= 8;
+            break;
+        case 7:
+            fields[0] = std::min(fields[0], 0x66u);
+            break;
+        case 8:
+            fields = {1, 32, 64, 20 * 64, 1, 1};
+            break;
+        case 23:
+            fields = {0, 0, 1};
+            break;
+        default:
+            return invalid;
+        }
+        return 0;
+    }
+    static uint32_t makeQueue(Object* device, const QueueDesc* desc, const Iid* iid, Object** out) {
+        if (!out || !desc || !iid) {
+            return invalid;
+        }
+        if (!(accepts(iid, queueIds) || accepts(iid, pageableIds))) {
+            return noInterface;
+        }
+        auto& self = *device->data().device;
+        auto queue = std::make_shared<Record>();
+        queue->value = desc->kind;
+        queue->data().desc = *desc;
+        queue->data().queue = [self.metal_ newCommandQueue];
+        if (!queue->data().queue) {
+            return fail;
+        }
+        auto& methods = self.newer_ ? self.newQueues_ : self.queues_;
+        return self.expose(std::move(queue), methods.data(), out);
+    }
+    static uint32_t makeQueueX(Object* device, const QueueDesc* desc, const Iid* iid,
+                               Object** out) {
+        if (!desc) {
+            return invalid;
+        }
+        QueueDesc copy{desc->kind, 0, desc->priority, 1};
+        return makeQueue(device, &copy, iid, out);
+    }
+    static uint32_t makeFence(Object* device, uint64_t value, uint32_t flags, const Iid* iid,
+                              Object** out) {
+        if (!out || !iid) {
+            return invalid;
+        }
+        if (!(accepts(iid, fenceIds) || accepts(iid, pageableIds))) {
+            return noInterface;
+        }
+        auto& self = *device->data().device;
+        auto fence = std::make_shared<Record>();
+        fence->value = value;
+        fence->data().desc.flags = flags;
+        fence->data().event = [self.metal_ newSharedEvent];
+        if (!fence->data().event) {
+            return fail;
+        }
+        fence->data().event.signaledValue = value;
+        return self.expose(std::move(fence), self.fences_.data(), out);
+    }
+    static void publish(Object* obj, uint64_t value) {
+        std::unique_lock lock(obj->data().lock);
+        obj->value.store(value, std::memory_order_release);
+        while (!obj->data().waits.empty() && obj->data().waits.begin()->first <= value) {
+            obj->data().device->host_.signalFileEvent(obj->data().waits.begin()->second);
+            obj->data().waits.erase(obj->data().waits.begin());
+        }
+        lock.unlock();
+        obj->data().reached.notify_all();
+    }
+    static uint32_t signal(Object* obj, uint64_t value) {
+        obj->data().event.signaledValue = value;
+        publish(obj, value);
+        return 0;
+    }
+    static uint32_t arm(Object* obj, uint64_t value, uint64_t handle) {
+        auto& self = *obj->data().device;
+        std::unique_lock lock(obj->data().lock);
+        if (!handle) {
+            Interval interval(self.events_.get(), Stage::wait, self.frame_.load());
+            obj->data().reached.wait(lock, self.shutdown_.get_token(), [&] {
+                return obj->value.load() >= value || self.removed_.load();
+            });
+            return self.removed_ || self.shutdown_.stop_requested() ? removed : 0;
+        }
+        if (obj->value >= value) {
+            return self.host_.signalFileEvent(handle) ? 0 : invalid;
+        }
+        obj->data().waits.emplace(value, handle);
+        return 0;
+    }
+    void track(id<MTLCommandBuffer> command, uint64_t frame) {
+        if (events_) {
+            trackCompletion(events_, command, nil, frame, callbacks_, ++command_, false);
+        }
+    }
+    struct CancelWait {
+        id<MTLSharedEvent> event;
+        uint64_t target;
+        void operator()() const noexcept {
+            // Release the Metal command solely for draining. Do not publish a
+            // guest fence value or notify successful guest completion.
+            if (event.signaledValue < target) {
+                event.signaledValue = target;
+            }
+        }
+    };
+    static uint32_t queueEvent(Object* queue, Object* obj, uint64_t value, bool write) {
+        auto& self = *queue->data().device;
+        auto fence = self.keep(obj);
+        if (!fence || !fence->data().event) {
+            return invalid;
+        }
+        @autoreleasepool {
+            std::scoped_lock lock(queue->data().lock);
+            auto command = [queue->data().queue commandBuffer];
+            if (!command) {
+                return fail;
+            }
+            std::shared_ptr<std::stop_callback<CancelWait>> cancellation;
+            if (write) {
+                [command encodeSignalEvent:fence->data().event value:value];
+            } else {
+                [command encodeWaitForEvent:fence->data().event value:value];
+                cancellation = std::make_shared<std::stop_callback<CancelWait>>(
+                    self.shutdown_.get_token(), CancelWait{fence->data().event, value});
+            }
+            self.track(command, self.frame_.load());
+            auto callbacks = self.callbacks_;
+            dispatch_group_enter(callbacks);
+            [command addCompletedHandler:^(id<MTLCommandBuffer> work) {
+                (void)cancellation;
+                if (work.status != MTLCommandBufferStatusCompleted) {
+                    fence->data().device->removed_ = true;
+                    fence->data().reached.notify_all();
+                } else if (write) {
+                    publish(fence.get(), value);
+                }
+                dispatch_group_leave(callbacks);
+            }];
+            [command commit];
+        }
+        return 0;
+    }
+    static uint32_t getData(Object* obj, const Iid* key, uint32_t* size, void* data) {
+        if (!key || !size) {
+            return invalid;
+        }
+        std::scoped_lock guard(obj->data().lock);
+        auto it = obj->data().metadata.find(*key);
+        if (it == obj->data().metadata.end()) {
+            *size = 0;
+            return 0x887a0002;
+        }
+        auto count = std::exchange(*size, uint32_t(it->second.size()));
+        if (data && count < *size) {
+            return 0x887a0003;
+        }
+        if (data && *size) {
+            std::memcpy(data, it->second.data(), *size);
+        }
+        return 0;
+    }
+    static uint32_t setData(Object* obj, const Iid* key, uint32_t size, const uint8_t* data) {
+        if (!key) {
+            return invalid;
+        }
+        std::scoped_lock guard(obj->data().lock);
+        if (!data) {
+            obj->data().metadata.erase(*key);
+        } else {
+            obj->data().metadata[*key].assign(data, data + size);
+        }
+        return 0;
+    }
+    static uint32_t setName(Object* obj, const char16_t* name) {
+        std::scoped_lock guard(obj->data().lock);
+        obj->data().name = name ? name : u"";
+        if (obj->data().queue) {
+            obj->data().queue.label = [NSString
+                stringWithCharacters:reinterpret_cast<const unichar*>(obj->data().name.data())
+                              length:obj->data().name.size()];
+        }
+        return 0;
+    }
+    // Win64 ABI places the hidden return buffer before the device pointer.
+    static HeapProperties* heapProperties(HeapProperties* out, Object*, uint32_t nodes,
+                                          uint32_t kind) {
+        nodes = std::max(1u, nodes);
+        uint32_t pages = kind == 1 ? 1 : (kind == 2 || kind == 3 ? 3 : 0);
+        if (out) {
+            *out = {4, pages, pages ? 1u : 0u, nodes, nodes};
+        }
+        return out;
+    }
+    static uint32_t makeAllocator(Object* device, uint32_t kind, const Iid* iid, Object** out) {
+        if (!out || !iid) {
+            return invalid;
+        }
+        if (!(accepts(iid, allocatorIds) || accepts(iid, pageableIds))) {
+            return noInterface;
+        }
+        auto& self = *device->data().device;
+        auto obj = std::make_shared<Record>();
+        obj->value = kind;
+        return self.expose(std::move(obj), self.allocators_.data(), out);
+    }
+    static uint32_t allocatorReset(Object* obj) {
+        auto& p = obj->data();
+        std::scoped_lock guard(p.lock);
+        p.uploads.clear();
+        ++p.generation;
+        return 0;
+    }
+    static void sync(Object* list, uint32_t flags, uint32_t control, uint64_t address,
+                     uint64_t size) {
+        auto& p = list->data();
+        std::scoped_lock guard(p.lock);
+        recording(list).operations.emplace_back(Barrier{flags, control, address, size});
+    }
+    static uint32_t reset(Object* list, Object* allocator, Object* pipeline) {
+        auto& p = list->data();
+        auto& self = *p.device;
+        auto a = self.keep(allocator);
+        auto state = self.keep(pipeline);
+        if (!a || a->methods != self.allocators_.data() || (pipeline && !state)) {
+            return invalid;
+        }
+        std::scoped_lock guard(p.lock);
+        p.allocator = std::move(a);
+        p.pipeline = std::move(state);
+        recording(list).operations.clear();
+        static_cast<ListRecord*>(list)->bindings = {};
+        p.invalidCommands = false;
+        p.closed = false;
+        ++p.generation;
+        return 0;
+    }
+    static uint32_t makeList(Object* device, uint32_t, uint32_t kind, Object* allocator,
+                             Object* pipeline, const Iid* iid, Object** out) {
+        if (!out || !iid || !allocator) {
+            return invalid;
+        }
+        if (!(accepts(iid, listIds) || accepts(iid, std::span(pageableIds).subspan(1)))) {
+            return noInterface;
+        }
+        auto& self = *device->data().device;
+        auto obj = std::make_shared<ListRecord>();
+        obj->value = kind;
+        obj->device = &self;
+        if (auto status = reset(obj.get(), allocator, pipeline)) {
+            return status;
+        }
+        auto& methods = self.newer_ ? self.newLists_ : self.lists_;
+        return self.expose(std::move(obj), methods.data(), out);
+    }
+    static uint32_t makeListX(Object* device, const uint32_t* desc, Object* allocator,
+                              Object* pipeline, const Iid* iid, Object** out) {
+        if (!desc) {
+            return invalid;
+        }
+        return makeList(device, desc[2], desc[0], allocator, pipeline, iid, out);
+    }
+    static void* allocateUpload(Object* list, size_t length, size_t alignment) {
+        alignment = std::max<size_t>(16, alignment);
+        if (!std::has_single_bit(alignment) || length > SIZE_MAX - alignment) {
+            return nullptr;
+        }
+        auto& p = list->data();
+        auto& self = *p.device;
+        std::scoped_lock listLock(p.lock);
+        auto& owner = p.allocator->data();
+        Interval interval(self.events_.get(), Stage::upload, self.frame_.load());
+        auto buffer = self.trackBuffer(
+            allocateBuffer(self.metal_, self.events_, Owner::upload, length + alignment));
+        if (!buffer) {
+            return nullptr;
+        }
+        auto address = reinterpret_cast<uint64_t>(buffer.contents);
+        {
+            std::scoped_lock guard(owner.lock);
+            owner.uploads.push_back(buffer);
+        }
+        if (self.events_) {
+            self.events_->upload(length);
+        }
+        return reinterpret_cast<void*>((address + alignment - 1) & ~(alignment - 1));
+    }
+    static void setHeaps(Object* list, uint32_t count, Object* const* objects) {
+        auto& payload = list->data();
+        std::scoped_lock lock(payload.lock);
+        if (count > 2 || (count && !objects)) {
+            payload.invalidCommands = true;
+            return;
+        }
+        static_cast<ListRecord*>(list)->bindings.heaps = {};
+        for (unsigned i = 0; i < count; ++i) {
+            auto heap = payload.device->keep(objects[i]);
+            if (!heap || heap->methods != payload.device->descriptors_.data() ||
+                heap->data().descriptors.kind > 1) {
+                payload.invalidCommands = true;
+                return;
+            }
+            auto kind = heap->data().descriptors.kind;
+            static_cast<ListRecord*>(list)->bindings.heaps[kind] = std::move(heap);
+        }
+    }
+    template <bool Compute> static void signature(Object* list, Object* root) {
+        auto& p = list->data();
+        auto obj = p.device->keep(root);
+        std::scoped_lock lock(p.lock);
+        auto& stage = static_cast<ListRecord*>(list)->bindings.stages[Compute];
+        if (root && (!obj || obj->methods != p.device->roots_.data())) {
+            p.invalidCommands = true;
+            return;
+        }
+        if (stage.root != obj) {
+            stage.args.clear();
+            stage.root = std::move(obj);
+        }
+    }
+    template <bool Compute, bool Table>
+    static void bindAddress(Object* list, uint32_t slot, uint64_t address) {
+        auto& p = list->data();
+        std::scoped_lock lock(p.lock);
+        auto& args = static_cast<ListRecord*>(list)->bindings.stages[Compute].args;
+        if (slot >= 128) {
+            p.invalidCommands = true;
+            return;
+        }
+        if (args.size() <= slot) {
+            args.resize(slot + 1);
+        }
+        args[slot] = {Table, address, {}};
+    }
+    template <bool Compute>
+    static void constants(Object* list, uint32_t slot, uint32_t count, const uint32_t* values,
+                          uint32_t offset) {
+        auto& p = list->data();
+        std::scoped_lock lock(p.lock);
+        auto& args = static_cast<ListRecord*>(list)->bindings.stages[Compute].args;
+        if (slot >= 128 || count > 128 || offset > 128 - count || (count && !values)) {
+            p.invalidCommands = true;
+            return;
+        }
+        if (args.size() <= slot) {
+            args.resize(slot + 1);
+        }
+        auto& arg = args[slot];
+        arg.table = false;
+        arg.address = 0;
+        if (arg.values.size() < offset + count) {
+            arg.values.resize(offset + count);
+        }
+        if (count) {
+            std::copy_n(values, count, arg.values.begin() + offset);
+        }
+    }
+    template <bool Compute> void rootMethods(std::span<uint64_t> slots) {
+        constexpr size_t n = Compute ? 0 : 1;
+        slots[33 + n] = host_.method("ii>v", signature<Compute>);
+        slots[35 + n] = host_.method("iwi>v", bindAddress<Compute, true>);
+        slots[37 + n] = host_.method(
+            "iwww>v", +[](Object* list, uint32_t slot, uint32_t value, uint32_t offset) {
+                constants<Compute>(list, slot, 1, &value, offset);
+            });
+        slots[39 + n] = host_.method("iwwiw>v", constants<Compute>);
+        slots[41 + n] = slots[43 + n] = slots[45 + n] =
+            host_.method("iwi>v", bindAddress<Compute, false>);
+    }
+    static ListRecord& recording(Object* list) {
+        return *static_cast<ListRecord*>(list);
+    }
+    static void append(Object* list, Operation op) {
+        auto& p = recording(list);
+        std::scoped_lock lock(p.lock);
+        if (p.closed) {
+            p.invalidCommands = true;
+            return;
+        }
+        p.operations.push_back(std::move(op));
+    }
+    void memoryMethods(std::span<uint64_t> slots, size_t n) {
+        slots[n + 69] = host_.method(
+            "iiwww>v", +[](Object* l, uint64_t a, uint32_t v, uint32_t, uint32_t) {
+                append(l, MemoryPoint{MemoryPoint::write, 4, a, v});
+            });
+        slots[n + 70] = host_.method(
+            "iiiww>v", +[](Object* l, uint64_t a, uint64_t v, uint32_t, uint32_t f) {
+                auto op = f == 1   ? MemoryPoint::gpuTime
+                          : f == 2 ? MemoryPoint::systemTime
+                                   : MemoryPoint::write;
+                append(l, MemoryPoint{op, 8, a, v});
+            });
+        slots[n + 71] = host_.method(
+            "iiwwww>v",
+            +[](Object* l, uint64_t a, uint32_t what, uint32_t v, uint32_t mask, uint32_t) {
+                append(l, MemoryPoint{MemoryPoint::compare, 4, a, v, mask, what});
+            });
+        slots[n + 72] = host_.method(
+            "iiwiw>v", +[](Object* l, uint64_t a, uint32_t what, uint64_t v, uint32_t) {
+                append(l, MemoryPoint{MemoryPoint::compare, 8, a, v, UINT64_MAX, what});
+            });
+    }
+    static void copyRegion(Object* list, Object* dest, uint64_t to, Object* src, uint64_t from,
+                           uint64_t length) {
+        auto& self = *list->data().device;
+        auto d = self.keep(dest), s = self.keep(src);
+        if (!d || !s || !validRange(d->data(), to, length) ||
+            !validRange(s->data(), from, length)) {
+            auto& p = list->data();
+            std::scoped_lock lock(p.lock);
+            p.invalidCommands = true;
+            return;
+        }
+        if (length) {
+            append(list, BufferCopy{d, s, to, from, length});
+        }
+    }
+    static bool validRange(Payload& p, uint64_t offset, uint64_t bytes) {
+        return p.resource.dimension == 1 && offset <= p.resource.width &&
+               bytes <= p.resource.width - offset;
+    }
+    static bool endpoint(CopyEndpoint& point, GraphicsDevice& device,
+                         const CopyLocation* location) {
+        if (!location) {
+            return false;
+        }
+        point.resource = device.keep(location->resource);
+        return point.resource && point.resource->methods == device.resources_.data() &&
+               point.describe(*location, point.resource->data().resource);
+    }
+    static void copyTexture(Object* list, const CopyLocation* d, uint32_t x, uint32_t y, uint32_t z,
+                            const CopyLocation* s, const uint32_t* box) {
+        auto& self = *list->data().device;
+        TextureCopy copy;
+        copy.dest.origin = {x, y, z};
+        if (!endpoint(copy.source, self, s) || !endpoint(copy.dest, self, d) || !copy.region(box)) {
+            return invalidate(list);
+        }
+        append(list, std::move(copy));
+    }
+    static void copyTextureX(Object* list, const CopyLocation* d, uint32_t x, uint32_t y,
+                             uint32_t z, const CopyLocation* s, const uint32_t* box, uint32_t) {
+        copyTexture(list, d, x, y, z, s, box);
+    }
+    static void footprints(Object*, const ResourceDesc* desc, uint32_t first, uint32_t count,
+                           uint64_t base, PlacedFootprint* layouts, uint32_t* rows, uint64_t* sizes,
+                           uint64_t* total) {
+        copyableFootprints(desc, first, count, base, layouts, rows, sizes, total);
+    }
+    static void copyResource(Object* list, Object* dest, Object* source) {
+        auto src = list->data().device->keep(source);
+        if (!src || src->data().resource.dimension == 1) {
+            return copyRegion(list, dest, 0, source, 0, src ? src->data().resource.width : 0);
+        }
+        auto& desc = src->data().resource;
+        auto count = mipCount(desc) * (desc.dimension == 4 ? 1u : desc.depth);
+        CopyLocation s{source, 0, {}}, d{dest, 0, {}};
+        for (uint32_t index = 0; index < count; ++index) {
+            s.footprint.offset = d.footprint.offset = index;
+            copyTexture(list, &d, 0, 0, 0, &s, nullptr);
+        }
+    }
+    static uint32_t barrier(Object* list, uint32_t count, const uint8_t* barriers) {
+        if (count && !barriers) {
+            return invalid;
+        }
+        if (count) {
+            append(list, Barrier{});
+        }
+        return 0;
+    }
+    struct BarrierGroup {
+        uint32_t kind, count;
+        const void* items;
+    };
+    struct TextureTransition {
+        uint32_t sync[2], access[2], before, after;
+        Object* resource;
+        uint32_t range[6], flags;
+    };
+    static_assert(sizeof(BarrierGroup) == 16 && sizeof(TextureTransition) == 64);
+    static void invalidateTexture(Object* list, const TextureTransition& t) {
+        if (t.before != UINT32_MAX && !(t.flags & 1)) {
+            return;
+        }
+        auto texture = list->data().device->keep(t.resource);
+        if (texture) {
+            texture->data().gpuOwned = true;
+        }
+    }
+    static void enhancedBarrier(Object* list, uint32_t count, const BarrierGroup* groups) {
+        if (!count) {
+            return;
+        }
+        // Tracked Metal resources synchronize across encoder boundaries, including aliases.
+        append(list, Barrier{});
+        if (!groups || count > 65536) {
+            return;
+        }
+        for (const auto& group : std::span(groups, count)) {
+            if (group.kind != 1 || !group.items || group.count > 65536) {
+                continue;
+            }
+            auto items = static_cast<const TextureTransition*>(group.items);
+            for (const auto& t : std::span(items, group.count)) {
+                invalidateTexture(list, t);
+            }
+        }
+    }
+    static void invalidate(Object* list) {
+        auto& p = list->data();
+        std::scoped_lock lock(p.lock);
+        p.invalidCommands = true;
+    }
+    static Attachment target(Object* list, uint64_t slot, bool depth) {
+        TargetRecord record{};
+        if (!slot) {
+            return {};
+        }
+        std::memcpy(&record, reinterpret_cast<const void*>(slot), sizeof(record));
+        if (record.marker != (depth ? 0x56534476u : 0x56545276u)) {
+            return {};
+        }
+        auto& self = *list->data().device;
+        Attachment view{self.keep(record.object)};
+        if (!view.resource || view.resource->methods != self.resources_.data() ||
+            !view.describe(record, view.resource->data().resource)) {
+            return {};
+        }
+        return view;
+    }
+    static void bindTargets(Object* list, uint32_t count, const uint64_t* slots, uint32_t range,
+                            const uint64_t* depth) {
+        if ((!slots && count) || count > 8) {
+            return invalidate(list);
+        }
+        std::array<Attachment, 8> colors{};
+        for (unsigned i = 0; i < count; ++i) {
+            colors[i] = target(list, range ? slots[0] + 128ull * i : slots[i], false);
+        }
+        auto dsv = target(list, depth ? *depth : 0, true);
+        auto& p = recording(list);
+        std::scoped_lock lock(p.lock);
+        p.bindings.colors = std::move(colors);
+        p.bindings.depth = std::move(dsv);
+    }
+    static void clear(Object* list, ClearTarget action, uint32_t count, const TargetRect* rects) {
+        if (!action.view.resource || count > 65536 || (count && !rects)) {
+            return invalidate(list);
+        }
+        if (count) {
+            action.rects.assign(rects, rects + count);
+        }
+        append(list, std::move(action));
+    }
+    static void clearColor(Object* list, uint64_t handle, const float* color, uint32_t count,
+                           const TargetRect* rects) {
+        if (!color) {
+            return invalidate(list);
+        }
+        ClearTarget action;
+        action.view = target(list, handle, false);
+        std::copy_n(color, 4, action.color.begin());
+        clear(list, std::move(action), count, rects);
+    }
+    static void clearDepth(Object* list, uint64_t handle, uint32_t flags, float depth,
+                           uint8_t stencil, uint32_t count, const TargetRect* rects) {
+        if (!flags || flags > 3) {
+            return invalidate(list);
+        }
+        ClearTarget action;
+        action.view = target(list, handle, true);
+        action.flags = flags;
+        action.depth = depth;
+        action.stencil = stencil;
+        clear(list, std::move(action), count, rects);
+    }
+    static void topology(Object* list, uint32_t kind) {
+        auto& p = recording(list);
+        std::scoped_lock lock(p.lock);
+        p.bindings.topology = kind;
+    }
+    static void stencil(Object* list, uint32_t ref) {
+        auto& p = recording(list);
+        std::scoped_lock lock(p.lock);
+        p.bindings.stencil = ref;
+    }
+    static void blend(Object* list, const float* factor) {
+        auto& p = recording(list);
+        std::scoped_lock lock(p.lock);
+        if (factor) {
+            std::copy_n(factor, 4, p.bindings.factor.begin());
+        } else {
+            p.bindings.factor.fill(1);
+        }
+    }
+    static void indexBuffer(Object* list, const BufferView* buffer) {
+        auto& p = recording(list);
+        std::scoped_lock lock(p.lock);
+        p.bindings.index = buffer ? *buffer : BufferView{};
+    }
+    static void vertexBuffers(Object* list, uint32_t start, uint32_t count,
+                              const BufferView* buffers) {
+        if (start >= 32 || count > 32 - start || (count && !buffers)) {
+            return invalidate(list);
+        }
+        auto& p = recording(list);
+        std::scoped_lock lock(p.lock);
+        if (count) {
+            std::copy_n(buffers, count, p.bindings.vertex.begin() + start);
+        }
+    }
+    template <typename T> static void regions(Object* list, uint32_t count, const T* values) {
+        if (count > 16 || (!values && count)) {
+            return invalidate(list);
+        }
+        auto& p = recording(list);
+        std::scoped_lock lock(p.lock);
+        std::vector<T> range;
+        if (count) {
+            range.assign(values, values + count);
+        }
+        if constexpr (std::is_same_v<T, Viewport>) {
+            p.bindings.viewports = std::move(range);
+        } else {
+            p.bindings.scissors = std::move(range);
+        }
+    }
+    void rasterMethods(std::span<uint64_t> slots) {
+        slots[20] = host_.method("iw>v", topology);
+        slots[21] = host_.method("iwi>v", regions<Viewport>);
+        slots[22] = host_.method("iwi>v", regions<TargetRect>);
+        slots[23] = host_.method("ii>v", blend);
+        slots[24] = host_.method("iw>v", stencil);
+        slots[47] = host_.method("ii>v", indexBuffer);
+        slots[48] = host_.method("iwwi>v", vertexBuffers);
+    }
+    static void issue(Object* list, ShaderWork::Kind kind, std::array<uint32_t, 5> args,
+                      IndirectRecords records = {}) {
+        auto& p = recording(list);
+        std::scoped_lock lock(p.lock);
+        if (!p.pipeline || !p.pipeline->data().program || p.closed) {
+            p.invalidCommands = true;
+            return;
+        }
+        auto& program = *p.pipeline->data().program;
+        if (program.compute != (kind == ShaderWork::dispatch)) {
+            p.invalidCommands = true;
+            return;
+        }
+        ShaderWork work{kind, args, p.pipeline, p.bindings, {}, std::move(records)};
+        auto* base = program.compute ? p.commands.compute : p.commands.graphics;
+        std::copy_n(base, work.inlineRoot.size(), work.inlineRoot.begin());
+        p.operations.emplace_back(std::move(work));
+    }
+    static ShaderWork::Kind recordType(const IndirectArgument& arg, unsigned& words) {
+        words = 3;
+        switch (arg[0]) {
+        case 0:
+            words = 4;
+            return ShaderWork::draw;
+        case 1:
+            words = 5;
+            return ShaderWork::indexed;
+        case 2:
+            return ShaderWork::dispatch;
+        case 10:
+            return ShaderWork::mesh;
+        case 105:
+            if (!(arg[1] & 32)) {
+                return ShaderWork::dispatch;
+            }
+            break;
+        }
+        words = 0;
+        return ShaderWork::dispatch;
+    }
+    static bool validRecords(const IndirectRecords& r, bool counted) {
+        if (!r.words || r.stride < r.words * 4 || ((r.stride | r.offset) & 3) || !r.args) {
+            return false;
+        }
+        if (counted && (!r.counter || (r.countOffset & 3) ||
+                        !validRange(r.counter->data(), r.countOffset, 4))) {
+            return false;
+        }
+        return validRange(r.args->data(), r.offset, uint64_t(r.limit - 1) * r.stride + 4 * r.words);
+    }
+    static void indirect(Object* list, Object* sig, uint32_t limit, Object* args, uint64_t offset,
+                         Object* counter, uint64_t countOffset) {
+        if (!limit) {
+            return;
+        }
+        auto& self = *list->data().device;
+        auto signature = self.keep(sig);
+        if (!signature || signature->data().arguments.size() != 1) {
+            return invalidate(list);
+        }
+        auto& data = signature->data();
+        IndirectRecords r{self.keep(args), self.keep(counter), offset,
+                          countOffset,     data.stride,        limit};
+        auto type = recordType(data.arguments.front(), r.words);
+        if (!validRecords(r, counter != nullptr)) {
+            return invalidate(list);
+        }
+        issue(list, type, {}, std::move(r));
+    }
+    static void draw(Object* l, uint32_t vertices, uint32_t count, uint32_t base,
+                     uint32_t instance) {
+        issue(l, ShaderWork::draw, {vertices, count, base, instance});
+    }
+    static void indexed(Object* l, uint32_t indices, uint32_t count, uint32_t first,
+                        uint32_t vertex, uint32_t instance) {
+        issue(l, ShaderWork::indexed, {indices, count, first, vertex, instance});
+    }
+    static void dispatch(Object* l, uint32_t x, uint32_t y, uint32_t z) {
+        issue(l, ShaderWork::dispatch, {x, y, z});
+    }
+    static void dispatchX(Object* l, uint32_t x, uint32_t y, uint32_t z, uint32_t flags) {
+        issue(l, ShaderWork::dispatch, {x, y, z, flags});
+    }
+    static void mesh(Object* l, uint32_t x, uint32_t y, uint32_t z) {
+        issue(l, ShaderWork::mesh, {x, y, z});
+    }
+    static void meshX(Object* l, uint32_t x, uint32_t y, uint32_t z, uint32_t flags) {
+        issue(l, ShaderWork::mesh, {x, y, z, flags});
+    }
+    void issueMethods(std::span<uint64_t> slots, size_t offset) {
+        slots[12] = host_.method("iwwww>v", draw);
+        slots[13] = host_.method("iwwwww>v", indexed);
+        slots[14] = host_.method("iwww>v", dispatch);
+        slots[78 + offset] = host_.method("iwwww>v", dispatchX);
+        slots[127 + offset] = host_.method("iwww>v", mesh);
+        slots[98 + offset] = host_.method("iwwww>v", meshX);
+        slots[124 + offset] = host_.method(
+            "iwi>v", +[](Object* l, uint32_t rate, uint64_t combiners) {
+                auto& p = recording(l);
+                std::scoped_lock lock(p.lock);
+                p.bindings.rate = rate;
+                if (combiners && !readGuest(combiners, p.bindings.combiners)) {
+                    p.invalidCommands = true;
+                }
+            });
+        slots[68 + offset] = host_.method(
+            "iff>v", +[](Object* l, float low, float high) {
+                auto& p = recording(l);
+                std::scoped_lock lock(p.lock);
+                p.bindings.bounds = {low, high};
+            });
+        slots[73 + offset] = host_.method(
+            "iw>v", +[](Object* l, uint32_t order) {
+                auto& p = recording(l);
+                std::scoped_lock lock(p.lock);
+                p.bindings.depthOrder = order;
+            });
+    }
+    static void copyMemory(Object* list, uint64_t dest, uint64_t src, uint64_t count, uint32_t) {
+        if (!count || dest == src) {
+            return;
+        }
+        auto& p = recording(list);
+        std::scoped_lock lock(p.lock);
+        if (!src || !dest || count > UINT32_MAX || std::max(src, dest) > UINT64_MAX - count ||
+            std::max(src, dest) - std::min(src, dest) < count) {
+            p.invalidCommands = true;
+            return;
+        }
+        p.operations.emplace_back(MemoryCopy{dest, src, uint32_t(count)});
+    }
+    static void resolveQueries(Object* list, Object*, uint32_t type, uint32_t, uint32_t count,
+                               Object* buffer, uint64_t offset) {
+        constexpr unsigned lengths[] = {8, 8, 8, 88};
+        uint64_t bytes = uint64_t(count) * (type < std::size(lengths) ? lengths[type] : 16);
+        auto dest = list->data().device->keep(buffer);
+        if (dest && bytes && validRange(dest->data(), offset, bytes)) {
+            append(list, QueryWrite{dest, offset, bytes, type});
+        }
+    }
+    void copyMethods(std::span<uint64_t> slots, size_t offset) {
+        slots[28] = slots[29] =
+            host_.method("iiww>v", +[](Object*, Object*, uint32_t, uint32_t) {});
+        slots[30] = host_.method("iiwwwii>v", resolveQueries);
+        slots[59 + offset] = host_.method("iiwiiii>v", indirect);
+        slots[60 + offset] = host_.method("iiiiw>v", copyMemory);
+        slots[15] = host_.method("iiiiii>v", copyRegion);
+        slots[16] = host_.method("iiwwwii>v", copyTexture);
+        slots[offset + 83] = host_.method("iiwwwiiw>v", copyTextureX);
+        slots[17] = host_.method("iii>v", copyResource);
+        slots[50] = host_.method("iwiwi>v", bindTargets);
+        slots[51] = host_.method("iiwfbwi>v", clearDepth);
+        slots[52] = host_.method("iiiwi>v", clearColor);
+        slots[26] = host_.method("iwi>w", barrier);
+        slots[offset + 84] = host_.method(
+            "iiiw>v", +[](Object* l, Object* d, Object* s, uint32_t) { copyResource(l, d, s); });
+    }
+    void listMethods(std::span<uint64_t> slots, bool newer) {
+        std::copy_n(queues_.begin(), 8, slots.begin());
+        slots[8] = host_.method("i>w", +[](Object* list) { return uint32_t(list->value.load()); });
+        slots[9] = host_.method(
+            "i>w", +[](Object* list) {
+                std::scoped_lock guard(list->data().lock);
+                list->data().closed = true;
+                return list->data().invalidCommands ? invalid : 0u;
+            });
+        slots[10] = host_.method("iii>w", reset);
+        slots[55] = host_.method("iii>v", +[](Object*, Object*, void*) {});
+        slots[newer ? 101 : 99] =
+            host_.method("iii>i", +[](Object*, uint64_t, uint64_t) { return uint64_t(0); });
+        memoryMethods(slots, newer ? 2 : 0);
+        copyMethods(slots, newer ? 2 : 0);
+        issueMethods(slots, newer ? 2 : 0);
+        rasterMethods(slots);
+        slots[32] = host_.method("iwi>v", setHeaps);
+        rootMethods<true>(slots);
+        rootMethods<false>(slots);
+        slots[25] = host_.method("ii>v", setPipeline);
+        slots[newer ? 131 : 129] = slots[newer ? 132 : 130] = host_.method("iwwii>v", sync);
+        slots[newer ? 139 : 137] = host_.method(
+            "iiiw>w",
+            +[](Object* list, Object* a, Object* p, uint32_t) { return reset(list, a, p); });
+        if (newer) {
+            slots[142] = host_.method(
+                "ii>v", +[](Object* list, uint64_t mask) {
+                    auto& p = recording(list);
+                    std::scoped_lock lock(p.lock);
+                    p.bindings.sampleMask = mask;
+                });
+            slots[146] = host_.method("iwi>v", enhancedBarrier);
+            slots[148] = host_.method("iii>i", allocateUpload);
+        }
+        host_.requireMethods(slots, "D3D12List");
+    }
+    void allocatorMethods() {
+        methods_[9] = host_.method("iwii>w", makeAllocator);
+        methods_[12] = host_.method("iwwiiii>w", makeList);
+        methods_[73] = host_.method("iiiiii>w", makeListX);
+        std::copy_n(queues_.begin(), 8, allocators_.begin());
+        allocators_[8] = host_.method("i>w", allocatorReset);
+        allocators_[9] = host_.method(
+            "ii>v", +[](Object* obj, uint64_t callback) {
+                auto& p = obj->data();
+                std::scoped_lock guard(p.lock);
+                p.allocationCallback = callback;
+            });
+        host_.requireMethods(allocators_, "D3D12Allocator");
+        listMethods(lists_, false);
+        listMethods(newLists_, true);
+    }
+    struct FrameClock {
+        std::mutex lock;
+        uint64_t epoch = now(), start = epoch, interval = 16667000, first = 0;
+        std::array<uint64_t, 3> last{};
+        uint64_t reserve(uint32_t kind, uint64_t limit) {
+            std::scoped_lock guard(lock);
+            auto& previous = last[std::min(kind, 2u)];
+            auto elapsed = now() - start;
+            auto tick = std::max(first + elapsed / interval, previous + 1);
+            auto target = (tick - first) * interval;
+            auto delay = target > elapsed ? target - elapsed : 0;
+            if (delay <= limit) {
+                previous = tick;
+            }
+            return delay;
+        }
+    } clock_;
+    static uint32_t setInterval(Object* device, Object*, uint32_t micros, uint32_t, uint32_t) {
+        auto& clock = device->data().device->clock_;
+        std::scoped_lock guard(clock.lock);
+        clock.start = now();
+        clock.first = std::ranges::max(clock.last);
+        clock.interval = uint64_t(micros ? micros : 16667) * 1000;
+        return 0;
+    }
+    static uint32_t waitFrame(Object* device, uint32_t kind, uint32_t timeout, uint64_t,
+                              uint32_t flags, uint64_t* token) {
+        auto& self = *device->data().device;
+        uint64_t limit = uint64_t(timeout) * 1000000;
+        auto delay = self.clock_.reserve(kind, limit);
+        if (delay) {
+            Interval interval(self.events_.get(), Stage::wait, self.frame_.load());
+            std::this_thread::sleep_for(std::chrono::nanoseconds(std::min(delay, limit)));
+        }
+        if (!kind && (delay <= limit || (flags & 2))) {
+            auto value = ++self.frame_;
+            if (token) {
+                *token = value;
+            }
+        }
+        return delay > limit;
+    }
+    static uint32_t statistics(Object* device, uint64_t token, uint32_t kinds, uint32_t* count,
+                               uint8_t* out) {
+        if (!count || !out) {
+            return 0;
+        }
+        auto stamp = now() - device->data().device->clock_.epoch + 1;
+        uint32_t written = 0;
+        for (uint32_t key : {0x10000, 0x1000, 0x100}) {
+            if ((kinds & key) && written < *count) {
+                uint64_t record[7]{key, 0, token, stamp};
+                std::memcpy(out + sizeof(record) * written++, record, sizeof(record));
+            }
+        }
+        *count = written;
+        return 0;
+    }
+    void frameMethods() {
+        methods_[78] = host_.method("iiwww>w", setInterval);
+        // Scheduling does not reserve a tick. The title asks for the next one at Wait.
+        methods_[79] = host_.method(
+            "iwwiw>w", +[](Object*, uint32_t, uint32_t, uint64_t, uint32_t) { return 0u; });
+        methods_[80] = host_.method("iwwiwi>w", waitFrame);
+        methods_[81] = host_.method("iiwii>w", statistics);
+    }
+    static uint32_t increment(Object*, uint32_t kind) {
+        constexpr uint32_t sizes[] = {32, 16, 128, 128};
+        return kind < std::size(sizes) ? sizes[kind] : 0;
+    }
+    static uint32_t makeDescriptor(Object* device, const DescriptorDesc* desc, const Iid* iid,
+                                   Object** out) {
+        if (!out || !iid || !desc) {
+            return invalid;
+        }
+        auto bytes = uint64_t(std::max(desc->count, 1u)) * increment(device, desc->kind);
+        if (!bytes) {
+            return invalid;
+        }
+        if (!(accepts(iid, descriptorIds) || accepts(iid, pageableIds))) {
+            return noInterface;
+        }
+        auto& self = *device->data().device;
+        auto obj = std::make_shared<Record>();
+        obj->descriptors = *desc;
+        Placement place{};
+        std::memcpy(&place, desc + 1, sizeof(place));
+        if (place.address && place.bytes == bytes) {
+            if (place.address > UINT64_MAX - bytes) {
+                return invalid;
+            }
+            obj->address = place.address;
+        } else {
+            obj->buffer = self.trackBuffer(
+                allocateBuffer(self.metal_, self.events_, Owner::descriptor, bytes));
+            if (!obj->buffer) {
+                return 0x8007000e;
+            }
+            obj->address = reinterpret_cast<uint64_t>(obj->buffer.contents);
+        }
+        return self.expose(std::move(obj), self.descriptors_.data(), out);
+    }
+    void descriptorMethods() {
+        methods_[14] = host_.method("iiii>w", makeDescriptor);
+        methods_[15] = host_.method("iw>w", increment);
+        std::copy_n(queues_.begin(), 8, descriptors_.begin());
+        descriptors_[8] = host_.method(
+            "ii>v", +[](Object* obj, DescriptorDesc* desc) {
+                if (desc) {
+                    *desc = obj->data().descriptors;
+                }
+            });
+        descriptors_[9] = descriptors_[10] =
+            host_.method("i>i", +[](Object* obj) { return obj->data().address; });
+        host_.requireMethods(descriptors_, "D3D12DescriptorHeap");
+    }
+    static uint32_t atAddress(Object* device, uint64_t address, const ResourceDesc* desc,
+                              uint32_t layout, uint64_t, const Iid* iid, Object** out) {
+        if (!out || !address || !desc || !iid) {
+            return invalid;
+        }
+        if (!accepts(iid, resourceIds) && !accepts(iid, pageableIds)) {
+            return noInterface;
+        }
+        auto& self = *device->data().device;
+        auto obj = std::make_shared<Record>();
+        obj->resource = *desc;
+        obj->address = address;
+        obj->gpuOwned = desc->dimension != 1 && layout == UINT32_MAX;
+        return self.expose(std::move(obj), self.resources_.data(), out);
+    }
+    static uint32_t mapResource(Object* obj, uint32_t, uint64_t, uint64_t* out) {
+        if (out) {
+            *out = obj->data().address;
+        }
+        return 0;
+    }
+    static void unmapResource(Object* obj, uint32_t, const uint64_t* written) {
+        auto& p = obj->data();
+        if (written && written[0] >= written[1]) {
+            return;
+        }
+        {
+            std::scoped_lock lock(p.lock);
+            p.probe.loaded = false;
+            p.gpuOwned = false;
+        }
+        auto& events = p.device->events_;
+        if (events && p.heap.properties.kind != 3) {
+            events->upload(written                     ? written[1] - written[0]
+                           : p.resource.dimension == 1 ? p.resource.width
+                                                       : 0);
+        }
+    }
+    static uint32_t properties(Object* obj, HeapProperties* props, uint32_t* flags) {
+        auto& heap = obj->data().heap;
+        if (props) {
+            *props = heap.properties;
+        }
+        if (flags) {
+            *flags = heap.flags;
+        }
+        return 0;
+    }
+    void resourceMethods() {
+        methods_[25] = host_.method(
+            "iiwwi>i",
+            +[](AllocationInfo* out, Object*, uint32_t, uint32_t count, const ResourceDesc* descs) {
+                if (out) {
+                    *out = packResources(count, descs, nullptr, nullptr);
+                }
+                return out;
+            });
+        methods_[108] = host_.method(
+            "iiwwii>i", +[](AllocationInfo* out, Object*, uint32_t, uint32_t count,
+                            const ResourceDesc1* descs, ResourceOffset* each) {
+                if (out) {
+                    *out = packResources(count, nullptr, descs, each);
+                }
+                return out;
+            });
+        methods_[38] = host_.method("iiwwiiiii>v", footprints);
+        methods_[133] = host_.method("iiiwiii>w", atAddress);
+        std::copy_n(queues_.begin(), 8, resources_.begin());
+        resources_[8] = host_.method("iwii>w", mapResource);
+        resources_[9] = host_.method("iwi>v", unmapResource);
+        resources_[10] = host_.method(
+            "ii>v", +[](Object* obj, ResourceDesc* out) {
+                if (out) {
+                    *out = obj->data().resource;
+                }
+            });
+        resources_[11] = host_.method("i>i", +[](Object* obj) { return obj->data().address; });
+        resources_[14] = host_.method("iii>w", properties);
+        host_.requireMethods(resources_, "D3D12Resource");
+    }
+    struct TexturePlacement {
+        uint64_t address;
+        std::array<uint32_t, 14> desc;
+        auto operator<=>(const TexturePlacement&) const = default;
+    };
+    std::map<TexturePlacement, std::shared_ptr<Record>> placed_;
+    std::shared_ptr<Object> imageObject(DescriptorViews::View& v, bool write) {
+        if (v.kind == (write ? DescriptorViews::unordered : DescriptorViews::shader)) {
+            return keep(reinterpret_cast<Object*>(v.resource));
+        }
+        if (v.kind != (write ? DescriptorViews::placedUnordered : DescriptorViews::placedShader)) {
+            throw shader::Error("incorrect compute image descriptor");
+        }
+        TexturePlacement key{v.words[24] | (uint64_t(v.words[25]) << 32), {}};
+        std::copy_n(v.words.begin(), 14, key.desc.begin());
+        key.desc[1] = 0;
+        key.desc[13] = 0;
+        if (!key.address || key.desc[0] < 2 || key.desc[0] > 4) {
+            throw shader::Error("invalid texture placement");
+        }
+        std::memmove(v.words.data(), v.words.data() + 14, 64);
+        std::scoped_lock guard(lock_);
+        auto& existing = placed_[key];
+        if (existing) {
+            return existing;
+        }
+        existing = std::make_shared<Record>();
+        std::memcpy(&existing->resource, key.desc.data(), sizeof(ResourceDesc));
+        existing->methods = resources_.data();
+        existing->address = key.address;
+        existing->device = this;
+        return existing;
+    }
+    DescriptorViews views_;
+    template <DescriptorViews::Kind kind, size_t count>
+    static void stateView(Object* device, const uint32_t* words, uint64_t at) {
+        if (words) {
+            DescriptorViews::View view{kind, true};
+            std::memcpy(view.words.data(), words, count * 4);
+            device->data().device->views_.record(at, view);
+        }
+    }
+    template <DescriptorViews::Kind kind>
+    static void placedView(Object* device, const uint32_t* resource, const uint32_t* desc,
+                           uint64_t at) {
+        if (resource && desc) {
+            DescriptorViews::View view{kind, true};
+            std::memcpy(view.words.data(), resource, 56);
+            std::memcpy(view.words.data() + 14, desc, 64);
+            device->data().device->views_.record(at, view);
+        }
+    }
+    template <uint32_t tag>
+    static void targetView(Object*, Object* resource, const uint32_t* desc, void* out) {
+        if (!out) {
+            return;
+        }
+        TargetRecord record{tag, desc != nullptr, resource, {}};
+        if (desc) {
+            std::memcpy(record.words, desc, 24);
+        }
+        std::memcpy(out, &record, sizeof(record));
+    }
+    static void resourceView(Object* device, uint64_t resource, uint64_t counter,
+                             const uint32_t* desc, uint64_t at, DescriptorViews::Kind kind) {
+        DescriptorViews::View view{kind, desc != nullptr, resource, counter};
+        if (desc) {
+            std::memcpy(view.words.data(), desc, 40);
+        }
+        device->data().device->views_.record(at, view);
+    }
+    static void copyRanges(Object* device, uint32_t nd, const uint64_t* dst, const uint32_t* sizes,
+                           uint32_t ns, const uint64_t* src, const uint32_t* counts,
+                           uint32_t kind) {
+        DescriptorViews::copy({nd, dst, sizes}, {ns, src, counts}, increment(device, kind));
+    }
+    void viewMethods() {
+        methods_[17] = host_.method("iii>v", stateView<DescriptorViews::constant, 4>);
+        methods_[18] = host_.method(
+            "iiii>v", +[](Object* d, uint64_t r, const uint32_t* desc, uint64_t at) {
+                resourceView(d, r, 0, desc, at, DescriptorViews::shader);
+            });
+        methods_[19] = host_.method(
+            "iiiii>v", +[](Object* d, uint64_t r, uint64_t c, const uint32_t* desc, uint64_t at) {
+                resourceView(d, r, c, desc, at, DescriptorViews::unordered);
+            });
+        methods_[20] = host_.method("iiii>v", targetView<0x56545276>);
+        methods_[21] = host_.method("iiii>v", targetView<0x56534476>);
+        methods_[22] = host_.method("iii>v", stateView<DescriptorViews::sampler, 13>);
+        methods_[23] = host_.method("iwiiwiiw>v", copyRanges);
+        methods_[24] = host_.method(
+            "iwiiw>v", +[](Object* d, uint32_t count, uint64_t dst, uint64_t src, uint32_t kind) {
+                copyRanges(d, 1, &dst, &count, 1, &src, &count, kind);
+            });
+        methods_[61] = host_.method("iii>v", stateView<DescriptorViews::consoleSampler, 27>);
+        methods_[70] = host_.method("iiii>v", placedView<DescriptorViews::placedShader>);
+        methods_[71] = host_.method("iiii>v", placedView<DescriptorViews::placedUnordered>);
+    }
+    static uint32_t makeHeap(Object* device, const HeapDesc* desc, const Iid* iid, Object** out) {
+        if (!out || !desc || !iid || !desc->size ||
+            (desc->alignment && !std::has_single_bit(desc->alignment))) {
+            return invalid;
+        }
+        if (!accepts(iid, heapIds) && !accepts(iid, pageableIds)) {
+            return noInterface;
+        }
+        auto& self = *device->data().device;
+        auto obj = std::make_shared<Record>();
+        obj->heap = *desc;
+        obj->buffer =
+            self.trackBuffer(allocateBuffer(self.metal_, self.events_, Owner::heap, desc->size,
+                                            std::max<uint64_t>(65536, desc->alignment)));
+        if (!obj->buffer) {
+            return 0x8007000e;
+        }
+        obj->address = reinterpret_cast<uint64_t>(obj->buffer.contents);
+        return self.expose(std::move(obj), self.heaps_.data(), out);
+    }
+    bool commit(Record& obj, Owner owner, AllocationInfo info, uint32_t kind) {
+        auto hooks = host_.procedure(host_.address(0), "__XMemAllocationHooks__");
+        auto allocate = hooks ? guest_load(hooks, 64) : 0;
+        if (!allocate) {
+            obj.buffer = trackBuffer(allocateBuffer(metal_, events_, owner, info.size,
+                                                    std::max<uint64_t>(65536, info.alignment)));
+            obj.address = reinterpret_cast<uint64_t>(obj.buffer.contents);
+            return obj.address != 0;
+        }
+        uint64_t pages = info.size >= 2097152 ? 2 : 1, cache = kind == 1 ? 1 : 3;
+        obj.attributes = (128ull << 16) | (pages << 14) |
+                         (uint64_t(std::countr_zero(info.alignment)) << 24) | (cache << 29);
+        auto result = host_.invokeAddress(allocate, std::array{info.size, obj.attributes});
+        if (!result || !result->r[0]) {
+            return false;
+        }
+        obj.address = result->r[0];
+        obj.freeHook = guest_load(hooks + 8, 64);
+        std::memset(reinterpret_cast<void*>(obj.address), 0, info.size);
+        if (events_) {
+            obj.allocation = std::make_unique<Allocation>(*events_, owner, info.size);
+        }
+        return true;
+    }
+    static uint32_t makeResource(Object* device, const HeapProperties* heap, uint32_t flags,
+                                 const ResourceDesc* desc, uint32_t, uint64_t, const Iid* iid,
+                                 Object** out) {
+        if (!out || !heap || !desc || !iid) {
+            return invalid;
+        }
+        if (!accepts(iid, resourceIds) && !accepts(iid, pageableIds)) {
+            return noInterface;
+        }
+        auto info = footprint(*desc);
+        if (!info.alignment) {
+            return invalid;
+        }
+        auto& self = *device->data().device;
+        auto obj = std::make_shared<Record>();
+        if (self.host_.diagnostic()) {
+            std::fprintf(
+                stderr,
+                "committed dim=%u width=%llu height=%u size=%llu kind=%u format=%u layout=%u\n",
+                desc->dimension, desc->width, desc->height, info.size, heap->kind, desc->format,
+                desc->layout);
+        }
+        obj->heap = {info.size, *heap, info.alignment, flags};
+        obj->resource = *desc;
+        auto owner = heap->kind == 2   ? Owner::upload
+                     : heap->kind == 3 ? Owner::readback
+                                       : Owner::target;
+        if (!self.commit(*obj, owner, info, heap->kind)) {
+            return 0x8007000e;
+        }
+        return self.expose(std::move(obj), self.resources_.data(), out);
+    }
+    static uint32_t makeResource3(Object* device, const HeapProperties* heap, uint32_t flags,
+                                  const ResourceDesc* desc, uint32_t, uint64_t clear, uint64_t,
+                                  uint32_t, uint64_t, const Iid* iid, Object** out) {
+        return makeResource(device, heap, flags, desc, 0, clear, iid, out);
+    }
+    static uint32_t placeResource(Object* device, Object* heap, uint64_t offset,
+                                  const ResourceDesc* desc, uint32_t, uint64_t, const Iid* iid,
+                                  Object** out) {
+        if (!out || !heap || !desc || !iid) {
+            return invalid;
+        }
+        if (!accepts(iid, resourceIds) && !accepts(iid, pageableIds)) {
+            return noInterface;
+        }
+        auto& self = *device->data().device;
+        auto owner = self.keep(heap);
+        if (!owner || owner->methods != self.heaps_.data()) {
+            return invalid;
+        }
+        auto info = footprint(*desc);
+        auto& p = owner->data();
+        if (!info.alignment || offset % info.alignment || offset > p.heap.size ||
+            info.size > p.heap.size - offset) {
+            return invalid;
+        }
+        auto obj = std::make_shared<Record>();
+        obj->resource = *desc;
+        obj->heap = p.heap;
+        obj->address = p.address + offset;
+        obj->parentHeap = std::move(owner);
+        obj->buffer = p.buffer;
+        obj->bufferOffset = offset;
+        return self.expose(std::move(obj), self.resources_.data(), out);
+    }
+    std::vector<Placement> pools_;
+    static uint32_t registerPool(Object* device, uint64_t address, uint32_t pages, uint64_t* out) {
+        if (!out || !pages || (address & 65535)) {
+            return invalid;
+        }
+        auto& self = *device->data().device;
+        std::scoped_lock guard(self.lock_);
+        self.pools_.push_back({address, uint64_t(pages) * 65536});
+        *out = self.pools_.size();
+        return 0;
+    }
+    static uint32_t unregisterPool(Object* device, uint64_t index) {
+        auto& self = *device->data().device;
+        std::scoped_lock guard(self.lock_);
+        if (!index || index > self.pools_.size() || !self.pools_[index - 1].bytes) {
+            return invalid;
+        }
+        self.pools_[index - 1] = {};
+        return 0;
+    }
+    void memoryMethods() {
+        methods_[27] = methods_[76] = host_.method("iiwiwiii>w", makeResource);
+        methods_[127] = host_.method("iiwiwiiwiii>w", makeResource3);
+        methods_[28] = host_.method("iiii>w", makeHeap);
+        methods_[29] = host_.method("iiiiwiii>w", placeResource);
+        methods_[74] = host_.method("iiwi>w", registerPool);
+        methods_[75] = host_.method("ii>w", unregisterPool);
+        std::copy_n(queues_.begin(), 8, heaps_.begin());
+        heaps_[8] = host_.method(
+            "ii>v", +[](Object* obj, HeapDesc* out) {
+                if (out) {
+                    *out = obj->data().heap;
+                }
+            });
+        host_.requireMethods(heaps_, "D3D12Heap");
+    }
+    static uint32_t serialize(const RootDesc* desc, uint32_t version, Object** out,
+                              Object** error) {
+        if (!desc) {
+            return invalid;
+        }
+        if (!out) {
+            return 0x80004003;
+        }
+        if (error) {
+            *error = nullptr;
+        }
+        if (version != 1 && version != 2) {
+            return 0x80004001;
+        }
+        auto& self = current();
+        auto obj = std::make_shared<Record>();
+        try {
+            obj->blob = serializeRoot(*desc, version);
+        } catch (const shader::Error&) {
+            return invalid;
+        }
+        return self.expose(std::move(obj), self.blobs_.data(), out);
+    }
+    static uint32_t versioned(const VersionedRoot* desc, Object** out, Object** error) {
+        return desc ? serialize(&desc->desc, desc->version, out, error) : invalid;
+    }
+    static uint32_t deserialize(const uint8_t* bytes, size_t length, const Iid* iid, Object** out) {
+        if (!out || !iid || !bytes || !length) {
+            return invalid;
+        }
+        if (!accepts(iid, readerIds)) {
+            return noInterface;
+        }
+        auto& self = current();
+        auto obj = std::make_shared<Record>();
+        try {
+            obj->reader = std::make_unique<RootSignature>(Bytes{bytes, length});
+        } catch (const shader::Error&) {
+            return invalid;
+        }
+        return self.expose(std::move(obj), self.readers_.data(), out);
+    }
+    static uint32_t makeRoot(Object* device, uint32_t, const uint8_t* bytes, size_t length,
+                             const Iid* iid, Object** out) {
+        if (!out || !iid || !bytes || !length) {
+            return invalid;
+        }
+        if (!accepts(iid, rootIds) && !accepts(iid, std::span(pageableIds).subspan(1))) {
+            return noInterface;
+        }
+        auto& self = *device->data().device;
+        auto obj = std::make_shared<Record>();
+        obj->blob.assign(bytes, bytes + length);
+        return self.expose(std::move(obj), self.roots_.data(), out);
+    }
+    void signatureMethods() {
+        host_.bind("D3D12SerializeVersionedRootSignature", "iii>w", versioned);
+        host_.bind("D3D12SerializeRootSignature", "iwii>w", serialize);
+        host_.bind("D3D12CreateRootSignatureDeserializer", "iiii>w", deserialize);
+        methods_[16] = host_.method("iwiiii>w", makeRoot);
+        std::copy_n(queues_.begin(), 8, roots_.begin());
+        std::copy_n(queues_.begin(), 3, blobs_.begin());
+        std::copy_n(queues_.begin(), 3, readers_.begin());
+        blobs_[3] = host_.method("i>i", +[](Object* obj) { return obj->data().blob.data(); });
+        blobs_[4] = host_.method("i>i", +[](Object* obj) { return obj->data().blob.size(); });
+        readers_[3] =
+            host_.method("i>i", +[](Object* obj) { return &obj->data().reader->description(); });
+        host_.requireMethods(roots_, "D3D12RootSignature");
+        host_.requireMethods(blobs_, "ID3DBlob");
+        host_.requireMethods(readers_, "ID3D12RootSignatureDeserializer");
+    }
+    TextureComputers computers_{host_};
+    ShaderCache shaders_;
+    struct ComputeHead {
+        Object* root;
+        Bytecode code;
+    };
+    struct GraphicsHead {
+        Object* root;
+        std::array<Bytecode, 5> codes;
+    };
+    std::shared_ptr<const PipelineShader> readShader(Bytecode code) {
+        Interval interval(events_.get(), Stage::shader, frame_.load());
+        auto stage = shaders_.load(code);
+        if (host_.diagnostic()) {
+            for (auto& program : stage->stages) {
+                std::fprintf(stderr, "guest shader: kind=%u wave=%u blocks=%zu operations=%zu\n",
+                             unsigned(program.program.stage), program.program.waveSize,
+                             program.blocks, program.operations);
+            }
+        }
+        return stage;
+    }
+    uint32_t makePipeline(Object* root, std::span<const Bytecode> stages, bool compute,
+                          const Iid* iid, Object** out, GraphicsSettings settings = {}) {
+        if (!out || !iid) {
+            return invalid;
+        }
+        if (!accepts(iid, pipelineIds) && !accepts(iid, pageableIds)) {
+            return noInterface;
+        }
+        Interval interval(events_.get(), Stage::pipeline, frame_.load());
+        auto obj = std::make_shared<PipelineRecord>();
+        obj->program = std::make_unique<Pipeline>();
+        auto& program = *obj->program;
+        program.compute = compute;
+        program.settings = std::move(settings);
+        if (auto signature = keep(root)) {
+            program.root = signature->data().blob;
+        }
+        try {
+            for (size_t i = 0; i < stages.size(); ++i) {
+                if (stages[i].size) {
+                    program.shaders[i] = readShader(stages[i]);
+                }
+            }
+        } catch (const shader::Error& e) {
+            if (host_.diagnostic()) {
+                std::fprintf(stderr, "pipeline error: %s\n", e.what());
+            }
+            return invalid;
+        }
+        if (!program.shaders[0] && !program.shaders[6]) {
+            return invalid;
+        }
+        return expose(std::move(obj), pipelines_.data(), out);
+    }
+    static uint32_t compute(Object* d, const ComputeHead* desc, const Iid* iid, Object** out) {
+        return desc ? d->data().device->makePipeline(desc->root, {&desc->code, 1}, true, iid, out)
+                    : invalid;
+    }
+    static uint32_t graphics(Object* d, const GraphicsHead* desc, const Iid* iid, Object** out) {
+        return desc ? d->data().device->makePipeline(desc->root, desc->codes, false, iid, out)
+                    : invalid;
+    }
+    using StateRecord = std::array<uint32_t, 83>;
+    static uint32_t variant(Object* device, Object* base, uint32_t count,
+                            const StateRecord* records, const Iid* iid, Object** out) {
+        if (!out || !iid || !records || count > 8) {
+            return invalid;
+        }
+        if (!accepts(iid, pipelineIds) && !accepts(iid, pageableIds)) {
+            return noInterface;
+        }
+        auto& self = *device->data().device;
+        auto parent = self.keep(base);
+        if (!parent || !parent->data().program) {
+            return invalid;
+        }
+        Interval timer(self.events_.get(), Stage::pipeline, self.frame_.load());
+        auto obj = std::make_shared<PipelineRecord>();
+        obj->program = std::make_unique<Pipeline>(*parent->data().program);
+        constexpr unsigned kinds[] = {11, 10, 8};
+        for (const auto& record : std::span(records, count)) {
+            auto tag = record[0];
+            if (tag < std::size(kinds)) {
+                obj->program->settings.read(
+                    kinds[tag], {reinterpret_cast<const uint8_t*>(record.data() + 1), 82 * 4});
+            } else if (self.host_.diagnostic()) {
+                std::fprintf(stderr, "unknown graphics variant tag=%u\n", tag);
+            }
+        }
+        return self.expose(std::move(obj), self.pipelines_.data(), out);
+    }
+    static void setPipeline(Object* list, Object* pipeline) {
+        auto& p = list->data();
+        auto owner = p.device->keep(pipeline);
+        std::scoped_lock guard(p.lock);
+        p.pipeline = std::move(owner);
+    }
+    static uint32_t queryHeap(Object* device, const QueryDesc* desc, const Iid* iid, Object** out) {
+        if (!desc || desc->count > 1048576) {
+            return invalid;
+        }
+        if (!iid || (!accepts(iid, queryIds) && !accepts(iid, pageableIds))) {
+            return noInterface;
+        }
+        if (!out) {
+            return 1;
+        }
+        auto& self = *device->data().device;
+        auto obj = std::make_shared<Record>();
+        obj->queryDesc = *desc;
+        if (self.host_.diagnostic()) {
+            std::fprintf(stderr, "query heap: kind=%u count=%u\n", desc->kind, desc->count);
+        }
+        return self.expose(std::move(obj), self.queries_.data(), out);
+    }
+    static uint32_t commandSignature(Object* device, const SignatureDesc* desc, Object* root,
+                                     const Iid* iid, Object** out) {
+        if (!desc || desc->count > 4096 || (desc->count && !desc->arguments)) {
+            return invalid;
+        }
+        if (!iid || (!accepts(iid, signatureIds) && !accepts(iid, pageableIds))) {
+            return noInterface;
+        }
+        if (!out) {
+            return 1;
+        }
+        auto& self = *device->data().device;
+        auto obj = std::make_shared<Record>();
+        obj->stride = desc->stride;
+        if (auto signature = self.keep(root)) {
+            obj->blob = signature->data().blob;
+        }
+        if (desc->count) {
+            obj->arguments.assign(desc->arguments, desc->arguments + desc->count);
+        }
+        return self.expose(std::move(obj), self.signatures_.data(), out);
+    }
+    struct Stream {
+        size_t size;
+        const uint8_t* data;
+    };
+    static uint32_t stream(Object* d, const Stream* desc, const Iid* iid, Object** out) {
+        if (!desc || !desc->data || desc->size > 1048576) {
+            return invalid;
+        }
+        auto& self = *d->data().device;
+        try {
+            PipelineStream parsed({desc->data, desc->size});
+            return self.makePipeline(static_cast<Object*>(parsed.root), parsed.codes,
+                                     parsed.compute, iid, out, std::move(parsed.settings));
+        } catch (const shader::Error& e) {
+            if (self.host_.diagnostic()) {
+                std::fprintf(stderr, "stream error: %s\n", e.what());
+            }
+            return invalid;
+        }
+    }
+    static uint32_t suggest(const ResourceDesc* desc, uint32_t, uint32_t* out) {
+        if (!out || !desc) {
+            return invalid;
+        }
+        *out = 256 | suggestSwizzle(*desc);
+        return 0;
+    }
+    struct ComputePieces {
+        Object* root;
+        Bytecode codes[4];
+    };
+    static uint32_t computePieces(Object* d, const ComputePieces* desc, const Iid* iid,
+                                  Object** out) {
+        if (!desc) {
+            return invalid;
+        }
+        auto& self = *d->data().device;
+        auto root = self.keep(desc->root);
+        try {
+            auto bytes = computeContainer(desc->codes, root ? Bytes{root->data().blob} : Bytes{});
+            ComputeHead head{desc->root, {bytes.data(), bytes.size()}};
+            return compute(d, &head, iid, out);
+        } catch (const shader::Error&) {
+            return invalid;
+        }
+    }
+    struct GraphicsPieces {
+        Object* root;
+        Bytecode pieces[16];
+    };
+    static Bytes piece(const Bytecode& b) {
+        if (!b.data || !b.size || b.size > 4194304) {
+            throw shader::Error("invalid graphics piece");
+        }
+        return {b.data, b.size};
+    }
+    uint32_t loadGraphics(const GraphicsPieces& desc, const Iid* iid, Object** out) {
+        auto root = keep(desc.root);
+        auto bytes = root ? Bytes{root->data().blob} : Bytes{};
+        auto& p = desc.pieces;
+        auto image = piece(p[0]);
+        GraphicsSettings settings;
+        settings.registers(image);
+        auto vertex = p[4].size ? 4 : 6;
+        auto vs = graphicsContainer(false, piece(p[vertex]), piece(p[vertex + 1]), image, bytes);
+        std::vector<uint8_t> ps;
+        if (p[2].size || p[3].size) {
+            ps = graphicsContainer(true, piece(p[2]), piece(p[3]), image, bytes);
+        }
+        Bytecode stages[] = {{vs.data(), vs.size()}, {ps.data(), ps.size()}};
+        return makePipeline(desc.root, stages, false, iid, out, std::move(settings));
+    }
+    static uint32_t graphicsPieces(Object* d, const GraphicsPieces* desc, const Iid* iid,
+                                   Object** out) {
+        if (!desc) {
+            return invalid;
+        }
+        auto& self = *d->data().device;
+        try {
+            return self.loadGraphics(*desc, iid, out);
+        } catch (const shader::Error& e) {
+            if (self.host_.diagnostic()) {
+                std::fprintf(stderr, "graphics record error: %s\n", e.what());
+            }
+            return invalid;
+        }
+    }
+    void pipelineMethods() {
+        methods_[55] = host_.method("iiwiii>w", variant);
+        methods_[57] = host_.method("iiii>w", graphicsPieces);
+        methods_[67] = host_.method("iiii>w", computePieces);
+        host_.bind("XGSuggestSwizzleMode", "iwi>w", suggest);
+        host_.bind(
+            "XGCreateTextureComputer", "ii>w", +[](const ResourceDesc* desc, void** out) {
+                return current().computers_.create(desc, out);
+            });
+        methods_[86] = host_.method("iiii>w", stream);
+        std::copy_n(queues_.begin(), 8, signatures_.begin());
+        host_.requireMethods(signatures_, "D3D12CommandSignature");
+        methods_[41] = host_.method("iiiii>w", commandSignature);
+
+        std::copy_n(queues_.begin(), 8, queries_.begin());
+        host_.requireMethods(queries_, "D3D12QueryHeap");
+        methods_[39] = host_.method("iiii>w", queryHeap);
+
+        methods_[10] = host_.method("iiii>w", graphics);
+        methods_[11] = host_.method("iiii>w", compute);
+        methods_[62] = host_.method(
+            "iiwiii>w", +[](Object* d, const ComputeHead* desc, uint32_t, uint64_t, const Iid* iid,
+                            Object** out) { return compute(d, desc, iid, out); });
+        std::copy_n(queues_.begin(), 8, pipelines_.begin());
+        host_.requireMethods(pipelines_, "D3D12Pipeline");
+    }
+    void objects() {
+        methods_[0] = host_.method("iii>w", query);
+        methods_[1] = host_.method("i>w", retain);
+        methods_[2] = host_.method("i>w", release);
+        methods_[3] = host_.method("iiii>w", getData);
+        methods_[4] = host_.method("iiwi>w", setData);
+        methods_[6] = host_.method("ii>w", setName);
+        std::copy_n(methods_.begin(), 7, queues_.begin());
+        queues_[7] = host_.method("iii>w", parent);
+        std::copy_n(queues_.begin(), 8, newQueues_.begin());
+        std::copy_n(queues_.begin(), 8, fences_.begin());
+    }
+    QueueDependencies dependencies_;
+    // Resolving a title address must preserve resource identity. A second
+    // no-copy view of the same pages would be independent to Metal's tracker.
+    std::mutex bufferLock_;
+    struct WeakBuffer {
+        __weak id<MTLBuffer> buffer = nil;
+    };
+    std::map<uint64_t, WeakBuffer> mappedBuffers_;
+    id<MTLBuffer> trackBuffer(id<MTLBuffer> value) {
+        if (!value.contents) {
+            return value;
+        }
+        std::scoped_lock lock(bufferLock_);
+        auto base = reinterpret_cast<uint64_t>(value.contents);
+        mappedBuffers_[base].buffer = value;
+        if ((++registeredBuffers_ & 511) == 0) {
+            std::erase_if(mappedBuffers_,
+                          [](const auto& pair) { return pair.second.buffer == nil; });
+        }
+        return value;
+    }
+    uint32_t registeredBuffers_ = 0;
+    id<MTLBuffer> findBuffer(uint64_t address, uint64_t size) {
+        std::scoped_lock lock(bufferLock_);
+        auto it = mappedBuffers_.upper_bound(address);
+        while (it != mappedBuffers_.begin()) {
+            --it;
+            id<MTLBuffer> result = it->second.buffer;
+            if (!result) {
+                it = mappedBuffers_.erase(it);
+                continue;
+            }
+            if (size <= result.length && address - it->first <= result.length - size) {
+                return result;
+            }
+            break;
+        }
+        return nil;
+    }
+    struct BufferSlice {
+        id<MTLBuffer> buffer = nil;
+        size_t offset = 0;
+    };
+    BufferSlice slice(Payload& data, uint64_t offset, uint64_t bytes) {
+        std::scoped_lock lock(data.lock);
+        if (!data.buffer) {
+            auto address = data.address;
+            auto extra = address % vm_page_size;
+            if (!address || data.resource.width > metal_.maxBufferLength - extra) {
+                return {};
+            }
+            auto size =
+                (data.resource.width + extra + vm_page_size - 1) & ~size_t(vm_page_size - 1);
+            data.buffer = [metal_ newBufferWithBytesNoCopy:reinterpret_cast<void*>(address - extra)
+                                                    length:size
+                                                   options:MTLResourceStorageModeShared
+                                               deallocator:nil];
+            trackBuffer(data.buffer);
+            data.bufferOffset = extra;
+        }
+        if (!data.buffer || data.bufferOffset + offset + bytes > data.buffer.length) {
+            return {};
+        }
+        return {data.buffer, data.bufferOffset + offset};
+    }
+    id<MTLTexture> texture(Payload& data, uint32_t format) {
+        std::scoped_lock lock(data.lock);
+        if (!data.texture) {
+            data.texture = newTexture(metal_, data.resource, format);
+            if (data.texture && events_) {
+                data.textureBytes = std::make_unique<Allocation>(*events_, Owner::target,
+                                                                 data.texture.allocatedSize);
+            }
+        }
+        if (data.texture.pixelFormat != pixelFormat(format)) {
+            return [data.texture newTextureViewWithPixelFormat:pixelFormat(format)];
+        }
+        return data.texture;
+    }
+    std::mutex indirectLock_;
+    id<MTLComputePipelineState> filter_ = nil;
+    id<MTLComputePipelineState> recordFilter() {
+        std::scoped_lock lock(indirectLock_);
+        if (filter_) {
+            return filter_;
+        }
+        static constexpr auto code = R"metal(
+#include <metal_stdlib>
+using namespace metal;
+kernel void selectRecords(device const uint* source [[buffer(0)]],device const uint* count [[buffer(1)]],device uint* result [[buffer(2)]],constant uint4& spec [[buffer(3)]],uint i [[thread_position_in_grid]]){
+    bool active=spec.w==0u || i<*count;
+    for(uint word=0;word<spec.y;word++){
+        uint value=active?source[ulong(i)*spec.x+word]:0u;
+        result[ulong(i)*spec.y+word]=word==0?value*spec.z:value;
+    }
+}
+)metal";
+        NSError* error = nil;
+        auto lib = [metal_ newLibraryWithSource:[NSString stringWithUTF8String:code]
+                                        options:nil
+                                          error:&error];
+        auto fn = [lib newFunctionWithName:@"selectRecords"];
+        if (fn) {
+            filter_ = [metal_ newComputePipelineStateWithFunction:fn error:&error];
+        }
+        if (!filter_) {
+            throw shader::Error("indirect count filter");
+        }
+        return filter_;
+    }
+    struct Encoder {
+        GraphicsDevice& device;
+        id<MTLCommandBuffer> command;
+        id<MTLBlitCommandEncoder> blit = nil;
+        void end() {
+            [blit endEncoding];
+            blit = nil;
+        }
+        bool encode(const BufferCopy& copy) {
+            auto src = device.slice(copy.source->data(), copy.from, copy.bytes);
+            auto dst = device.slice(copy.dest->data(), copy.to, copy.bytes);
+            return copyBytes(src, dst, copy.bytes);
+        }
+        bool encode(const MemoryCopy& copy) {
+            end();
+            try {
+                auto src = mapped({copy.source, copy.bytes, 0});
+                auto dst = mapped({copy.dest, copy.bytes, 0});
+                bool ok = copyBytes(src, dst, copy.bytes);
+                end();
+                return ok;
+            } catch (const shader::Error& e) {
+                std::fprintf(stderr, "Metal raw copy: %s\n", e.what());
+                return false;
+            }
+        }
+        bool copyBytes(BufferSlice src, BufferSlice dst, uint64_t bytes) {
+            if (!src.buffer || !dst.buffer) {
+                return false;
+            }
+            if (!blit) {
+                blit = [command blitCommandEncoder];
+            }
+            if (!blit) {
+                return false;
+            }
+            [blit copyFromBuffer:src.buffer
+                     sourceOffset:src.offset
+                         toBuffer:dst.buffer
+                destinationOffset:dst.offset
+                             size:bytes];
+            return true;
+        }
+        static MTLOrigin origin(const CopyEndpoint& point) {
+            return MTLOriginMake(point.origin[0], point.origin[1], point.origin[2]);
+        }
+        BufferSlice transfer(const CopyEndpoint& p, MTLSize size) {
+            auto f = copyElement(p.footprint.format);
+            auto block = f.block;
+            auto rows = (size.height + block - 1) / block;
+            auto length = (size.depth - 1) * p.imagePitch() + (rows - 1) * p.footprint.rowPitch +
+                          ((size.width + block - 1) / block) * f.bytes;
+            auto& data = p.resource->data();
+            if (!validRange(data, p.offset(), length)) {
+                return {};
+            }
+            return device.slice(data, p.offset(), length);
+        }
+        id<MTLTexture> select(const CopyEndpoint& point) {
+            auto& data = point.resource->data();
+            return device.texture(data, data.resource.format);
+        }
+        bool upload(const CopyEndpoint& s, const CopyEndpoint& d, MTLSize size) {
+            auto src = transfer(s, size);
+            auto dst = select(d);
+            if (!src.buffer || !dst) {
+                return false;
+            }
+            [blit copyFromBuffer:src.buffer
+                       sourceOffset:src.offset
+                  sourceBytesPerRow:s.footprint.rowPitch
+                sourceBytesPerImage:size.depth > 1 ? s.imagePitch() : 0
+                         sourceSize:size
+                          toTexture:dst
+                   destinationSlice:d.slice
+                   destinationLevel:d.level
+                  destinationOrigin:origin(d)];
+            d.resource->data().gpuOwned = true;
+            return true;
+        }
+        bool readback(const CopyEndpoint& s, const CopyEndpoint& d, MTLSize size) {
+            auto src = select(s);
+            auto dst = transfer(d, size);
+            if (!src || !dst.buffer) {
+                return false;
+            }
+            [blit copyFromTexture:src
+                             sourceSlice:s.slice
+                             sourceLevel:s.level
+                            sourceOrigin:origin(s)
+                              sourceSize:size
+                                toBuffer:dst.buffer
+                       destinationOffset:dst.offset
+                  destinationBytesPerRow:d.footprint.rowPitch
+                destinationBytesPerImage:size.depth > 1 ? d.imagePitch() : 0];
+            return true;
+        }
+        bool encode(const TextureCopy& action) {
+            auto& s = action.source;
+            auto& d = action.dest;
+            auto size = MTLSizeMake(action.area[0], action.area[1], action.area[2]);
+            if (!blit) {
+                blit = [command blitCommandEncoder];
+            }
+            if (!blit) {
+                return false;
+            }
+            if (s.buffer) {
+                return upload(s, d, size);
+            }
+            if (d.buffer) {
+                return readback(s, d, size);
+            }
+            auto src = select(s), dst = select(d);
+            if (!src || !dst) {
+                return false;
+            }
+            [blit copyFromTexture:src
+                      sourceSlice:s.slice
+                      sourceLevel:s.level
+                     sourceOrigin:origin(s)
+                       sourceSize:size
+                        toTexture:dst
+                 destinationSlice:d.slice
+                 destinationLevel:d.level
+                destinationOrigin:origin(d)];
+            d.resource->data().gpuOwned = true;
+            return true;
+        }
+        struct Pass {
+            MTLRenderPassDescriptor* desc = [MTLRenderPassDescriptor renderPassDescriptor];
+            RenderVariant key;
+            NSUInteger width = NSUIntegerMax, height = NSUIntegerMax;
+            void add(MTLRenderPassAttachmentDescriptor* slot, const Attachment& target,
+                     id<MTLTexture> tex) {
+                if (!tex || target.count != 1 || tex.textureType == MTLTextureType3D) {
+                    throw shader::Error("invalid raster target");
+                }
+                slot.texture = tex;
+                slot.level = target.level;
+                slot.slice = target.first;
+                slot.loadAction = MTLLoadActionLoad;
+                slot.storeAction = MTLStoreActionStore;
+                width = std::min(width, std::max<NSUInteger>(1, tex.width >> target.level));
+                height = std::min(height, std::max<NSUInteger>(1, tex.height >> target.level));
+                key.samples = tex.sampleCount;
+            }
+        };
+        Pass targets(const Bindings& b) {
+            Pass p;
+            p.key.rectangle = b.topology == 17;
+            for (unsigned i = 0; i < 8; i++) {
+                auto& a = b.colors[i];
+                if (!a.resource) {
+                    continue;
+                }
+                auto tex = device.texture(a.resource->data(), a.format);
+                p.add(p.desc.colorAttachments[i], a, tex);
+                p.key.colors[i] = tex.pixelFormat;
+            }
+            auto& depth = b.depth;
+            if (depth.resource) {
+                auto tex = device.texture(depth.resource->data(), depth.format);
+                p.add(p.desc.depthAttachment, depth, tex);
+                p.key.depth = tex.pixelFormat;
+                if (tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
+                    p.add(p.desc.stencilAttachment, depth, tex);
+                    p.key.stencil = tex.pixelFormat;
+                }
+            }
+            if (p.width == NSUIntegerMax) {
+                throw shader::Error("raster without targets");
+            }
+            return p;
+        }
+        static bool viewport(id<MTLRenderCommandEncoder> enc, const Bindings& b, const Pass& p) {
+            if (b.viewports.size() != 1 || b.scissors.size() > 1) {
+                throw shader::Error("viewport count");
+            }
+            auto& v = b.viewports[0];
+            [enc setViewport:MTLViewport{v[0], v[1], v[2], v[3], v[4], v[5]}];
+            if (!b.scissors.empty()) {
+                auto r = b.scissors[0];
+                auto x = std::max(0, r.left), y = std::max(0, r.top);
+                auto endX = std::min(int(p.width), r.right),
+                     endY = std::min(int(p.height), r.bottom);
+                if (endX <= x || endY <= y) {
+                    return false;
+                }
+                [enc setScissorRect:MTLScissorRect{NSUInteger(x), NSUInteger(y),
+                                                   NSUInteger(endX - x), NSUInteger(endY - y)}];
+            }
+            auto& c = b.factor;
+            [enc setBlendColorRed:c[0] green:c[1] blue:c[2] alpha:c[3]];
+            [enc setStencilReferenceValue:b.stencil];
+            return true;
+        }
+        struct ResolvedBuffer : BufferView {
+            uint32_t type = 0, format = 0;
+            ResolvedBuffer(uint64_t a, uint32_t len, uint32_t stride, uint32_t tag = 0,
+                           uint32_t fmt = 0)
+                : BufferView{a, len, stride}, type(tag), format(fmt) {}
+            ResolvedBuffer(BufferView v) : BufferView(v) {}
+        };
+        static ResolvedBuffer inlineBuffer(uint64_t at, unsigned offset) {
+            std::array<uint32_t, 4> d{};
+            if (!readGuest(at, d)) {
+                throw shader::Error("unmapped buffer descriptor");
+            }
+            auto address = d[0] | (uint64_t(d[1] & 65535) << 32);
+            auto stride = d[1] >> 16 & 16383;
+            if (d[3] == 0x2403c && d[2] <= UINT32_MAX / 16) {
+                return {address, d[2] * 16, 0, 0x2403c};
+            }
+            constexpr uint32_t standard =
+                4 | (5 << 3) | (6 << 6) | (7 << 9) | (22 << 12) | (1 << 24);
+            if ((d[3] & ~(3u << 28)) != standard || d[1] >> 30 ||
+                d[2] > UINT32_MAX / std::max(1u, stride)) {
+                throw shader::Error(std::format(
+                    "unrecognized buffer descriptor offset={} format={} type={} stride={}", offset,
+                    d[3] >> 12 & 127, d[3] >> 28, stride));
+            }
+            return {address, d[2] * std::max(1u, stride), stride, d[3]};
+        }
+        template <class Index>
+        uint64_t descriptorOffset(const Bindings& bindings, bool compute,
+                                  const shader::MetalProgram& program, const Index& index) {
+            uint32_t word = 0;
+            if (index.source != UINT32_MAX) {
+                auto& source = program.buffers.at(index.source);
+                if (source.source != UINT32_MAX) {
+                    throw shader::Error("recursive heap source");
+                }
+                auto view = resolveBuffer(bindings, compute, program, source);
+                if (index.byteOffset > view.size || view.size - index.byteOffset < 4 ||
+                    view.address > UINT64_MAX - index.byteOffset ||
+                    !readGuest(view.address + index.byteOffset, word)) {
+                    throw shader::Error("invalid descriptor index source");
+                }
+            } else if (index.user < 128) {
+                word = inlineValues(bindings.stages[compute], program)[index.user];
+            }
+            return uint64_t(index.offset) + ((word & index.mask) << index.shift);
+        }
+        uint64_t bindingAddress(const Bindings& bindings, bool compute,
+                                const shader::MetalProgram& program,
+                                const shader::BufferBinding& binding) {
+            auto& root = bindings.stages[compute];
+            if (binding.heap) {
+                if (!bindings.heaps[0]) {
+                    throw shader::Error("missing resource heap");
+                }
+                auto& heap = bindings.heaps[0]->data();
+                auto offset = descriptorOffset(bindings, compute, program, binding);
+                if (offset % 16 || offset >= uint64_t(heap.descriptors.count) * 32) {
+                    throw shader::Error("resource index outside heap");
+                }
+                return heap.address + offset;
+            }
+            if (binding.direct || binding.slot >= root.args.size()) {
+                throw shader::Error("missing descriptor table");
+            }
+            auto& arg = root.args[binding.slot];
+            if (!arg.table || !arg.address || arg.address > UINT64_MAX - binding.offset) {
+                throw shader::Error("unbound descriptor table");
+            }
+            return arg.address + binding.offset;
+        }
+        ResolvedBuffer directBuffer(const StageArguments& root, unsigned slot) {
+            if (slot >= root.args.size() || root.args[slot].table || !root.args[slot].address) {
+                throw shader::Error("missing direct root buffer");
+            }
+            auto address = root.args[slot].address;
+            // D3D root CBVs have no explicit length. Limit access to the
+            // remainder of their allocation and the 64 KiB constant window.
+            uint64_t size = 65536;
+            if (auto buffer = device.findBuffer(address, 1)) {
+                auto offset = address - reinterpret_cast<uint64_t>(buffer.contents);
+                size = std::min<uint64_t>(size, buffer.length - offset);
+            } else {
+                mach_vm_address_t base = address;
+                mach_vm_size_t length = 0;
+                vm_region_basic_info_data_64_t info{};
+                mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+                mach_port_t object = MACH_PORT_NULL;
+                auto status =
+                    mach_vm_region(mach_task_self(), &base, &length, VM_REGION_BASIC_INFO_64,
+                                   reinterpret_cast<vm_region_info_t>(&info), &count, &object);
+                if (object) {
+                    mach_port_deallocate(mach_task_self(), object);
+                }
+                if (status != KERN_SUCCESS || base > address || !(info.protection & VM_PROT_READ)) {
+                    throw shader::Error("unmapped direct buffer");
+                }
+                size = std::min<uint64_t>(size, length - (address - base));
+            }
+            return {address, uint32_t(size), 0, 0x2403c};
+        }
+        ResolvedBuffer resolveBuffer(const Bindings& bindings, bool compute,
+                                     const shader::MetalProgram& program,
+                                     shader::BufferBinding binding) {
+            if (binding.direct) {
+                return directBuffer(bindings.stages[compute], binding.slot);
+            }
+            auto at = bindingAddress(bindings, compute, program, binding);
+            auto v = device.views_.lookup(at);
+            if (!v) {
+                return inlineBuffer(at, binding.offset);
+            }
+            if (v->kind == DescriptorViews::constant) {
+                return {v->words[0] | (uint64_t(v->words[1]) << 32), v->words[2], 0, 0x2403c};
+            }
+            return shaderBuffer(*v);
+        }
+        ResolvedBuffer shaderBuffer(const DescriptorViews::View& v) {
+            uint64_t address = 0, size = 0;
+            auto d = v.words.data();
+            if (v.kind == DescriptorViews::placedShader && d[0] == 1) {
+                size = d[4] | (uint64_t(d[5]) << 32);
+                d += 14;
+                address = d[10] | (uint64_t(d[11]) << 32);
+            } else if (v.kind == DescriptorViews::shader) {
+                auto obj = device.keep(reinterpret_cast<Object*>(v.resource));
+                if (!obj || obj->methods != device.resources_.data() ||
+                    obj->data().resource.dimension != 1) {
+                    throw shader::Error("missing buffer resource");
+                }
+                address = obj->data().address;
+                size = obj->data().resource.width;
+            } else {
+                throw shader::Error(std::format("invalid buffer view kind {}", unsigned(v.kind)));
+            }
+            return subrange(address, size, d);
+        }
+        static ResolvedBuffer subrange(uint64_t address, uint64_t size, const uint32_t* d) {
+            if (d[1] != 1) {
+                throw shader::Error("not a buffer descriptor");
+            }
+            auto first = d[4] | (uint64_t(d[5]) << 32);
+            auto stride = d[7] ? d[7] : (d[8] & 1 ? 4u : copyElement(d[0]).bytes);
+            if (!stride || first > size / stride || d[6] > size / stride - first ||
+                d[6] > UINT32_MAX / stride || address > UINT64_MAX - size) {
+                throw shader::Error("invalid shader buffer range");
+            }
+            return {address + first * stride, d[6] * stride, d[8] & 1 ? 0u : stride, 0, d[0]};
+        }
+        ResolvedBuffer resolve(const Bindings& b, const shader::MetalProgram& program,
+                               shader::BufferBinding binding) {
+            if (binding.vertex) {
+                if (binding.offset % 16 || binding.offset / 16 >= b.vertex.size()) {
+                    throw shader::Error("invalid vertex slot");
+                }
+                return b.vertex[binding.offset / 16];
+            }
+            return resolveBuffer(b, false, program, binding);
+        }
+        std::map<std::pair<uint64_t, size_t>, id<MTLBuffer>> aliases{};
+        BufferSlice mapped(BufferView view) {
+            uint64_t address = view.address, length = view.size;
+            if (!address || !length || address > UINT64_MAX - length) {
+                throw shader::Error("invalid buffer view");
+            }
+            if (auto buffer = device.findBuffer(address, length)) {
+                return {buffer, address - reinterpret_cast<uint64_t>(buffer.contents)};
+            }
+            auto extra = address % vm_page_size;
+            auto bytes = (length + extra + vm_page_size - 1) & ~size_t(vm_page_size - 1);
+            auto& alias = aliases[{address - extra, bytes}];
+            if (!alias) {
+                uint8_t sample;
+                if (!readGuest(address, sample) || !readGuest(address + length - 1, sample)) {
+                    throw shader::Error("unmapped buffer view");
+                }
+                alias =
+                    [device.metal_ newBufferWithBytesNoCopy:reinterpret_cast<void*>(address - extra)
+                                                     length:bytes
+                                                    options:MTLResourceStorageModeShared
+                                                deallocator:nil];
+                if (!alias) {
+                    throw shader::Error("Metal buffer alias");
+                }
+            }
+            return {alias, extra};
+        }
+        using InlineValues = std::array<uint32_t, 128>;
+        static InlineValues inlineValues(const StageArguments& root,
+                                         const shader::MetalProgram& program) {
+            InlineValues words{};
+            for (auto& c : program.constants) {
+                if (c.slot >= root.args.size()) {
+                    throw shader::Error("missing root constants");
+                }
+                auto& arg = root.args[c.slot];
+                if (arg.table || arg.address || c.words > arg.values.size() ||
+                    c.words > words.size() - c.user) {
+                    throw shader::Error("invalid root constant count");
+                }
+                std::copy_n(arg.values.begin(), c.words, words.begin() + c.user);
+            }
+            return words;
+        }
+        enum class StageSlot { vertex, fragment, mesh };
+        static void stageBytes(id<MTLRenderCommandEncoder> enc, StageSlot slot, const void* bytes,
+                               size_t size, unsigned index) {
+            switch (slot) {
+            case StageSlot::mesh:
+                [enc setMeshBytes:bytes length:size atIndex:index];
+                break;
+            case StageSlot::vertex:
+                [enc setVertexBytes:bytes length:size atIndex:index];
+                break;
+            case StageSlot::fragment:
+                [enc setFragmentBytes:bytes length:size atIndex:index];
+                break;
+            }
+        }
+        static void stageBuffer(id<MTLRenderCommandEncoder> enc, StageSlot slot,
+                                id<MTLBuffer> buffer, unsigned index) {
+            switch (slot) {
+            case StageSlot::mesh:
+                [enc setMeshBuffer:buffer offset:0 atIndex:index];
+                break;
+            case StageSlot::vertex:
+                [enc setVertexBuffer:buffer offset:0 atIndex:index];
+                break;
+            case StageSlot::fragment:
+                [enc setFragmentBuffer:buffer offset:0 atIndex:index];
+                break;
+            }
+        }
+        static void rasterConstants(id<MTLRenderCommandEncoder> enc, const Bindings& b,
+                                    const shader::MetalProgram& program, StageSlot slot) {
+            if (program.constants.empty()) {
+                return;
+            }
+            auto values = inlineValues(b.stages[0], program);
+            stageBytes(enc, slot, values.data(), sizeof(values), 28);
+        }
+        static std::array<uint32_t, 8> bufferRange(const ResolvedBuffer& view,
+                                                   const BufferSlice& src) {
+            constexpr unsigned channels = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+            auto type = view.type
+                            ? view.type
+                            : channels | (22u << 12) | (1u << 24) | (view.layout ? 0u : 3u << 28);
+            return {uint32_t(src.offset),
+                    view.size,
+                    view.layout,
+                    0,
+                    uint32_t(view.address),
+                    uint32_t(view.address >> 32) | (view.layout << 16),
+                    type == 0x2403c ? view.size / 16
+                    : view.layout   ? view.size / view.layout
+                                    : view.size,
+                    type};
+        }
+        static ResolvedBuffer attributeBuffer(const Bindings& b,
+                                              const GraphicsSettings::Input& attr) {
+            if (attr.slot >= b.vertex.size() || attr.instance > 1) {
+                throw shader::Error("invalid vertex element slot");
+            }
+            auto v = b.vertex[attr.slot];
+            if (attr.offset >= v.size || v.address > UINT64_MAX - attr.offset) {
+                throw shader::Error("invalid vertex element offset");
+            }
+            return {v.address + attr.offset, v.size - attr.offset, v.layout, 0, attr.format};
+        }
+        static const GraphicsSettings::Input& attribute(const ShaderWork& work, unsigned row) {
+            auto& layout = work.pipeline->data().program->settings.inputs;
+            if (row >= layout.size()) {
+                throw shader::Error("missing input element");
+            }
+            return layout[row];
+        }
+        void buffers(id<MTLRenderCommandEncoder> enc, const ShaderWork& work,
+                     const shader::MetalProgram& program, StageSlot slot) {
+            const auto& b = work.bindings;
+            rasterConstants(enc, b, program, slot);
+            std::array<std::array<uint32_t, 8>, 29> ranges{};
+            unsigned i = 0;
+            for (auto& ref : program.buffers) {
+                if (i == ranges.size()) {
+                    throw shader::Error("Metal buffer limit");
+                }
+                auto view = ref.attribute ? attributeBuffer(b, attribute(work, ref.slot))
+                                          : resolve(b, program, ref);
+                auto src = mapped(view);
+                ranges[i] = bufferRange(view, src);
+                if ((program.formatted >> i) & 1u) {
+                    ranges[i][3] = fetchFormat(view);
+                }
+                if (ref.attribute) {
+                    auto& a = attribute(work, ref.slot);
+                    ranges[i][4] = a.instance;
+                    ranges[i][5] = a.step;
+                }
+                stageBuffer(enc, slot, src.buffer, i++);
+            }
+            if (i) {
+                stageBytes(enc, slot, ranges.data(), i * 32, 30);
+            }
+        }
+        struct Batch {
+            BufferSlice args;
+            unsigned count = 0, stride = 0;
+        };
+        void countScratch(id<MTLBuffer> scratch) {
+            auto events = device.events_;
+            if (!events || !events->enabled()) {
+                return;
+            }
+            auto pending =
+                std::make_shared<Allocation>(*events, Owner::descriptor, scratch.allocatedSize);
+            pending->defer();
+            [command addCompletedHandler:^(id<MTLCommandBuffer>) {
+                (void)events;
+                (void)pending;
+            }];
+        }
+        Batch records(const IndirectRecords& r, unsigned multiplier = 1) {
+            if (!r.args) {
+                return {};
+            }
+            auto input = device.slice(r.args->data(), r.offset,
+                                      uint64_t(r.limit - 1) * r.stride + r.words * 4);
+            if (!input.buffer) {
+                throw shader::Error("indirect argument buffer");
+            }
+            if (!r.counter && multiplier == 1) {
+                return {input, r.limit, r.stride};
+            }
+            auto count = r.counter ? device.slice(r.counter->data(), r.countOffset, 4) : input;
+            size_t bytes = uint64_t(r.limit) * r.words * 4;
+            if (!count.buffer || bytes > device.metal_.maxBufferLength) {
+                throw shader::Error("indirect count buffer");
+            }
+            auto output = [device.metal_ newBufferWithLength:bytes
+                                                     options:MTLResourceStorageModePrivate];
+            if (!output) {
+                throw shader::Error("indirect scratch storage");
+            }
+            countScratch(output);
+            auto pipeline = device.recordFilter();
+            auto filter = [command computeCommandEncoder];
+            if (!filter) {
+                throw shader::Error("indirect count encoder");
+            }
+            [filter setComputePipelineState:pipeline];
+            [filter setBuffer:input.buffer offset:input.offset atIndex:0];
+            [filter setBuffer:count.buffer offset:count.offset atIndex:1];
+            [filter setBuffer:output offset:0 atIndex:2];
+            unsigned info[] = {r.stride / 4, r.words, multiplier, unsigned(bool(r.counter))};
+            [filter setBytes:info length:sizeof(info) atIndex:3];
+            [filter dispatchThreads:MTLSizeMake(r.limit, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [filter endEncoding];
+            return {{output, 0}, r.limit, 4 * r.words};
+        }
+        void drawBatch(id<MTLRenderCommandEncoder> enc, const ShaderWork& work, Batch batch,
+                       unsigned lanes) {
+            const auto& b = work.bindings;
+            auto kind = work.kind;
+            if (kind != ShaderWork::mesh && (!b.topology || b.topology > 5)) {
+                throw shader::Error("indirect topology");
+            }
+            auto type = MTLPrimitiveType(b.topology - 1);
+            BufferSlice index;
+            if (kind == ShaderWork::indexed) {
+                index = mapped(b.index);
+                if (b.index.layout != 57 && b.index.layout != 42) {
+                    throw shader::Error("indirect index format");
+                }
+            }
+            for (unsigned i = 0; i < batch.count; i++) {
+                auto offset = batch.args.offset + size_t(i) * batch.stride;
+                if (kind == ShaderWork::mesh) {
+                    [enc drawMeshThreadgroupsWithIndirectBuffer:batch.args.buffer
+                                           indirectBufferOffset:offset
+                                    threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+                                      threadsPerMeshThreadgroup:MTLSizeMake(lanes, 1, 1)];
+                } else if (kind == ShaderWork::draw) {
+                    [enc drawPrimitives:type
+                              indirectBuffer:batch.args.buffer
+                        indirectBufferOffset:offset];
+                } else {
+                    [enc drawIndexedPrimitives:type
+                                     indexType:b.index.layout == 57 ? MTLIndexTypeUInt16
+                                                                    : MTLIndexTypeUInt32
+                                   indexBuffer:index.buffer
+                             indexBufferOffset:index.offset
+                                indirectBuffer:batch.args.buffer
+                          indirectBufferOffset:offset];
+                }
+            }
+        }
+        static void dispatchMesh(id<MTLRenderCommandEncoder> enc, const ShaderWork& work,
+                                 unsigned lanes) {
+            if (work.args[3]) {
+                throw shader::Error("mesh dispatch flags");
+            }
+            auto groups = MTLSizeMake(work.args[0], work.args[1], work.args[2]);
+            [enc drawMeshThreadgroups:groups
+                threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+                  threadsPerMeshThreadgroup:MTLSizeMake(lanes, 1, 1)];
+        }
+        void submit(id<MTLRenderCommandEncoder> enc, const ShaderWork& work) {
+            auto [count, instances, first, base, instance] = work.args;
+            const auto& b = work.bindings;
+            if (b.topology == 17 && work.kind == ShaderWork::draw) {
+                if (count % 3) {
+                    throw shader::Error("incomplete rectangle");
+                }
+                [enc setVertexBytes:&first length:4 atIndex:29];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                        vertexStart:0
+                        vertexCount:2ull * count
+                      instanceCount:instances
+                       baseInstance:base];
+                return;
+            }
+            if (!b.topology || b.topology > 5) {
+                throw shader::Error("unsupported topology");
+            }
+            auto type = MTLPrimitiveType(b.topology - 1);
+            if (work.kind == ShaderWork::draw) {
+                [enc drawPrimitives:type
+                        vertexStart:first
+                        vertexCount:count
+                      instanceCount:instances
+                       baseInstance:base];
+                return;
+            }
+            auto index = mapped(b.index);
+            auto size = b.index.layout == 57 ? 2u : 4u;
+            if ((size == 4 && b.index.layout != 42) ||
+                uint64_t(first) + count > b.index.size / size) {
+                throw shader::Error("invalid index range");
+            }
+            [enc drawIndexedPrimitives:type
+                            indexCount:count
+                             indexType:size == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32
+                           indexBuffer:index.buffer
+                     indexBufferOffset:index.offset + first * size
+                         instanceCount:instances
+                            baseVertex:int32_t(base)
+                          baseInstance:instance];
+        }
+        uint64_t drawCount = 0;
+        static MTLSamplerAddressMode samplerAddress(uint32_t addr) {
+            switch (addr) {
+            case 1:
+                return MTLSamplerAddressModeRepeat;
+            case 2:
+                return MTLSamplerAddressModeMirrorRepeat;
+            case 3:
+                return MTLSamplerAddressModeClampToEdge;
+            case 4:
+                return MTLSamplerAddressModeClampToBorderColor;
+            case 5:
+                return MTLSamplerAddressModeMirrorClampToEdge;
+            default:
+                throw shader::Error("invalid descriptor sampler address");
+            }
+        }
+        static MTLSamplerBorderColor samplerBorder(const uint32_t* p) {
+            if (!p[0] && !p[1] && !p[2]) {
+                if (!p[3]) {
+                    return MTLSamplerBorderColorTransparentBlack;
+                }
+                if (p[3] == 0x3f800000) {
+                    return MTLSamplerBorderColorOpaqueBlack;
+                }
+            }
+            if (std::all_of(p, p + 4, [](auto x) { return x == 0x3f800000; })) {
+                return MTLSamplerBorderColorOpaqueWhite;
+            }
+            throw shader::Error("custom sampler border");
+        }
+        static void filters(MTLSamplerDescriptor* desc, const uint32_t* p, bool console) {
+            unsigned mag = console ? p[1] : ((p[0] >> 2) & 1u),
+                     min = console ? p[2] : ((p[0] >> 4) & 1u);
+            auto mip = console ? p[3] : 1u + (p[0] & 1u);
+            bool aniso = console ? ((mag | min) & 2u) : (p[0] & 64u);
+            if ((console ? p[5] : p[0] & 384u) || mip > 2) {
+                throw shader::Error("sampler reduction mode");
+            }
+            desc.magFilter = MTLSamplerMinMagFilter(mag & 1u);
+            desc.minFilter = MTLSamplerMinMagFilter(min & 1u);
+            desc.mipFilter = MTLSamplerMipFilter(mip);
+            if (aniso) {
+                desc.maxAnisotropy = std::clamp(p[console ? 13 : 5], 1u, 16u);
+            }
+        }
+        id<MTLSamplerState> dynamicSampler(const DescriptorViews::View& v) {
+            bool console = v.kind == DescriptorViews::consoleSampler;
+            if (!console && v.kind != DescriptorViews::sampler) {
+                throw shader::Error("not a sampler descriptor");
+            }
+            auto d = [MTLSamplerDescriptor new];
+            auto p = v.words.data();
+            filters(d, p, console);
+            auto modes = p + (console ? 6 : 1);
+            d.sAddressMode = samplerAddress(modes[0]);
+            d.tAddressMode = samplerAddress(modes[1]);
+            d.rAddressMode = samplerAddress(modes[2]);
+            if (std::find(modes, modes + 3, 4u) != modes + 3) {
+                d.borderColor = samplerBorder(p + (console ? 17 : 7));
+            }
+            if (std::bit_cast<float>(p[console ? 11 : 4]) != 0) {
+                throw shader::Error("sampler lod bias");
+            }
+            d.lodMinClamp = std::max(0.f, std::bit_cast<float>(p[console ? 9 : 11]));
+            d.lodMaxClamp = std::max(d.lodMinClamp, std::bit_cast<float>(p[console ? 10 : 12]));
+            auto state = [device.metal_ newSamplerStateWithDescriptor:d];
+            if (!state) {
+                throw shader::Error("failed to create heap sampler");
+            }
+            return state;
+        }
+        void samplerHeap(id<MTLRenderCommandEncoder> enc, const Bindings& b,
+                         const shader::MetalProgram& program) {
+            if (program.samplerIndices.empty()) {
+                return;
+            }
+            if (!b.heaps[1]) {
+                throw shader::Error("missing sampler heap");
+            }
+            auto& heap = b.heaps[1]->data();
+            unsigned slot = 15;
+            for (auto& index : program.samplerIndices) {
+                auto offset = descriptorOffset(b, false, program, index);
+                if (offset % 16 || offset / 16 >= heap.descriptors.count) {
+                    throw shader::Error("sampler index outside heap");
+                }
+                auto v = device.views_.lookup(heap.address + offset);
+                if (!v) {
+                    throw shader::Error("unresolved sampler heap entry");
+                }
+                [enc setFragmentSamplerState:dynamicSampler(*v) atIndex:slot--];
+            }
+        }
+        static void geometryTextures(id<MTLRenderCommandEncoder> draw, const auto& geometry,
+                                     bool mesh) {
+            for (size_t i = 0; i < geometry.size(); i++) {
+                if (mesh) {
+                    [draw setMeshTexture:geometry[i] atIndex:i];
+                } else {
+                    [draw setVertexTexture:geometry[i] atIndex:i];
+                }
+            }
+        }
+        void raster(const ShaderWork& work) {
+            auto& data = work.pipeline->data();
+            auto& b = work.bindings;
+            bool mesh = work.kind == ShaderWork::mesh;
+            auto p = targets(b);
+            auto frame = device.frame_.load();
+            auto events = device.events_.get();
+            std::scoped_lock lock(data.lock);
+            if (!data.render) {
+                data.render =
+                    std::make_unique<RenderPipeline>(device.metal_, *data.program, events, frame);
+            }
+            auto& render = *data.render;
+            auto& settings = data.program->settings;
+            if (mesh != (render.meshThreads() != 0)) {
+                throw shader::Error("mesh pipeline mismatch");
+            }
+            auto state = render.variant(device.metal_, settings, p.key, events, frame);
+            auto textures = sampledImages(b, false, render.stage(true));
+            auto geometry = sampledImages(b, false, render.stage(false));
+            auto batch = records(work.records);
+            auto draw = [command renderCommandEncoderWithDescriptor:p.desc];
+            if (!draw) {
+                throw shader::Error("failed to create encoder");
+            }
+            struct Finish {
+                id<MTLRenderCommandEncoder> enc;
+                ~Finish() {
+                    [enc endEncoding];
+                }
+            } finish{draw};
+            if (!viewport(draw, b, p)) {
+                return;
+            }
+            [draw setRenderPipelineState:state];
+            render.bind(draw, settings);
+            samplerHeap(draw, b, render.stage(true));
+            for (size_t i = 0; i < textures.size(); i++) {
+                [draw setFragmentTexture:textures[i] atIndex:i];
+            }
+            geometryTextures(draw, geometry, mesh);
+            buffers(draw, work, render.stage(false), mesh ? StageSlot::mesh : StageSlot::vertex);
+            buffers(draw, work, render.stage(true), StageSlot::fragment);
+            if (batch.count) {
+                drawBatch(draw, work, batch, render.meshThreads());
+            } else if (mesh) {
+                dispatchMesh(draw, work, render.meshThreads());
+            } else {
+                submit(draw, work);
+            }
+            ++drawCount;
+            for (auto& color : b.colors) {
+                if (color.resource) {
+                    color.resource->data().gpuOwned = true;
+                }
+            }
+            if (b.depth.resource && (settings.depth[1] || settings.depth[3])) {
+                b.depth.resource->data().gpuOwned = true;
+            }
+        }
+        DescriptorViews::View descriptor(uint64_t at, shader::BufferBinding ref) {
+            auto view = device.views_.lookup(at);
+            if (!view) {
+                throw shader::Error(std::format("unresolved compute descriptor slot {} offset {}",
+                                                ref.slot, ref.offset));
+            }
+            return *view;
+        }
+        static void linearize(const TextureAddress& addr, const uint8_t* src, size_t size,
+                              uint8_t* out, size_t pitch) {
+            for (uint32_t z = 0; z < addr.depth; z++) {
+                for (uint32_t y = 0; y < addr.height; y++) {
+                    auto* row = out + (z * addr.height + y) * pitch;
+                    for (uint32_t x = 0; x < addr.width; x++) {
+                        auto byte = addr.offset(x, y, z);
+                        if (byte > size - addr.bytes) {
+                            throw shader::Error("swizzle outside texture");
+                        }
+                        std::memcpy(row + x * addr.bytes, src + byte, addr.bytes);
+                    }
+                }
+            }
+        }
+        void uploadMip(const Payload& data, id<MTLTexture> tex, const TextureLayout& layout,
+                       const uint8_t* src, unsigned n) {
+            TextureAddress addr(data.resource, layout, 0, n);
+            if (!addr.width || !addr.depth || !addr.height || !addr.bytes ||
+                addr.bytes > layout.size) {
+                throw shader::Error("unknown compute texture swizzle");
+            }
+            auto pitch = (size_t(addr.width) * addr.bytes + 255) & ~size_t(255);
+            auto slice = pitch * addr.height;
+            auto buf =
+                allocateBuffer(device.metal_, device.events_, Owner::upload, slice * addr.depth);
+            if (!buf) {
+                throw shader::Error("texture staging memory");
+            }
+            linearize(addr, src, layout.size, static_cast<uint8_t*>(buf.contents), pitch);
+            if (!blit) {
+                blit = [command blitCommandEncoder];
+            }
+            if (!blit) {
+                throw shader::Error("texture upload blit");
+            }
+            auto depth = tex.textureType == MTLTextureType3D ? addr.depth : 1u;
+            auto size =
+                MTLSizeMake(std::max(tex.width >> n, 1UL), std::max(tex.height >> n, 1UL), depth);
+            for (unsigned k = 0; k < tex.arrayLength; k++) {
+                [blit copyFromBuffer:buf
+                           sourceOffset:k * slice
+                      sourceBytesPerRow:pitch
+                    sourceBytesPerImage:depth > 1 ? slice : 0
+                             sourceSize:size
+                              toTexture:tex
+                       destinationSlice:k
+                       destinationLevel:n
+                      destinationOrigin:MTLOriginMake(0, 0, 0)];
+            }
+            if (device.events_) {
+                device.events_->upload(size_t(addr.width) * addr.bytes * addr.height * addr.depth);
+            }
+        }
+        std::set<const Payload*> checked{};
+        void initializeTexture(Payload& data, id<MTLTexture> tex) {
+            std::scoped_lock lock(data.lock);
+            if (data.gpuOwned || (data.probe.loaded && !checked.emplace(&data).second)) {
+                return;
+            }
+            checked.emplace(&data);
+            TextureLayout layout{};
+            if (!textureLayout(data.resource, layout) || layout.count != 1 ||
+                layout.size > device.metal_.maxBufferLength) {
+                throw shader::Error("unsupported texture layout");
+            }
+            std::vector<uint8_t> snapshot;
+            if (!data.probe.changed(data.resource, layout, data.address, snapshot)) {
+                return;
+            }
+            Interval timer(device.events_.get(), Stage::upload, device.frame_.load());
+            data.probe.loaded = false;
+            for (unsigned n = 0; n < layout.levels; n++) {
+                uploadMip(data, tex, layout, snapshot.data(), n);
+            }
+            data.probe.loaded = true;
+        }
+        id<MTLTexture> imageTexture(uint64_t address, const shader::ImageBinding& ref) {
+            auto v = descriptor(address, ref.origin);
+            auto obj = device.imageObject(v, ref.writable);
+            if (!obj || obj->methods != device.resources_.data()) {
+                throw shader::Error("missing compute image");
+            }
+            auto& data = obj->data();
+            uint32_t format = v.described && v.words[0] ? v.words[0] : data.resource.format;
+            auto tex = device.texture(data, format);
+            if (!tex || !compatibleImage(tex.textureType, ref.dimension)) {
+                throw shader::Error(
+                    std::format("incompatible shader texture format={} type={} dimension={}",
+                                format, unsigned(tex.textureType), ref.dimension));
+            }
+            if (ref.writable && !(tex.usage & MTLTextureUsageShaderWrite)) {
+                throw shader::Error("missing UAV texture usage");
+            }
+            if (ref.writable) {
+                data.gpuOwned = true;
+            } else {
+                initializeTexture(data, tex);
+            }
+            return imageLevels(tex, v, ref);
+        }
+        static bool compatibleImage(MTLTextureType type, unsigned dimension) {
+            if (dimension == 5) {
+                return type == MTLTextureType2DArray || type == MTLTextureType2D;
+            }
+            static constexpr MTLTextureType types[] = {MTLTextureType1D, MTLTextureType2D,
+                                                       MTLTextureType3D};
+            return dimension < std::size(types) && type == types[dimension];
+        }
+        static NSRange sliceRange(id<MTLTexture> tex, const DescriptorViews::View& v,
+                                  const shader::ImageBinding& ref) {
+            if (ref.dimension != 5 || !v.described) {
+                return NSMakeRange(0, tex.arrayLength);
+            }
+            auto base = ref.writable ? 3 : 6;
+            size_t start = v.words[base], len = v.words[base + 1];
+            if (start >= tex.arrayLength) {
+                throw shader::Error("array slice offset");
+            }
+            if (!len || len == UINT32_MAX) {
+                len = tex.arrayLength - start;
+            }
+            if (len > tex.arrayLength - start) {
+                throw shader::Error("array slice count");
+            }
+            return NSMakeRange(start, len);
+        }
+        static id<MTLTexture> imageLevels(id<MTLTexture> tex, const DescriptorViews::View& v,
+                                          const shader::ImageBinding& ref) {
+            auto mip = v.described ? v.words[ref.writable ? 2 : 4] : 0u;
+            auto levels = ref.writable ? 1u : v.described ? v.words[5] : UINT32_MAX;
+            auto available = tex.mipmapLevelCount;
+            if (mip >= available) {
+                throw shader::Error("compute view mip");
+            }
+            if (!levels || levels == UINT32_MAX) {
+                levels = available - mip;
+            }
+            if (levels > available - mip) {
+                throw shader::Error("compute view levels");
+            }
+            auto slices = sliceRange(tex, v, ref);
+            auto type = ref.dimension == 5 ? MTLTextureType2DArray : tex.textureType;
+            if (!mip && levels == available && type == tex.textureType &&
+                slices.length == tex.arrayLength) {
+                return tex;
+            }
+            auto result = [tex newTextureViewWithPixelFormat:tex.pixelFormat
+                                                 textureType:type
+                                                      levels:NSMakeRange(mip, levels)
+                                                      slices:slices];
+            if (!result) {
+                throw shader::Error("compute image view");
+            }
+            return result;
+        }
+        static uint32_t fetchFormat(const ResolvedBuffer& view) {
+            // DXGI formats with equal-width components, in DXGI numeric order.
+            struct Group {
+                unsigned start, count, bytes;
+                std::string_view types;
+            };
+            static constexpr Group groups[] = {
+                {2, 4, 4, "012"},     {6, 3, 4, "012"},    {10, 4, 2, "03142"}, {16, 2, 4, "012"},
+                {28, 4, 1, "3-142"},  {34, 2, 2, "03142"}, {41, 1, 4, "012"},   {49, 2, 1, "3142"},
+                {54, 1, 2, "0-3142"}, {61, 1, 1, "3142"}};
+            if (!view.format && view.layout == 4) {
+                return (1 << 8) | 4;
+            }
+            for (auto& g : groups) {
+                auto delta = view.format - g.start;
+                if (delta < g.types.size() && g.types[delta] != '-') {
+                    return g.bytes | (g.count << 8) | ((g.types[delta] - '0') << 16);
+                }
+            }
+            throw shader::Error(std::format("unsupported typed buffer format {}", view.format));
+        }
+        void computeResources(id<MTLComputeCommandEncoder> enc, const Bindings& bindings,
+                              const shader::MetalProgram& program) {
+            if (!program.constants.empty()) {
+                auto values = inlineValues(bindings.stages[1], program);
+                [enc setBytes:values.data() length:sizeof(values) atIndex:28];
+            }
+            std::array<std::array<uint32_t, 8>, 29> ranges{};
+            unsigned i = 0;
+            for (auto& binding : program.buffers) {
+                auto view = resolveBuffer(bindings, true, program, binding);
+                auto src = mapped(view);
+                ranges.at(i) = bufferRange(view, src);
+                if ((program.formatted >> i) & 1u) {
+                    ranges[i][3] = fetchFormat(view);
+                }
+                [enc setBuffer:src.buffer offset:0 atIndex:i];
+                ++i;
+            }
+            if (i) {
+                [enc setBytes:ranges.data() length:i * 32 atIndex:30];
+            }
+        }
+        std::vector<id<MTLTexture>> sampledImages(const Bindings& b, bool compute,
+                                                  const shader::MetalProgram& program) {
+            std::vector<id<MTLTexture>> images;
+            images.reserve(program.images.size());
+            for (auto& image : program.images) {
+                images.push_back(
+                    imageTexture(bindingAddress(b, compute, program, image.origin), image));
+            }
+            // Resolving a placed texture can begin a blit, including on the first draw.
+            end();
+            return images;
+        }
+        void dispatchWork(const ShaderWork& work) {
+            auto& data = work.pipeline->data();
+            std::scoped_lock lock(data.lock);
+            if (!data.compute) {
+                data.compute = std::make_unique<ComputePipeline>(
+                    device.metal_, *data.program, device.events_.get(), device.frame_.load());
+            }
+            auto& pipeline = *data.compute;
+            auto images = sampledImages(work.bindings, true, pipeline.translated);
+            auto batch = records(work.records, pipeline.translated.groupsPerDispatch);
+            auto enc = [command computeCommandEncoder];
+            if (!enc) {
+                throw shader::Error("compute encoder");
+            }
+            struct Finish {
+                id<MTLComputeCommandEncoder> enc;
+                ~Finish() {
+                    [enc endEncoding];
+                }
+            } finish{enc};
+            [enc setComputePipelineState:pipeline.state];
+            for (size_t i = 0; i < pipeline.samplers.size(); ++i) {
+                [enc setSamplerState:pipeline.samplers[i] atIndex:i];
+            }
+            computeResources(enc, work.bindings, pipeline.translated);
+            for (size_t i = 0; i < images.size(); ++i) {
+                [enc setTexture:images[i] atIndex:i];
+            }
+            if (batch.count) {
+                auto t = pipeline.translated.groupsPerDispatch > 1 ? MTLSizeMake(64, 1, 1)
+                                                                   : pipeline.group;
+                for (unsigned i = 0; i < batch.count; i++) {
+                    [enc dispatchThreadgroupsWithIndirectBuffer:batch.args.buffer
+                                           indirectBufferOffset:batch.args.offset +
+                                                                size_t(i) * batch.stride
+                                          threadsPerThreadgroup:t];
+                }
+            } else {
+                launchGroups(enc, pipeline, work);
+            }
+        }
+        static void launchGroups(id<MTLComputeCommandEncoder> enc, const ComputePipeline& pipeline,
+                                 const ShaderWork& work) {
+            auto grid = MTLSizeMake(work.args[0], work.args[1], work.args[2]);
+            auto waves = pipeline.translated.groupsPerDispatch;
+            if (waves > 1) {
+                if (work.args[3] & 0x20) {
+                    auto t = pipeline.group;
+                    if (grid.width % t.width || grid.height % t.height || grid.depth % t.depth) {
+                        throw shader::Error("nonuniform wave dispatch");
+                    }
+                    grid = MTLSizeMake(grid.width / t.width, grid.height / t.height,
+                                       grid.depth / t.depth);
+                }
+                grid.width *= waves;
+                [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            } else if (work.args[3] & 0x20) {
+                [enc dispatchThreads:grid threadsPerThreadgroup:pipeline.group];
+            } else {
+                [enc dispatchThreadgroups:grid threadsPerThreadgroup:pipeline.group];
+            }
+        }
+        bool encode(const ShaderWork& work) {
+            end();
+            try {
+                if (work.kind == ShaderWork::dispatch) {
+                    dispatchWork(work);
+                } else {
+                    raster(work);
+                }
+                return true;
+            } catch (const shader::Error& e) {
+                if (device.host_.diagnostic()) {
+                    std::fprintf(stderr, "shader work kind=%u topology=%u error=%.230s\n",
+                                 unsigned(work.kind), work.bindings.topology, e.what());
+                    reportBindings(work);
+                    for (const auto& part : work.pipeline->data().program->shaders) {
+                        if (part) {
+                            diagnose(*part);
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+        static void reportBindings(const ShaderWork& work) {
+            {
+                std::fprintf(stderr, "dispatch dimensions=%ux%ux%u threads=%u roots:", work.args[0],
+                             work.args[1], work.args[2], work.args[3]);
+                for (auto& argument :
+                     work.bindings.stages[work.kind == ShaderWork::dispatch].args) {
+                    std::fprintf(stderr, " %s:%zu",
+                                 argument.table     ? "table"
+                                 : argument.address ? "address"
+                                                    : "constant",
+                                 argument.values.size());
+                }
+                std::fputc('\n', stderr);
+            }
+        }
+        static void saveShader(const PipelineShader& part) {
+            auto path = std::getenv("MARTINI_FAILED_SHADER");
+            if (!path) {
+                return;
+            }
+            auto filename = std::string(path);
+            if (!part.stages.empty() && part.stages.front().program.stage == shader::Program::ps) {
+                filename += ".ps";
+            }
+            if (auto* file = std::fopen(filename.c_str(), "wbx")) {
+                auto size = std::fwrite(part.container.data(), 1, part.container.size(), file);
+                auto result = std::fclose(file);
+                if (result || size != part.container.size()) {
+                    std::fputs("failed shader capture incomplete\n", stderr);
+                }
+            }
+        }
+        static void diagnose(const PipelineShader& part) {
+            saveShader(part);
+            for (const auto& stage : part.stages) {
+                std::set<std::string_view> names;
+                for (const auto& op : shader::decode(stage.program.code)) {
+                    names.insert(op.name());
+                }
+                std::fprintf(stderr, "shader requirements stage=%u blocks=%zu ops=%zu",
+                             unsigned(stage.program.stage), stage.blocks, stage.operations);
+                for (auto name : names) {
+                    std::fprintf(stderr, " %.*s", int(name.size()), name.data());
+                }
+                std::fputc('\n', stderr);
+            }
+        }
+        bool encode(const ClearTarget& action) {
+            end();
+            auto& data = action.view.resource->data();
+            auto texture = device.texture(data, action.view.format);
+            if (!action.encode(command, texture)) {
+                return false;
+            }
+            data.gpuOwned = true;
+            return true;
+        }
+        bool encode(const Barrier&) {
+            end();
+            return true;
+        }
+        bool encode(const QueryWrite& action) {
+            end();
+            auto dest = device.slice(action.destination->data(), action.offset, action.length);
+            if (!dest.buffer) {
+                return false;
+            }
+            // Match list.rs::resolve_queries. Guest visibility estimates are never telemetry.
+            return device.dependencies_.encode(
+                command, {}, [dest, type = action.type, length = action.length] {
+                    auto* bytes = static_cast<uint8_t*>(dest.buffer.contents) + dest.offset;
+                    uint64_t value = type == 0 ? 1u << 20 : type == 1 ? 1u : 0u;
+                    for (size_t i = 0; i < length; i += 8) {
+                        if (type == 2) {
+                            value = now();
+                        }
+                        std::memcpy(bytes + i, &value, sizeof(value));
+                    }
+                    return true;
+                });
+        }
+        bool encode(const MemoryPoint& point) {
+            end();
+            return device.dependencies_.encode(command, point);
+        }
+        bool list(ListRecord& list) {
+            std::scoped_lock lock(list.lock);
+            if (!list.closed || list.invalidCommands) {
+                return false;
+            }
+            for (auto& op : list.operations) {
+                if (!std::visit([&](auto& item) { return encode(item); }, op)) {
+                    return false;
+                }
+            }
+            end();
+            return true;
+        }
+    };
+    void runLists(Object* queue, std::span<Object* const> lists, uint64_t token) {
+        std::scoped_lock lock(queue->data().lock);
+        auto frame = token ? token : frame_.load();
+        Interval encode(events_.get(), Stage::encoding, frame);
+        auto command = [queue->data().queue commandBuffer];
+        if (!command) {
+            removed_ = true;
+            return;
+        }
+        Encoder encoder{*this, command};
+        for (auto* obj : lists) {
+            auto list = keep(obj);
+            if (!list || (obj->methods != lists_.data() && obj->methods != newLists_.data()) ||
+                !encoder.list(recording(obj))) {
+                encoder.end();
+                removed_ = true;
+                if (host_.diagnostic()) {
+                    std::fprintf(stderr, "Metal guest list encoding failed\n");
+                    host_.requestExit(removed);
+                }
+                return;
+            }
+        }
+        encode.end();
+        Interval submit(events_.get(), Stage::submission, frame);
+        if (events_ && encoder.drawCount) {
+            draws_.fetch_add(encoder.drawCount, std::memory_order_relaxed);
+        }
+        track(command, frame);
+        auto group = callbacks_;
+        dispatch_group_enter(group);
+        [command addCompletedHandler:^(id<MTLCommandBuffer> work) {
+            if (work.status != MTLCommandBufferStatusCompleted || dependencies_.failed()) {
+                removed_ = true;
+            }
+            dispatch_group_leave(group);
+        }];
+        [command commit];
+    }
+    static void executeX(Object* queue, uint32_t count, Object* const* lists, uint64_t token,
+                         uint32_t) {
+        if (count > 65536 || (count && !lists)) {
+            queue->data().device->removed_ = true;
+            return;
+        }
+        @autoreleasepool {
+            queue->data().device->runLists(queue, {lists, count}, token);
+        }
+    }
+    struct Plane {
+        uint64_t token;
+        uint32_t count;
+        Object* const* resources;
+    };
+    template <typename T> static bool readGuest(uint64_t at, T& out) {
+        mach_vm_size_t size = 0;
+        return mach_vm_read_overwrite(mach_task_self(), at, sizeof(T),
+                                      reinterpret_cast<mach_vm_address_t>(&out),
+                                      &size) == KERN_SUCCESS &&
+               size == sizeof(T);
+    }
+    using Planes = std::vector<id<MTLTexture>>;
+    bool findPlane(uint64_t addr, uint64_t token, Planes& found) {
+        Plane plane{};
+        Object* resource = nullptr;
+        if (!readGuest(addr, plane) || plane.token != token || !plane.count || plane.count > 16 ||
+            !readGuest(reinterpret_cast<uint64_t>(plane.resources), resource)) {
+            return false;
+        }
+        auto obj = keep(resource);
+        if (!obj || obj->methods != resources_.data()) {
+            return false;
+        }
+        auto& p = obj->data();
+        std::scoped_lock lock(p.lock);
+        if (!p.texture) {
+            return false;
+        }
+        found.push_back(p.texture);
+        return true;
+    }
+    Planes gather(uint32_t count, const Plane* plane) {
+        auto addr = reinterpret_cast<uint64_t>(plane);
+        Planes result;
+        if (!findPlane(addr, plane->token, result) || count == 1) {
+            return result;
+        }
+        uint64_t stride = 24;
+        while (stride <= 256 && !findPlane(addr + stride, plane->token, result)) {
+            stride += 8;
+        }
+        for (uint64_t i = 2; i < count && stride <= 256; ++i) {
+            if (!findPlane(addr + i * stride, plane->token, result)) {
+                break;
+            }
+        }
+        return result;
+    }
+    // Opt-in diagnostic only. Sample 16 scanlines in the submitting command
+    // and inspect them on completion, never on a guest or presentation thread.
+    static void inspectPlane(id<MTLCommandBuffer> command, id<MTLTexture> tex, uint64_t frame,
+                             unsigned index) {
+        if (!tex || tex.framebufferOnly || tex.sampleCount != 1) {
+            return;
+        }
+        auto bytes = tex.pixelFormat == MTLPixelFormatRGBA16Float ? 8u : 4u;
+        if (bytes == 4 && tex.pixelFormat != MTLPixelFormatRGBA8Unorm &&
+            tex.pixelFormat != MTLPixelFormatBGRA8Unorm &&
+            tex.pixelFormat != MTLPixelFormatBGRA8Unorm_sRGB &&
+            tex.pixelFormat != MTLPixelFormatRGBA8Unorm_sRGB) {
+            return;
+        }
+        auto pitch = (tex.width * bytes + 255) & ~size_t(255);
+        auto rows = [command.device newBufferWithLength:pitch * 16
+                                                options:MTLResourceStorageModeShared];
+        if (!rows) {
+            return;
+        }
+        auto copy = [command blitCommandEncoder];
+        for (size_t n = 0; n < 16; n++) {
+            auto origin = MTLOriginMake(0, (2 * n + 1) * tex.height / 32, 0);
+            [copy copyFromTexture:tex
+                             sourceSlice:0
+                             sourceLevel:0
+                            sourceOrigin:origin
+                              sourceSize:MTLSizeMake(tex.width, 1, 1)
+                                toBuffer:rows
+                       destinationOffset:n * pitch
+                  destinationBytesPerRow:pitch
+                destinationBytesPerImage:pitch];
+        }
+        [copy endEncoding];
+        auto w = tex.width;
+        [command addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                return;
+            }
+            const auto* src = static_cast<const uint8_t*>(rows.contents);
+            size_t rgb = 0, alpha = 0;
+            for (size_t y = 0; y < 16; y++) {
+                for (size_t x = 0; x < w; x += 8) {
+                    uint64_t word = 0;
+                    std::memcpy(&word, src + pitch * y + bytes * x, bytes);
+                    auto shift = bytes * 6;
+                    rgb += (word & ((1ull << shift) - 1)) != 0;
+                    alpha += (word >> shift) != 0;
+                }
+            }
+            std::fprintf(stderr, "plane sample frame=%llu index=%u rgb=%zu alpha=%zu width=%zu\n",
+                         (unsigned long long)frame, index, rgb, alpha, size_t(w));
+        }];
+    }
+    void inspectPlanes(id<MTLCommandBuffer> command, const Planes& planes, uint64_t frame) {
+        if (!host_.diagnostic() || frame % 128 || !std::getenv("MARTINI_INSPECT_PLANES")) {
+            return;
+        }
+        unsigned n = 0;
+        for (auto plane : planes) {
+            inspectPlane(command, plane, frame, n++);
+        }
+        inspectPlane(command, presenter_->offscreen(), frame, n);
+    }
+    uint32_t presentPlanes(Object* queue, uint32_t count, const Plane* plane) {
+        std::scoped_lock lock(queue->data().lock);
+        if (presenter_->closed()) {
+            host_.requestExit(0);
+            return removed;
+        }
+        auto planes = gather(count, plane);
+        if (host_.diagnostic()) {
+            std::fprintf(stderr, "Metal present planes=%zu/%u\n", planes.size(), count);
+        }
+        if (planes.size() != count) {
+            return invalid;
+        }
+        auto frame = plane->token ? plane->token : frame_.load();
+        std::shared_ptr<Interval> first;
+        if (events_ && initial_.exchange(false)) {
+            first = std::make_shared<Interval>(events_.get(), Stage::firstFrame, frame);
+        }
+        Interval presentation(events_.get(), Stage::presentation, frame);
+        auto command = [queue->data().queue commandBuffer];
+        id<CAMetalDrawable> drawable = nil;
+        if (!command || !presenter_->compose(command, planes, drawable, events_.get(), frame)) {
+            return fail;
+        }
+        inspectPlanes(command, planes, frame);
+        auto seq = ++command_;
+        if (events_) {
+            trackCompletion(events_, command, drawable, frame, callbacks_, seq);
+            events_->push({Event::submitted, frame, now(), 0, 0, events_->takeUploads(),
+                           Stage::submission, true, seq,
+                           draws_.exchange(0, std::memory_order_relaxed),
+                           uint32_t(planes.front().width), uint32_t(planes.front().height)});
+        }
+        if (drawable) {
+            [command presentDrawable:drawable];
+        }
+        auto group = callbacks_;
+        dispatch_group_enter(group);
+
+        [command addCompletedHandler:^(id<MTLCommandBuffer> work) {
+            if (work.status != MTLCommandBufferStatusCompleted) {
+                removed_ = true;
+            }
+            if (first) {
+                first->end();
+            }
+            dispatch_group_leave(group);
+        }];
+        [command commit];
+        return 0;
+    }
+    static uint32_t present(Object* queue, uint32_t count, const Plane* plane, uint64_t) {
+        if (!plane || !count || count > 4) {
+            return invalid;
+        }
+        @autoreleasepool {
+            return queue->data().device->presentPlanes(queue, count, plane);
+        }
+    }
+    struct PageRange {
+        uint32_t kind, first, count;
+    };
+    struct PageBatch {
+        uint64_t destination;
+        uint32_t count;
+        const PageRange* ranges;
+    };
+    static_assert(sizeof(PageRange) == 12 && sizeof(PageBatch) == 24);
+    struct MappingPlan {
+        uint64_t base, pages;
+        std::vector<Host::PageRun> runs;
+        static constexpr uint64_t page = 65536;
+        bool append(uint64_t at, PageRange range) {
+            auto [kind, first, count] = range;
+            if (!count || kind == 3) {
+                return true;
+            }
+            if (kind > 3 || runs.size() > 1048576) {
+                return false;
+            }
+            if (kind < 2 && uint64_t(first) + (kind == 1 ? 1 : count) > pages) {
+                return false;
+            }
+            auto source = base + first * page;
+            if (kind == 1) {
+                if (count > 1048576) {
+                    return false;
+                }
+                for (unsigned n = 0; n < count; ++n) {
+                    runs.push_back({at + n * page, source, page});
+                }
+            } else {
+                runs.push_back({at, kind == 0 ? source : 0, page * count});
+            }
+            return true;
+        }
+        bool batch(const PageBatch& batch) {
+            auto at = batch.destination;
+            if (batch.count > 1048576 || (!batch.ranges && batch.count) || at % page) {
+                return false;
+            }
+            for (auto range : std::span(batch.ranges, batch.count)) {
+                if (at > UINT64_MAX - range.count * page || !append(at, range)) {
+                    return false;
+                }
+                at += range.count * page;
+            }
+            return true;
+        }
+    };
+    bool submitMappings(Object* queue, std::vector<Host::PageRun> runs) {
+        std::scoped_lock lock(queue->data().lock);
+        auto command = [queue->data().queue commandBuffer];
+        auto update = [this, plan = std::move(runs)] {
+            if (host_.mapPool(plan)) {
+                return true;
+            }
+            removed_ = true;
+            if (host_.diagnostic()) {
+                std::fprintf(stderr, "Metal guest page mapping failed: %zu runs\n", plan.size());
+                host_.requestExit(removed);
+            }
+            return false;
+        };
+        if (!command || !dependencies_.encode(command, {}, std::move(update))) {
+            return false;
+        }
+        track(command, frame_.load());
+        auto group = callbacks_;
+        dispatch_group_enter(group);
+        [command addCompletedHandler:^(id<MTLCommandBuffer> work) {
+            if (work.status != MTLCommandBufferStatusCompleted) {
+                removed_ = true;
+            }
+            dispatch_group_leave(group);
+        }];
+        [command commit];
+        return true;
+    }
+    static uint32_t mapPages(Object* q, uint32_t count, const PageBatch* batches, uint64_t pool,
+                             uint32_t pages, uint32_t) {
+        if (count > 1048576 || (!batches && count) ||
+            pool > UINT64_MAX - pages * MappingPlan::page) {
+            return invalid;
+        }
+        MappingPlan plan{pool, pages, {}};
+        for (auto& batch : std::span(batches, count)) {
+            if (!plan.batch(batch)) {
+                return invalid;
+            }
+        }
+        if (plan.runs.empty()) {
+            return 0;
+        }
+        @autoreleasepool {
+            return q->data().device->submitMappings(q, std::move(plan.runs)) ? 0 : fail;
+        }
+    }
+    void bindQueue(std::span<uint64_t> slots, size_t offset) {
+        slots[10] = host_.method(
+            "iwi>v",
+            +[](Object* q, uint32_t n, Object* const* lists) { executeX(q, n, lists, 0, 0); });
+        slots[11] = slots[12] = slots[13] = host_.method("i>v", +[](Object*) {});
+        slots[29 + offset] = host_.method("iwiiww>w", mapPages);
+        slots[30 + offset] = host_.method("iwii>w", present);
+        slots[33 + offset] = host_.method("iwiiw>v", executeX);
+        slots[14 + offset] = host_.method(
+            "iii>w", +[](Object* q, Object* f, uint64_t v) { return queueEvent(q, f, v, true); });
+        slots[15 + offset] = host_.method(
+            "iii>w", +[](Object* q, Object* f, uint64_t v) { return queueEvent(q, f, v, false); });
+        slots[16 + offset] = host_.method(
+            "ii>w", +[](Object*, uint64_t* out) -> uint32_t {
+                if (!out) {
+                    return invalid;
+                }
+                *out = 1000000000;
+                return 0;
+            });
+        slots[17 + offset] = host_.method(
+            "iii>w", +[](Object*, uint64_t* gpu, uint64_t* cpu) -> uint32_t {
+                if (!gpu || !cpu) {
+                    return invalid;
+                }
+                *gpu = *cpu = now();
+                return 0;
+            });
+        slots[26 + offset] = host_.method(
+            "ii>i", +[](Object* q, QueueDesc* desc) {
+                if (desc) {
+                    *desc = q->data().desc;
+                }
+                return desc;
+            });
+        slots[32 + offset] = host_.method(
+            "iiiii>w", +[](Object* q, Object* f, uint64_t v, uint64_t, uint64_t) {
+                return queueEvent(q, f, v, true);
+            });
+        host_.requireMethods(slots, "D3D12Queue");
+    }
+    void bindFence() {
+        fences_[8] = host_.method("i>i", +[](Object* obj) { return obj->value.load(); });
+        fences_[9] = host_.method("iii>w", arm);
+        fences_[10] = host_.method("ii>w", signal);
+        fences_[11] = host_.method("i>w", +[](Object* obj) { return obj->data().desc.flags; });
+        fences_[12] = host_.method("i>i", +[](Object* obj) { return &obj->value; });
+        host_.requireMethods(fences_, "D3D12Fence");
+    }
+
+  public:
+    explicit GraphicsDevice(Host& host) : host_(host) {
+        root_.methods = methods_.data();
+        root_.device = this;
+        host_.bind("D3D12XboxCreateDevice", "iiii>w", create);
+        objects();
+        allocatorMethods();
+        frameMethods();
+        pipelineMethods();
+        signatureMethods();
+        memoryMethods();
+        resourceMethods();
+        descriptorMethods();
+        viewMethods();
+        bindFence();
+        bindQueue(queues_, 0);
+        bindQueue(newQueues_, 2);
+        methods_[7] = host_.method("i>w", +[](Object*) { return 1u; });
+        methods_[8] = host_.method("iiii>w", makeQueue);
+        methods_[13] = host_.method("iwiw>w", featureSupport);
+        methods_[69] = host_.method("i>v", +[](Object*) {});
+        methods_[26] = host_.method("iiww>i", heapProperties);
+        methods_[36] = host_.method("iiwii>w", makeFence);
+        methods_[37] = host_.method(
+            "i>w", +[](Object* obj) { return obj->data().device->removed_ ? removed : 0; });
+        methods_[48] = host_.method("iiii>w", makeQueueX);
+        host_.requireMethods(methods_, "D3D12Device");
+    }
+    void setDisplay(std::shared_ptr<PresentPlanes> presenter) {
+        presenter_ = std::move(presenter);
+    }
+    void inputBoundary(bool start) {
+        if (events_) {
+            events_->push({start ? Event::routeStart : Event::routeEnd, frame_.load(), now()});
+        }
+    }
+    void setTelemetry(std::shared_ptr<Events> events) {
+        events_ = std::move(events);
+    }
+    void diagnosticReadback() {
+        auto dest = std::getenv("MARTINI_FINAL_FRAME");
+        auto texture = presenter_->offscreen();
+        if (!dest || !texture || !host_.diagnostic()) {
+            return;
+        }
+        auto w = texture.width, h = texture.height;
+        auto pitch = (w * 4 + 255) & ~size_t(255);
+        auto bytes = [metal_ newBufferWithLength:pitch * h options:MTLResourceStorageModeShared];
+        if (!bytes) {
+            return;
+        }
+        auto queue = [metal_ newCommandQueue];
+        auto cmd = [queue commandBuffer];
+        auto blit = [cmd blitCommandEncoder];
+        if (!blit) {
+            return;
+        }
+        [blit copyFromTexture:texture
+                         sourceSlice:0
+                         sourceLevel:0
+                        sourceOrigin:MTLOriginMake(0, 0, 0)
+                          sourceSize:MTLSizeMake(w, h, 1)
+                            toBuffer:bytes
+                   destinationOffset:0
+              destinationBytesPerRow:pitch
+            destinationBytesPerImage:pitch * h];
+        [blit endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status != MTLCommandBufferStatusCompleted) {
+            return;
+        }
+        std::vector<uint8_t> rgb(3 * w);
+        auto* file = std::fopen(dest, "wbx");
+        if (!file) {
+            return;
+        }
+        std::fprintf(file, "P6\n%zu %zu\n255\n", size_t(w), size_t(h));
+        for (size_t y = 0; y < h; ++y) {
+            auto* src = static_cast<uint8_t*>(bytes.contents) + pitch * y;
+            for (size_t x = 0; x < w; ++x) {
+                rgb[3 * x] = src[x * 4 + 2];
+                rgb[3 * x + 1] = src[x * 4 + 1];
+                rgb[3 * x + 2] = src[x * 4];
+            }
+            if (std::fwrite(rgb.data(), 1, rgb.size(), file) != rgb.size()) {
+                break;
+            }
+        }
+        std::fclose(file);
+    }
+    void interrupt() {
+        shutdown_.request_stop();
+    }
+    void finish() {
+        interrupt();
+        dependencies_.finish();
+        dispatch_group_wait(callbacks_, DISPATCH_TIME_FOREVER);
+        diagnosticReadback();
+    }
+};
+void Host::setDisplay(std::shared_ptr<PresentPlanes> presenter) {
+    graphics_->setDisplay(std::move(presenter));
+}
+void Host::inputBoundary(bool start) {
+    graphics_->inputBoundary(start);
+}
+void Host::setTelemetry(std::shared_ptr<Events> events) {
+    graphics_->setTelemetry(std::move(events));
+}
+void Host::interruptGraphics() {
+    graphics_->interrupt();
+}
+void Host::finishGraphics() {
+    graphics_->finish();
+}
+std::shared_ptr<GraphicsDevice> bindGraphics(Host& host) {
+    return std::make_shared<GraphicsDevice>(host);
+}
+} // namespace martini::xbox

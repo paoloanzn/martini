@@ -1,0 +1,708 @@
+#include "xbox_host/import_dispatch.hpp"
+#include "xbox_host/thread_environment.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <cstdlib>
+#include <ctime>
+#include <set>
+#include <thread>
+#include <unistd.h>
+
+namespace martini::xbox {
+namespace {
+struct SystemTime {
+    uint16_t year, month, weekday, day, hour, minute, second, millisecond;
+};
+void fileTime(uint64_t* out) {
+    using namespace std::chrono;
+    auto ns = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
+    *out = 116444736000000000ULL + ns / 100;
+}
+void calendar(SystemTime* out, bool local) {
+    using namespace std::chrono;
+    auto now = system_clock::now();
+    auto second = floor<seconds>(now);
+    auto time = system_clock::to_time_t(second);
+    tm fields{};
+    if (local) {
+        localtime_r(&time, &fields);
+    } else {
+        gmtime_r(&time, &fields);
+    }
+    *out = {uint16_t(fields.tm_year + 1900),
+            uint16_t(fields.tm_mon + 1),
+            uint16_t(fields.tm_wday),
+            uint16_t(fields.tm_mday),
+            uint16_t(fields.tm_hour),
+            uint16_t(fields.tm_min),
+            uint16_t(fields.tm_sec),
+            uint16_t(duration_cast<milliseconds>(now - second).count())};
+}
+constexpr uint64_t ticksPerSecond = 10000000;
+constexpr auto epoch = std::chrono::sys_days(std::chrono::January / 1 / 1601);
+uint32_t invalidTime() {
+    ThreadEnvironment::setError(87);
+    return 0;
+}
+uint32_t toFileTime(const SystemTime* in, uint64_t* out) {
+    using namespace std::chrono;
+    if (!in || !out || in->year < 1601 || in->year > 30827 || in->hour >= 24 || in->minute >= 60 ||
+        in->second >= 60 || in->millisecond >= 1000) {
+        return invalidTime();
+    }
+    year_month_day date{year(in->year), month(in->month), day(in->day)};
+    if (!date.ok()) {
+        return invalidTime();
+    }
+    auto delta = sys_days(date) - epoch + hours(in->hour) + minutes(in->minute) +
+                 seconds(in->second) + milliseconds(in->millisecond);
+    *out = delta.count() * 10000;
+    return 1;
+}
+uint32_t fromFileTime(const uint64_t* in, SystemTime* out) {
+    using namespace std::chrono;
+    if (!in || !out || *in > INT64_MAX) {
+        return invalidTime();
+    }
+    auto value = epoch + milliseconds(*in / 10000);
+    auto date = floor<days>(value);
+    year_month_day fields(date);
+    hh_mm_ss clock(value - date);
+    *out = {uint16_t(int(fields.year())),         uint16_t(unsigned(fields.month())),
+            uint16_t(weekday(date).c_encoding()), uint16_t(unsigned(fields.day())),
+            uint16_t(clock.hours().count()),      uint16_t(clock.minutes().count()),
+            uint16_t(clock.seconds().count()),    uint16_t(clock.subseconds().count())};
+    return 1;
+}
+uint32_t offsetTime(const uint64_t* in, uint64_t* out, bool local) {
+    if (!in || !out || *in > INT64_MAX) {
+        return invalidTime();
+    }
+    constexpr int64_t unixSeconds = 11644473600;
+    time_t when = int64_t(*in / ticksPerSecond) - unixSeconds;
+    tm fields{};
+    if (local) {
+        if (!localtime_r(&when, &fields)) {
+            return invalidTime();
+        }
+        when += fields.tm_gmtoff;
+    } else {
+        if (!gmtime_r(&when, &fields)) {
+            return invalidTime();
+        }
+        fields.tm_isdst = -1;
+        when = mktime(&fields);
+    }
+    if (when < -unixSeconds) {
+        return invalidTime();
+    }
+    *out = (when + unixSeconds) * ticksPerSecond + *in % ticksPerSecond;
+    return 1;
+}
+void bindDates(Host& host) {
+    host.bind("SystemTimeToFileTime", "ii>w", toFileTime);
+    host.bind("FileTimeToSystemTime", "ii>w", fromFileTime);
+    host.bind(
+        "FileTimeToLocalFileTime", "ii>w",
+        +[](const uint64_t* in, uint64_t* out) { return offsetTime(in, out, true); });
+    host.bind(
+        "LocalFileTimeToFileTime", "ii>w",
+        +[](const uint64_t* in, uint64_t* out) { return offsetTime(in, out, false); });
+}
+uint32_t cpuFeature(unsigned feature) {
+    constexpr std::array supported = {6u,  8u,  10u, 12u, 13u, 14u, 17u,
+                                      28u, 36u, 37u, 38u, 39u, 40u};
+    return std::ranges::binary_search(supported, feature);
+}
+// Windows startup calls an array of guest addresses, not host function pointers.
+int runInitializers(const uint64_t* first, const uint64_t* end, bool checkStatus) {
+    auto& host = ThreadEnvironment::currentHost();
+    for (auto at = first; at < end; ++at) {
+        if (!*at) {
+            continue;
+        }
+        auto value = host.invokeAddress(*at);
+        if (!value) {
+            return -1;
+        }
+        if (checkStatus && uint32_t(value->r[0])) {
+            return int32_t(value->r[0]);
+        }
+    }
+    return 0;
+}
+struct ExitTable {
+    uint64_t* first;
+    uint64_t* last;
+    uint64_t* end;
+};
+int reset(ExitTable* table) {
+    if (!table) {
+        return -1;
+    }
+    *table = {};
+    return 0;
+}
+int append(ExitTable* table, uint64_t callback) {
+    if (!table) {
+        return -1;
+    }
+    if (table->last == table->end) {
+        auto count = table->first ? size_t(table->end - table->first) : 0;
+        if (count > SIZE_MAX / 16) {
+            return -1;
+        }
+        size_t capacity = std::max(size_t(16), count * 2);
+        auto* next = static_cast<uint64_t*>(std::realloc(table->first, capacity * 8));
+        if (!next) {
+            return -1;
+        }
+        *table = {next, next + count, next + capacity};
+    }
+    *table->last++ = callback;
+    return 0;
+}
+int execute(ExitTable* table) {
+    if (!table) {
+        return -1;
+    }
+    auto& host = ThreadEnvironment::currentHost();
+    while (table->last != table->first) {
+        auto callback = *--table->last;
+        if (callback && !host.invokeAddress(callback)) {
+            return -1;
+        }
+    }
+    std::free(table->first);
+    return reset(table);
+}
+unsigned cpuCount() {
+    return std::clamp(std::thread::hardware_concurrency(), 1u, 64u);
+}
+using Topology = std::vector<uint8_t>;
+uint64_t record(Topology& result, unsigned type, unsigned size) {
+    auto old = result.size();
+    result.resize(old + size);
+    auto at = reinterpret_cast<uint64_t>(result.data() + old);
+    guest_store(at, 32, type);
+    guest_store(at + 4, 32, size);
+    return at;
+}
+void processor(Topology& result, unsigned type, uint64_t mask) {
+    auto at = record(result, type, 48);
+    guest_store(at + 30, 16, 1);
+    guest_store(at + 32, 64, mask);
+}
+void group(Topology& result, unsigned count, uint64_t mask) {
+    auto at = record(result, 4, 80);
+    guest_store(at + 8, 16, 1);
+    guest_store(at + 10, 16, 1);
+    guest_store(at + 32, 8, count);
+    guest_store(at + 33, 8, count);
+    guest_store(at + 72, 64, mask);
+}
+uint32_t sendTopology(const Topology& result, void* out, uint32_t* length) {
+    if (!length || result.empty()) {
+        ThreadEnvironment::setError(87);
+        return 0;
+    }
+    auto capacity = *length;
+    *length = uint32_t(result.size());
+    if (!out || capacity < result.size()) {
+        ThreadEnvironment::setError(122);
+        return 0;
+    }
+    std::memcpy(out, result.data(), result.size());
+    return 1;
+}
+uint32_t logical(void* out, uint32_t* length) {
+    unsigned n = cpuCount();
+    Topology data((n + 1) * 32);
+    auto p = reinterpret_cast<uint64_t>(data.data());
+    for (unsigned i = 0; i < n; ++i) {
+        guest_store(p + 32 * i, 64, 1ULL << i);
+    }
+    guest_store(p + 32 * n, 64, UINT64_MAX >> (64 - n));
+    guest_store(p + 32 * n + 8, 32, 3);
+    return sendTopology(data, out, length);
+}
+uint32_t logicalEx(unsigned relation, void* out, uint32_t* length) {
+    auto n = cpuCount();
+    uint64_t mask = UINT64_MAX >> (64 - n);
+    Topology data;
+    auto include = [&](unsigned type) { return relation == type || relation == 0xffff; };
+    if (include(0)) {
+        for (unsigned i = 0; i < n; i++) {
+            processor(data, 0, 1ULL << i);
+        }
+    }
+    if (include(1)) {
+        processor(data, 1, mask);
+    }
+    if (include(3)) {
+        processor(data, 3, mask);
+    }
+    if (include(4)) {
+        group(data, n, mask);
+    }
+    return sendTopology(data, out, length);
+}
+void systemInfo(void* dest) {
+    struct Info {
+        uint32_t arch, page;
+        uint64_t min, max, mask;
+        uint32_t cpus, type, granularity, level;
+    };
+    static_assert(sizeof(Info) == 48);
+    auto count = std::clamp(std::thread::hardware_concurrency(), 1u, 64u);
+    Info info{9, 4096, 65536, 0x7ffffffeffff, UINT64_MAX >> (64 - count), count, 8664, 65536, 0x17};
+    std::memcpy(dest, &info, sizeof info);
+}
+void stop(uint32_t status) {
+    ThreadEnvironment::currentHost().requestExit(status);
+}
+uint32_t terminateProcess(uint64_t process, uint32_t status) {
+    if (process != UINT64_MAX) {
+        ThreadEnvironment::setError(6);
+        return 0;
+    }
+    stop(status);
+    return 1;
+}
+uint32_t debugger() {
+    // BeingDebugged is the guest's PEB flag, not the state of the macOS host.
+    return guest_load(guest_load(Binding::caller().gs + 0x60, 64) + 2, 8) != 0;
+}
+// The guest gets a read-only console registry, never the host's preferences.
+constexpr uint64_t machine = 0xffffffff80000002ULL, oem = 0x79000001;
+bool named(const char16_t* text, std::u16string_view expected) {
+    if (!text) {
+        return false;
+    }
+    auto upper = [](char16_t ch) { return ch >= u'a' && ch <= u'z' ? ch - 32 : int(ch); };
+    return std::ranges::equal(std::u16string_view(text), expected, {}, upper, upper);
+}
+int openKey(uint64_t parent, const char16_t* sub, uint64_t* out) {
+    if (parent != machine || !out ||
+        !named(sub, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM")) {
+        return 2;
+    }
+    *out = oem;
+    return 0;
+}
+int queryValue(uint64_t key, const char16_t* name, uint64_t, uint32_t* type, void* value,
+               uint32_t* length) {
+    if (key != oem || !named(name, u"ConsoleMode")) {
+        return 2;
+    }
+    if (type) {
+        *type = 4;
+    }
+    if (!length) {
+        return 0;
+    }
+    uint32_t capacity = *length;
+    *length = 4;
+    if (!value) {
+        return 0;
+    }
+    if (capacity < 4) {
+        return 234;
+    }
+    constexpr uint32_t seriesS = 0x60;
+    std::memcpy(value, &seriesS, 4);
+    return 0;
+}
+void bindRegistry(Host& host) {
+    host.bind("RegOpenKeyW", "iii>w", openKey);
+    host.bind(
+        "RegOpenKeyExW", "iiwwi>w",
+        +[](uint64_t parent, const char16_t* sub, unsigned, unsigned, uint64_t* out) {
+            return openKey(parent, sub, out);
+        });
+    host.bind("RegQueryValueExW", "iiiiii>w", queryValue);
+    host.bind(
+        "RegCloseKey", "i>w", +[](uint64_t key) { return key == oem || key == machine ? 0 : 6; });
+}
+void bindTermination(Host& host) {
+    host.bind("GetLogicalProcessorInformationEx", "wii>w", logicalEx);
+    host.bind("GetLogicalProcessorInformation", "ii>w", logical);
+    host.bind("GetNativeSystemInfo", "i>v", systemInfo);
+    host.bind("GetSystemInfo", "i>v", systemInfo);
+    host.bind("IsDebuggerPresent", ">w", debugger);
+    host.bind("TerminateProcess", "iw>w", terminateProcess);
+    host.bind("ExitProcess", "w>v", stop);
+    host.bind("_exit", "w>v", stop);
+    host.bind("abort", ">v", +[] { stop(3); });
+}
+// x64 SLIST_HEADER stores depth in the low word and a sequence above it;
+// the upper quadword holds the 16-byte-aligned head. Use one transaction for
+// the header and the link so a concurrently removed entry cannot be freed
+// while another caller is reading its successor.
+struct alignas(16) Header {
+    uint64_t stamp, head;
+};
+std::mutex lists;
+uint64_t push(Header* h, uint64_t node) {
+    std::scoped_lock guard(lists);
+    auto previous = h->head & ~15ULL;
+    guest_store(node, 64, previous);
+    h->head = node;
+    h->stamp = ((h->stamp + 65536) & ~65535ULL) | uint16_t(h->stamp + 1);
+    return previous;
+}
+uint64_t pop(Header* h) {
+    std::scoped_lock guard(lists);
+    auto node = h->head & ~15ULL;
+    if (node) {
+        h->head = guest_load(node, 64);
+        h->stamp = (h->stamp & ~65535ULL) | uint16_t(h->stamp - 1);
+    }
+    return node;
+}
+uint64_t flush(Header* h) {
+    std::scoped_lock guard(lists);
+    auto first = h->head & ~15ULL;
+    h->head = 0;
+    h->stamp &= ~65535ULL;
+    return first;
+}
+uint16_t depth(Header* h) {
+    std::scoped_lock guard(lists);
+    return uint16_t(h->stamp);
+}
+void bindClock(Host& host) {
+    bindRegistry(host);
+    bindDates(host);
+    host.bind("GetSystemTimeAsFileTime", "i>v", fileTime);
+    host.bind("GetSystemTimePreciseAsFileTime", "i>v", fileTime);
+    host.bind("GetSystemTime", "i>v", +[](SystemTime* out) { calendar(out, false); });
+    host.bind("GetLocalTime", "i>v", +[](SystemTime* out) { calendar(out, true); });
+    host.bind("IsProcessorFeaturePresent", "w>w", cpuFeature);
+    host.bind("InterlockedPushEntrySList", "ii>i", push);
+    host.bind("InterlockedPopEntrySList", "i>i", pop);
+    host.bind("InterlockedFlushSList", "i>i", flush);
+    host.bind("QueryDepthSList", "i>h", depth);
+    host.bind("InitializeSListHead", "i>v", +[](void* out) { std::memset(out, 0, 16); });
+    host.bind(
+        "GetStartupInfoW", "i>v", +[](uint32_t* info) {
+            std::memset(info, 0, 104);
+            *info = 104;
+        });
+    host.bind(
+        "GetProcessId", "i>w", +[](uint64_t id) {
+            if (id != UINT64_MAX) {
+                ThreadEnvironment::setError(6);
+                return 0u;
+            }
+            return uint32_t(getpid());
+        });
+    host.bind("GetCurrentProcess", ">i", +[]() { return UINT64_MAX; });
+    host.bind("GetCurrentThread", ">i", +[]() { return UINT64_MAX - 1; });
+}
+} // namespace
+void captureExceptionContext(void* out);
+class ProcessStartup {
+    ExitTable pending_{}, quick_{};
+    std::atomic<uint64_t> threadExit_{};
+    std::recursive_mutex lock_;
+    std::atomic<uint64_t> invalid_{}, pure_{}, math_{}, unhandled_{};
+    std::atomic<uint64_t> newHandler_{}, terminate_{};
+    uint64_t cookie_ = uint64_t(arc4random()) << 32 | arc4random();
+    static ProcessStartup& current() {
+        return *ThreadEnvironment::currentHost().startup;
+    }
+    static int record(uint64_t callback, bool quick) {
+        auto& self = current();
+        std::scoped_lock guard(self.lock_);
+        return append(quick ? &self.quick_ : &self.pending_, callback);
+    }
+    static void finish() {
+        auto& self = current();
+        std::scoped_lock guard(self.lock_);
+        if (auto tls = self.threadExit_.exchange(0)) {
+            auto& host = ThreadEnvironment::currentHost();
+            // The executable TLS destructor receives DLL_PROCESS_DETACH.
+            if (!host.invokeAddress(tls, std::array<uint64_t, 3>{0, 0, 0})) {
+                host.requestExit(0xc0000142);
+                return;
+            }
+        }
+        execute(&self.pending_);
+    }
+
+    struct Handler {
+        uint64_t token, address;
+    };
+    std::vector<Handler> handlers_;
+    uint64_t nextHandler_ = 0x71000000;
+    static uint64_t installHandler(uint32_t first, uint64_t address) {
+        if (!address) {
+            return 0;
+        }
+        auto& self = current();
+        std::scoped_lock lock(self.lock_);
+        Handler handler{self.nextHandler_++, address};
+        auto& h = self.handlers_;
+        h.insert(first ? h.begin() : h.end(), handler);
+        return handler.token;
+    }
+    static uint32_t removeHandler(uint64_t token) {
+        auto& self = current();
+        std::scoped_lock lock(self.lock_);
+        return std::erase_if(self.handlers_, [&](Handler item) { return item.token == token; });
+    }
+    static bool dispatchHandlers(uint64_t info) {
+        auto& self = current();
+        std::vector<Handler> handlers;
+        {
+            std::scoped_lock lock(self.lock_);
+            handlers = self.handlers_;
+        }
+        auto& host = ThreadEnvironment::currentHost();
+        for (auto& h : handlers) {
+            auto result = host.invokeAddress(h.address, std::array{info});
+            if (result && uint32_t(result->r[0]) == UINT32_MAX) {
+                return true;
+            }
+        }
+        return filter(info) == UINT32_MAX;
+    }
+    struct ExceptionRecord {
+        uint32_t code, flags;
+        uint64_t parent, address;
+        uint32_t count, padding;
+        uint64_t values[15];
+    };
+    static_assert(sizeof(ExceptionRecord) == 152);
+    static void raise(uint32_t code, uint32_t flags, uint32_t count, const uint64_t* values) {
+        alignas(16) std::array<uint64_t, 154> context{};
+        captureExceptionContext(context.data());
+        ExceptionRecord record{code, flags & 1, 0, context[31], values ? std::min(count, 15u) : 0,
+                               0,    {}};
+        if (record.count) {
+            std::copy_n(values, record.count, record.values);
+        }
+        uint64_t info[] = {reinterpret_cast<uint64_t>(&record),
+                           reinterpret_cast<uint64_t>(context.data())};
+        if (!dispatchHandlers(reinterpret_cast<uint64_t>(info))) {
+            stop(code);
+            return;
+        }
+        if (record.flags & 1) {
+            stop(0xc0000025);
+            return;
+        }
+        auto& cpu = Binding::caller();
+        if (context[31] != record.address || context[19] != cpu.r[4] + 8) {
+            stop(0xc0000028);
+            return;
+        }
+        std::memcpy(cpu.r, context.data() + 15, sizeof cpu.r);
+        cpu.r[4] -= 8;
+        std::memcpy(cpu.x, context.data() + 52, sizeof cpu.x);
+    }
+    static uint32_t filter(uint64_t info) {
+        auto callback = current().unhandled_.load();
+        if (!callback) {
+            return 0;
+        }
+        auto result = ThreadEnvironment::currentHost().invokeAddress(callback, std::array{info});
+        return result ? uint32_t(result->r[0]) : 0;
+    }
+    static int newHandler(uint64_t size) {
+        auto callback = current().newHandler_.load();
+        if (!callback) {
+            return 0;
+        }
+        auto result = ThreadEnvironment::currentHost().invokeAddress(callback, std::array{size});
+        return result && uint32_t(result->r[0]) != 0;
+    }
+    static void terminate() {
+        auto callback = current().terminate_.load();
+        if (callback) {
+            ThreadEnvironment::currentHost().invokeAddress(callback);
+        }
+        stop(3);
+    }
+    static void invalid() {
+        auto callback = current().invalid_.load();
+        if (!callback) {
+            stop(0xc0000417);
+            return;
+        }
+        if (!ThreadEnvironment::currentHost().invokeAddress(callback, std::array<uint64_t, 5>{})) {
+            stop(0xc0000417);
+        }
+    }
+    std::set<uint64_t> randomHandles_;
+    uint64_t nextRandom_ = 0x60000000;
+    static uint32_t openRandom(uint64_t* out, const char16_t* algorithm,
+                               const char16_t* implementation, uint32_t flags) {
+        if (!out || !algorithm || flags) {
+            return 0xc000000d;
+        }
+        if (std::u16string_view(algorithm) != u"RNG" ||
+            (implementation &&
+             std::u16string_view(implementation) != u"Microsoft Primitive Provider")) {
+            return 0xc0000225;
+        }
+        auto& self = current();
+        std::scoped_lock lock(self.lock_);
+        *out = self.nextRandom_++;
+        self.randomHandles_.insert(*out);
+        return 0;
+    }
+    static uint32_t randomBytes(uint64_t handle, void* out, uint32_t bytes, uint32_t flags) {
+        if ((!out && bytes) || (flags & ~3u) || (handle && (flags & 2))) {
+            return 0xc000000d;
+        }
+        if (!(flags & 2)) {
+            auto& self = current();
+            std::scoped_lock lock(self.lock_);
+            if (!self.randomHandles_.contains(handle)) {
+                return 0xc0000008;
+            }
+        }
+        if (bytes) {
+            arc4random_buf(out, bytes);
+        }
+        return 0;
+    }
+    static void bindRandom(Host& host) {
+        host.bind("BCryptOpenAlgorithmProvider", "iiiw>w", openRandom);
+        host.bind("BCryptGenRandom", "iiww>w", randomBytes);
+        host.bind(
+            "BCryptCloseAlgorithmProvider", "iw>w", +[](uint64_t handle, uint32_t flags) {
+                if (flags) {
+                    return 0xc000000du;
+                }
+                auto& self = current();
+                std::scoped_lock lock(self.lock_);
+                return self.randomHandles_.erase(handle) ? 0u : 0xc0000008u;
+            });
+    }
+    unsigned mediaReferences_ = 0;
+    static uint32_t unsupportedMedia(uint64_t* out) {
+        if (out) {
+            *out = 0;
+        }
+        return 0xc00d36c4; // MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+    }
+    static void bindMedia(Host& host) {
+        // BareMetalVI's macOS host provides the platform clock but no media
+        // objects. A failed HRESULT lets the guest skip unsupported playback.
+        host.bind(
+            "MFStartup", "ww>w", +[](uint32_t, uint32_t) {
+                auto& self = current();
+                std::scoped_lock lock(self.lock_);
+                ++self.mediaReferences_;
+                return 0u;
+            });
+        host.bind(
+            "MFShutdown", ">w", +[] {
+                auto& self = current();
+                std::scoped_lock lock(self.lock_);
+                if (self.mediaReferences_) {
+                    --self.mediaReferences_;
+                }
+                return 0u;
+            });
+        host.bind(
+            "MFGetSystemTime", ">i", +[] {
+                uint64_t ticks;
+                fileTime(&ticks);
+                return ticks;
+            });
+        host.bind("MFCreateMediaType", "i>w", unsupportedMedia);
+        host.bind("MFCreateSourceResolver", "i>w", unsupportedMedia);
+        host.bind(
+            "MFCreateAttributes", "iw>w",
+            +[](uint64_t* out, uint32_t) { return unsupportedMedia(out); });
+        for (auto name : {"MFCreateSourceReaderFromMediaSource", "MFCreateSourceReaderFromURL",
+                          "MFCreateSourceReaderFromByteStream"}) {
+            host.bind(
+                name, "iii>w",
+                +[](uint64_t, uint64_t, uint64_t* out) { return unsupportedMedia(out); });
+        }
+    }
+    static void bindHandlers(Host& host) {
+        host.bind(
+            "EncodePointer", "i>i",
+            +[](uint64_t n) { return std::rotr(n ^ current().cookie_, 17); });
+        host.bind(
+            "DecodePointer", "i>i",
+            +[](uint64_t n) { return std::rotl(n, 17) ^ current().cookie_; });
+        host.bind("AddVectoredExceptionHandler", "wi>i", installHandler);
+        host.bind("RemoveVectoredExceptionHandler", "i>w", removeHandler);
+        host.bind("RaiseException", "wwwi>v", raise);
+        host.bind("UnhandledExceptionFilter", "i>w", filter);
+        host.bind(
+            "_set_new_handler", "i>i",
+            +[](uint64_t n) { return current().newHandler_.exchange(n); });
+        host.bind("_query_new_handler", ">i", +[] { return current().newHandler_.load(); });
+        host.bind("_callnewh", "i>w", newHandler);
+        host.bind("terminate", ">v", terminate);
+        host.bind(
+            "set_terminate", "i>i", +[](uint64_t n) { return current().terminate_.exchange(n); });
+        host.bind("_invalid_parameter_noinfo", ">v", invalid);
+        host.bind(
+            "_invalid_parameter_noinfo_noreturn", ">v", +[] {
+                invalid();
+                stop(0xc0000417);
+            });
+        host.bind(
+            "exit", "w>v", +[](uint32_t status) {
+                finish();
+                stop(status);
+            });
+    }
+
+  public:
+    explicit ProcessStartup(Host& host) {
+        bindClock(host);
+        bindMedia(host);
+        bindTermination(host);
+        bindRandom(host);
+        bindHandlers(host);
+        host.bind(
+            "_initterm_e", "ii>w",
+            +[](uint64_t* a, uint64_t* b) { return runInitializers(a, b, true); });
+        host.bind(
+            "_initterm", "ii>v", +[](uint64_t* a, uint64_t* b) { runInitializers(a, b, false); });
+        host.bind("_initialize_onexit_table", "i>w", reset);
+        host.bind("_register_onexit_function", "ii>w", append);
+        host.bind("_execute_onexit_table", "i>w", execute);
+        host.bind("_crt_atexit", "i>w", +[](uint64_t f) { return record(f, false); });
+        host.bind("_crt_at_quick_exit", "i>w", +[](uint64_t f) { return record(f, true); });
+        host.bind(
+            "_register_thread_local_exe_atexit_callback", "i>v",
+            +[](uint64_t tls) { current().threadExit_ = tls; });
+        // Continue the SEH search: neither CRT filter handles the exception.
+        for (auto name : {"_seh_filter_dll", "_seh_filter_exe"}) {
+            host.bind(name, "wi>w", +[](uint32_t, uint64_t) { return 0u; });
+        }
+        host.bind("_cexit", ">v", finish);
+        host.bind(
+            "_set_purecall_handler", "i>i",
+            +[](uint64_t f) { return current().pure_.exchange(f); });
+        host.bind(
+            "_set_invalid_parameter_handler", "i>i",
+            +[](uint64_t f) { return current().invalid_.exchange(f); });
+        host.bind("__setusermatherr", "i>v", +[](uint64_t f) { current().math_.store(f); });
+        host.bind(
+            "SetUnhandledExceptionFilter", "i>i",
+            +[](uint64_t f) { return current().unhandled_.exchange(f); });
+    }
+    ~ProcessStartup() {
+        std::free(pending_.first);
+        std::free(quick_.first);
+    }
+};
+std::shared_ptr<ProcessStartup> bindStartup(Host& host) {
+    return std::make_shared<ProcessStartup>(host);
+}
+} // namespace martini::xbox

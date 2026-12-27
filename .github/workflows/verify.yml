@@ -1,0 +1,73 @@
+name: Verify Martini
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      private_corpus:
+        description: Run the local, private shader corpus on the approved Mac
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          brew install llvm ninja zydis opus
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+      - name: Compile and lint all four languages
+        run: |
+          cmake -S . -B "$RUNNER_TEMP/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix)" -DCMAKE_OSX_SYSROOT="$(xcrun --show-sdk-path)" \
+            -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+            -DCMAKE_OBJC_COMPILER=/usr/bin/clang -DCMAKE_OBJCXX_COMPILER=/usr/bin/clang++
+          cmake --build "$RUNNER_TEMP/build" -j 3
+          cmake --build "$RUNNER_TEMP/build" --target lint
+          ctest --test-dir "$RUNNER_TEMP/build" --output-on-failure
+      - name: Verify pinned shader reference on public tests
+        run: |
+          git clone --no-checkout https://github.com/BareMetalVI/BareMetalVI "$RUNNER_TEMP/upstream"
+          cd "$RUNNER_TEMP/upstream"
+          git checkout --detach 9e50e77bb61caeeb1cfd2932701cab27431e6e4f
+          "$GITHUB_WORKSPACE/benchmarking/audit_reference.sh" "$PWD" "$RUNNER_TEMP/reference-audit"
+          "$GITHUB_WORKSPACE/benchmarking/compare_cpu.sh" "$PWD"
+          cargo test --release --locked -p baremetal-shader --lib --example sweep -- --test-threads=1
+          /bin/bash tools/corpus/compare.sh --self-test
+  private-corpus:
+    if: github.event_name == 'workflow_dispatch' && inputs.private_corpus && github.ref_name == github.event.repository.default_branch && github.ref_protected
+    runs-on: [self-hosted, macOS, ARM64, martini-corpus]
+    environment: private-corpus
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run trusted local corpus comparison without publishing artifacts
+        run: |
+          set -euo pipefail
+          export PATH="$(brew --prefix llvm)/bin:$PATH"
+          build=$(mktemp -d "$RUNNER_TEMP/build.XXXXXXXX")
+          reports=$(mktemp -d "$RUNNER_TEMP/sweep.XXXXXXXX")
+          cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix)" -DCMAKE_OSX_SYSROOT="$(xcrun --show-sdk-path)" \
+            -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+            -DCMAKE_OBJC_COMPILER=/usr/bin/clang -DCMAKE_OBJCXX_COMPILER=/usr/bin/clang++
+          cmake --build "$build" -j 3
+          ctest --test-dir "$build" --output-on-failure
+          test "$(git -C "$BAREMETAL_REFERENCE" rev-parse HEAD)" = 9e50e77bb61caeeb1cfd2932701cab27431e6e4f
+          (cd "$BAREMETAL_REFERENCE" && cargo build --locked --release -p baremetal-shader --example sweep)
+          reference="$BAREMETAL_REFERENCE/target/release/examples/sweep"
+          benchmarking/compare_native.sh "$BAREMETAL_REFERENCE" "$build" "$MARTINI_CORPUS" "$reports"
+          if [[ -x "$build/sweep" ]]; then
+            benchmarking/sweep_corpus.sh "$MARTINI_CORPUS" "$reports" "$reference" "$build" "$build/sweep"
+          else
+            benchmarking/sweep_corpus.sh "$MARTINI_CORPUS" "$reports" "$reference" "$build"
+            echo '::error::Full translation parity remains unverified; no Martini sweep binary'
+            exit 1
+          fi
