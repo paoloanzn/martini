@@ -3,11 +3,15 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
 namespace martini::xbox {
 class Host;
+// Copy all slices of one mip. A dropped top mip need not be present in the tiled prefix.
+bool detileTexture(const TextureAddress& address, const uint8_t* src, size_t size, uint8_t* dst,
+                   size_t pitch);
 class TextureComputers {
     struct Computer;
     struct Packed {

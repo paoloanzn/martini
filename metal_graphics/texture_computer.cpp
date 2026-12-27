@@ -9,28 +9,127 @@ namespace martini::xbox {
 namespace {
 constexpr uint32_t invalid = 0x80070057, unsupported = 0x80004001;
 constexpr uint64_t tile = 65536;
-struct Transfer {
-    uint8_t *tiled, *linear;
-    uint32_t row, pitch;
-    bool into;
-    template <unsigned N>
-    void copy(const TextureAddress& a, uint32_t first, uint32_t slices) const {
-        for (uint64_t z = 0; z < slices; ++z) {
-            for (uint64_t y = 0; y < a.height; ++y) {
-                auto* line = linear + z * pitch + y * row;
-                for (unsigned x = 0; x < a.width; ++x) {
-                    auto* elem = tiled + a.offset(x, y, z + first);
-                    if (into) {
-                        std::memcpy(elem, line + x * N, N);
-                    } else {
-                        std::memcpy(line + x * N, elem, N);
-                    }
+// A 256-byte microtile is a grid of contiguous runs. For each run, the row
+// and column contribute disjoint low address bits. Higher bits select the tile.
+template <size_t Columns, size_t Rows> struct MicroTile {
+    uint8_t x[Columns], y[Rows];
+    static constexpr unsigned run = 256 / (Columns * Rows);
+    static constexpr unsigned rowBytes = Columns * run;
+    static constexpr unsigned rows = Rows;
+    bool matches(const TextureAddress& a) const {
+        if (a.bytes > run || a.x0 * a.bytes % rowBytes || a.y0 % rows) {
+            return false;
+        }
+        for (unsigned i = 0; i < rowBytes; i += a.bytes) {
+            if (a.xs[i / a.bytes] != x[i / run] + i % run) {
+                return false;
+            }
+        }
+        return std::equal(y, y + rows, a.ys);
+    }
+};
+// Thin standard/display and Z-order permutations, shared by tile and detile.
+constexpr MicroTile<4, 4> transposed{{0, 64, 128, 192}, {0, 16, 32, 48}};
+constexpr MicroTile<2, 4> display16{{0, 64}, {0, 32, 128, 160}};
+constexpr MicroTile<4, 4> display8{{0, 32, 64, 96}, {0, 16, 128, 144}};
+constexpr MicroTile<4, 4> depth8{{0, 32, 128, 160}, {0, 16, 64, 80}};
+constexpr MicroTile<2, 8> standard4{{0, 128}, {0, 16, 32, 48, 64, 80, 96, 112}};
+constexpr MicroTile<2, 8> display4{{0, 64}, {0, 16, 32, 48, 128, 144, 160, 176}};
+constexpr MicroTile<4, 8> depth4{{0, 16, 64, 80}, {0, 8, 32, 40, 128, 136, 160, 168}};
+constexpr MicroTile<1, 16> standard1{
+    {0}, {0, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240}};
+constexpr MicroTile<2, 16> display1{
+    {0, 64}, {0, 16, 8, 24, 32, 48, 40, 56, 128, 144, 136, 152, 160, 176, 168, 184}};
+
+template <bool Into> struct Transfer {
+    const TextureAddress& a;
+    const uint8_t* src;
+    uint8_t* dst;
+    size_t row, pitch;
+    unsigned first, slices;
+    void copy(size_t tiled, size_t linear, size_t n) const {
+        if constexpr (Into) {
+            std::memcpy(dst + tiled, src + linear, n);
+        } else {
+            std::memcpy(dst + linear, src + tiled, n);
+        }
+    }
+    template <const auto& M> void micro(size_t tiled, size_t linear) const {
+        for (unsigned y = 0; y < M.rows; ++y) {
+            for (unsigned x = 0; x < std::size(M.x); ++x) {
+                copy(tiled + M.y[y] + M.x[x], linear + y * row + x * M.run, M.run);
+            }
+        }
+    }
+    template <const auto& M> bool interior() const {
+        if (a.height < M.rows || a.width * a.bytes < M.rowBytes || !M.matches(a)) {
+            return false;
+        }
+        const auto width = M.rowBytes / a.bytes;
+        const auto right = a.width - a.width % width;
+        const auto bottom = a.height - a.height % M.rows;
+        for (unsigned z = 0; z < slices; ++z) {
+            for (unsigned y = 0; y < bottom; y += M.rows) {
+                auto linear = z * pitch + y * row;
+                for (unsigned x = 0; x < right; x += width) {
+                    micro<M>(a.offset(x, y, z + first), linear);
+                    linear += M.rowBytes;
+                }
+            }
+        }
+        edges(right, bottom);
+        return true;
+    }
+    template <unsigned N> void partial(unsigned right, unsigned bottom) const {
+        for (unsigned z = 0; z < slices; ++z) {
+            for (unsigned y = right == a.width ? bottom : 0; y < a.height; ++y) {
+                auto line = z * pitch + y * row;
+                for (unsigned x = y < bottom ? right : 0; x < a.width; ++x) {
+                    copy(a.offset(x, y, z + first), line + x * N, N);
                 }
             }
         }
     }
+    void edges(unsigned right, unsigned bottom) const {
+        constexpr auto copies =
+            std::array{&Transfer::partial<1>, &Transfer::partial<2>, &Transfer::partial<4>,
+                       &Transfer::partial<8>, &Transfer::partial<16>};
+        (this->*copies[std::countr_zero(a.bytes)])(right, bottom);
+    }
+    bool tiled() const {
+        return interior<transposed>() || interior<display16>() || interior<display8>() ||
+               interior<depth8>() || interior<standard4>() || interior<display4>() ||
+               interior<depth4>() || interior<standard1>() || interior<display1>();
+    }
+    void run() const {
+        if (!a.xs) {
+            for (unsigned z = 0; z < slices; ++z) {
+                for (unsigned y = 0; y < a.height; ++y) {
+                    copy(a.offset(0, y, z + first), z * pitch + y * row, a.width * a.bytes);
+                }
+            }
+        } else if (a.bz != 1 || !tiled()) {
+            edges(0, 0);
+        }
+    }
 };
 } // namespace
+bool detileTexture(const TextureAddress& address, const uint8_t* src, size_t size, uint8_t* dst,
+                   size_t pitch) {
+    if (!src || !dst || !address.width || !address.height || !address.depth ||
+        pitch < size_t(address.width) * address.bytes ||
+        pitch > SIZE_MAX / address.height / address.depth) {
+        return false;
+    }
+    // Block indices increase monotonically; XOR permutes bytes within the block only.
+    auto last = address.offset(address.width - 1, address.height - 1, address.depth - 1);
+    auto unit = address.xs ? address.alignment : address.bytes;
+    if (size < unit || (last & ~(unit - 1)) > size - unit) {
+        return false;
+    }
+    Transfer<false>{address, src, dst, pitch, pitch * address.height, 0, address.depth}.run();
+    return true;
+}
 struct TextureComputers::Computer {
     uint64_t* slots;
     std::atomic_uint32_t refs{1};
@@ -104,10 +203,11 @@ uint32_t TextureComputers::transfer(Computer* c, uint32_t plane, uint32_t sub, u
     if (slices > 1 && pitch < uint64_t(a.height - 1) * row + a.width * a.bytes) {
         return invalid;
     }
-    constexpr auto copies = std::array{&Transfer::copy<1>, &Transfer::copy<2>, &Transfer::copy<4>,
-                                       &Transfer::copy<8>, &Transfer::copy<16>};
-    Transfer run{tiled, linear, row, pitch, into};
-    (run.*copies[std::countr_zero(a.bytes)])(a, slice, slices);
+    if (into) {
+        Transfer<true>{a, linear, tiled, row, pitch, slice, slices}.run();
+    } else {
+        Transfer<false>{a, tiled, linear, row, pitch, slice, slices}.run();
+    }
     return 0;
 }
 uint32_t TextureComputers::describe(Computer* c, uint32_t* tiles, Packed* packed, uint32_t* shape,
@@ -154,6 +254,9 @@ uint32_t TextureComputers::describe(Computer* c, uint32_t* tiles, Packed* packed
     return 0;
 }
 TextureComputers::TextureComputers(Host& host) {
+    for (auto index : {3, 4, 5, 7, 11, 12}) {
+        slots_[index] = host.method("i>w", +[](Computer*) { return unsupported; });
+    }
     slots_[0] = host.method("i>w", retain);
     slots_[1] = host.method("i>w", release);
     slots_[2] = host.method("ii>w", layout);
