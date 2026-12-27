@@ -242,7 +242,7 @@ uint64_t Host::addLibrary(std::string name, const Image& image,
     image.map(lib.memory, base);
     lib.dispatch = {lib.memory.data(), interface_.call, this};
     lib.entry = image.entry;
-    lib.staticTls = image.tls.length || image.tls.zeros;
+    lib.staticTls = image.directories[9].rva || image.tls.length || image.tls.zeros;
     lib.callbacks = image.callbacks;
     lib.imports = image.imports;
     lib.exports = image.exports;
@@ -280,8 +280,9 @@ void Host::registerModules(std::span<const Import> imports) {
         guest_store(base + 176, 64, base);
         guest_store(base + 208, 32, bytes.size());
     };
-    for (auto name : {"kernel32.dll", "kernelbase.dll", "ucrtbase.dll", "ntdll.dll", "oleaut32.dll",
-                      "xgameruntime.dll", "ws2_32.dll", "gameinput.dll"}) {
+    for (auto name :
+         {"kernel32.dll", "kernelbase.dll", "ucrtbase.dll", "ntdll.dll", "oleaut32.dll",
+          "xgameruntime.dll", "ws2_32.dll", "gameinput.dll", "mfplat.dll", "mfreadwrite.dll"}) {
         add(name);
     }
     for (auto& item : imports) {
@@ -469,6 +470,16 @@ uint64_t Host::procedure(uint64_t base, std::string_view name, uint32_t ordinal)
 std::string_view socketSymbol(uint32_t ordinal);
 static std::string_view systemSymbol(std::string_view module, std::string_view name,
                                      uint32_t ordinal) {
+    constexpr std::string_view platform[]{"MFStartup",         "MFShutdown",
+                                          "MFGetSystemTime",   "MFCreateAttributes",
+                                          "MFCreateMediaType", "MFCreateSourceResolver"};
+    constexpr std::string_view readers[]{"MFCreateSourceReaderFromMediaSource",
+                                         "MFCreateSourceReaderFromURL",
+                                         "MFCreateSourceReaderFromByteStream"};
+    if ((module == "mfplat.dll") != std::ranges::contains(platform, name) ||
+        (module == "mfreadwrite.dll") != std::ranges::contains(readers, name)) {
+        return {};
+    }
     if (module == "gameinput.dll" && name.empty() && ordinal == 1) {
         return "GameInputCreate";
     }
