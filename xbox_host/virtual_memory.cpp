@@ -44,6 +44,13 @@ int protection(unsigned code) {
         return -1;
     }
 }
+struct PageDeleter {
+    const uintptr_t origin;
+    const size_t size;
+    void operator()(uint8_t*) const noexcept {
+        mach_vm_deallocate(mach_task_self(), origin, size);
+    }
+};
 struct Basic {
     uint64_t base = 0, allocation = 0;
     uint32_t original = 0, partition = 0;
@@ -935,9 +942,7 @@ class VirtualMemory {
                 n * granule) {
             pool.pending.store(n, std::memory_order_release);
         }
-        Page allocation(reinterpret_cast<uint8_t*>(ptr), [n](uint8_t* addr) {
-            mach_vm_deallocate(mach_task_self(), reinterpret_cast<uint64_t>(addr), n * granule);
-        });
+        Page allocation(reinterpret_cast<uint8_t*>(ptr), PageDeleter{ptr, n * granule});
         for (uint64_t i = 0; i < n; ++i) {
             auto id = self.takePageNumber();
             ids[i] = id;
@@ -1290,6 +1295,16 @@ std::shared_ptr<uint8_t> Host::gpuBacking(uint64_t address, size_t bytes) const 
         return {};
     }
     return {run->backing, run->backing.get() + (address - run->address)};
+}
+std::optional<PhysicalAllocation> gpuAllocation(const std::shared_ptr<uint8_t>& backing) {
+    // Aliases share the deleter even after an unmap, but can point outside its allocation.
+    const auto* pages = std::get_deleter<PageDeleter>(backing);
+    auto address = reinterpret_cast<uintptr_t>(backing.get());
+    if (!backing || !pages || address < pages->origin || address - pages->origin >= pages->size) {
+        return {};
+    }
+    auto* origin = reinterpret_cast<uint8_t*>(pages->origin);
+    return PhysicalAllocation{{backing, origin}, pages->size};
 }
 std::optional<Host::GpuMapping> Host::gpuMappingAt(uint64_t address) const {
     auto& memory = *memoryManager_;

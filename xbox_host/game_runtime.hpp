@@ -5,9 +5,17 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 namespace martini::xbox {
 class Host;
+// A page slice shares ownership with the original physical allocation, even
+// when the guest has already remapped the VA that exposed the slice.
+struct PhysicalAllocation {
+    std::shared_ptr<uint8_t> backing;
+    size_t size;
+};
+std::optional<PhysicalAllocation> gpuAllocation(const std::shared_ptr<uint8_t>& backing);
 class GameRuntime {
   public:
     GameRuntime(Host& host, const std::filesystem::path& title);

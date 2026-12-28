@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <mach/mach_vm.h>
 #include <map>
 #include <objc/runtime.h>
@@ -937,6 +938,66 @@ bool MetalBackend::makeResident(id<MTLCommandQueue> queue, std::span<const Buffe
     }
     return true;
 }
+struct MetalBackend::StableSet {
+    id<MTLResidencySet> set = nil;
+    // Each layer excludes its predecessors. The last one's identity proves
+    // the entire prefix, without keeping any retired pool alive.
+    std::weak_ptr<StableSet> previous;
+    std::mutex lock;
+    size_t requests = 0;
+};
+bool MetalBackend::CommandHeaps::covered(id<MTLAllocation> allocation) const {
+    return std::ranges::any_of(
+        stable, [&](const auto& layer) { return [layer->set containsAllocation:allocation]; });
+}
+bool MetalBackend::collectStableHeap(CommandHeaps& heaps, StableHeap& cache, Resources resources) {
+    if (!mode_.heaps || resources.empty()) {
+        return false;
+    }
+    std::scoped_lock lock(cache.lock);
+    auto& stable = cache.layer;
+    if (stable && std::ranges::contains(heaps.stable, stable)) {
+        return true;
+    }
+    // Bound membership probes and bindings across repeated mirror revisions.
+    // Already attached sets remain usable; overflow joins the transient union.
+    constexpr size_t maxLayers = 4;
+    if (heaps.stable.size() >= maxLayers) {
+        return false;
+    }
+    std::shared_ptr<StableSet> previous;
+    if (!heaps.stable.empty()) {
+        previous = heaps.stable.back();
+    }
+    // A replacement can carry registrations from a still-active base. An
+    // expired predecessor must not compare equal to an empty prefix.
+    if (!stable || stable->previous.owner_before(previous) ||
+        previous.owner_before(stable->previous)) {
+        auto layer = std::make_shared<StableSet>();
+        layer->previous = previous;
+        auto descriptor = [MTLResidencySetDescriptor new];
+        descriptor.initialCapacity = resources.size();
+        auto set = [device_ newResidencySetWithDescriptor:descriptor error:nil];
+        if (!set) {
+            return false;
+        }
+        std::vector<__unsafe_unretained id<MTLAllocation>> additions;
+        additions.reserve(resources.size());
+        std::ranges::copy_if(resources, std::back_inserter(additions),
+                             [&](auto resource) { return !heaps.covered(resource); });
+        if (!additions.empty()) {
+            [set addAllocations:additions.data() count:additions.size()];
+            residencyTimed("heap_commit", set, [&] { [set commit]; });
+            layer->set = set;
+            std::scoped_lock guard(sets_->lock);
+            sets_->counts.setAdds += additions.size();
+            sets_->counts.entryWrites += additions.size();
+        }
+        stable = std::move(layer);
+    }
+    heaps.stable.push_back(stable);
+    return true;
+}
 bool MetalBackend::collectHeap(CommandHeaps& heaps, HeapCursor& cursor, id<MTLBuffer> data,
                                Resources reads, Resources writes) {
     if (!mode_.heaps || !data) {
@@ -959,43 +1020,90 @@ bool MetalBackend::collectHeap(CommandHeaps& heaps, HeapCursor& cursor, id<MTLBu
         [set addAllocation:data];
         ++heaps.tables;
     }
+    // Texture tables can grow between binds. Defer the transient union until
+    // all stable layers (including remaps) are known.
     for (auto resource : reads.subspan(cursor.reads)) {
-        [set addAllocation:resource];
+        heaps.pending.push_back(resource);
     }
     for (auto resource : writes.subspan(cursor.writes)) {
-        [set addAllocation:resource];
+        heaps.pending.push_back(resource);
     }
-    heaps.entries += reads.size() + writes.size() - cursor.reads - cursor.writes;
     cursor = {reads.size(), writes.size(), true};
     return true;
 }
 void MetalBackend::commitHeaps(CommandHeaps& heaps) {
     auto set = heaps.set;
-    if (!set) {
+    if (!set && heaps.stable.empty()) {
         return;
     }
-    residencyTimed("heap_commit", set, [&] { [set commit]; });
+    auto& pending = heaps.pending;
+    if (!heaps.stable.empty()) {
+        std::erase_if(pending, [&](auto resource) { return heaps.covered(resource); });
+    }
+    if (!pending.empty()) {
+        [set addAllocations:pending.data() count:pending.size()];
+    }
+    if (set) {
+        residencyTimed("heap_commit", set, [&] { [set commit]; });
+    }
     heaps.bytes = set.allocatedSize;
+    heaps.entries = pending.size();
+    size_t allocations = set.allocationCount;
+    for (const auto& layer : heaps.stable) {
+        auto count = layer->set.allocationCount;
+        heaps.bytes += layer->set.allocatedSize;
+        heaps.entries += count;
+        allocations += count;
+    }
     std::scoped_lock guard(sets_->lock);
     auto& c = sets_->counts;
-    c.setAdds += heaps.tables + heaps.entries;
-    c.entryWrites += heaps.entries;
+    c.setAdds += heaps.tables + pending.size();
+    c.entryWrites += pending.size();
     c.heapEntries = std::max<uint64_t>(c.heapEntries, heaps.entries);
-    c.heapAllocations = std::max<uint64_t>(c.heapAllocations, set.allocationCount);
+    c.heapAllocations = std::max<uint64_t>(c.heapAllocations, allocations);
     c.heapSetBytes = std::max<uint64_t>(c.heapSetBytes, heaps.bytes);
 }
 void MetalBackend::bindHeaps(id<MTLCommandBuffer> command, const CommandHeaps& heaps) {
-    auto set = heaps.set;
-    if (!set) {
-        return;
-    }
-    if (sets_->request) {
+    auto request = [&](id<MTLResidencySet> set) {
         residencyTimed("request", set, [&] { [set requestResidency]; });
-        [command addCompletedHandler:^(id<MTLCommandBuffer>) { [set endResidency]; }];
         std::scoped_lock guard(sets_->lock);
         ++sets_->counts.requests;
+    };
+    if (auto set = heaps.set) {
+        if (sets_->request) {
+            request(set);
+            [command addCompletedHandler:^(id<MTLCommandBuffer>) { [set endResidency]; }];
+        }
+        [command useResidencySet:set];
     }
-    [command useResidencySet:set];
+    for (const auto& layer : heaps.stable) {
+        auto set = layer->set;
+        if (!set) {
+            continue;
+        }
+        if (sets_->request) {
+            // Only the last overlapping command releases the request. Dropping
+            // an unsubmitted command also destroys its completion capture.
+            struct Request {
+                std::shared_ptr<StableSet> layer;
+                ~Request() {
+                    std::scoped_lock guard(layer->lock);
+                    if (!--layer->requests) {
+                        [layer->set endResidency];
+                    }
+                }
+            };
+            __block auto hold = std::make_shared<Request>(layer);
+            {
+                std::scoped_lock guard(layer->lock);
+                if (!layer->requests++) {
+                    request(set);
+                }
+            }
+            [command addCompletedHandler:^(id<MTLCommandBuffer>) { hold.reset(); }];
+        }
+        [command useResidencySet:set];
+    }
 }
 MetalBackend::Counts MetalBackend::counts() const {
     std::scoped_lock guard(sets_->lock);

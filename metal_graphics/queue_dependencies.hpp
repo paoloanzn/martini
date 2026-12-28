@@ -206,16 +206,28 @@ class MetalBackend {
     Buffer stitch(size_t bytes, std::span<const Piece> pieces) const;
     Buffer host(size_t bytes) const;
     bool makeResident(id<MTLCommandQueue> queue, std::span<const Buffer> buffers);
+    struct StableSet;
+    // One handle per immutable, finalized list. Its owner already pins the
+    // exact allocations; neither the backend nor idle table storage caches it.
+    struct StableHeap {
+        std::mutex lock;
+        std::shared_ptr<StableSet> layer;
+    };
     struct CommandHeaps {
         id<MTLResidencySet> set = nil;
+        std::vector<std::shared_ptr<StableSet>> stable;
+        // The table's completion handler owns these through commit and execution.
+        std::vector<__unsafe_unretained id<MTLAllocation>> pending;
         size_t tables = 0, entries = 0;
         uint64_t bytes = 0;
+        bool covered(id<MTLAllocation> allocation) const;
     };
     struct HeapCursor {
         size_t reads = 0, writes = 0;
         bool added = false;
     };
     using Resources = std::span<const __unsafe_unretained id<MTLResource>>;
+    bool collectStableHeap(CommandHeaps& heaps, StableHeap& cache, Resources resources);
     bool collectHeap(CommandHeaps& heaps, HeapCursor& cursor, id<MTLBuffer> data, Resources reads,
                      Resources writes);
     void commitHeaps(CommandHeaps& heaps);

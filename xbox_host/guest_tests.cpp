@@ -1280,8 +1280,17 @@ void testViewSlots() {
     views.record(base + 32, original);
     auto snap = [&] { return views.snapshot<xbox::DescriptorViews::Mirror>(base, 65536); };
     auto first = snap();
+    heap[1][1] ^= uint64_t{1} << 32; // Inline check, outside the view token.
+    heap[63][0] = 17;                // A different hole remains a hole.
+    auto same = snap();
+    check(first.revision && same.revision == first.revision &&
+              same.pages.version == first.pages.version && same.reusedSlots == heap.size(),
+          "non-view writes preserve the logical heap snapshot");
     heap[1024] = heap[1];
     auto changed = snap();
+    check(changed.revision != first.revision && changed.pages[0] == first.pages[0] &&
+              changed.pages[1] != first.pages[1] && changed.images() == 2,
+          "a logical edit replaces only the affected index");
     check(changed.size() == 2 && changed.find(1024) && !first.find(1024) &&
               changed.reusedSlots == 65536 - 1024,
           "unmarked copy refreshes the changed block");
@@ -1295,10 +1304,23 @@ void testViewSlots() {
           "released descriptors expire even with identical heap bytes");
     check(snap().reusedSlots == heap.size(), "retired handles remain invalid between scans");
     ++heap[1][1];
-    check(!snap().size(), "not-yet-issued handle stays empty");
+    auto pending = snap();
+    check(!pending.size() && pending.revision == empty.revision,
+          "not-yet-issued handle stays empty without revising the page");
     check(snap().reusedSlots == heap.size(), "pending handle preserves an unchanged page");
     views.record(at, original);
-    check(snap().find(1), "newly issued handle resolves without a heap write");
+    auto issued = snap();
+    check(issued.find(1) && issued.revision != pending.revision && !pending.find(1),
+          "newly issued handle resolves without a heap write");
+    heap.back() = heap[1];
+    views.record(base + 1024 * 32, {xbox::DescriptorViews::shader, false, 4});
+    auto spread = snap();
+    views.erase(1);
+    auto remaining = snap();
+    check(remaining.size() == 1 && remaining.find(1024) && remaining.images() == 1 &&
+              remaining.pages[1] == spread.pages[1] && remaining.reusedSlots == heap.size() - 2048 &&
+              *spread.find(65535)->second == original,
+          "retiring distant copies preserves intervening pages and in-flight views");
 }
 void testDescriptorHeap(GuestObject root) {
     constexpr GuestIid id{0x4f49616c8efb471d, 0x51fa63b77b12f790};
@@ -3685,7 +3707,25 @@ void testPhysicalPages() {
           "unmap and restore");
     check(call(4, 0, 1) && call(5, 0, ptr(stats)) && stats[0] == (7774ULL << 20) && stats[1],
           "title working set");
+    auto origin = ptr(host.gpuBacking(base, 1).get());
+    auto tail = host.gpuBacking(dest[1] + page - 1, 1);
+    check(origin && tail && ptr(tail.get()) == origin + 2 * page - 1,
+          "last physical byte via scatter");
     testPageRelease(host, call, ptr, base, ids, dest, info, window);
+    window.reset();
+    auto allocation = xbox::gpuAllocation(tail);
+    check(allocation && allocation->size == 2 * page &&
+              ptr(allocation->backing.get()) == origin && !tail.owner_before(allocation->backing) &&
+              !allocation->backing.owner_before(tail),
+          "retained slice recovers the full physical allocation after unmap and ID reuse");
+    check(!xbox::gpuAllocation({tail, tail.get() + 1}) &&
+              !xbox::gpuAllocation({tail, reinterpret_cast<uint8_t*>(origin - 1)}) &&
+              !xbox::gpuAllocation({std::make_shared<uint8_t>(), tail.get()}),
+          "physical lookup rejects out-of-range aliases and unrelated owners");
+    std::weak_ptr<uint8_t> owner = tail;
+    tail.reset();
+    allocation.reset();
+    check(owner.expired(), "no physical allocation retained after the last alias drops");
 }
 void testDates() {
     xbox::Image main;

@@ -443,19 +443,50 @@ class DescriptorViews {
             slots.emplace_back(slot, identity, &view);
         }
     };
+    // A mirror (including a saved audit) takes a single reference to the
+    // published directory. Neither the directory nor its pages own a read lease.
+    struct Pages {
+        struct Version {
+            std::vector<std::shared_ptr<const Index>> indices;
+            size_t count = 0, entries = 0, images = 0;
+            uint64_t revision = 0;
+        };
+        std::shared_ptr<const Version> version;
+        std::span<const std::shared_ptr<const Index>> indices() const {
+            if (!version) {
+                return {};
+            }
+            return version->indices;
+        }
+        size_t size() const {
+            return indices().size();
+        }
+        bool empty() const {
+            return indices().empty();
+        }
+        auto begin() const {
+            return indices().begin();
+        }
+        auto end() const {
+            return indices().end();
+        }
+        const auto& operator[](size_t i) const {
+            return indices()[i];
+        }
+    };
     struct Mirror : Index {
         std::deque<View> copies;
         std::shared_ptr<Retired> retired;
-        std::vector<std::shared_ptr<const Index>> pages;
-        size_t reusedSlots = 0, pageEntries = 0, pageImages = 0;
+        Pages pages;
+        size_t reusedSlots = 0;
         Mirror() = default;
         Mirror(Mirror&&) = default;
         Mirror& operator=(Mirror&&) = default;
         size_t size() const {
-            return pages.empty() ? slots.size() : pageEntries;
+            return pages.empty() ? slots.size() : pages.version->entries;
         }
         size_t images() const {
-            return pages.empty() ? imageEntries.size() : pageImages;
+            return pages.empty() ? imageEntries.size() : pages.version->images;
         }
         void eachIndex(const auto& visit) const {
             if (pages.empty()) {
@@ -494,8 +525,8 @@ class DescriptorViews {
             if (pages.empty()) {
                 return;
             }
-            slots.reserve(pageEntries);
-            imageEntries.reserve(pageImages);
+            slots.reserve(size());
+            imageEntries.reserve(images());
             for (const auto& page : pages) {
                 auto base = uint32_t(slots.size());
                 slots.append_range(page->slots);
@@ -503,7 +534,8 @@ class DescriptorViews {
                     imageEntries.push_back(base + index);
                 }
             }
-            pages.clear();
+            pages = {};
+            revision = 0;
         }
     };
     struct Run {
@@ -686,117 +718,202 @@ class DescriptorViews {
         result.imageEntries.reserve(count / 4);
         return false;
     }
-    // Only the 12-byte tag, index and generation can affect entryLocked.
-    // Cache one 16-byte load per slot; inline descriptors are read separately.
-    // Guest memcpy bypasses the store watch, so compare even invalid slots.
+    // The fourth word and inline descriptor are not part of the logical key.
+    // Compare every guest token, even in holes: ordinary stores bypass the watch.
     struct SlotHead {
-        uint64_t low, high;
-        static SlotHead load(uint64_t at) {
-            SlotHead head;
-            std::memcpy(&head, reinterpret_cast<const void*>(at), sizeof(head));
-            return head;
+        uint32_t marker, index, generation, padding;
+        uint32_t difference(const SlotHead& other) const {
+            return (marker ^ other.marker) | (index ^ other.index) |
+                   (generation ^ other.generation);
         }
     };
     struct DecodedBlock {
         std::array<SlotHead, blockSlots> heads;
-        bool matches(Run run) const {
-            SlotHead diff{};
-            for (uint32_t i = 0; i < run.count; ++i) {
-                auto head = SlotHead::load(run.address + i * 32);
-                diff.low |= heads[i].low ^ head.low;
-                diff.high |= heads[i].high ^ head.high;
-            }
-            return !(diff.low | diff.high);
-        }
-        // A token copied before publication may become valid with no change
-        // to the heap bytes. Recheck just these generations on a cache hit.
-        std::vector<std::pair<uint32_t, uint32_t>> pending;
-        std::shared_ptr<Index> index;
+        std::array<uint64_t, blockSlots / 64> live{}, pending{};
+        uint16_t invalidUntil = 0;
         uint32_t count = 0;
     };
     uint64_t nextRevision_ = 1;
+    // Only interning a new generation can turn a pending token into a live one.
+    uint64_t publication_ = 1, lastScan_ = 0;
     std::vector<std::unique_ptr<DecodedBlock>> blocks_;
+    std::shared_ptr<Pages::Version> directory_;
     void invalidatePages(Entry& entry) {
-        // A copied handle can appear in more than one decoded page.
-        // Invalidate its entire observed interval, including copies that
-        // predate a heap switch, before retiring any borrowed pointer.
-        for (size_t i = entry.firstPage; i < entry.endPage && i < blocks_.size(); ++i) {
-            if (blocks_[i]) {
-                blocks_[i]->count = 0;
-            }
+        // Coalesce all retired intervals during the next forward scan. A handle
+        // copied across the heap need not invalidate every intervening index.
+        if (entry.firstPage < blocks_.size()) {
+            auto& until = blocks_[entry.firstPage]->invalidUntil;
+            until = std::max(until, entry.endPage);
         }
         entry.firstPage = UINT16_MAX;
         entry.endPage = 0;
     }
-    void decode(DecodedBlock& block, Run run, uint32_t first) {
-        if (!block.index || block.index.use_count() > 1) {
-            block.index = std::make_shared<Index>();
+    bool resolveHead(const SlotHead& head, uint16_t page, uint64_t bit, uint64_t& live,
+                     uint64_t& pending, bool edited) {
+        bool wasLive = live & bit;
+        live &= ~bit;
+        pending &= ~bit;
+        if (head.marker != tag || !head.generation) {
+            return wasLive;
         }
-        block.index->revision = nextRevision_ ? nextRevision_++ : 0;
-        block.index->slots.clear();
-        block.index->imageEntries.clear();
-        block.count = 0;
-        // Decode the same snapshot that will be compared on the next visit.
-        for (uint32_t i = 0; i < run.count; ++i) {
-            block.heads[i] = SlotHead::load(run.address + i * 32);
+        if (head.index >= slots_.size()) {
+            pending |= bit;
+            return wasLive;
         }
-        static_assert((2u << 20) / blockSlots < UINT16_MAX);
-        auto page = uint16_t(first / blockSlots);
-        block.pending.clear();
-        for (uint32_t i = 0; i < run.count; ++i) {
-            auto* ptr = &block.heads[i];
-            if (auto* entry = entryLocked(reinterpret_cast<uint64_t>(ptr))) {
-                entry->firstPage = std::min(entry->firstPage, page);
-                entry->endPage = std::max(entry->endPage, uint16_t(page + 1));
-                block.index->append(first + i, entry->identity, *entry->view, entry->image);
-            } else {
-                // A future handle can become valid without a byte change.
-                // A retired generation cannot: on wrap the slot is retired.
-                uint32_t token[3];
-                std::memcpy(token, ptr, sizeof(token));
-                if (token[0] == tag &&
-                    (token[1] >= slots_.size() || token[2] >= slots_[token[1]].generation)) {
-                    block.pending.emplace_back(token[1], token[2]);
-                }
+        auto& entry = slots_[head.index];
+        if (entry.view && entry.generation == head.generation) {
+            live |= bit;
+            entry.firstPage = std::min(entry.firstPage, page);
+            entry.endPage = std::max(entry.endPage, uint16_t(page + 1));
+            // Live tokens uniquely name immutable views. A retired generation
+            // never returns, even when the slot or allocator address is reused.
+            return !wasLive || edited;
+        }
+        if (entry.generation && head.generation >= entry.generation) {
+            pending |= bit;
+        }
+        return wasLive;
+    }
+    // Capture a small group at a time so even a changed page needs only one
+    // guest read. Only changed tokens and registry transitions need resolving.
+    template <unsigned N>
+    bool checkHeads(DecodedBlock& block, uint16_t page, uint32_t offset, uint64_t at,
+                    bool invalidated) {
+        std::array<SlotHead, N> incoming;
+        auto* old = block.heads.data() + offset;
+        bool extending = offset + N > block.count;
+        uint32_t different = extending;
+        for (unsigned i = 0; i < N; ++i) {
+            std::memcpy(&incoming[i], reinterpret_cast<const void*>(at + 32 * i), sizeof(SlotHead));
+            if (!extending) {
+                different |= old[i].difference(incoming[i]);
             }
         }
+        auto& live = block.live[offset / 64];
+        auto& pending = block.pending[offset / 64];
+        auto recheck = (invalidated ? live : 0) | (publication_ != lastScan_ ? pending : 0);
+        auto bit = uint64_t{1} << (offset % 64);
+        auto group = uint64_t((1u << N) - 1) << (offset % 64);
+        if (!different && !(recheck & group)) {
+            return false;
+        }
+        bool changed = false;
+        for (unsigned i = 0; i < N; ++i, bit <<= 1) {
+            const auto& head = incoming[i];
+            bool edited = offset + i >= block.count || old[i].difference(head);
+            if (!edited && !(recheck & bit)) {
+                continue;
+            }
+            old[i] = head;
+            changed |= resolveHead(head, page, bit, live, pending, edited);
+        }
+        return changed;
+    }
+    bool refresh(DecodedBlock& block, uint16_t page, Run run, bool invalidated) {
+        bool changed = !block.count;
+        if (run.count < block.count) {
+            // Shortening the last page only changes its index if live slots fall off.
+            uint64_t removed = UINT64_MAX << (run.count % 64);
+            for (size_t i = run.count / 64; i < block.live.size(); ++i) {
+                changed |= (block.live[i] & removed) != 0;
+                block.live[i] &= ~removed;
+                block.pending[i] &= ~removed;
+                removed = UINT64_MAX;
+            }
+        }
+        uint32_t i = 0;
+        for (; i + 8 <= run.count; i += 8) {
+            changed |= checkHeads<8>(block, page, i, run.address + 32 * i, invalidated);
+        }
+        for (; i < run.count; ++i) {
+            changed |= checkHeads<1>(block, page, i, run.address + 32 * i, invalidated);
+        }
         block.count = run.count;
+        return changed;
     }
-    bool newlyPublished(const DecodedBlock& block) const {
-        return std::ranges::any_of(block.pending, [&](auto token) {
-            auto [index, generation] = token;
-            return index < slots_.size() && slots_[index].generation == generation &&
-                   slots_[index].view;
-        });
+    uint64_t takeRevision() {
+        return nextRevision_ ? nextRevision_++ : 0;
     }
-    void appendBlock(Mirror& result, uint32_t first, Run run) {
-        auto& owner = blocks_[first / blockSlots];
-        if (!owner) {
-            owner = std::make_unique_for_overwrite<DecodedBlock>();
+    void replacePage(const DecodedBlock& block, uint32_t page) {
+        auto& prior = directory_->indices[page];
+        if (prior) {
+            directory_->entries -= prior->slots.size();
+            directory_->images -= prior->imageEntries.size();
         }
-        auto& block = *owner;
-        if (block.count != run.count || newlyPublished(block) || !block.matches(run)) {
-            decode(block, run, first);
-        } else {
-            result.reusedSlots += run.count;
+        // All pages originate here. Recycle their storage only after the last
+        // published directory and any independently retained page let go.
+        auto index = prior.use_count() == 1 ? std::const_pointer_cast<Index>(std::move(prior))
+                                            : std::make_shared<Index>();
+        index->revision = takeRevision();
+        index->slots.clear();
+        index->imageEntries.clear();
+        for (uint32_t word = 0; word < block.live.size(); ++word) {
+            for (auto bits = block.live[word]; bits; bits &= bits - 1) {
+                auto i = 64 * word + std::countr_zero(bits);
+                const auto& entry = slots_[block.heads[i].index];
+                index->append(page * blockSlots + i, entry.identity, *entry.view, entry.image);
+            }
         }
-        result.pages.push_back(block.index);
-        result.pageEntries += block.index->slots.size();
-        result.pageImages += block.index->imageEntries.size();
+        directory_->entries += index->slots.size();
+        directory_->images += index->imageEntries.size();
+        prior = std::move(index);
+    }
+    void editDirectory() {
+        if (directory_.use_count() > 1) {
+            directory_ = std::make_shared<Pages::Version>(*directory_);
+        }
+    }
+    bool resizeDirectory(size_t count) {
+        static_assert((2u << 20) / blockSlots < UINT16_MAX);
+        blocks_.resize((count + blockSlots - 1) / blockSlots);
+        if (!directory_) {
+            directory_ = std::make_shared<Pages::Version>();
+        }
+        if (directory_->count == count) {
+            return false;
+        }
+        editDirectory();
+        auto& pages = directory_->indices;
+        for (size_t i = blocks_.size(); i < pages.size(); ++i) {
+            directory_->entries -= pages[i]->slots.size();
+            directory_->images -= pages[i]->imageEntries.size();
+        }
+        pages.resize(blocks_.size());
+        directory_->count = count;
+        return true;
     }
     void scanBlocks(Mirror& result, std::span<const Run> runs, size_t count) {
-        blocks_.resize((count + blockSlots - 1) / blockSlots);
-        result.pages.reserve(blocks_.size());
-        uint32_t first = 0;
+        bool changed = resizeDirectory(count);
+        uint16_t page = 0, invalidUntil = 0;
         for (auto run : runs) {
             while (run.count) {
                 auto size = std::min(run.count, blockSlots);
-                appendBlock(result, first, {run.address, size});
-                first += size;
+                auto& block = blocks_[page];
+                if (!block) {
+                    block = std::make_unique_for_overwrite<DecodedBlock>();
+                }
+                invalidUntil = std::max(invalidUntil, block->invalidUntil);
+                block->invalidUntil = 0;
+                if (refresh(*block, page, {run.address, size}, page < invalidUntil)) {
+                    if (!changed) {
+                        editDirectory();
+                        changed = true;
+                    }
+                    replacePage(*block, page);
+                } else {
+                    result.reusedSlots += size;
+                }
+                ++page;
                 run.count -= size;
                 run.address += size * 32;
             }
         }
+        lastScan_ = publication_;
+        if (changed) {
+            directory_->revision = takeRevision();
+        }
+        result.revision = directory_->revision;
+        result.pages.version = directory_;
     }
     // Hash the incoming value before taking the snapshot lock. Only an immutable,
     // slot-owned pointer is ever inserted; hash collisions still compare every field.
@@ -859,6 +976,7 @@ class DescriptorViews {
             free_.pop_back();
         }
         slots_[index].view = std::make_unique<const View>(view);
+        ++publication_;
         slots_[index].identity = nextIdentity_ ? nextIdentity_++ : 0u;
         slots_[index].image = view.needsImageMetadata();
         key.view = slots_[index].view.get();
