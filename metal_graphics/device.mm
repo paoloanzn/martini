@@ -1560,11 +1560,10 @@ class GraphicsDevice {
         }
     }
     void commandFailed(id<MTLCommandBuffer> work) {
-        // A nil retirement is watchdog recovery, never a successful GPU
-        // write. Stop new submissions and wake guest waits just like a timeout.
-        bool fatal = !work || (work.status == MTLCommandBufferStatusError &&
-                               (work.error.code == MTLCommandBufferErrorOutOfMemory ||
-                                work.error.code == MTLCommandBufferErrorTimeout));
+        // Even a command discarded during another client's GPU reset has
+        // lost its writes. A successful retirement with a failed dependency
+        // is handled separately below, as are cancelled, unsubmitted signals.
+        bool fatal = !work || work.status == MTLCommandBufferStatusError;
         bool alreadyRemoved = removed_.exchange(true);
         if (fatal ? fatalReported_.test_and_set() : alreadyRemoved) {
             return;
@@ -1620,6 +1619,11 @@ class GraphicsDevice {
         auto callbacks = callbacks_;
         dispatch_group_enter(callbacks);
         MetalQueue::onRetire(command, ^(id<MTLCommandBuffer> work) {
+            if (work && work.status == MTLCommandBufferStatusNotEnqueued) {
+                // This signal was cancelled behind an unresolved wait.
+                dispatch_group_leave(callbacks);
+                return;
+            }
             if (!work || work.status != MTLCommandBufferStatusCompleted) {
                 fence->data().device->commandFailed(work);
                 fence->data().reached.notify_all();
