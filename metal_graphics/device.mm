@@ -13622,14 +13622,15 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     void finish() {
         interrupt();
         jobs_.finish();
-        dependencies_.finish();
         // No more encoders can discover variants. Release the recording lock
         // before waiting for GPU retirement, which can run to the watchdog.
         compiler_.finish();
-        MetalQueue::wakeAndDrain();
+        bool drained = dependencies_.finish();
         dispatch_group_wait(callbacks_, DISPATCH_TIME_FOREVER);
         dispatch_group_wait(traceCallbacks_, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
-        diagnosticReadback();
+        if (drained) {
+            diagnosticReadback();
+        }
     }
 };
 void prepareGraphics(Host& host) {

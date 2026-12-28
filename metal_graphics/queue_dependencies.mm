@@ -7,17 +7,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <mach/mach_vm.h>
+#include <map>
+#include <objc/runtime.h>
 #include <pthread.h>
 #include <semaphore>
+#include <set>
+#include <sstream>
+#include <string_view>
+#include <sys/statvfs.h>
+#include <sys/sysctl.h>
 #include <system_error>
 #include <utility>
-#include <set>
-#include <objc/runtime.h>
-#include <sys/sysctl.h>
-#include <sstream>
-#include <sys/statvfs.h>
-#include <map>
-#include <string_view>
 
 // A command can outlive the guest queue and the device which recorded it.
 // Retain the counters and event in the handler, never the device or queue.
@@ -78,9 +78,10 @@ struct MetalFlights {
     struct Flight {
         uint64_t queue, since;
         MartiniCommandOwed* owed;
-        MartiniQueueSerial* owner;
         void pay(id<MTLCommandBuffer> command) const {
-            if (!command || command.status == MTLCommandBufferStatusError) {
+            // Only a terminal driver report can authorize recovery writes.
+            // A missing callback does not mean the GPU stopped reading.
+            if (command && command.status == MTLCommandBufferStatusError) {
                 for (const auto& fill : owed->fills) {
                     auto* bytes = static_cast<uint8_t*>(fill.buffer.contents);
                     std::memset(bytes + fill.offset, fill.value, fill.length);
@@ -92,8 +93,13 @@ struct MetalFlights {
                     }
                 }
             }
-            if (owner) {
-                --owner->pending;
+            if (!command) {
+                // The command still owns these captures until Metal releases
+                // it. Notify the host without recycling their backing early.
+                for (auto handler : owed->callbacks) {
+                    handler(nil);
+                }
+                return;
             }
             owed->fills.clear();
             owed->signals.clear();
@@ -113,7 +119,6 @@ struct MetalFlights {
     };
     std::deque<Failure> failures;
     std::deque<std::pair<uint64_t, double>> ends;
-    NSHashTable<id<MTLSharedEvent>>* events = nil;
     std::jthread watch;
     void run(std::stop_token stop) {
         pthread_setname_np("martini Metal completions");
@@ -147,20 +152,14 @@ struct MetalFlights {
             watch.join();
         }
     }
-    uint64_t begin(id<MTLCommandBuffer> command, MartiniQueueSerial* owner) {
+    uint64_t begin(id<MTLCommandBuffer> command) {
         std::scoped_lock guard(lock);
         auto queue = reinterpret_cast<uint64_t>((__bridge void*)command.commandQueue);
         auto owed = owedBy(command);
-        if (!events) {
-            events = [NSHashTable weakObjectsHashTable];
-        }
-        for (auto& signal : owed->signals) {
-            [events addObject:signal.first];
-        }
         if (!watch.joinable()) {
             watch = std::jthread([this](std::stop_token token) { run(token); });
         }
-        active.emplace(next, Flight{queue, now(), owed, owner});
+        active.emplace(next, Flight{queue, now(), owed});
         if (active.size() == 1) {
             changed.notify_all();
         }
@@ -173,6 +172,10 @@ struct MetalFlights {
         std::unique_lock guard(lock);
         auto entry = active.extract(serial);
         if (entry.empty()) {
+            // The watchdog already notified the host. This is the first
+            // actual completion, not a second payment of those callbacks.
+            unfinished.erase(serial);
+            changed.notify_all();
             return;
         }
         if (command.status == MTLCommandBufferStatusError) {
@@ -185,9 +188,10 @@ struct MetalFlights {
             auto end = command.GPUEndTime;
             ends.emplace_back(serial, end > 0 ? end : double(now()) / 1e9);
         }
-        unfinished.erase(serial);
         guard.unlock();
         entry.mapped().pay(command);
+        guard.lock();
+        unfinished.erase(serial);
         changed.notify_all();
     }
     bool expired(uint64_t serial, const Flight& f, uint64_t stamp) const {
@@ -208,7 +212,7 @@ struct MetalFlights {
                 ++it;
                 continue;
             }
-            unfinished.erase(it->first);
+            // Keep the command in unfinished until the native callback.
             lost.push_back(std::move(it->second));
             it = active.erase(it);
         }
@@ -245,7 +249,6 @@ id<MTLCommandQueue> MetalQueue::make(id<MTLDevice> device, bool ordered) {
     }
     auto state = [MartiniQueueSerial new];
     state->order = [device newSharedEvent];
-    trackEvent(state->order);
     if (!state->order) {
         return nil;
     }
@@ -266,43 +269,30 @@ void MetalQueue::oweFill(id<MTLCommandBuffer> command, id<MTLBuffer> buffer, siz
         owedBy(command)->fills.push_back({buffer, offset, length, value});
     }
 }
-void MetalQueue::trackEvent(id<MTLSharedEvent> event) {
-    if (event) {
-        std::scoped_lock guard(flights->lock);
-        if (!flights->events) {
-            flights->events = [NSHashTable weakObjectsHashTable];
-        }
-        [flights->events addObject:event];
-    }
-}
 size_t MetalQueue::recoverLost() {
     return flights->recover(false);
 }
-void MetalQueue::wakeAndDrain() {
+bool MetalQueue::drain(const std::function<void()>& service) {
+    using namespace std::chrono;
+    auto deadline = steady_clock::now() + seconds(30);
     std::unique_lock guard(flights->lock);
-    // Ordinary frame work can still be in the driver at the stop request.
-    // Let its producers retire before waking waits that have no producer.
-    if (flights->changed.wait_for(guard, std::chrono::milliseconds(750),
-                                  [] { return flights->unfinished.empty(); })) {
-        return;
-    }
-    auto events = flights->events.allObjects;
-    guard.unlock();
-    constexpr uint64_t stopValue = 1ULL << 62;
-    for (id<MTLSharedEvent> event in events) {
-        if (event.signaledValue < stopValue) {
-            event.signaledValue = stopValue;
+    while (!flights->unfinished.empty()) {
+        if (steady_clock::now() >= deadline) {
+            std::fprintf(stderr, "Metal: %zu commands have no native completion at shutdown\n",
+                         flights->unfinished.size());
+            guard.unlock();
+            flights->recover(true);
+            return false;
         }
+        if (service) {
+            guard.unlock();
+            service();
+            guard.lock();
+        }
+        auto until = service ? std::min(deadline, steady_clock::now() + milliseconds(1)) : deadline;
+        flights->changed.wait_until(guard, until, [] { return flights->unfinished.empty(); });
     }
-    guard.lock();
-    auto ready = [] { return flights->unfinished.empty(); };
-    if (!flights->changed.wait_for(guard, std::chrono::seconds(2), ready)) {
-        std::fprintf(stderr, "Metal: waiting for %zu outstanding commands\n",
-                     flights->unfinished.size());
-        flights->changed.wait_for(guard, std::chrono::seconds(28), ready);
-    }
-    guard.unlock();
-    flights->recover(true);
+    return true;
 }
 void MetalQueue::committing(id<MTLCommandBuffer> command) {
     if (!command) {
@@ -318,8 +308,13 @@ void MetalQueue::committing(id<MTLCommandBuffer> command) {
         }
     }
     auto work = flights;
-    auto serial = work->begin(command, owner);
-    [command addCompletedHandler:^(id<MTLCommandBuffer> done) { work->finish(serial, done); }];
+    auto serial = work->begin(command);
+    [command addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (owner) {
+            --owner->pending;
+        }
+        work->finish(serial, done);
+    }];
 }
 std::optional<std::pair<uint64_t, uint64_t>> MetalQueue::progress(id<MTLCommandQueue> queue) {
     auto owner = serialFor(queue);
@@ -348,7 +343,8 @@ size_t MetalQueue::unfinished(uint64_t begin, uint64_t end) {
         return 0;
     }
     std::scoped_lock guard(flights->lock);
-    return std::distance(flights->unfinished.lower_bound(begin), flights->unfinished.lower_bound(end));
+    return std::distance(flights->unfinished.lower_bound(begin),
+                         flights->unfinished.lower_bound(end));
 }
 std::optional<double> MetalQueue::lastEnd(uint64_t begin, uint64_t end) {
     std::scoped_lock guard(flights->lock);
@@ -1140,7 +1136,6 @@ std::vector<MetalFence::Point> MetalFence::encodeSignal(uint64_t value) {
     collect();
     if (value <= epochs_.back().last) {
         auto event = [original_.device newSharedEvent];
-        MetalQueue::trackEvent(event);
         if (!event) {
             return {};
         }
@@ -1167,7 +1162,6 @@ bool MetalFence::signal(uint64_t value) {
         run.advance(value);
     } else {
         auto event = [original_.device newSharedEvent];
-        MetalQueue::trackEvent(event);
         if (!event) {
             return false;
         }
@@ -1434,7 +1428,6 @@ class QueueDependencies::Fence {
             retry_ = now() + retryDelay;
             return nullptr;
         }
-        MetalQueue::trackEvent(event);
         made_ = std::make_unique<MetalFence>(event, initial_);
         return made_.get();
     }
@@ -1894,7 +1887,6 @@ struct QueueDependencies::Lowering {
             if (!sequence.last.event) {
                 return {};
             }
-            MetalQueue::trackEvent(sequence.last.event);
         }
         auto& point = sequence.last;
         ++point.raw;
@@ -2367,6 +2359,9 @@ void QueueDependencies::issue(const Step& step, bool first) {
     }
 }
 void QueueDependencies::enqueue(id<MTLCommandQueue> queue, Step step, const Ticket& unmade) {
+    if (closed_) {
+        return;
+    }
     if (!queue && unmade) {
         queue = resolve(unmade, false);
     }
@@ -2393,7 +2388,7 @@ void QueueDependencies::enqueue(id<MTLCommandQueue> queue, Step step, const Tick
         notifyTimer();
         return;
     }
-    if (!step.segment && (closed_ || runnable(step, 1))) {
+    if (!step.segment && runnable(step, 1)) {
         if (step.prepare) {
             step.prepare();
         }
@@ -2717,6 +2712,9 @@ void QueueDependencies::pumpTimer() {
     if (lower_->shouldPump(!limit && pending_.empty())) {
         advance();
     }
+    servicePending();
+}
+void QueueDependencies::servicePending() {
     std::erase_if(pending_, [this](Pending& item) {
         if (!ready(item)) {
             return false;
@@ -2792,38 +2790,44 @@ void QueueDependencies::abandon(id<MTLCommandBuffer> command) {
     TimerGuard guard(*this);
     std::erase_if(pending_, [command](const Pending& item) { return item.command == command; });
 }
-void QueueDependencies::finish() {
+bool QueueDependencies::finish() {
+    std::vector<Held> cancelled;
     {
         std::scoped_lock lock(lock_);
         if (closed_) {
-            return;
+            return MetalQueue::globalInFlight() == 0;
         }
         closed_ = true;
         notifyTimer();
-        for (auto& p : pending_) {
-            p.event.signaledValue = 2;
-        }
-        pending_.clear();
-        for (auto& queue : held_) {
-            for (auto& step : queue.work) {
-                if (step.prepare) {
-                    step.prepare();
-                }
-                if (step.kind == Kind::signal) {
-                    armSignal(step);
-                }
-                if (step.command) {
-                    MetalQueue::commit(step.command);
-                }
-            }
-        }
-        held_.clear();
+        cancelled.swap(held_);
         lower_->forgetUnmade();
         lower_->checks.clear();
     }
     if (worker_.joinable()) {
         worker_.join();
     }
+    // Never submit a held consumer past an unsatisfied wait. An already
+    // constructed signal can own host bookkeeping even before submission.
+    for (auto& queue : cancelled) {
+        for (auto& step : queue.work) {
+            if (step.command) {
+                abandon(step.command);
+                auto callbacks = std::move(owedBy(step.command)->callbacks);
+                for (auto handler : callbacks) {
+                    handler(step.command);
+                }
+            }
+        }
+    }
+    cancelled.clear();
+    // Submitted commands may still need a query or timestamp written by
+    // the CPU. Service only those requests, never advance a guest fence.
+    if (pending_.empty()) {
+        return MetalQueue::drain();
+    }
+    auto drained = MetalQueue::drain([this] { servicePending(); });
+    pending_.clear();
+    return drained;
 }
 QueueDependencies::~QueueDependencies() {
     finish();

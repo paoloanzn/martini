@@ -152,7 +152,7 @@ void testNaturalDrain() {
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
         gate.signaledValue = 1;
     });
-    xbox::MetalQueue::wakeAndDrain();
+    expect(xbox::MetalQueue::drain(), "drain must observe native completion");
     expect(finished.signaledValue == 1, "drain must preserve an in-flight producer's timeline");
 }
 void testIndependentValueEvents(bool readsGuest) {

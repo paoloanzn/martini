@@ -99,9 +99,8 @@ class MetalQueue {
     static void owe(id<MTLCommandBuffer> command, id<MTLSharedEvent> event, uint64_t value);
     static void oweFill(id<MTLCommandBuffer> command, id<MTLBuffer> buffer, size_t offset,
                         size_t length, uint8_t value);
-    static void trackEvent(id<MTLSharedEvent> event);
     static size_t recoverLost();
-    static void wakeAndDrain();
+    static bool drain(const std::function<void()>& service = {});
     static void committing(id<MTLCommandBuffer> command);
     static void commit(id<MTLCommandBuffer> command);
     static uint64_t made();
@@ -393,6 +392,7 @@ class QueueDependencies {
     struct TimerGuard;
     void notifyTimer();
     void pumpTimer();
+    void servicePending();
     void waitTimer(unsigned micros);
     bool tickTimer(unsigned& delay);
     bool ready(Pending& item);
@@ -414,6 +414,6 @@ class QueueDependencies {
     bool failed() const {
         return failed_.load();
     }
-    void finish();
+    bool finish();
 };
 } // namespace martini::xbox
