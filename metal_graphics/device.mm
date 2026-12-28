@@ -6594,19 +6594,26 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         std::map<uint64_t, ViewRecord> mirroredRecords{};
         // A command already pins every mapped physical run. Reuse its last
         // descriptor run, never the contents: guest ring slots can be rewritten.
+        static bool liveSlots() {
+            static const bool enabled = ProbeRound::enabled("MARTINI_LIVE_SLOTS");
+            return enabled;
+        }
         const Host::GpuMapping* descriptorRun = nullptr;
         template <class T> bool readSlot(uint64_t at, T& record) {
             ++heapTimes.reads;
-            if (heapTimes.shared && poolMaps) {
+            if ((liveSlots() || heapTimes.shared) && poolMaps) {
                 auto& run = descriptorRun;
                 if (!run || at - run->address >= run->size) {
                     run = poolMaps->find(at);
                 }
                 if (run && sizeof(T) <= run->size - (at - run->address) &&
                     poolMaps->generation == device.host_.gpuMappingGeneration()) {
-                    ++heapTimes.live;
                     std::memcpy(&record, run->backing.get() + (at - run->address), sizeof(T));
-                    return true;
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    if (poolMaps->generation == device.host_.gpuMappingGeneration()) {
+                        ++heapTimes.live;
+                        return true;
+                    }
                 }
             }
             return device.readDescriptor(at, record);

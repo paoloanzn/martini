@@ -4,6 +4,7 @@
 #include "xbox_host/import_dispatch.hpp"
 #include "xbox_host/thread_environment.hpp"
 
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
@@ -164,7 +165,7 @@ class VirtualMemory {
             return fail(87);
         }
         auto& self = current();
-        std::scoped_lock guard(self.lock_);
+        MappingChange guard(self);
         constexpr unsigned largePlaceholder = 0x20400000;
         bool placeholder = (kind & largePlaceholder) == largePlaceholder && !(kind & commit);
         if (placeholder && (kind & 0x4000)) {
@@ -196,7 +197,7 @@ class VirtualMemory {
     }
     static uint32_t free(uint64_t at, uint64_t size, unsigned mode) {
         auto& self = current();
-        std::scoped_lock guard(self.lock_);
+        MappingChange guard(self);
         if (size > UINT64_MAX - at) {
             return fail(87);
         }
@@ -346,6 +347,23 @@ class VirtualMemory {
         return at - run.address < run.size ? &run : nullptr;
     }
     uint64_t mappingGeneration_ = 1;
+    std::atomic<uint64_t> publishedGeneration_{1};
+    // The guest VA can change before show() updates the physical run index.
+    // Readers observing zero take the mutex until both agree. Publish on all
+    // exits, including a failure after a partially completed scatter.
+    class MappingChange {
+        VirtualMemory& memory_;
+        std::scoped_lock<std::mutex> guard_;
+
+      public:
+        explicit MappingChange(VirtualMemory& memory) : memory_(memory), guard_(memory.lock_) {
+            memory_.publishedGeneration_.exchange(0, std::memory_order_acq_rel);
+        }
+        ~MappingChange() {
+            memory_.publishedGeneration_.store(memory_.mappingGeneration_,
+                                               std::memory_order_release);
+        }
+    };
     std::unordered_map<uint64_t, std::vector<uint64_t>> shown_;
     void forgetViews(uint64_t at, uint64_t length) {
         auto first = views_.lower_bound(at & ~(granule - 1));
@@ -1055,7 +1073,7 @@ class VirtualMemory {
             return false;
         }
         auto& self = current();
-        std::scoped_lock guard(self.lock_);
+        MappingChange guard(self);
         PageList list{base, addresses, ids};
         for (size_t i = 0; i < n;) {
             auto mapped = self.mapRun(list, i, n);
@@ -1142,7 +1160,7 @@ void Host::installStreamingPasses() {
 }
 bool Host::mapPool(std::span<const PageRun> plan) {
     auto& memory = *memoryManager_;
-    std::scoped_lock guard(memory.lock_);
+    VirtualMemory::MappingChange guard(memory);
     auto owns = [&](uint64_t address, uint64_t size) {
         return address % granule == 0 && address < (1ULL << 47) &&
                memory.region(address, address + size) != memory.regions_.end();
@@ -1285,6 +1303,9 @@ std::optional<Host::GpuMapping> Host::gpuMappingAt(uint64_t address) const {
 }
 uint64_t Host::gpuMappingGeneration() const {
     auto& memory = *memoryManager_;
+    if (auto epoch = memory.publishedGeneration_.load(std::memory_order_acquire)) {
+        return epoch;
+    }
     std::scoped_lock guard(memory.lock_);
     return memory.mappingGeneration_;
 }
