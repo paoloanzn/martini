@@ -7909,23 +7909,32 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return b.depth.resource ||
                    std::ranges::any_of(b.colors, [](const auto& a) { return bool(a.resource); });
         }
+        // Reject a change of attachment before capturing a new batch. This
+        // only inspects the recording; sameTargets still checks the Metal views.
+        static bool sameAttachments(const Bindings& a, const Bindings& b) {
+            auto same = [](const Attachment& x, const Attachment& y) {
+                return x.resource == y.resource && x.format == y.format && x.level == y.level &&
+                       x.first == y.first && x.count == y.count;
+            };
+            return same(a.depth, b.depth) && std::ranges::equal(a.colors, b.colors, same);
+        }
         const Operation* following = nullptr;
         bool hasBatchNeighbor(const ShaderWork& work) const {
             if (meshes.pass) {
                 return true;
             }
-            // Do not pay for capture and replay when an isolated draw cannot
-            // share either encoder. Only look inside this list slice.
+            // Start with a pair using the same pipeline so that the next
+            // draw also passes the read-only shader check. Subsequent draws
+            // may change pipelines once they pass that check themselves.
             auto* next = following ? std::get_if<ShaderWork>(following) : nullptr;
-            return next && (next->kind == ShaderWork::mesh) == (work.kind == ShaderWork::mesh) &&
-                   batchCandidate(*next);
+            return next && next->pipeline == work.pipeline && batchCandidate(*next) &&
+                   sameAttachments(work.bindings, next->bindings);
         }
-        bool canBatch(const ShaderWork& work, const RenderPipeline& render) const {
+        bool canBatch(const ShaderWork& work) const {
             return batchCandidate(work) && hasBatchNeighbor(work) && !byteTarget &&
                    !device.traceInputs_ && !device.traceColors_ && !device.flow_ &&
                    !device.tracePasses_ && !device.backend_.tracesFills() &&
-                   !device.backend_.reportsPasses() && readOnly(render.stage(false)) &&
-                   readOnly(render.stage(true));
+                   !device.backend_.reportsPasses();
         }
         static bool sameTargets(const Pass& a, const Pass& b) {
             if (a.desc.renderTargetArrayLength != b.desc.renderTargetArrayLength ||
@@ -7973,9 +7982,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto state = rasterState(b, pass);
             if (!state) {
                 return;
-            }
-            if (meshes.pass && !sameTargets(*meshes.pass, pass)) {
-                finishMeshes();
             }
             const bool mesh = work.kind == ShaderWork::mesh;
             auto filter = mesh ? prepareFilter(work, 1) : Filter{};
@@ -8115,6 +8121,19 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 issuePass();
             }
         }
+        bool batchCompatible(const ShaderWork& work, const Pass& pass,
+                             const RenderPipeline& render) {
+            if (!batchCandidate(work)) {
+                return false;
+            }
+            // Flush preceding draws before preparing views for a writer or
+            // different Metal target, even if its bindings later fail.
+            bool safe = readOnly(render.stage(false)) && readOnly(render.stage(true));
+            if (meshes.pass && (!safe || !sameTargets(*meshes.pass, pass))) {
+                finishMeshes();
+            }
+            return safe;
+        }
         void raster(const ShaderWork& work) {
             CpuProfile::Scope timed(profile, CpuProfile::raster);
             auto& data = work.pipeline->data();
@@ -8135,6 +8154,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 throw shader::Error("mesh pipeline mismatch");
             }
             auto state = prepared.variant;
+            auto compatible = batchCompatible(work, p, render);
             twinTables(b, render.stage(false), &render.stage(true));
             auto textures = sampledImages(b, false, render.stage(true), fragmentRecords);
             auto geometry = sampledImages(b, false, render.stage(false), stageRecords);
@@ -8145,7 +8165,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto heap = prepareHeap(b, render.stage(false), false);
             auto fragmentHeap = prepareHeap(b, render.stage(true), false, true);
             auto tables = fragmentTables(b, render.stage(true));
-            if (canBatch(work, render) && noFeedback(p, textures, geometry, heap, fragmentHeap)) {
+            if (compatible && canBatch(work) &&
+                noFeedback(p, textures, geometry, heap, fragmentHeap)) {
                 return queueMesh(work, p, std::move(prepared), std::move(textures),
                                  std::move(geometry), heap, fragmentHeap);
             }
@@ -12652,7 +12673,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (meshes.pass) {
                 auto* work = std::get_if<ShaderWork>(&op);
                 if (!work || !batchCandidate(*work) ||
-                    meshes.mesh() != (work->kind == ShaderWork::mesh)) {
+                    meshes.mesh() != (work->kind == ShaderWork::mesh) ||
+                    !sameAttachments(meshes.draws.back().work->bindings, work->bindings)) {
                     finishMeshes();
                 }
             }
