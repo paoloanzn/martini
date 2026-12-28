@@ -10415,11 +10415,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return (view.address + view.size + page - 1) & ~(page - 1);
             }
         };
-        void mapEntry(HeapMirror& mirror, BufferEntry* entries, unsigned index,
+        // Return false only for slots that stay empty until the descriptor changes.
+        // Missing mappings and object-backed views must be retried on reuse.
+        bool mapEntry(HeapMirror& mirror, BufferEntry* entries, unsigned index,
                       const DescriptorViews::View& v, std::vector<HeapBinding>* batch = nullptr,
                       uint32_t identity = 0) {
             if (entries[index].address) {
-                return;
+                return true;
             }
             try {
                 auto view = heapBuffer(v);
@@ -10428,10 +10430,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     batch->push_back({index, identity, &v, view});
                 } else if (view.size || view.descriptor[3]) {
                     bindEntry(mirror, entries, index, v, view, {});
+                } else {
+                    return !v.placed() && v.kind != DescriptorViews::constant && v.resource;
                 }
             } catch (const shader::Error&) {
                 // Unmapped descriptors in unrelated heap regions stay null.
             }
+            return true;
         }
         struct HeapRun {
             uint64_t base;
@@ -11205,8 +11210,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     !view->structureLocation()) {
                     return false;
                 }
-                mapEntry(mirror, entries, slot, *view, batch, identity);
-                return true;
+                return mapEntry(mirror, entries, slot, *view, batch, identity);
             }
             const auto& owner = *(base ? reuse : recent).saved;
             const auto& binding = owner.slots[slot];
