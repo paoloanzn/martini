@@ -4,7 +4,9 @@
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <vector>
@@ -13,7 +15,7 @@ namespace {
 using Time = int64_t;
 using Samples = std::vector<Time>;
 struct Distribution {
-    double fps = 0, median = 0, p95 = 0, p99 = 0;
+    double fps = 0, median = 0, p95 = 0, p99 = 0, maximum = 0;
 };
 Distribution distribution(Samples times) {
     if (times.empty()) {
@@ -25,7 +27,7 @@ Distribution distribution(Samples times) {
     };
     const size_t middle = times.size() / 2;
     return {0, (times[middle] + static_cast<double>(times[(times.size() - 1) / 2])) / 2e6, rank(95),
-            rank(99)};
+            rank(99), times.back() / 1e6};
 }
 Distribution intervals(Samples times) {
     if (times.size() < 2) {
@@ -45,7 +47,7 @@ Distribution intervals(Samples times) {
 }
 void printStats(const char* label, Distribution stats) {
     std::cout << label << " median_ms=" << stats.median << " p95_ms=" << stats.p95
-              << " p99_ms=" << stats.p99;
+              << " p99_ms=" << stats.p99 << " max_ms=" << stats.maximum;
     if (stats.fps) {
         std::cout << " fps=" << stats.fps;
     }
@@ -102,7 +104,8 @@ struct Frame {
     Time submit = 0, callback = 0, gpuEnd = 0, display = 0;
     Time submittedCommand = 0, completedCommand = 0, uploads = 0;
     Activity gpu, encoding, waits;
-    bool missingGpu = false;
+    Time encodingCpu = 0, processCpu = -1;
+    bool missingGpu = false, missingEncodingCpu = false;
     void recordGpu(Time start, Time end) {
         if (!start && !end) {
             missingGpu = true;
@@ -116,6 +119,7 @@ struct Frame {
 };
 struct FrameStats {
     Samples submissions, completions, gpuEnds, displayed, gpu, encoding, waits;
+    Samples encodingCpu, processCpu;
     void add(Frame& frame) {
         submissions.push_back(frame.submit);
         completions.push_back(frame.callback);
@@ -129,6 +133,12 @@ struct FrameStats {
             gpu.push_back(frame.gpu.duration());
         }
         encoding.push_back(frame.encoding.duration());
+        if (!frame.missingEncodingCpu && !frame.encoding.spans.empty()) {
+            encodingCpu.push_back(frame.encodingCpu);
+        }
+        if (frame.processCpu >= 0) {
+            processCpu.push_back(frame.processCpu);
+        }
         waits.push_back(frame.waits.duration());
     }
     void print() const {
@@ -146,6 +156,17 @@ struct FrameStats {
             printStats("gpu_work", distribution(gpu));
         }
         printStats("cpu_encoding", distribution(encoding));
+        if (!encodingCpu.empty()) {
+            printStats("encoder_thread_cpu", distribution(encodingCpu));
+        }
+        if (processCpu.size() == submissions.size() && processCpu.size() > 1) {
+            // Processor time is cumulative across all threads, not a frame rate.
+            Samples deltas;
+            std::adjacent_difference(processCpu.begin(), processCpu.end(),
+                                     std::back_inserter(deltas));
+            deltas.erase(deltas.begin());
+            printStats("process_core_time", distribution(std::move(deltas)));
+        }
         printStats("cpu_wait", distribution(waits));
     }
 };
@@ -187,6 +208,9 @@ struct Report {
             throw std::runtime_error("duplicate frame");
         }
         frame.submit = stamp;
+        if (row[@"process_cpu_ns"]) {
+            frame.processCpu = number(row, @"process_cpu_ns");
+        }
         // Older offscreen probes always used command 1 but omitted it on submit.
         frame.submittedCommand = row[@"command"] ? number(row, @"command") : 1;
         frame.uploads = number(row, @"upload_bytes");
@@ -229,6 +253,18 @@ struct Report {
             throw std::runtime_error("invalid CPU interval");
         }
         activity.add(stamp - duration, stamp);
+        // Active CPU times are additive even if multiple threads overlap.
+        if (encoding) {
+            if (row[@"thread_cpu_ns"]) {
+                const Time delta = number(row, @"thread_cpu_ns");
+                if (delta < 0 || delta > INT64_MAX - frame.encodingCpu) {
+                    throw std::runtime_error("invalid encoder thread time");
+                }
+                frame.encodingCpu += delta;
+            } else {
+                frame.missingEncodingCpu = true;
+            }
+        }
     }
     void finish(NSDictionary* item) {
         if (number(item, @"dropped") != 0) {
@@ -379,8 +415,9 @@ bool selfTest() {
     memory.add(50, 0);
     memory.add(60, 30000000000LL);
     memory.add(55, 60000000000LL);
-    return stats.median == 50.5 && stats.p95 == 95 && stats.p99 == 99 && rendered.fps == 400 &&
-           rendered.median == 2.5 && memory.peak == 60 && memory.growth() == 5;
+    return stats.median == 50.5 && stats.p95 == 95 && stats.p99 == 99 && stats.maximum == 100 &&
+           rendered.fps == 400 && rendered.median == 2.5 && memory.peak == 60 &&
+           memory.growth() == 5;
 }
 } // namespace
 int main(int argc, char** argv) {

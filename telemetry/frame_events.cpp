@@ -149,9 +149,13 @@ struct Events::Writer {
         case Event::interval:
             std::fprintf(out, ",\"stage\":\"%s\",\"duration_ns\":%llu",
                          names[static_cast<size_t>(event.stage)], event.end - event.start);
+            if (event.stage == Stage::encoding) {
+                std::fprintf(out, ",\"thread_cpu_ns\":%llu", event.cpu);
+            }
             break;
         case Event::submitted:
-            std::fprintf(out, ",\"upload_bytes\":%llu,\"draws\":%llu", event.upload, event.draws);
+            std::fprintf(out, ",\"upload_bytes\":%llu,\"draws\":%llu,\"process_cpu_ns\":%llu",
+                         event.upload, event.draws, event.cpu);
             if (event.width) {
                 std::fprintf(out, ",\"width\":%u,\"height\":%u", event.width, event.height);
             }
@@ -208,6 +212,9 @@ Events::~Events() {
 }
 void Events::push(Event event) noexcept {
     if (writer_) {
+        if (event.kind == Event::submitted) {
+            event.cpu = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID);
+        }
         writer_->enqueue(event);
     }
 }
@@ -280,6 +287,10 @@ Interval::Interval(Events* events, Stage stage, Tick frame, Tick start)
     if (!start_) {
         start_ = now();
     }
+    // Only encoding is guaranteed to begin and end on the same thread.
+    if (stage_ == Stage::encoding) {
+        cpuStart_ = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+    }
     if (events_->deep()) {
         id_ = os_signpost_id_generate(events_->log());
         signpost(events_->log(), id_, stage_, frame_, true);
@@ -296,7 +307,11 @@ void Interval::end() {
     if (events_->deep()) {
         signpost(events_->log(), id_, stage_, frame_, false);
     }
-    events_->push({Event::interval, frame_, stop, start_, stop, 0, stage_});
+    Event event{Event::interval, frame_, stop, start_, stop, 0, stage_};
+    if (stage_ == Stage::encoding) {
+        event.cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpuStart_;
+    }
+    events_->push(event);
     events_ = nullptr;
 }
 } // namespace martini

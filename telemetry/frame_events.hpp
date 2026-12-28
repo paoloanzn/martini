@@ -66,6 +66,7 @@ struct Event {
     Tick command = 0;
     Tick draws = 0;
     uint32_t width = 0, height = 0;
+    Tick cpu = 0; // Encoding thread delta or process clock at presentation submission.
 };
 
 // One token per backing allocation, never per texture view, alias, or CPU mapping.
@@ -126,7 +127,7 @@ class Interval {
     Events* events_;
     Stage stage_;
     Tick frame_;
-    Tick start_;
+    Tick start_, cpuStart_ = 0;
     os_signpost_id_t id_ = OS_SIGNPOST_ID_NULL;
 };
 
