@@ -1573,13 +1573,13 @@ class GraphicsDevice {
             backend_.namePipeline(uint32_t(uintptr_t(&pipeline)), label.UTF8String);
         }
     }
-    static void encoderErrors(NSError* error) {
+    static void encoderErrors(NSError* error, const char* command) {
         for (id<MTLCommandBufferEncoderInfo> item in error
                  .userInfo[MTLCommandBufferEncoderInfoErrorKey]) {
             if (item.errorState == MTLCommandEncoderErrorStateFaulted ||
                 item.errorState == MTLCommandEncoderErrorStateAffected) {
-                std::fprintf(stderr, "Metal encoder state=%ld %s\n", long(item.errorState),
-                             item.label.UTF8String ?: "unlabeled");
+                std::fprintf(stderr, "Metal encoder state=%ld %s (%s)\n", long(item.errorState),
+                             item.label.UTF8String ?: "unlabeled", command);
             }
         }
     }
@@ -1589,23 +1589,28 @@ class GraphicsDevice {
         // is handled separately below, as are cancelled, unsubmitted signals.
         bool fatal = !work || work.status == MTLCommandBufferStatusError;
         bool alreadyRemoved = removed_.exchange(true);
-        if (fatal ? fatalReported_.test_and_set() : alreadyRemoved) {
+        if (!fatal && alreadyRemoved) {
             return;
         }
+        // A discarded command can retire before the command that caused a reset.
+        // Keep the encoder evidence for each error, but request exit only once.
         if (fatal || host_.diagnostic() || backend_.traceFails(frame_.load(), false) ||
             backend_.tracesFills()) {
             auto error = work.error;
-            encoderErrors(error);
+            auto label = work.label;
+            const char* command = label.UTF8String ?: "unlabeled";
+            encoderErrors(error, command);
             std::fprintf(stderr, "Metal guest command failed %s status=%lu error=%ld %.240s\n",
-                         work.label.UTF8String ?: "unlabeled", (unsigned long)work.status,
-                         (long)error.code,
+                         command, (unsigned long)work.status, (long)error.code,
                          work ? (error.localizedDescription.UTF8String ?: "queue dependency")
                               : "no GPU completion");
         }
         // An event tied to an unsubmitted GPU fence can never signal. Interrupt
         // guest waits too, without publishing a successful fence or joining here.
         if (fatal) {
-            host_.requestExit(removed);
+            if (!fatalReported_.test_and_set()) {
+                host_.requestExit(removed);
+            }
             return;
         }
         // Blocking CPU fence waits must also wake if a different command
