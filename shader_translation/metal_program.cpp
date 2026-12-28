@@ -119,6 +119,8 @@ struct NativeOptions {
         return !builder ? 0u : unsigned(mode == "1") + 2u * unsigned(mode == "2");
     }
     unsigned bvhBranch = branch();
+    bool reduceGuards = option("MARTINI_REDUCE_PC_GUARDS") == "1";
+    bool groupActive = option("MARTINI_GROUP_ACTIVE") == "1";
     uint64_t key() const {
         return uint64_t(builder) | (uint64_t(paired) << 1) | (uint64_t(graphicsMemory) << 2) |
                (uint64_t(half) << 3) | (uint64_t(volume) << 4) | (uint64_t(init) << 5) |
@@ -127,6 +129,7 @@ struct NativeOptions {
                (uint64_t(ifConvert) << 13) | (uint64_t(syncLoops) << 14) |
                (uint64_t(commWaves) << 15) | (uint64_t(wideExits) << 16) |
                (uint64_t(waterLighting) << 17) | (uint64_t(typedUnchecked) << 19) |
+               (uint64_t(reduceGuards) << 20) | (uint64_t(groupActive) << 21) |
                (uint64_t(shaderBits) << 32);
     }
 };
@@ -4169,7 +4172,7 @@ uint2 volumeBounds(uint word,uint depth){
 // cross the same loop latch. Keep the real edges: forward jumps skip guarded
 // blocks, and only a jump to a loop header repeats that interval.
 struct BlockLoops {
-    std::vector<size_t> layout, tail, starts;
+    std::vector<size_t> layout, tail, starts, position;
     explicit operator bool() const {
         return !tail.empty();
     }
@@ -4205,7 +4208,7 @@ struct BlockLoops {
     void plan(const ControlFlow& flow) {
         orderBlocks(flow);
         tail.resize(layout.size());
-        std::vector<size_t> position(layout.size());
+        position.resize(layout.size());
         for (size_t i = 0; i < layout.size(); ++i) {
             position[layout[i]] = i;
         }
@@ -4238,15 +4241,144 @@ struct BlockLoops {
             }
         }
     }
+    // Only unscheduled compute blocks terminate with a real return. A pixel
+    // block can instead jump to a shared epilogue, outside this graph.
+    struct GuardPlan {
+        using Pending = std::set<size_t>;
+        struct Step {
+            enum Kind { guard, body, repeat } kind;
+            size_t block, jump;
+        };
+        const BlockLoops& plan;
+        const ControlFlow& flow;
+        std::span<const Name> bodies;
+        std::vector<Step> steps;
+        std::vector<size_t> after;
+        string text;
+        GuardPlan(const BlockLoops& p, const ControlFlow& f, std::span<const Name> b)
+            : plan(p), flow(f), bodies(b) {}
+
+        // Pending contains positions in layout, never guest PC values. A
+        // backward target stays pending until its matching loop closes.
+        bool blockAt(size_t i, Pending& pending) {
+            size_t pc = plan.layout[i];
+            auto prefix = format("if(pc=={}u)", pc);
+            if (i != after.size() || !bodies[pc].starts_with(prefix)) {
+                return false;
+            }
+            text += bodies[pc].substr(prefix.size());
+            steps.push_back({Step::body, i, 0});
+            after.push_back(steps.size());
+            pending.clear();
+            for (auto target : flow.blocks[pc].successors()) {
+                pending.insert(plan.position[target]);
+            }
+            return true;
+        }
+        bool guard(size_t i, size_t limit, unsigned depth, Pending& pending) {
+            if (plan.tail[i] > limit) {
+                return false;
+            }
+            size_t at = steps.size();
+            steps.push_back({Step::guard, i, 0});
+            text += format("if(pc=={}u){{\n", plan.layout[i]);
+            Pending taken{i};
+            if (!range(i, limit, depth + 1, false, taken)) {
+                return false;
+            }
+            text += "}\n";
+            steps[at].jump = steps.size();
+            pending.erase(i);
+            pending.merge(taken);
+            return true;
+        }
+        bool loop(size_t i, unsigned depth, Pending& pending) {
+            size_t at = steps.size();
+            text += "do{\n";
+            if (!range(i, plan.tail[i], depth + 1, true, pending)) {
+                return false;
+            }
+            text += format("}}while(pc=={}u);\n", plan.layout[i]);
+            steps.push_back({Step::repeat, i, at});
+            pending.erase(i);
+            return true;
+        }
+        bool advance(size_t& i, size_t end, unsigned depth, bool insideHead, Pending& pending) {
+            if (pending.size() > 1) {
+                auto next = pending.upper_bound(i);
+                size_t limit = next == pending.end() ? end : std::min(end, *next);
+                if (!guard(i, limit, depth, pending)) {
+                    return false;
+                }
+                i = limit;
+            } else if (plan.tail[i] && !insideHead) {
+                if (!loop(i, depth, pending)) {
+                    return false;
+                }
+                i = plan.tail[i];
+            } else {
+                return blockAt(i++, pending);
+            }
+            return true;
+        }
+        bool range(size_t i, size_t end, unsigned depth, bool insideHead, Pending& pending) {
+            if (depth > 32) {
+                return false;
+            }
+            while (i < end) {
+                if (!pending.contains(i) || plan.tail[i] > end ||
+                    !advance(i, end, depth, insideHead, pending)) {
+                    return false;
+                }
+                insideHead = false;
+            }
+            return true;
+        }
+        // Between bodies the PC is fixed. Follow the emitted control steps
+        // for each possible successor, independent of the branch predicate.
+        bool reaches(size_t at, size_t target) const {
+            for (unsigned hops = 0; hops <= 64 && at < steps.size(); ++hops) {
+                auto [kind, block, jump] = steps[at];
+                if (kind == Step::body) {
+                    return block == target;
+                }
+                bool branch = kind == Step::repeat ? block == target : block != target;
+                at = branch ? jump : at + 1;
+            }
+            return false;
+        }
+        bool build() {
+            Pending pending{0};
+            if (!range(0, bodies.size(), 0, false, pending) || !pending.empty() ||
+                after.size() != bodies.size() || !reaches(0, plan.position[0])) {
+                return false;
+            }
+            for (auto pc : plan.layout) {
+                for (auto target : flow.blocks[pc].successors()) {
+                    if (!reaches(after[plan.position[pc]], plan.position[target])) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+    };
     // Lower in dominance order so descriptor and phi inference is unchanged.
     // Reorder only the final text. PC and predecessor IDs stay unchanged.
-    string arrange(const ControlFlow& flow, Name text) const {
+    string arrange(const ControlFlow& flow, Name text, bool reduce = false) const {
         std::vector<Name> bodies(tail.size());
         for (size_t i = 0; i < starts.size(); ++i) {
             size_t end = i + 1 == starts.size() ? text.size() : starts[i + 1];
             bodies[flow.order[i]] = text.substr(starts[i], end - starts[i]);
         }
         string result(text.substr(0, starts.front()));
+        if (reduce) {
+            GuardPlan candidate(*this, flow, bodies);
+            if (candidate.build()) {
+                result += candidate.text;
+                return result;
+            }
+        }
         std::vector<size_t> open;
         for (size_t i = 0; i < bodies.size(); ++i) {
             if (tail[i]) {
@@ -10696,6 +10828,56 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         }
         return map + "};\n" + registers;
     }
+    // Only whole constant-index vector assignments can share the active
+    // predicate. Any other line (including EXEC and wave operations) ends it.
+    static bool activeAssignment(Name line) {
+        constexpr Name prefix = "if(active)v[";
+        if (!line.starts_with(prefix) || !line.ends_with(";\n")) {
+            return false;
+        }
+        line.remove_prefix(prefix.size());
+        line.remove_suffix(2);
+        auto end = line.find_first_not_of("0123456789");
+        if (!end || end == Name::npos || !line.substr(end).starts_with("]=")) {
+            return false;
+        }
+        auto rhs = line.substr(end + 2);
+        constexpr Name boundaries[]{"active", "simd_",  "barrier", "wave", "threadgroup",
+                                    "atomic", "Atomic", "++",      "--"};
+        return !rhs.empty() && rhs.find_first_of(";{}") == Name::npos &&
+               std::ranges::none_of(boundaries, [&](Name word) { return rhs.contains(word); });
+    }
+    static string groupAssignments(Name text) {
+        constexpr Name test = "if(active)";
+        string grouped;
+        grouped.reserve(text.size());
+        Name first;
+        bool open = false;
+        while (!text.empty()) {
+            auto end = text.find('\n');
+            auto line = text.substr(0, end == Name::npos ? text.size() : end + 1);
+            text.remove_prefix(line.size());
+            if (activeAssignment(line)) {
+                if (first.empty()) {
+                    first = line;
+                    continue;
+                }
+                if (!open) {
+                    grouped += "if(active){\n";
+                    grouped += first.substr(test.size());
+                    open = true;
+                }
+                grouped += line.substr(test.size());
+                continue;
+            }
+            grouped += open ? "}\n" : first;
+            first = {};
+            open = false;
+            grouped += line;
+        }
+        grouped += open ? "}\n" : first;
+        return grouped;
+    }
     string emitBlocks() {
         auto n = values.bodies.size();
         // Scheduled waves also dispatch synthetic resume labels. Leave those
@@ -10718,7 +10900,10 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
             body(index);
         }
         if (loops) {
-            lines = loops.arrange(values.flow, lines);
+            lines = loops.arrange(values.flow, lines, nativeOptions().reduceGuards);
+            if (nativeOptions().groupActive) {
+                lines = groupAssignments(lines);
+            }
         }
         return {};
     }

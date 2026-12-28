@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <zlib.h>
 
@@ -628,6 +629,9 @@ void testCompactDispatch() {
     auto scheduled = computeProgram(p, graph).source;
     check(!scheduled.contains("blockMap") && scheduled.contains("case 4095u:{"));
 }
+bool reduceGuards() {
+    return (nativeOptionKey() & (1ull << 20)) != 0;
+}
 void testBlockLoops() {
     // Backward edges 3 -> 1 and 5 -> 2 cross. The outer loop must wait
     // for both latches. Jumping straight to 1 must skip blocks 4 and 5.
@@ -648,9 +652,11 @@ void testBlockLoops() {
     auto pixel = metalProgram(Program::ps, graph, {}).source;
     for (auto* source : {&compute, &pixel}) {
         check(!source->contains("switch(pc)"));
-        check(source->contains("do{\nif(pc==1u)"));
-        check(source->contains("do{\nif(pc==2u)"));
-        check(source->contains("}while(pc==2u);\n}while(pc==1u);\nif(pc==6u)"));
+        check(source->contains("}while(pc==2u);\n}while(pc==1u);\n"));
+        bool guarded = source == &pixel || !reduceGuards();
+        check(source->contains("do{\nif(pc==1u)") == guarded);
+        check(source->contains("do{\nif(pc==2u)") == guarded);
+        check(source->contains("if(pc==6u)") == guarded);
     }
     check(compute.contains("previous=3u;pc=(!scc)?1u:4u;"));
     check(pixel.contains("pc=~0u;"));
@@ -664,8 +670,59 @@ void testBlockLoops() {
     std::memcpy(p.code.data(), words.data(), p.code.size());
     auto reordered = computeProgram(p, buildValues(p.code, false, 8)).source;
     check(!reordered.contains("while(pc=="));
-    check(reordered.contains("previous=2u;pc=(!scc)?1u:3u;\n}\nif(pc==1u)"));
-    check(reordered.contains("previous=1u;pc=3u;\n}\nif(pc==3u)"));
+    check(reordered.contains("previous=2u;pc=(!scc)?1u:3u;"));
+    check(reordered.find("if(pc==2u)") < reordered.find("if(pc==1u)"));
+    check(reordered.contains("if(pc==1u)"));
+    check(reordered.contains("if(pc==3u)") != reduceGuards());
+}
+void testGuardFallback() {
+    // Thirty-three nested loops exceed the reduction depth limit. The
+    // original guards must survive intact, even with reduction enabled.
+    std::vector<uint32_t> words(512, 0xbf820000u);
+    for (unsigned head = 1; head <= 33; ++head) {
+        unsigned latch = 67 - head;
+        words[latch] = 0xbf840000u | ((head - latch - 1) & 0xffffu);
+    }
+    words.front() = 0xbf068080u;
+    words.insert(words.begin() + 1, 0xbf820000u);
+    words.back() = 0xbf810000u;
+    Program p{};
+    p.stage = Program::cs;
+    p.waveSize = 32;
+    p.threads = {32, 1, 1};
+    p.code.resize(words.size() * 4);
+    std::memcpy(p.code.data(), words.data(), p.code.size());
+    auto text = computeProgram(p, buildValues(p.code, false, 8)).source;
+    check(text.contains("uint pc=0;if(pc==0u){"));
+    check(text.contains("do{\nif(pc==33u){"));
+    check(text.contains("}while(pc==1u);\nif(pc==67u)"));
+    check(text.contains("if(pc==511u){\nreturn;"));
+}
+void testActiveGroups() {
+    auto enabled = [](const char* key) {
+        auto value = std::getenv(key);
+        return value && std::string_view(value) == "1";
+    };
+    check(reduceGuards() == enabled("MARTINI_REDUCE_PC_GUARDS"));
+    bool group = enabled("MARTINI_GROUP_ACTIVE");
+    check(((nativeOptionKey() >> 21) & 1u) == group);
+    // Two adjacent vector writes followed by a scalar write, then one
+    // vector write, an EXEC update and another vector write.
+    std::vector<uint32_t> words{0x7e080200u, 0x7e0a0201u, 0xbe880381u,
+                                0x7e0c0202u, 0xbefe0380u, 0x7e0e0203u};
+    words.insert(words.end(), 511, 0xbf820000u);
+    words.push_back(0xbf810000u);
+    Program p{};
+    p.stage = Program::cs;
+    p.waveSize = 32;
+    p.threads = {32, 1, 1};
+    p.code.resize(words.size() * 4);
+    std::memcpy(p.code.data(), words.data(), p.code.size());
+    auto text = computeProgram(p, buildValues(p.code, false, 8)).source;
+    check(text.contains("if(active){\nv[4]=s[0];\nv[5]=s[1];\n}\ns[8]=") == group);
+    check(text.contains("if(active)v[4]=s[0];\nif(active)v[5]=s[1];") != group);
+    check(text.contains("if(active)v[6]=s[2];"));
+    check(text.contains("if(active)v[7]=s[3];"));
 }
 void testCompactRegisters() {
     // Unrolled copies alternate s8/v10 and s9/v11. Repeated reads must use
@@ -694,7 +751,8 @@ void testCompactRegisters() {
     p.waveSize = 32;
     p.threads[0] = 32;
     auto direct = computeProgram(p, buildValues(p.code, false, 16)).source;
-    check(!direct.contains("regTable") && direct.contains("if(pc==512u){"));
+    check(!direct.contains("regTable"));
+    check(direct.contains("if(pc==512u){") != reduceGuards());
 }
 void testRegisterValues() {
     auto buildWords = [](std::initializer_list<uint32_t> words, bool wave64) {
@@ -1044,6 +1102,8 @@ int main() {
         testCompactDispatch();
         testCompactRegisters();
         testBlockLoops();
+        testActiveGroups();
+        testGuardFallback();
         testRegisterValues();
         return 0;
     } catch (const std::exception& e) {
