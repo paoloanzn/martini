@@ -51,6 +51,16 @@ Pad controller(const Keys& held) {
             held['L'] - held['J'],
             held['I'] - held['K']};
 }
+Pad mergePad(Pad pad, const Pad& extra) {
+    pad.buttons |= extra.buttons;
+    pad.leftTrigger = std::max(pad.leftTrigger, extra.leftTrigger);
+    pad.rightTrigger = std::max(pad.rightTrigger, extra.rightTrigger);
+    pad.x = std::clamp(pad.x + extra.x, -1.f, 1.f);
+    pad.y = std::clamp(pad.y + extra.y, -1.f, 1.f);
+    pad.rx = std::clamp(pad.rx + extra.rx, -1.f, 1.f);
+    pad.ry = std::clamp(pad.ry + extra.ry, -1.f, 1.f);
+    return pad;
+}
 uint8_t key(View value) {
     static constexpr std::pair<View, uint8_t> special[] = {
         {"Enter", 13}, {"Esc", 27},  {"Tab", 9},   {"Back", 8},
@@ -208,6 +218,9 @@ class Playback {
             add(take(script, ','));
         }
     }
+    bool finished() const {
+        return std::ranges::all_of(keys_, [&](const Press& key) { return elapsed_ >= key.to; });
+    }
     Keys sample(uint64_t now, uint64_t read, Host& host) {
         auto previous = elapsed_;
         if (last_ && (elapsed_ < start_ || elapsed_ >= end_ || now - read < 100000)) {
@@ -255,8 +268,15 @@ class GameInput {
         std::atomic_uint32_t refs{1};
         Device* device = nullptr;
         uint64_t time = 0, sequence = 0;
+        const char* trace = nullptr;
         Pad pad{};
         std::vector<Key> keys;
+        void tracePad(const char* action) const {
+            if (trace) {
+                std::fprintf(stderr, "%s gamepad %s sequence=%llu buttons=%u\n", trace, action,
+                             (unsigned long long)sequence, pad.buttons);
+            }
+        }
         uint32_t kind() const {
             return device->info.kind;
         }
@@ -288,7 +308,8 @@ class GameInput {
     Playback replay_;
     Controller controller_;
     bool physical_ = std::getenv("MARTINI_KEYS") == nullptr;
-    const double sensitivity_ = physical_ ? MouseLook::sensitivity() : 0;
+    const bool liveAfterKeys_ = !physical_ && WindowKeys::liveAfterKeys();
+    double sensitivity_ = physical_ ? MouseLook::sensitivity() : 0;
     bool padActive_ = false;
     std::optional<Pad> base_;
     std::atomic_uint32_t motors_ = 0;
@@ -320,9 +341,9 @@ class GameInput {
         r->time = time;
         r->sequence = list.empty() ? 1 : list.back()->sequence + 1;
         r->pad = pad;
-        if (index == 0 && host_.diagnostic() && !physical_) {
-            std::fprintf(stderr, "scripted gamepad change sequence=%llu buttons=%u\n",
-                         (unsigned long long)r->sequence, pad.buttons);
+        if (index == 0 && host_.diagnostic() && (!physical_ || liveAfterKeys_)) {
+            r->trace = physical_ ? "live" : "scripted";
+            r->tracePad("change");
         }
         r->keys = std::move(keys);
         readings_.emplace(r, std::move(data));
@@ -339,18 +360,35 @@ class GameInput {
         }
         return count;
     }
+    void handOffInput() {
+        if (!physical_ && liveAfterKeys_ && replay_.finished()) {
+            // Discard motion that accumulated behind the account picker.
+            MouseLook::window().clear();
+            sensitivity_ = MouseLook::sensitivity();
+            physical_ = true;
+            if (host_.diagnostic()) {
+                std::fputs("script complete; live controller and window input enabled\n", stderr);
+            }
+        }
+    }
     void update(uint64_t now) {
         auto held = replay_.sample(now, read_, host_);
+        handOffInput();
+        const auto live = WindowKeys::window().sample();
         std::vector<Key> keys;
         for (unsigned vk = 0; vk < held.size(); ++vk) {
+            if (physical_ && live[vk]) {
+                held[vk] = 1.f;
+            }
             if (held[vk]) {
                 keys.push_back({0, 0, uint8_t(vk), 0});
             }
         }
-        auto base = physical_ ? controller_.sample(motors_.load()) : controller(held);
+        auto base = physical_ ? controller_.sample(motors_.load()) : Pad{};
         padActive_ =
             physical_ && (base.buttons || std::max(base.leftTrigger, base.rightTrigger) > .02f ||
                           std::max(std::hypot(base.x, base.y), std::hypot(base.rx, base.ry)) > .1f);
+        base = mergePad(base, controller(held));
         if (sensitivity_ && padActive_) {
             MouseLook::window().clear(false);
         }
@@ -626,10 +664,8 @@ class GameInput {
                 if (!out || r->kind() != padKind) {
                     return 0;
                 }
-                auto& input = *r->device->owner;
-                if (r->pad.buttons && input.host_.diagnostic() && !input.physical_) {
-                    std::fprintf(stderr, "scripted gamepad read sequence=%llu buttons=%u\n",
-                                 (unsigned long long)r->sequence, r->pad.buttons);
+                if (r->pad.buttons) {
+                    r->tracePad("read");
                 }
                 *out = r->pad;
                 return 1;

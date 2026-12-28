@@ -10,6 +10,17 @@ fi
 mode=${6:-time}
 case "$1" in play|probe|candidate) mode=$1 ;; esac
 ref=''; lift=''
+# A process wedged in kernel exit can still hold GPU resources after its
+# launcher is gone. A new process and a working small blit do not rule this out.
+case "$mode" in
+    play|probe|candidate)
+        exiting=$(/bin/ps -ax -o pid=,state=,comm= | awk '$2 ~ /E/ && ($NF == "(martini)" || $NF ~ /(^|\/)martini$/) {print $1}')
+        if [[ -n "$exiting" ]]; then
+            echo "Martini is still exiting (PID $exiting); refusing another GPU run until it clears." >&2
+            exit 1
+        fi
+        ;;
+esac
 mkdir -p "$2"
 out=$(cd "$2" && pwd -P)
 export BAREMETAL_OUTPUT=1920x1080 BAREMETAL_RENDER_SCALE=0.6667 BAREMETAL_UPSCALER=6 BAREMETAL_NO_HANG_WATCHDOG=1
@@ -19,6 +30,9 @@ case "$mode" in
         : "${MARTINI_UNIT:?Set MARTINI_UNIT to the translated executable}"
         : "${MARTINI_DLLS:?Set MARTINI_DLLS to the translated DLL directory}"
         cmake --build "$MARTINI_BUILD" --target martini -j 4
+        export BAREMETAL_GRAPHICS_BUDGET_MS=${BAREMETAL_GRAPHICS_BUDGET_MS:-10}
+        # The host clamps this to Metal's actual concurrent compilation limit.
+        export BAREMETAL_COMPUTE_AHEAD=${BAREMETAL_COMPUTE_AHEAD:-$(/usr/sbin/sysctl -n hw.logicalcpu)}
         # Match the Series S hardware-ray profile on machines below 24 GiB.
         if (( $(/usr/sbin/sysctl -n hw.memsize) < 24 * 1073741824 )); then
             export BAREMETAL_METAL_TEXTURE_BUDGET_MB=${BAREMETAL_METAL_TEXTURE_BUDGET_MB:-2400}
@@ -205,6 +219,27 @@ def seed_files(unit,units):
         args+=['-D',key+'='+str(path)]
     return args
 
+def pipeline_cache(build):
+    # Share only the private AOT outputs across isolated probes. Never grant
+    # the title write access to the build, the installation or user profiles.
+    cache=build/'martini-aot'
+    if cache.is_symlink(): raise SystemExit('AOT cache must not be a symlink')
+    cache.mkdir(mode=0o700,exist_ok=True)
+    if cache.stat().st_uid!=os.getuid() or cache.stat().st_mode & 0o077:
+        raise SystemExit('AOT cache must be private')
+    return cache
+
+def metal_libraries():
+    # The executable's bundle ID keeps the Metal compiler's library cache
+    # separate from the shared, unbundled cache used by other command lines.
+    root=Path(subprocess.check_output(['/usr/bin/getconf','DARWIN_USER_CACHE_DIR'],text=True).strip()).resolve(strict=True)
+    directory=root/'org.martini'
+    if directory.is_symlink(): raise SystemExit('Metal cache must not be a symlink')
+    directory.mkdir(mode=0o700,exist_ok=True)
+    if directory.stat().st_uid!=os.getuid() or directory.stat().st_mode & 0o022:
+        raise SystemExit('Metal cache must belong to this user')
+    return str(directory)
+
 def candidate(label,start,diagnostic=False):
     report=out/(label+'.jsonl')
     build=Path(os.environ['MARTINI_BUILD']).resolve()
@@ -212,7 +247,10 @@ def candidate(label,start,diagnostic=False):
     units=Path(os.environ['MARTINI_DLLS']).resolve()
     entry=int(os.environ.get('MARTINI_DIAGNOSTIC_ENTER',42)) if diagnostic else 42
     if entry<0 or entry>=start:raise SystemExit('Enter must precede the route')
-    keys=[f'{entry}:Enter',*(f'{start+at}:{key}:{duration}' for at,key,duration in route)]
+    interactive=diagnostic and os.getenv('MARTINI_PROBE_WINDOW')=='1' and os.getenv('MARTINI_LIVE_AFTER_KEYS')=='1'
+    keys=[f'{entry}:Enter']
+    if not interactive:
+        keys.extend(f'{start+at}:{key}:{duration}' for at,key,duration in route)
     seconds=int(os.environ.get('MARTINI_PROBE_SECONDS',60)) if diagnostic else start+210
     with TemporaryDirectory(dir=out,prefix='isolated-save-') as tmp:
         restore(Path(tmp))
@@ -220,8 +258,9 @@ def candidate(label,start,diagnostic=False):
         failed=out/'failed.dxbc' if diagnostic and os.getenv('MARTINI_CAPTURE_FAILURE','1')=='1' else None
         batch=out/'failed.dxbc.batch' if failed else None
         snapshot=out/'final.ppm' if diagnostic and os.getenv('MARTINI_READBACK')=='1' else None
-        sandbox=['/usr/bin/sandbox-exec',*seed_files(unit,units),'-D','SNAPSHOT='+str(snapshot or report),'-D','FAILED='+str(failed if failed else report),'-D','BATCH='+str(batch or report),'-D','PIXEL='+str(failed if failed else report)+('.ps' if failed else ''),'-D','SAVES='+str(Path(tmp).resolve()),'-D','REPORT='+str(report.resolve()),
-                 '-p','(version 1)(allow default)(deny network-outbound)(deny file-write*)(allow file-write* (literal (param "MAINSEEDS")) (literal (param "DLLSEEDS")) (subpath (param "SAVES")) (literal (param "REPORT")) (literal (param "FAILED")) (literal (param "PIXEL")) (literal (param "BATCH")) (literal (param "SNAPSHOT")))']
+        cache=pipeline_cache(build)
+        sandbox=['/usr/bin/sandbox-exec','-D','CACHE='+str(cache),'-D','METAL='+metal_libraries(),*seed_files(unit,units),'-D','SNAPSHOT='+str(snapshot or report),'-D','FAILED='+str(failed if failed else report),'-D','BATCH='+str(batch or report),'-D','PIXEL='+str(failed if failed else report)+('.ps' if failed else ''),'-D','SAVES='+str(Path(tmp).resolve()),'-D','REPORT='+str(report.resolve()),
+                 '-p','(version 1)(allow default)(deny network-outbound)(deny file-write*)(allow file-write* (subpath (param "CACHE")) (subpath (param "METAL")) (literal (param "MAINSEEDS")) (literal (param "DLLSEEDS")) (subpath (param "SAVES")) (literal (param "REPORT")) (literal (param "FAILED")) (literal (param "PIXEL")) (literal (param "BATCH")) (literal (param "SNAPSHOT")))']
         cmd=sandbox+[build/'martini','probe-entry' if diagnostic else 'guest',exe,unit,units,
                      '--title-data',Path(tmp)/'7952987A','--seconds',str(seconds),
                      '--telemetry','light','--jsonl',report]
@@ -229,7 +268,8 @@ def candidate(label,start,diagnostic=False):
         # stop on the first unimplemented import to identify missing behavior.
         if not diagnostic: cmd.extend(['--unimplemented','zero'])
         if diagnostic and os.getenv('MARTINI_PROBE_WINDOW')=='1': cmd.append('--window')
-        env=dict(os.environ,MARTINI_KEYS=','.join(keys),BAREMETAL_TITLE_ASYNC='0')
+        env=dict(os.environ,MARTINI_CACHE=str(cache),MARTINI_AOT='1',MARTINI_KEYS=','.join(keys),BAREMETAL_TITLE_ASYNC='0')
+        if not interactive: env.pop('MARTINI_LIVE_AFTER_KEYS',None)
         # Match the Series S launcher: let the title supply typed shader stages.
         env.setdefault('BAREMETAL_CONSOLE_PIPELINES','0')
         env.pop('MARTINI_FAILED_SHADER',None)
@@ -239,12 +279,36 @@ def candidate(label,start,diagnostic=False):
         if failed:
             env['MARTINI_FAILED_SHADER']=str(failed)
             env['MARTINI_FAILED_BATCH']=str(batch)
-        with (out/(label+'.log')).open('xb') as log:
+        log_path=out/(label+'.log')
+        with log_path.open('xb') as log, log_path.open('rb') as progress, \
+             subprocess.Popen(cmd,stdout=log,stderr=subprocess.STDOUT,env=env) as res:
+            # Cold preparation can take longer than the entire route. Give each
+            # phase its own watchdog and count gameplay from guest entry only.
+            import time
+            deadline=time.monotonic()+3600
+            while res.poll() is None:
+                for line in progress:
+                    if line.startswith(b'Metal AOT ready:'):
+                        break
+                    if line.startswith((b'Metal AOT progress:',b'Metal AOT done ')):
+                        deadline=time.monotonic()+3600
+                else:
+                    if time.monotonic()>=deadline:
+                        res.kill()
+                        raise SystemExit(f'AOT preparation timed out; see {label}.log')
+                    time.sleep(0.25)
+                    continue
+                # Allow Metal's full 30-second retirement window plus time to
+                # stop the title, report missing work and flush telemetry.
+                deadline=time.monotonic()+seconds+45
+                break
             try:
-                res=subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT,env=env,timeout=seconds+(15 if diagnostic else 90))
+                res.wait(timeout=max(0,deadline-time.monotonic()))
             except subprocess.TimeoutExpired:
+                res.kill()
                 raise SystemExit(f'Guest did not terminate after the deadline; see {label}.log')
         if batch:unpack_shader_batch(batch)
+        if res.returncode==75:raise SystemExit(f'Incomplete AOT run; check {label}.log and retry with the updated cache')
         if res.returncode:raise SystemExit(f'Guest failed: {res.returncode}; see {label}.log')
         # Match the launcher policy for execution, but never certify a route
         # that relied on a fallback for an unimplemented host function.
@@ -331,8 +395,10 @@ elif mode=='play':
     build=Path(env['MARTINI_BUILD']).resolve(strict=True)
     unit=Path(env['MARTINI_UNIT']).resolve(strict=True)
     units=Path(env['MARTINI_DLLS']).resolve(strict=True)
-    cmd=['/usr/bin/sandbox-exec',*seed_files(unit,units),'-D','SAVES='+str(data),'-p',
-         '(version 1)(allow default)(deny network-outbound)(deny file-write*)(allow file-write* (literal (param "MAINSEEDS")) (literal (param "DLLSEEDS")) (subpath (param "SAVES")))',
+    cache=pipeline_cache(build)
+    env.update(MARTINI_CACHE=str(cache),MARTINI_AOT='1')
+    cmd=['/usr/bin/sandbox-exec','-D','CACHE='+str(cache),'-D','METAL='+metal_libraries(),*seed_files(unit,units),'-D','SAVES='+str(data),'-p',
+         '(version 1)(allow default)(deny network-outbound)(deny file-write*)(allow file-write* (subpath (param "CACHE")) (subpath (param "METAL")) (literal (param "MAINSEEDS")) (literal (param "DLLSEEDS")) (subpath (param "SAVES")))',
          build/'martini','guest',exe,unit,units,'--title-data',data/'7952987A','--window','--telemetry','off']
     print('Martini: playing from copied save:',data,flush=True)
     raise SystemExit(subprocess.run(cmd,env=env).returncode)

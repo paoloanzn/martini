@@ -199,7 +199,9 @@ class MetalBackend {
         return device_.currentAllocatedSize;
     }
     using Buffer = std::shared_ptr<MetalBuffer>;
-    Buffer wrap(void* base, size_t bytes, std::shared_ptr<uint8_t> owner = {}) const;
+    // Only callers that rebase their offsets may share a larger physical suffix.
+    Buffer wrap(void* base, size_t bytes, std::shared_ptr<uint8_t> owner = {},
+                bool allowSuffix = false) const;
     id<MTLBuffer> alias(void* base, size_t bytes,
                         std::shared_ptr<std::atomic_bool> released = {}) const;
     Buffer stitch(size_t bytes, std::span<const Piece> pieces) const;
@@ -295,6 +297,9 @@ class QueueDependencies {
         std::function<Encoded(std::span<const MetalFence::Point>)> encode;
         std::function<bool()> warm{};
         Points points{};
+        // A GPU event cannot protect descriptor and index reads made by
+        // the CPU while encoding the consumer.
+        bool readsGuest = true;
     };
     void schedule(SubmitJobs& jobs, id<MTLCommandQueue> queue, std::vector<Segment> pieces,
                   const Ticket& unmade = {});

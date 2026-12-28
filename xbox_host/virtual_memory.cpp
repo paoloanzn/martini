@@ -276,7 +276,11 @@ class VirtualMemory {
     std::unordered_map<uint64_t, Page> pages_;
     // A guest may return a number while the same backing is still visible
     // through CPU or GPU aliases. Reuse it only after the final unmap.
-    std::map<uint64_t, uint64_t> views_;
+    struct View {
+        uint64_t number;
+        Page backing;
+    };
+    std::map<uint64_t, View> views_;
     uint64_t mappingGeneration_ = 1;
     std::unordered_map<uint64_t, std::vector<uint64_t>> shown_;
     void forgetViews(uint64_t at, uint64_t length) {
@@ -285,7 +289,7 @@ class VirtualMemory {
             ++mappingGeneration_;
         }
         while (first != views_.end() && first->first < at + length) {
-            auto id = first->second;
+            auto id = first->second.number;
             auto count = shown_.find(id);
             std::erase(count->second, first->first);
             if (count->second.empty()) {
@@ -297,20 +301,21 @@ class VirtualMemory {
             first = views_.erase(first);
         }
     }
-    void show(uint64_t at, std::span<const uint64_t> numbers) {
-        forgetViews(at, numbers.size() * granule);
-        noteTextureWrite(at, numbers.size() * granule);
+    void show(uint64_t at, size_t count, auto source) {
+        forgetViews(at, count * granule);
+        noteTextureWrite(at, count * granule);
         ++mappingGeneration_;
         auto hint = views_.lower_bound(at);
-        for (auto id : numbers) {
-            if (id) {
+        for (size_t i = 0; i < count; ++i) {
+            auto view = source(i);
+            if (auto id = view.number) {
                 // An overlapping alias can replace the last view of a returned
                 // number. No allocator can observe the intermediate state.
                 if (!pages_.contains(id)) {
                     recycled_.erase(id);
                 }
                 shown_[id].push_back(at);
-                views_.emplace_hint(hint, at, id);
+                views_.emplace_hint(hint, at, std::move(view));
             }
             at += granule;
         }
@@ -337,9 +342,9 @@ class VirtualMemory {
             noteTextureWrite(start, end - start);
         }
     }
-    uint64_t viewAt(uint64_t at) const {
+    View viewAt(uint64_t at) const {
         auto it = views_.find(at);
-        return it == views_.end() ? 0 : it->second;
+        return it == views_.end() ? View{} : it->second;
     }
     static bool adjacent(const Page& first, const Page& page, size_t distance) {
         return !first.owner_before(page) && !page.owner_before(first) &&
@@ -448,16 +453,16 @@ class VirtualMemory {
         std::mutex growth;
         struct Watch {
             Time since = Clock::now();
-            uint64_t calls = 0, pictures = 0, draws = 0;
+            uint64_t calls = 0, pictures = 0, draws = 0, average = 0;
             bool starved(Time now, uint64_t count, uint64_t frameCount, uint64_t total, bool full,
                          bool exhausted) {
-                auto average = (total - draws) / std::max<uint64_t>(1, frameCount - pictures);
-                // A fixed budget keeps the reference's map/menu rule. In a growable
-                // pool a worker can exhaust every page before the first world draw.
-                // The next scatter then cannot happen until the budget grows.
-                bool loading = exhausted && frameCount != pictures && average < 50;
+                // A blocked frame produces no new samples. Retain the last
+                // classification across polls so the two-second timer can fire.
+                if (frameCount != pictures) {
+                    average = (total - draws) / (frameCount - pictures);
+                }
                 bool waiting =
-                    full && count == calls && (loading || (average >= 50 && average < 2000));
+                    full && count == calls && (exhausted || (average >= 50 && average < 2000));
                 calls = count;
                 pictures = frameCount;
                 draws = total;
@@ -716,7 +721,9 @@ class VirtualMemory {
             reportIdlePool(host, seen);
             bool full = guest_load(host.address(refused), 8) &&
                         guest_load(host.address(used), 64) / granule + 2 * step > pages;
-            bool exhausted = pages < maximum && !guest_load(host.address(freeList + 8), 32);
+            // A single free page cannot satisfy a multi-page scatter. The
+            // full/refused and no-progress checks still gate bounded growth.
+            bool exhausted = pages < limit && guest_load(host.address(freeList + 8), 32) <= 1;
             if (seen.starved(Clock::now(), calls.load(std::memory_order_relaxed),
                              pictures.load(std::memory_order_relaxed),
                              draws.load(std::memory_order_relaxed), full, exhausted)) {
@@ -868,8 +875,9 @@ class VirtualMemory {
             if (!self.shown_.contains(pos->first)) {
                 self.recycled_.insert(pos->first);
             }
+            // Returning an ID only revokes future page lookups. Existing
+            // mappings retain the backing and are invalidated on remap/unmap.
             self.pages_.erase(pos);
-            ++self.mappingGeneration_;
         }
         return 1;
     }
@@ -892,17 +900,17 @@ class VirtualMemory {
         return true;
     }
     bool alias(const Host::PageRun& run) {
-        std::vector<uint64_t> ids;
+        std::vector<View> views;
         if (run.source) {
             for (size_t i = 0; i < run.size; i += granule) {
-                ids.push_back(viewAt(run.source + i));
+                views.push_back(viewAt(run.source + i));
             }
         }
         if (!replace({run.destination, run.source, run.size})) {
             return false;
         }
         if (run.source) {
-            show(run.destination, ids);
+            show(run.destination, views.size(), [&](size_t i) { return std::move(views[i]); });
         }
         return true;
     }
@@ -941,7 +949,7 @@ class VirtualMemory {
         if (!replace({at, reinterpret_cast<uint64_t>(first->second.get()), count * granule})) {
             return 0;
         }
-        show(at, ids);
+        show(at, count, [&](size_t j) { return View{ids[j], pages_.at(ids[j])}; });
         return count;
     }
     size_t consecutive(const PageList& list, size_t start, size_t limit, const Page* first) const {
@@ -962,7 +970,7 @@ class VirtualMemory {
     bool sameViews(uint64_t at, std::span<const uint64_t> ids) const {
         auto it = views_.lower_bound(at);
         for (auto number : ids) {
-            if (it == views_.end() || it->first != at || it->second != number) {
+            if (it == views_.end() || it->first != at || it->second.number != number) {
                 return false;
             }
             ++it;
@@ -1091,20 +1099,21 @@ std::shared_ptr<uint8_t> Host::gpuBacking(uint64_t address, size_t bytes) const 
     auto& memory = *memoryManager_;
     std::scoped_lock guard(memory.lock_);
     auto base = address & ~(granule - 1);
-    auto first = memory.pages_.find(memory.viewAt(base));
-    if (first == memory.pages_.end()) {
+    auto first = memory.views_.find(base);
+    if (first == memory.views_.end()) {
         return {};
     }
+    auto& backing = first->second.backing;
+    auto next = first;
     auto last = (address + (bytes - 1)) & ~(granule - 1);
     for (auto page = base; page < last;) {
         page += granule;
-        auto next = memory.pages_.find(memory.viewAt(page));
-        if (next == memory.pages_.end() ||
-            !VirtualMemory::adjacent(first->second, next->second, page - base)) {
+        if (++next == memory.views_.end() || next->first != page ||
+            !VirtualMemory::adjacent(backing, next->second.backing, page - base)) {
             return {};
         }
     }
-    return {first->second, first->second.get() + (address - base)};
+    return {backing, backing.get() + (address - base)};
 }
 std::optional<Host::GpuMapping> Host::gpuMappingAt(uint64_t address) const {
     auto& memory = *memoryManager_;
@@ -1114,21 +1123,16 @@ std::optional<Host::GpuMapping> Host::gpuMappingAt(uint64_t address) const {
     if (view == memory.views_.end()) {
         return {};
     }
-    auto first = memory.pages_.find(view->second);
-    if (first == memory.pages_.end()) {
-        return {};
-    }
+    auto& backing = view->second.backing;
     auto length = granule;
     while (++view != memory.views_.end() && view->first - base == length) {
-        auto next = memory.pages_.find(view->second);
-        if (next == memory.pages_.end() ||
-            !VirtualMemory::adjacent(first->second, next->second, length)) {
+        if (!VirtualMemory::adjacent(backing, view->second.backing, length)) {
             break;
         }
         length += granule;
     }
     auto offset = address - base;
-    return GpuMapping{address, length - offset, {first->second, first->second.get() + offset}};
+    return GpuMapping{address, length - offset, {backing, backing.get() + offset}};
 }
 uint64_t Host::gpuMappingGeneration() const {
     auto& memory = *memoryManager_;
@@ -1141,20 +1145,16 @@ std::vector<Host::GpuMapping> Host::gpuMappings() const {
     std::vector<GpuMapping> ranges;
     // views_ is ordered by guest VA. Only join consecutive aliases when one
     // allocation can keep the entire Metal buffer alive through completion.
-    for (const auto& [address, number] : memory.views_) {
-        auto page = memory.pages_.find(number);
-        if (page == memory.pages_.end()) {
-            continue;
-        }
+    for (const auto& [address, view] : memory.views_) {
         if (!ranges.empty()) {
             auto& tail = ranges.back();
             if (address == tail.address + tail.size &&
-                VirtualMemory::adjacent(tail.backing, page->second, tail.size)) {
+                VirtualMemory::adjacent(tail.backing, view.backing, tail.size)) {
                 tail.size += granule;
                 continue;
             }
         }
-        ranges.push_back({address, granule, page->second});
+        ranges.push_back({address, granule, view.backing});
     }
     return ranges;
 }

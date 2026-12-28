@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <format>
@@ -281,6 +283,10 @@ std::vector<uint8_t> layout(const Version& v, std::span<const size_t> indices, u
         cursor += name.size() + 1;
         readFile(v.file(index), std::span(out).subspan(cursor, size));
         cursor += size;
+    }
+    if (std::getenv("MARTINI_TRACE_SAVES")) {
+        std::fprintf(stderr, "XGameSave read slot=%s blobs=%zu bytes=%zu\n", v.slot.name.c_str(),
+                     indices.size(), out.size());
     }
     return out;
 }

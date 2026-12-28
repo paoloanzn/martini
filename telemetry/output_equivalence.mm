@@ -112,6 +112,142 @@ void testFrameLookahead() {
     jobs.flush();
     expect(!early && queued.try_acquire(), "lookahead must wait for previous present");
 }
+void testPoolRegistrations() {
+    xbox::MetalBackend backend;
+    expect(backend.open(MTLCreateSystemDefaultDevice()), "open for pool registrations");
+    constexpr size_t page = 65536;
+    void* bytes = nullptr;
+    expect(!posix_memalign(&bytes, page, 2 * page), "aligned guest pool");
+    std::shared_ptr<uint8_t> owner(static_cast<uint8_t*>(bytes), std::free);
+    std::weak_ptr<xbox::MetalBuffer> original;
+    @autoreleasepool {
+        auto first = backend.wrap(bytes, 2 * page, owner);
+        auto alias = backend.wrap(bytes, 2 * page, {owner, owner.get() + page});
+        expect(first && first == alias, "overlapping commands share the physical registration");
+        auto suffix = backend.wrap(owner.get() + page, page, owner, true);
+        expect(suffix == first && uintptr_t(owner.get() + page) - suffix->base == page,
+               "a contained suffix shares the physical registration with a byte bias");
+        auto exact = backend.wrap(owner.get() + page, page, owner);
+        expect(exact && exact != first && exact->length == page, "exact suffix keeps its bounds");
+        auto smaller = backend.wrap(bytes, page, owner);
+        expect(smaller && smaller->length == page && first != smaller, "pool view bounds");
+        auto other = std::shared_ptr<uint8_t>(owner.get(), [owner](uint8_t*) {});
+        auto replaced = backend.wrap(bytes, 2 * page, other);
+        expect(replaced && replaced != first, "physical owner is part of the registration key");
+        original = replaced;
+    }
+    expect(original.expired(), "a registration does not pin retired buffers");
+}
+void testNaturalDrain() {
+    auto device = MTLCreateSystemDefaultDevice();
+    auto queue = xbox::MetalQueue::make(device, true);
+    auto gate = [device newSharedEvent];
+    auto finished = [device newSharedEvent];
+    auto command = [queue commandBuffer];
+    [command encodeWaitForEvent:gate value:1];
+    [command encodeSignalEvent:finished value:1];
+    xbox::MetalQueue::owe(command, finished, 1);
+    xbox::MetalQueue::commit(command);
+    std::jthread producer([gate] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        gate.signaledValue = 1;
+    });
+    xbox::MetalQueue::wakeAndDrain();
+    expect(finished.signaledValue == 1, "drain must preserve an in-flight producer's timeline");
+}
+void testIndependentValueEvents(bool readsGuest) {
+    using Dependencies = xbox::QueueDependencies;
+    auto device = MTLCreateSystemDefaultDevice();
+    auto gate = [device newSharedEvent];
+    auto values = [device newBufferWithLength:8 options:MTLResourceStorageModeShared];
+    auto base = reinterpret_cast<uint64_t>(values.contents);
+    xbox::SubmitJobs jobs({false});
+    Dependencies dependencies([] { return martini::now(); });
+    auto producer = [&](unsigned offset) {
+        auto queue = [device newCommandQueue];
+        auto command = [queue commandBuffer];
+        if (!offset) {
+            [command encodeWaitForEvent:gate value:1];
+        }
+        auto blit = [command blitCommandEncoder];
+        [blit fillBuffer:values range:NSMakeRange(offset, 4) value:1];
+        [blit endEncoding];
+        for (unsigned i = 0; i < 4; ++i) {
+            Dependencies::noteWrite(command, base + offset + i, 1, 1);
+        }
+        dependencies.submit(command);
+        return command;
+    };
+    auto slow = producer(0);
+    xbox::MetalFence::Point point;
+    std::atomic_uint observed = UINT32_MAX;
+    Dependencies::Segment consumer;
+    consumer.readsGuest = readsGuest;
+    consumer.waits.push_back({xbox::MemoryPoint::compare, 4, base, 0x01010101, UINT32_MAX, 7});
+    consumer.encode = [&](auto waits) {
+        if (readsGuest) {
+            observed = *static_cast<uint32_t*>(values.contents);
+        } else if (waits.size() == 1) {
+            point = waits.front();
+        }
+        return Dependencies::Encoded{};
+    };
+    dependencies.schedule(jobs, [device newCommandQueue], { std::move(consumer) });
+    auto fast = producer(4);
+    [fast waitUntilCompleted];
+    bool early = readsGuest ? observed.load() != UINT32_MAX : point.reached();
+    gate.signaledValue = 1;
+    [slow waitUntilCompleted];
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (readsGuest && observed == UINT32_MAX && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    dependencies.finish();
+    if (readsGuest) {
+        expect(!early && observed == 0x01010101, "CPU bindings wait for GPU-produced indices");
+        return;
+    }
+    expect(!early && point.reached(), "unrelated queue must not release a pending GPU write");
+}
+void testOrderedValueWait(bool ordered) {
+    using Dependencies = xbox::QueueDependencies;
+    auto device = MTLCreateSystemDefaultDevice();
+    auto queue = xbox::MetalQueue::make(device, ordered);
+    auto gate = [device newSharedEvent];
+    auto buffer = [device newBufferWithLength:4 options:MTLResourceStorageModeShared];
+    auto& word = *static_cast<uint32_t*>(buffer.contents);
+    word = 1;
+    xbox::SubmitJobs jobs({false});
+    Dependencies dependencies([] { return martini::now(); });
+    auto command = [queue commandBuffer];
+    [command encodeWaitForEvent:gate value:1];
+    auto blit = [command blitCommandEncoder];
+    [blit fillBuffer:buffer range:NSMakeRange(0, 4) value:0];
+    [blit endEncoding];
+    dependencies.submit(command);
+    std::atomic_bool ran = false;
+    Dependencies::Segment consumer;
+    consumer.waits.push_back(
+        {xbox::MemoryPoint::compare, 4, reinterpret_cast<uint64_t>(&word), 1, UINT32_MAX, 7});
+    consumer.encode = [&](auto) {
+        ran = true;
+        return Dependencies::Encoded{};
+    };
+    dependencies.schedule(jobs, queue, {std::move(consumer)});
+    bool early = ran.load();
+    gate.signaledValue = 1;
+    [command waitUntilCompleted];
+    bool cleared = word == 0 && !ran.load();
+    std::atomic_ref(word).store(1);
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!ran && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    bool released = ran.load();
+    dependencies.finish();
+    expect(!early && cleared && released,
+           "a wait must not consume a stale value before its writer");
+}
 void testOrderedPacing() {
     auto device = MTLCreateSystemDefaultDevice();
     auto queue = [device newCommandQueueWithMaxCommandBufferCount:96];
@@ -152,6 +288,7 @@ void testHiddenWindow(id<MTLDevice> device, id<MTLTexture> source) {
     layer.device = device;
     layer.drawableSize = CGSizeMake(4, 4);
     display.attach(layer);
+    expect(display.prepare(device, nullptr), "window presentation pipelines prepared before entry");
     display.hide(true);
     id<CAMetalDrawable> drawable = nil;
     for (unsigned i = 0; i < 3; ++i) {
@@ -160,9 +297,19 @@ void testHiddenWindow(id<MTLDevice> device, id<MTLTexture> source) {
     }
     expect(display.frames() == 3 && !display.firstWindowDrawablePresented(),
            "hidden frames never mark the first drawable as shown");
+    auto cmd = [[device newCommandQueue] commandBuffer];
+    const id<MTLTexture> planes[]{source};
+    expect(display.acquire(source, drawable, true) == PresentPlanes::Result::hidden &&
+               display.frames() == 3 && display.composeReady(cmd, planes, nil, nullptr, 4, true),
+           "hidden inspection composes into a private target");
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    expect(cmd.status == MTLCommandBufferStatusCompleted && display.offscreen() &&
+               display.frames() == 4 && !display.firstWindowDrawablePresented(),
+           "count hidden inspection exactly once without a drawable");
     display.hide(false);
     expect(display.acquire(source, drawable) == PresentPlanes::Result::waiting &&
-               display.frames() == 3,
+               display.frames() == 4,
            "visible window requests drawable without waiting");
     display.close();
     expect(display.acquire(source, drawable) == PresentPlanes::Result::failed,
@@ -1035,6 +1182,12 @@ int main(int argc, char** argv) {
             testSubmitJobs();
             testFrameLookahead();
             testOrderedPacing();
+            testPoolRegistrations();
+            testNaturalDrain();
+            testIndependentValueEvents(false);
+            testIndependentValueEvents(true);
+            testOrderedValueWait(true);
+            testOrderedValueWait(false);
             testComposite();
             if (argc == 2 && std::string_view(argv[1]) == "--presentation") {
                 return 0;

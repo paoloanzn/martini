@@ -1338,6 +1338,7 @@ GuestObject testBuffer(GuestObject root, unsigned kind, uint64_t width = 512) {
 // reinterpret the raw output of a block encoder as an edge-clipped BC1 mip.
 struct CopyImages {
     GuestObject output;
+    uint64_t beforeCopies = 0;
     std::array<uint64_t, 4> objects{};
     void* memory = nullptr;
     uint64_t sparse = 0;
@@ -1371,6 +1372,7 @@ struct CopyImages {
     }
     void record(GuestObject root, GuestObject list) {
         sparseRead(root, list);
+        xbox::textureWrittenSince(beforeCopies, output(11), 4096);
         uint32_t heap[] = {1, 0, 0, 1, 1};
         xbox::ResourceDesc images[] = {{3, 0, 8, 8, 2, 2, 28, 1, 0, 261, 0},
                                        {3, 0, 8, 8, 2, 1, 28, 1, 0, 261, 0},
@@ -1403,6 +1405,11 @@ struct CopyImages {
     }
     void verify() {
         auto base = output(11);
+        auto cursor = beforeCopies;
+        check(xbox::textureWrittenSince(cursor, base + 3072, 4),
+              "readback publishes aliased bytes");
+        check(!xbox::textureWrittenSince(beforeCopies, base + 3076, 4),
+              "readback excludes row padding");
         for (unsigned y = 0; y < 2; ++y) {
             check(guest_load(base + 4 + 256 * y, 32) == 0x56781234u + y, "array copy mip strides");
             check(guest_load(base + 2056 + 256 * y, 64) == 0xabcd123456781234ull + y,
@@ -1419,6 +1426,96 @@ struct CopyImages {
         check(!output(2), "release texture readback");
     }
 };
+void testTextureAlias(GuestObject root, GuestObject queue, GuestObject fence, unsigned offset) {
+    xbox::ResourceDesc image{3, 0, 8, 8, 1, 1, 28, 1, 0, 261, 0};
+    xbox::TextureLayout layout{};
+    check(xbox::textureLayout(image, layout), "alias image layout");
+    std::vector<uint8_t> pixels(layout.size);
+    uint64_t textures[2]{};
+    for (auto& obj : textures) {
+        check(!root(133, {pointer(pixels.data()), pointer(&image), 0, 0, pointer(&resourceId),
+                          pointer(&obj)}),
+              "two views of one guest texture");
+    }
+    auto src = testBuffer(root, 2, 2048), dst = testBuffer(root, 3, 2048);
+    guest_store(src(11), 32, 0xff321abc);
+    uint64_t allocator = 0, list = 0;
+    check(!root(9, {0, pointer(&allocatorId), pointer(&allocator)}) &&
+              !root(12, {1, 0, allocator, 0, pointer(&listId), pointer(&list)}),
+          "texture alias list");
+    GuestObject l{root.host, list}, a{root.host, allocator};
+    auto submit = [&](uint64_t value) {
+        check(!l(9), "close texture alias list");
+        queue(10, {1, pointer(&list)});
+        check(!queue(14 + offset, {fence.object, value}) && !fence(9, {value, 0}), "alias fence");
+    };
+    CopyImages::Location original{textures[0], 0, {0}}, alias{textures[1], 0, {0}};
+    CopyImages::Location input{src.object, 1, {0, 28, 8, 8, 1, 256}};
+    CopyImages::Location output{dst.object, 1, {0, 28, 8, 8, 1, 256}};
+    l(16, {pointer(&output), 0, 0, 0, pointer(&original), 0});
+    l(16, {pointer(&alias), 0, 0, 0, pointer(&input), 0});
+    submit(59);
+    check(!l(10, {allocator, 0}), "reset texture alias list");
+    l(16, {pointer(&output), 0, 0, 0, pointer(&alias), 0});
+    submit(60);
+    check(guest_load(dst(11), 32) == 0xff321abc, "GPU texture write survives alias resubmission");
+    const auto composed = root.host.drawn()[2];
+    uint64_t plane[]{13, 1, pointer(&textures[1]), 0, 0, 0, 0, 0};
+    check(!queue(30 + offset, {1, pointer(plane), 0}) && !queue(14 + offset, {fence.object, 61}) &&
+              !fence(9, {61, 0}),
+          "present texture alias and fence");
+    check(root.host.drawn()[2] == composed + 1, "present resolves the GPU-written texture alias");
+    for (auto obj : textures) {
+        check(!GuestObject{root.host, obj}(2), "release texture alias");
+    }
+    check(!l(2) && !a(2) && !src(2) && !dst(2), "release alias copies");
+}
+void testMappedTarget(GuestObject root, GuestObject queue, GuestObject fence, unsigned offset) {
+    xbox::ResourceDesc image{3, 0, 1, 1, 1, 1, 2, 1, 0, 261, 1};
+    xbox::TextureLayout layout{};
+    check(xbox::textureLayout(image, layout), "mapped target layout");
+    std::vector<uint8_t> pixels(layout.size);
+    uint64_t object = 0, allocator = 0, list = 0;
+    check(!root(133, {pointer(pixels.data()), pointer(&image), 0, 0, pointer(&resourceId),
+                      pointer(&object)}),
+          "mapped render target");
+    check(!root(9, {0, pointer(&allocatorId), pointer(&allocator)}) &&
+              !root(12, {1, 0, allocator, 0, pointer(&listId), pointer(&list)}),
+          "mapped target list");
+    auto src = testBuffer(root, 2, 256), dst = testBuffer(root, 3, 256);
+    GuestObject texture{root.host, object}, l{root.host, list}, a{root.host, allocator};
+    auto submit = [&](uint64_t value) {
+        check(!l(9), "close mapped target list");
+        queue(10, {1, pointer(&list)});
+        check(!queue(14 + offset, {fence.object, value}) && !fence(9, {value, 0}), "map fence");
+    };
+    CopyImages::Location target{object, 0, {0}};
+    CopyImages::Location input{src.object, 1, {0, 2, 1, 1, 1, 256}};
+    CopyImages::Location output{dst.object, 1, {0, 2, 1, 1, 1, 256}};
+    float values[4] = {0.00017f, -12.54f, -12.55f, 0.0f};
+    std::memcpy(reinterpret_cast<void*>(src(11)), values, sizeof(values));
+    l(16, {pointer(&target), 0, 0, 0, pointer(&input), 0});
+    auto first = fence(8) + 1;
+    submit(first);
+    for (unsigned edit = 0; edit < 2; ++edit) {
+        uint64_t address = 0;
+        check(!texture(8, {0, 0, pointer(&address)}) && address, "map GPU render target");
+        auto* pixel = reinterpret_cast<void*>(
+            address + xbox::TextureAddress(image, layout, 0, 0).offset(0, 0, 0));
+        check(!std::memcmp(pixel, values, sizeof(values)), "map reads previous GPU pixel");
+        if (edit) {
+            values[1] = -4;
+            std::memcpy(pixel, values, sizeof(values));
+        }
+        texture(9, {0, 0});
+        check(!l(10, {allocator, 0}), "reset mapped target");
+        l(16, {pointer(&output), 0, 0, 0, pointer(&target), 0});
+        submit(first + 1 + edit);
+        check(!std::memcmp(reinterpret_cast<void*>(dst(11)), values, sizeof(values)),
+              "round trip mapped GPU pixel and CPU edit");
+    }
+    check(!texture(2) && !l(2) && !a(2) && !src(2) && !dst(2), "release mapped target");
+}
 void testResubmit(GuestObject root, GuestObject queue, GuestObject fence, unsigned offset) {
     uint64_t allocator = 0, list = 0;
     check(!root(9, {0, pointer(&allocatorId), pointer(&allocator)}) &&
@@ -1628,15 +1725,49 @@ GuestObject testRasterPipeline(GuestObject device, unsigned sampled) {
         desc.pieces[6] = pointer(metadata);
         desc.pieces[7] = sizeof(metadata);
     }
-    if (sampled == 8) {
+    // Index row two of a table CBV. A missing GPU byte stride aliases it to row zero.
+    uint32_t indexed[] = {0xf4080504, 0xfa000000, 0x7e120282, 0xe0382000,
+                          0x80050409, 0xf800080f, 0x07060504, 0xbf810000};
+    // Two non-returning atomic ORs to pixel (0,0) from every covered fragment.
+    uint32_t byteMask[] = {0xf40c0404, 0xfa000000, 0x7e000280, 0x7e020280, 0x7e080281,
+                           0xf0640108, 0x00040400, 0x7e080282, 0xf0640108, 0x00040400,
+                           0x7e0402f2, 0xf800180f, 0x02020202, 0xbf810000};
+    switch (sampled) {
+    case 13:
+        desc.pieces[4] = pointer(byteMask);
+        desc.pieces[5] = sizeof(byteMask);
+        break;
+    case 14:
+    case 12:
+        // A direct CBV or raw SRV starting 256 bytes before a noncontiguous page.
+        // Read from s8 (not from the table descriptor in s20).
+        metadata[5] = 0x100;
+        indexed[2] = 0x7e120290;
+        indexed[4] = 0x80020409;
+        if (sampled == 14) {
+            indexed[3] = 0xe0380100; // byte offset 256, no indexing
+        }
+        desc.pieces[4] = pointer(indexed + 2);
+        desc.pieces[5] = sizeof(indexed) - 8;
+        break;
+    case 9:
+        desc.pieces[4] = pointer(indexed);
+        desc.pieces[5] = sizeof(indexed);
+        break;
+    case 8:
         desc.pieces[4] = pointer(loop);
         desc.pieces[5] = sizeof(loop);
         metadata[13] = 0x500;
         metadata[17] = 0x10c01;
         metadata[25] = 0x20e01;
-    } else if (sampled >= 6) {
+        break;
+    case 6:
+    case 7:
+    case 10:
+    case 11:
         desc.pieces[4] = pointer(shadow);
         desc.pieces[5] = sizeof(shadow);
+        break;
     }
     constexpr GuestIid pipelineId{0x4c6ff624765a30f3, 0x45246248e9ac28a8};
     uint64_t pipeline = 0;
@@ -1648,7 +1779,8 @@ GuestObject testRasterPipeline(GuestObject device, unsigned sampled) {
 void bindTiledSample(GuestObject root, GuestObject l, uint64_t* table, std::vector<uint8_t>& pixels,
                      unsigned mode = 1) {
     xbox::ResourceDesc image{3, 0, 8, 8, 1, 1, 28, 1, 0, 261, 0};
-    if (mode >= 6) {
+    bool depth = mode == 6 || mode == 7;
+    if (depth) {
         image.format = mode == 6 ? 39 : 53;
         image.flags = 2;
     }
@@ -1658,9 +1790,16 @@ void bindTiledSample(GuestObject root, GuestObject l, uint64_t* table, std::vect
     pixels.resize(layout.size);
     uint32_t srv[16] = {28, 4, 5768, 0, 0, 1};
     uint32_t tint[] = {0xff0000fe, 0xfffe0000};
-    if (mode >= 6) {
+    if (depth) {
         srv[0] = mode == 6 ? 41 : 56;
         tint[0] = tint[1] = mode == 6 ? 0x3f400000u : 0x4000u; // D32 0.75 or D16 0.25
+    }
+    if (mode >= 10) {
+        // LESS_EQUAL on .75 red, or GREATER on .25 blue mapped into red.
+        tint[0] = tint[1] = 0xff4000bf;
+        if (mode == 11) {
+            srv[2] = (srv[2] & ~7u) | 2;
+        }
     }
     for (unsigned y = 0; y < 8; ++y) {
         for (unsigned x = 0; x < 8; ++x) {
@@ -1673,7 +1812,11 @@ void bindTiledSample(GuestObject root, GuestObject l, uint64_t* table, std::vect
     l(36, {0, pointer(table)});
 }
 GuestObject bindSamples(GuestObject root, GuestObject l, unsigned mode, bool placedBuffer,
-                        std::vector<uint8_t>& pixels, uint64_t* table) {
+                        std::vector<uint8_t>& pixels, uint64_t* table, uint64_t rootView) {
+    if (rootView) {
+        l(mode == 14 ? 44 : 42, {0, rootView});
+        return {root.host, 0};
+    }
     if (mode < 2) {
         if (mode) {
             bindTiledSample(root, l, table, pixels);
@@ -1846,7 +1989,7 @@ struct LoopSamples {
     }
     std::array<std::array<uint64_t, 4>, 5> table{};
     // Pair zero is intentionally invalid. Both arrays must start at one.
-    std::array<uint32_t, 8> indices{1, 3, 99, 99, 0, 0, 1, 1};
+    std::array<uint32_t, 12> indices{1, 3, 99, 99, 0, 0, 1, 1, 0, 0x3f800000, 0, 0x3f800000};
     void bindBounds(GuestObject root) {
         uint64_t first[] = {pointer(indices.data()), sizeof(indices)};
         uint64_t empty[] = {pointer(indices.data() + 2), 8}; // first == end == 99
@@ -1859,6 +2002,40 @@ struct LoopSamples {
         root(17, {pointer(nullConstant), pointer(table[2].data())});
         root(18, {0, pointer(srv), pointer(table[3].data())});
         root(19, {0, 0, pointer(uav), pointer(table[4].data())});
+    }
+    std::array<uint64_t, 4> atomicView{};
+    uint64_t atomicTarget = 0;
+    void recordByteOr(GuestObject root, GuestObject l, auto src, auto dst) {
+        uint32_t heap[] = {1, 0, 0, 1, 1};
+        xbox::ResourceDesc desc{3, 0, 8, 8, 1, 1, 62, 1, 0, 0, 4};
+        uint64_t texture = 0;
+        check(!root(27, {pointer(heap), 0, pointer(&desc), 0, 0, pointer(&resourceId),
+                         pointer(&texture)}),
+              "byte mask target");
+        uint32_t uav[10] = {62, 4}, initial[4] = {128};
+        root(19, {texture, 0, pointer(uav), pointer(atomicView.data())});
+        l(53, {0, pointer(atomicView.data()), texture, pointer(initial), 0, 0});
+        auto pipeline = testRasterPipeline(root, 13);
+        l(25, {pipeline.object});
+        l(36, {0, pointer(atomicView.data())});
+        l(12, {3, 1, 0, 0});
+        src.obj = texture;
+        dst.footprint = {16384, 62, 8, 8, 1, 256};
+        l(16, {pointer(&dst), 0, 0, 0, pointer(&src), 0});
+        atomicTarget = texture;
+        check(!pipeline(2), "release byte mask pipeline");
+    }
+    static void verifyByteOr(const uint8_t* result) {
+        for (size_t y = 0; y < 8; ++y) {
+            for (size_t x = 0; x < 8; ++x) {
+                auto byte = result[256 * y + x];
+                if (byte != (x || y ? 0x80 : 0x83)) {
+                    std::fprintf(stderr, "byte OR (%zu,%zu) got %02x, first pair %02x %02x\n", x, y,
+                                 byte, result[0], result[1]);
+                    check(false, "byte atomic OR readback");
+                }
+            }
+        }
     }
     void record(GuestObject root, GuestObject l, uint64_t handle, const auto& source, auto dest) {
         auto pipeline = testRasterPipeline(root, 8);
@@ -1883,29 +2060,46 @@ struct LoopSamples {
             dest.footprint.offset = 2048 * (i + 1);
             l(16, {pointer(&dest), 0, 0, 0, pointer(&source), 0});
         }
+        auto indexed = testRasterPipeline(root, 9);
+        l(25, {indexed.object});
+        l(36, {0, pointer(table[0].data())});
+        l(12, {3, 1, 0, 0});
+        dest.footprint.offset = 14336;
+        l(16, {pointer(&dest), 0, 0, 0, pointer(&source), 0});
+        check(!indexed(2), "release indexed CBV pipeline");
         check(!sampler(2) && !views(2) && !pipeline(2), "release recorded loop resources");
     }
 };
-void testPresentQueue(GuestObject queue, unsigned offset, uint64_t texture) {
+void testPresentQueue(GuestObject root, GuestObject queue, unsigned offset, uint64_t texture) {
     struct Plane {
         uint64_t token, count, resources, padding[5];
     };
     uint64_t resources[]{texture, texture};
-    Plane planes[] = {{11, 2, pointer(resources), {}}, {11, 1, pointer(resources), {}},
-                      {11, 1, 0, {}}};
+    Plane planes[] = {
+        {11, 2, pointer(resources), {}}, {11, 1, pointer(resources), {}}, {11, 1, 0, {}}};
     auto [presents, draws, before] = queue.host.drawn();
     check(draws && !queue(30 + offset, {3, pointer(planes), 0}), "present valid plane prefix");
     resources[1] = 0;
     check(!queue(30 + offset, {1, pointer(planes), 0}), "invalid secondary plane resource");
+    // A valid but never drawn base plane is different from an invalid resource.
+    // Its missing host backing must not suppress the rendered overlay.
+    uint64_t empty = 0;
+    uint32_t heap[] = {1, 0, 0, 1, 1};
+    xbox::ResourceDesc desc{3, 0, 8, 8, 1, 1, 28, 1, 0, 0, 1};
+    check(
+        !root(27, {pointer(heap), 0, pointer(&desc), 0, 0, pointer(&resourceId), pointer(&empty)}),
+        "untouched present target");
+    planes[0] = {12, 1, pointer(&empty), {}};
+    planes[1] = {12, 1, pointer(resources), {}};
+    check(!queue(30 + offset, {2, pointer(planes), 0}), "present overlay without base");
+    check(!GuestObject{root.host, empty}(2), "release untouched present target");
     auto [updated, recorded, submitted] = queue.host.drawn();
-    // A null resource invalidates the first plane of the second request. Only
-    // the first request can enqueue a picture; its submission is asynchronous.
-    check(updated == presents + 2 && recorded == draws && submitted - before <= 1,
+    check(updated == presents + 3 && recorded == draws && submitted - before <= 2,
           "PresentX counters with tracing off");
 }
 void testRectangle(GuestObject root, GuestObject queue, GuestObject fence, unsigned n,
-                   unsigned sampled) {
-    auto dst = testBuffer(root, 3, sampled == 7 ? 14336 : 2048), vertices = testBuffer(root, 2),
+                   unsigned sampled, uint64_t cbv = 0) {
+    auto dst = testBuffer(root, 3, sampled == 7 ? 18432 : 2048), vertices = testBuffer(root, 2),
          pipeline = testRasterPipeline(root, sampled);
     uint64_t texture = 0, allocator = 0, list = 0;
     uint32_t heap[] = {1, 0, 0, 1, 1};
@@ -1939,7 +2133,7 @@ void testRectangle(GuestObject root, GuestObject queue, GuestObject fence, unsig
     l(48, {0, 1, pointer(buffer)});
     std::vector<uint8_t> pixels;
     uint64_t table[4]{};
-    auto sampler = bindSamples(root, l, sampled, n != 0, pixels, table);
+    auto sampler = bindSamples(root, l, sampled, n != 0, pixels, table, cbv);
     if (n) {
         l(142, {0x0001000000000001ull}); // samples 0 and 3 of every pixel quad
     }
@@ -1953,6 +2147,7 @@ void testRectangle(GuestObject root, GuestObject queue, GuestObject fence, unsig
     LoopSamples loops;
     if (sampled == 7) {
         loops.record(root, l, handle, source, dest);
+        loops.recordByteOr(root, l, source, dest);
         l(52, {handle, pointer(black), 0, 0});
         meshRectangle(root, l, vertices, n);
         dest.footprint.offset = 12288;
@@ -1961,10 +2156,14 @@ void testRectangle(GuestObject root, GuestObject queue, GuestObject fence, unsig
     check(!l(9), "draw recorded");
     queue(10, {1, pointer(&list)});
     uint64_t done = sampled ? 49 + sampled : 45;
+    if (sampled >= 10) {
+        done = std::max<uint64_t>(52 + sampled, fence(8) + 1);
+    }
     check(!queue(14 + n, {fence.object, done}) && !fence(9, {done, 0}), "draw fence");
     auto out = reinterpret_cast<uint32_t*>(dst(11));
-    constexpr uint32_t colors[] = {color,      0xff7f007f, 0xff0000fe, 0xff4000be,
-                                   0xff0000fe, 0xff0000fe, 0xffffffff, 0xffffffff};
+    constexpr uint32_t colors[] = {color,      0xff7f007f, 0xff0000fe, 0xff4000be, 0xff0000fe,
+                                   0xff0000fe, 0xffffffff, 0xffffffff, 0,          0,
+                                   0xffffffff, 0xffffffff, 0xff00ff00, 0,          0xff00ff00};
     uint32_t expected = colors[sampled];
     if (sampler.object) {
         check(!sampler(2), "sampler lifetime");
@@ -1978,9 +2177,12 @@ void testRectangle(GuestObject root, GuestObject queue, GuestObject fence, unsig
             verifyRectangle(out + 512 * (i + 1), 0, masked, 0xffff0000);
         }
         verifyRectangle(out + 3072, 0xff0000ff, masked);
+        verifyRectangle(out + 3584, 0xff00ff00, masked);
+        loops.verifyByteOr(reinterpret_cast<const uint8_t*>(out + 4096));
+        check(!GuestObject{root.host, loops.atomicTarget}(2), "release byte mask");
     }
     if (!sampled) {
-        testPresentQueue(queue, n, texture);
+        testPresentQueue(root, queue, n, texture);
     }
     check(!l(2) && !a(2) && !t(2) && !dst(2) && !vertices(2) && !pipeline(2), "raster lifetime");
 }
@@ -2629,6 +2831,32 @@ void testPageMapping(GuestObject queue, GuestObject fence, unsigned offset) {
     check(guest_load(dest + 2 * page, 32) == 24 && guest_load(pool + page, 32) == 24,
           "shared page alias");
 }
+void testSplitRootBuffers(GuestObject root, GuestObject queue, GuestObject fence, unsigned offset) {
+    auto& host = root.host;
+    auto call = [&](unsigned i, std::array<uint64_t, 5> args) {
+        return host.invoke(imports[i].rva, args).value().r[0];
+    };
+    constexpr uint64_t page = 65536;
+    uint64_t count = 3, ids[3]{};
+    check(call(7, {0, pointer(&count), pointer(ids)}), "allocate CBV pages");
+    std::swap(ids[0], ids[2]);
+    auto base = call(9, {0, 2 * page, 0x20402000, 3, 4});
+    check(base && call(8, {base, 2, pointer(ids)}) == base, "map reversed CBV pages");
+    auto split = base + page;
+    auto mapping = host.gpuMappingAt(split - 256);
+    check(mapping && mapping->size == 256 && host.gpuMappingAt(split), "split CBV mapping");
+    auto draw = [&] {
+        guest_store(split, 64, 0x3f80000000000000ull);
+        guest_store(split + 8, 64, 0x3f80000000000000ull);
+        testRectangle(root, queue, fence, offset, 12, split - 256);
+    };
+    draw();
+    draw(); // Warm the same stitched physical range on another submission.
+    guest_store(split, 64, 0);
+    check(call(8, {split, 1, pointer(ids + 2)}) == split, "remap CBV tail");
+    draw(); // The old tail now contains zero and must not be used.
+    testRectangle(root, queue, fence, offset, 14, split - 256);
+}
 void testStoppedFence(GuestObject queue, GuestObject fence, unsigned offset) {
     auto& host = fence.host;
     auto before = fence(8);
@@ -2678,10 +2906,13 @@ void testMetalQueue(bool newer) {
                     {"kernel32.dll", "CloseHandle", 0x2118},
                     {"d3d12_xs.dll", "D3D12SerializeVersionedRootSignature", 0x2120},
                     {"d3d12_xs.dll", "D3D12CreateRootSignatureDeserializer", 0x2128},
-                    {"kernel32.dll", "VirtualAlloc", 0x2130}};
+                    {"kernel32.dll", "VirtualAlloc", 0x2130},
+                    {"xmem.dll", "XMemAllocatePhysicalPages", 0x2138},
+                    {"xmem.dll", "XMemMapPhysicalPages", 0x2140},
+                    {"xmem.dll", "XMemVirtualAlloc", 0x2148}};
     xbox::Host host(main);
     host.attach(imports);
-    check(host.link(main) == 7, "graphics imports");
+    check(host.link(main) == 10, "graphics imports");
     auto ptr = [](auto* p) { return reinterpret_cast<uint64_t>(p); };
     auto call = [&](unsigned index, std::array<uint64_t, 4> args) {
         return host.invoke(imports[index].rva, args).value().r[0];
@@ -2720,13 +2951,18 @@ void testMetalQueue(bool newer) {
     testClear(root, q, f, offset);
     testRectangle(root, q, f, offset, 0);
     testPageMapping(q, f, offset);
-    check(host.drawn()[2] == 1, "only the valid picture was composed before the fence");
+    check(host.drawn()[2] == 2, "both valid pictures were composed before the fence");
     testDispatch(root, q, f, offset);
     for (unsigned mode = 1; mode <= 7; mode++) {
         testRectangle(root, q, f, offset, mode);
     }
     check(call(3, {wake}), "close fence event");
     testResubmit(root, q, f, offset);
+    testTextureAlias(root, q, f, offset);
+    testRectangle(root, q, f, offset, 10);
+    testRectangle(root, q, f, offset, 11);
+    testSplitRootBuffers(root, q, f, offset);
+    testMappedTarget(root, q, f, offset);
     testStoppedFence(q, f, offset);
     check(!f(2) && !q(2), "guest queue release");
 }
@@ -2820,6 +3056,45 @@ void testGameInput() {
     next(2);
     reading(2);
     reading(2);
+}
+void testInputHandoff() {
+    xbox::Image main;
+    main.size = 0x3000;
+    main.imports = {{"GameInput.dll", "", 0x2100, 1}};
+    setenv("MARTINI_KEYS", "0:Enter", 1);
+    setenv("MARTINI_LIVE_AFTER_KEYS", "1", 1);
+    xbox::Host host(main);
+    unsetenv("MARTINI_KEYS");
+    unsetenv("MARTINI_LIVE_AFTER_KEYS");
+    host.attach(imports);
+    check(host.link(main) == 1, "handoff input ordinal");
+    auto& keys = xbox::WindowKeys::window();
+    keys.set('X', true);
+    uint64_t input = 0;
+    check(!host.invoke(imports[0].rva, std::array{reinterpret_cast<uint64_t>(&input)})->r[0] &&
+              input,
+          "handoff input creation");
+    GuestObject hub{host, input};
+    auto held = [&] {
+        uint64_t address = 0;
+        check(!hub(4, {16, 0, reinterpret_cast<uint64_t>(&address)}) && address, "read keyboard");
+        GuestObject reading{host, address};
+        struct {
+            uint32_t scan, code;
+            uint8_t vk, dead;
+        } key{};
+        auto count = reading(14);
+        reading(15, {1, reinterpret_cast<uint64_t>(&key)});
+        reading(2);
+        return count == 1 ? key.vk : 0;
+    };
+    check(held() == 13, "ignore live input during scripted Enter");
+    for (int i = 0; i < 150 && held() != 'X'; ++i) {
+        usleep(4000);
+    }
+    auto last = held();
+    keys.clear();
+    check(last == 'X', "accept live keyboard after the last untimed key");
 }
 void testWindowsText() {
     xbox::Image main;
@@ -3222,9 +3497,21 @@ void testPageRelease(xbox::Host& host, const auto& call, const auto& ptr, uint64
     second.get()[0] = 3;
     second.reset();
     check(xbox::textureWrittenSince(cursor, dest[0], page), "decompression updates GPU alias");
+    auto generation = host.gpuMappingGeneration();
     check(call(1, 2, ptr(ids)) && call(1, 2, ptr(ids)) && guest_load(base, 64) == 123,
           "returned pages remain mapped");
+    check(host.gpuMappingGeneration() == generation, "returning IDs preserves the GPU mappings");
     check(window.get()[0] == 4 && !host.pageWindow(ids, 0, 1), "live storage window outlasts IDs");
+    auto mapped = host.gpuMappingAt(dest[0]);
+    auto backing = host.gpuBacking(base, page);
+    check(mapped && backing && mapped->backing == backing && *backing == 123,
+          "returned physical pages remain visible to GPU aliases");
+    check(std::ranges::any_of(host.gpuMappings(),
+                              [&](const auto& range) {
+                                  return range.address <= dest[0] &&
+                                         dest[0] - range.address < range.size;
+                              }),
+          "GPU address table retains the mapped alias");
     uint64_t extra = 0;
     uint64_t count = 1;
     check(call(0, 0, ptr(&count), ptr(&extra)) && extra != ids[0] && extra != ids[1],
@@ -3237,7 +3524,9 @@ void testPageRelease(xbox::Host& host, const auto& call, const auto& ptr, uint64
     uint64_t recycled = 0;
     check(call(0, 0, ptr(&count), ptr(&recycled)) && recycled == ids[1],
           "GPU alias retains first number");
+    generation = host.gpuMappingGeneration();
     check(call(7, base, 0, 0x8000), "free aliased memory");
+    check(host.gpuMappingGeneration() != generation, "unmapping invalidates GPU views");
     check(call(0, 0, ptr(&count), ptr(&extra)) && extra == ids[0], "release recycles last alias");
 }
 void testPhysicalPages() {
@@ -4154,6 +4443,12 @@ int main(int argc, char** argv) {
             testCpuTranslation();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--game-input") {
+            testMouseLook();
+            testGameInput();
+            testInputHandoff();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--metal-queue") {
             testFirstBindBudget();
             testDescriptorHandoff();
@@ -4205,6 +4500,7 @@ int main(int argc, char** argv) {
         testAttachments();
         testMouseLook();
         testGameInput();
+        testInputHandoff();
         testDates();
         testPhysicalPages();
         testReservations();

@@ -280,6 +280,12 @@ size_t MetalQueue::recoverLost() {
 }
 void MetalQueue::wakeAndDrain() {
     std::unique_lock guard(flights->lock);
+    // Ordinary frame work can still be in the driver at the stop request.
+    // Let its producers retire before waking waits that have no producer.
+    if (flights->changed.wait_for(guard, std::chrono::milliseconds(750),
+                                  [] { return flights->unfinished.empty(); })) {
+        return;
+    }
     auto events = flights->events.allObjects;
     guard.unlock();
     constexpr uint64_t stopValue = 1ULL << 62;
@@ -390,6 +396,34 @@ uint64_t pretendMemory() {
 std::atomic_uint64_t evictions = 0, outsideBuffers = 0;
 } // namespace
 struct MetalResidency {
+    // Pool buffers retain the allocation, not the guest virtual mapping. Keep
+    // only weak references here, so cache entries never pin physical pages.
+    struct Registration {
+        std::weak_ptr<uint8_t> owner;
+        std::weak_ptr<MetalBuffer> wrapped;
+    };
+    std::mutex registrationsLock;
+    std::map<std::pair<uintptr_t, size_t>, Registration> registrations;
+    unsigned registered = 0;
+    // Key by physical end and length: roots at different offsets in the same
+    // mapped run have a common end. Exact registrations remain distinct.
+    MetalBackend::Buffer lookup(uintptr_t end, size_t bytes, const std::shared_ptr<uint8_t>& owner,
+                                bool allowSuffix) {
+        for (auto it = registrations.lower_bound({end, bytes}); it != registrations.end(); ++it) {
+            auto [limit, length] = it->first;
+            if (limit != end || (!allowSuffix && length != bytes) || length - bytes > UINT32_MAX) {
+                break;
+            }
+            auto& entry = it->second;
+            if (entry.owner.owner_before(owner) || owner.owner_before(entry.owner)) {
+                continue;
+            }
+            if (auto match = entry.wrapped.lock()) {
+                return match;
+            }
+        }
+        return {};
+    }
     std::mutex lock;
     id<MTLResidencySet> pool = nil;
     bool request = metalOption("BAREMETAL_METAL_REQUEST_RESIDENCY");
@@ -479,6 +513,77 @@ void residencyTimed(const char* name, id<MTLResidencySet> set, auto operation) {
     operation();
     timer.record(name, set, start);
 }
+// Count registrations, not unique pages: overlapping Metal buffers each contribute
+// their own length, even after the last C++ wrapper has been dropped.
+struct PoolTrace {
+    enum Kind { wrap, alias, stitch };
+    struct Counts {
+        size_t live = 0, peak = 0, active = 0, registrations = 0;
+        void record(size_t bytes, bool added) {
+            if (added) {
+                live += bytes;
+                peak = std::max(peak, live);
+                ++active;
+                ++registrations;
+            } else {
+                live -= bytes;
+                --active;
+            }
+        }
+    };
+    std::mutex lock;
+    Counts total, kinds[3];
+    uint64_t previous = 0;
+    void record(Kind kind, size_t bytes, bool added) {
+        std::unique_lock guard(lock);
+        auto bucket = total.peak >> 29;
+        total.record(bytes, added);
+        kinds[kind].record(bytes, added);
+        auto stamp = now();
+        if (bucket == (total.peak >> 29) && stamp - previous < 1'000'000'000) {
+            return;
+        }
+        previous = stamp;
+        auto all = total, w = kinds[wrap], a = kinds[alias], s = kinds[stitch];
+        guard.unlock();
+        std::fprintf(stderr,
+                     "Metal pool: ns=%llu live_bytes/peak_bytes/active/registrations "
+                     "total=%zu/%zu/%zu/%zu wrap=%zu/%zu/%zu/%zu alias=%zu/%zu/%zu/%zu "
+                     "stitch=%zu/%zu/%zu/%zu\n",
+                     stamp, all.live, all.peak, all.active, all.registrations, w.live, w.peak,
+                     w.active, w.registrations, a.live, a.peak, a.active, a.registrations, s.live,
+                     s.peak, s.active, s.registrations);
+    }
+};
+id<MTLBuffer> newPoolBuffer(id<MTLDevice> device, void* base, size_t bytes, PoolTrace::Kind kind,
+                            void (^done)(void*, NSUInteger)) NS_RETURNS_RETAINED {
+    static const bool trace = trimmed(std::getenv("BAREMETAL_TRACE_POOL")) == "1";
+    if (!trace) {
+        return [device newBufferWithBytesNoCopy:base
+                                         length:bytes
+                                        options:MTLResourceStorageModeShared
+                                    deallocator:done];
+    }
+    // Metal callbacks can outlive the backend. Arm the debit only after a successful creation.
+    [[clang::no_destroy]] static PoolTrace stats;
+    __block bool registered = false;
+    auto memory = [device newBufferWithBytesNoCopy:base
+                                            length:bytes
+                                           options:MTLResourceStorageModeShared
+                                       deallocator:^(void* ptr, NSUInteger length) {
+                                           if (registered) {
+                                               stats.record(kind, bytes, false);
+                                           }
+                                           if (done) {
+                                               done(ptr, length);
+                                           }
+                                       }];
+    if (memory) {
+        stats.record(kind, bytes, true);
+        registered = true;
+    }
+    return memory;
+}
 void noteAddress(id<MTLBuffer> buffer, const char* name) {
     static const bool watch = [] {
         auto text = trimmed(std::getenv("BAREMETAL_TRACE_GPU_FAILS"));
@@ -509,17 +614,33 @@ MetalBuffer::~MetalBuffer() {
         residencyTimed("pool_commit", set, [&] { [set commit]; });
     }
 }
-MetalBackend::Buffer MetalBackend::wrap(void* base, size_t bytes,
-                                        std::shared_ptr<uint8_t> owner) const {
-    if (!base) {
+MetalBackend::Buffer MetalBackend::wrap(void* base, size_t bytes, std::shared_ptr<uint8_t> owner,
+                                        bool allowSuffix) const {
+    if (!base || bytes > UINTPTR_MAX - uintptr_t(base)) {
         return {};
     }
-    auto memory = [device_ newBufferWithBytesNoCopy:base
-                                             length:bytes
-                                            options:MTLResourceStorageModeShared
-                                        deallocator:^(void*, NSUInteger) { (void)owner; }];
+    std::unique_lock lock(sets_->registrationsLock, std::defer_lock);
+    MetalResidency::Registration* entry = nullptr;
+    if (owner) {
+        lock.lock();
+        if (++sets_->registered % 1024 == 0) {
+            std::erase_if(sets_->registrations,
+                          [](const auto& pair) { return pair.second.wrapped.expired(); });
+        }
+        auto end = uintptr_t(base) + bytes;
+        if (auto hit = sets_->lookup(end, bytes, owner, allowSuffix)) {
+            return hit;
+        }
+        entry = &sets_->registrations[{end, bytes}];
+    }
+    auto memory =
+        newPoolBuffer(device_, base, bytes, PoolTrace::wrap, ^(void*, NSUInteger) { (void)owner; });
     noteAddress(memory, "title memory");
-    return memory ? std::make_shared<MetalBuffer>(memory, true) : nullptr;
+    auto buffer = memory ? std::make_shared<MetalBuffer>(memory, true) : nullptr;
+    if (entry) {
+        *entry = {owner, buffer};
+    }
+    return buffer;
 }
 id<MTLBuffer> MetalBackend::alias(void* base, size_t bytes,
                                   std::shared_ptr<std::atomic_bool> released) const {
@@ -530,10 +651,7 @@ id<MTLBuffer> MetalBackend::alias(void* base, size_t bytes,
     if (released) {
         done = ^(void*, NSUInteger) { released->store(true, std::memory_order_release); };
     }
-    auto memory = [device_ newBufferWithBytesNoCopy:base
-                                             length:bytes
-                                            options:MTLResourceStorageModeShared
-                                        deallocator:done];
+    auto memory = newPoolBuffer(device_, base, bytes, PoolTrace::alias, done);
     noteAddress(memory, "alias");
     return memory;
 }
@@ -561,10 +679,8 @@ MetalBackend::Buffer MetalBackend::stitch(size_t bytes, std::span<const Piece> p
             return {};
         }
     }
-    auto memory = [device_ newBufferWithBytesNoCopy:range.get()
-                                             length:bytes
-                                            options:MTLResourceStorageModeShared
-                                        deallocator:^(void*, NSUInteger) { (void)range; }];
+    auto memory = newPoolBuffer(device_, range.get(), bytes, PoolTrace::stitch,
+                                ^(void*, NSUInteger) { (void)range; });
     return memory ? std::make_shared<MetalBuffer>(memory) : nullptr;
 }
 MetalBackend::Buffer MetalBackend::host(size_t bytes) const {
@@ -682,7 +798,8 @@ bool MetalBackend::open(id<MTLDevice> device) {
     sets_->topRefits = limit > UINT32_MAX ? 0 : uint32_t(limit);
     readOptions();
     if (metalOption("BAREMETAL_TRACE_GATE")) {
-        gateStats_ = [device newBufferWithLength:10 * sizeof(uint32_t)
+        // Two five-word maximums followed by the four mesh record counters in selectRecords.
+        gateStats_ = [device newBufferWithLength:14 * sizeof(uint32_t)
                                          options:MTLResourceStorageModeShared];
         if (gateStats_) {
             std::memset(gateStats_.contents, 0, gateStats_.length);
@@ -911,6 +1028,14 @@ void MetalBackend::encodeGate(id<MTLComputeCommandEncoder> encoder, uint32_t tag
     sets_->gateStamp = stamp;
     // Like the GPU writers, report a best-effort sample of each five-word record.
     auto words = static_cast<uint32_t*>(gateStats_.contents);
+    uint32_t mesh[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        mesh[i] = std::atomic_ref(words[10 + i]).exchange(0, std::memory_order_relaxed);
+    }
+    if (std::ranges::any_of(mesh, std::identity{})) {
+        std::fprintf(stderr, "Metal mesh records: nonempty=%u empty=%u rejected=%u masked=%u\n",
+                     mesh[0], mesh[1], mesh[2], mesh[3]);
+    }
     for (unsigned base : {0u, 5u}) {
         uint32_t record[5];
         for (unsigned i = 0; i < 5; ++i) {
@@ -1574,6 +1699,11 @@ struct QueueDependencies::Lowering {
             if (!next.segment) {
                 return submit(queue);
             }
+            // Descriptor reads during encoding precede any GPU wait in the
+            // consumer. Leave this FIFO on the CPU and let others advance.
+            if (next.segment->readsGuest && !points.empty()) {
+                return false;
+            }
             // CPU rewinds must be able to revoke the entire prefix until a
             // submit-thread turn can consume it with the following segment.
             if (!lower.selectNow()) {
@@ -1753,7 +1883,9 @@ struct QueueDependencies::Lowering {
     std::unordered_map<uintptr_t, Sequence> sequences;
     std::vector<std::pair<Producer, uint64_t>> sentAhead;
     MetalFence::Point next(id<MTLCommandBuffer> command, Pumped& stats) {
-        auto queue = valueEvents() ? command.commandQueue : nil;
+        // Shared events are monotonic. A later write on another queue must
+        // never satisfy a wait for this producer, even with bounded lookahead.
+        auto queue = command.commandQueue;
         auto key = reinterpret_cast<uintptr_t>((__bridge void*)queue);
         auto& sequence = sequences[key];
         if (sequence.queue != queue || !sequence.last.event) {
@@ -2246,15 +2378,20 @@ void QueueDependencies::enqueue(id<MTLCommandQueue> queue, Step step, const Tick
         wake();
         return;
     }
+    // A CPU predicate must not see the value preceding an outstanding GPU
+    // write on its own queue. Bind after resolving a deferred queue, and
+    // check the count only at the FIFO head so all predecessors are included.
+    if (step.kind == Kind::memory && !step.ready) {
+        step.ready = [count = backlog(queue)] { return *count == 0; };
+    }
     if (step.kind == Kind::signal) {
         step.signalQueue = queue;
     }
-    for (auto& held : held_) {
-        if (held.queue == queue) {
-            held.work.push_back(std::move(step));
-            notifyTimer();
-            return;
-        }
+    auto pending = std::ranges::find(held_, queue, &Held::queue);
+    if (pending != held_.end()) {
+        pending->work.push_back(std::move(step));
+        notifyTimer();
+        return;
     }
     if (!step.segment && (closed_ || runnable(step, 1))) {
         if (step.prepare) {
@@ -2299,8 +2436,7 @@ void QueueDependencies::schedule(SubmitJobs& jobs, id<MTLCommandQueue> queue,
                     return p.comparison < 1 || p.comparison > 8;
                 });
                 enqueue(queue,
-                        {nil, [] { return true; }, 0, Kind::memory, w.address, w.value,
-                         std::move(piece.waits)},
+                        {nil, {}, 0, Kind::memory, w.address, w.value, std::move(piece.waits)},
                         unmade);
             }
             Step step{nil, {}};
@@ -2419,12 +2555,16 @@ void QueueDependencies::drainSegments(bool posted) {
             return;
         }
         check.clear();
-        auto result = segment->encode(segment->points);
-        guard.lock();
-        finishSegment(segment, std::move(result));
-        lower_->selected.reset();
-        guard.unlock();
-        segment.reset(); // Last references to a title list can run resource destructors.
+        // Drain temporary Metal views after each submission, not after the
+        // entire queue pump. Release title lists outside the scheduler lock.
+        @autoreleasepool {
+            auto result = segment->encode(segment->points);
+            guard.lock();
+            finishSegment(segment, std::move(result));
+            lower_->selected.reset();
+            guard.unlock();
+            segment.reset();
+        }
         guard.lock();
     }
 }

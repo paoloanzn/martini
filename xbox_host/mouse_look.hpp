@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <bitset>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -8,6 +9,34 @@
 #include <utility>
 
 namespace martini::xbox {
+// AppKit and the GameInput poller run on different threads. Keep keyboard
+// state separate from mouse capture: losing focus releases both.
+class WindowKeys {
+    std::mutex lock_;
+    std::bitset<256> down_;
+
+  public:
+    static WindowKeys& window() {
+        static WindowKeys keys;
+        return keys;
+    }
+    static bool liveAfterKeys() {
+        const char* value = std::getenv("MARTINI_LIVE_AFTER_KEYS");
+        return value && std::string_view(value) == "1";
+    }
+    void set(uint8_t key, bool pressed) {
+        std::scoped_lock lock(lock_);
+        down_.set(key, pressed);
+    }
+    auto sample() {
+        std::scoped_lock lock(lock_);
+        return down_;
+    }
+    void clear() {
+        std::scoped_lock lock(lock_);
+        down_.reset();
+    }
+};
 // gameinput_mouse_look.rs. The window produces edges; a title read, not the
 // polling thread, consumes them. A click between two reads must survive.
 class MouseLook {

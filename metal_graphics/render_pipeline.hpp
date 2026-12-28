@@ -7,6 +7,9 @@
 #include <map>
 #include <shared_mutex>
 namespace martini::xbox {
+class Host;
+void prepareGraphics(Host& host);
+bool pipelinesReady(Host& host);
 id<MTLSamplerState> heapSampler(id<MTLDevice> device, const std::array<uint32_t, 30>& words,
                                 bool console, bool comparison, bool argumentBuffer);
 struct RenderVariant {
@@ -21,9 +24,15 @@ struct RenderVariant {
 class PipelineArchive {
     struct Storage;
     std::shared_ptr<Storage> storage_;
+    struct Batch;
+    std::shared_ptr<Batch> batch_;
 
   public:
     void open(id<MTLDevice> device);
+    PipelineArchive builder() const;
+    id<MTLBinaryArchive> precompile(id descriptor) const;
+    void checkpoint() const;
+    void finishPreparation() const;
     void finish();
     struct Search {
         std::shared_lock<std::shared_mutex> reading;
@@ -40,7 +49,7 @@ class PipelineArchive {
     }
 };
 struct ComputePipeline {
-    shader::MetalProgram translated;
+    MetalShader translated;
     id<MTLComputePipelineState> state;
     std::vector<id<MTLSamplerState>> samplers;
     MTLSize group{};
@@ -103,6 +112,8 @@ class PipelineCompiler {
   public:
     void open(id<MTLDevice> device, const std::shared_ptr<Events>& events, bool diagnostic);
     RetainedShaders files();
+    void prepare(ShaderCache& shaders, std::atomic_size_t& remaining, std::atomic_size_t& total);
+    bool ready();
     void bound(const Pipeline& pipeline, const void* object, uint64_t frame);
     void prewarm(std::shared_ptr<PipelineJob>& job, const std::shared_ptr<const Pipeline>& pipeline,
                  uint64_t frame, bool priority);

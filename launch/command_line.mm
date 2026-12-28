@@ -1,3 +1,4 @@
+#include "metal_graphics/render_pipeline.hpp"
 #import "presentation/metal_window.h"
 #import "presentation/present_planes.hpp"
 #include "shader_translation/dxbc.hpp"
@@ -19,6 +20,10 @@
 #include <thread>
 
 namespace {
+// Give the standalone executable its own system Metal library cache. The
+// route sandbox can then grant writes there, never to the shared CLI cache.
+__attribute__((section("__TEXT,__info_plist"), used)) constexpr char bundle[] =
+    R"(<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.martini</string></dict></plist>)";
 using namespace martini;
 namespace fs = std::filesystem;
 using Args = std::span<char*>;
@@ -363,12 +368,40 @@ int launchGuest(const fs::path& pe, const fs::path& path, const fs::path& units,
     auto callbacks = std::move(image.callbacks);
     image = {};
     loading.end();
+    if (!title.empty() || std::getenv("MARTINI_AOT")) {
+        xbox::prepareGraphics(host);
+    }
     auto deadline = limitRun(host, seconds);
-    return runEntry(host, entry, callbacks, diagnostic, startup);
+    auto result = runEntry(host, entry, callbacks, diagnostic, startup);
+    return result || xbox::pipelinesReady(host) ? result : 75;
 }
-class GameMouse {
+class WindowInput {
     id monitor_ = nil;
     id resign_ = nil;
+    static void release() {
+        xbox::WindowKeys::window().clear();
+        xbox::MouseLook::window().clear();
+    }
+    static bool keyboard(NSEvent* e) {
+        // window.rs: physical macOS key codes for the virtual pad, including
+        // both Return and keypad Enter. Leave Command shortcuts to AppKit.
+        static constexpr auto keys = std::to_array<std::pair<unsigned, uint8_t>>(
+            {{36, 13},  {76, 13},  {49, 32},  {53, 27},  {51, 8},   {48, 9},   {123, 37},
+             {126, 38}, {124, 39}, {125, 40}, {0, 'A'},  {1, 'S'},  {2, 'D'},  {3, 'F'},
+             {4, 'H'},  {6, 'Z'},  {7, 'X'},  {8, 'C'},  {9, 'V'},  {12, 'Q'}, {13, 'W'},
+             {14, 'E'}, {16, 'Y'}, {34, 'I'}, {37, 'L'}, {38, 'J'}, {40, 'K'}});
+        bool down = e.type == NSEventTypeKeyDown;
+        if (down && (e.modifierFlags & NSEventModifierFlagCommand)) {
+            return false;
+        }
+        for (auto [code, vk] : keys) {
+            if (code == e.keyCode) {
+                xbox::WindowKeys::window().set(vk, down);
+                return true;
+            }
+        }
+        return false;
+    }
     static void event(NSEvent* event) {
         auto& mouse = xbox::MouseLook::window();
         switch (event.type) {
@@ -392,37 +425,101 @@ class GameMouse {
     }
 
   public:
-    explicit GameMouse(NSWindow* window) {
-        if (std::getenv("MARTINI_KEYS") || !xbox::MouseLook::sensitivity()) {
+    explicit WindowInput(NSWindow* window) {
+        if (std::getenv("MARTINI_KEYS") && !xbox::WindowKeys::liveAfterKeys()) {
             return;
         }
-        window.acceptsMouseMovedEvents = YES;
-        auto mask = NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged |
+        NSEventMask mask = NSEventMaskKeyDown | NSEventMaskKeyUp;
+        if (xbox::MouseLook::sensitivity()) {
+            window.acceptsMouseMovedEvents = YES;
+            mask |= NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged |
                     NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged |
                     NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDown | NSEventMaskRightMouseUp |
                     NSEventMaskRightMouseDown | NSEventMaskScrollWheel;
+        }
         monitor_ =
             [NSEvent addLocalMonitorForEventsMatchingMask:mask
                                                   handler:^NSEvent*(NSEvent* e) {
-                                                      if (e.window == window && window.keyWindow) {
-                                                          event(e);
+                                                      if (e.window != window || !window.keyWindow) {
+                                                          return e;
                                                       }
+                                                      if (e.type == NSEventTypeKeyDown ||
+                                                          e.type == NSEventTypeKeyUp) {
+                                                          return keyboard(e) ? nil : e;
+                                                      }
+                                                      event(e);
                                                       return e;
                                                   }];
         resign_ = [NSNotificationCenter.defaultCenter
             addObserverForName:NSWindowDidResignKeyNotification
                         object:window
                          queue:nil
-                    usingBlock:^(NSNotification*) { xbox::MouseLook::window().clear(); }];
+                    usingBlock:^(NSNotification*) { release(); }];
     }
-    ~GameMouse() {
+    ~WindowInput() {
         if (monitor_) {
             [NSEvent removeMonitor:monitor_];
         }
         if (resign_) {
             [NSNotificationCenter.defaultCenter removeObserver:resign_];
         }
-        xbox::MouseLook::window().clear();
+        release();
+    }
+};
+// AppKit draws this above the Metal layer, before any drawable is available.
+class PreparationBar {
+    NSView* panel_ = nil;
+    NSTextField* caption_ = nil;
+    NSProgressIndicator* bar_ = nil;
+    size_t previous_ = 0;
+    uint64_t started_ = 0, refreshed_ = 0;
+    void attach(NSWindow* window) {
+        auto bounds = window.contentView.bounds;
+        panel_ = [[NSView alloc]
+            initWithFrame:NSMakeRect(NSMidX(bounds) - 210, NSMidY(bounds) - 42, 420, 84)];
+        panel_.wantsLayer = YES;
+        panel_.layer.zPosition = 1;
+        panel_.layer.cornerRadius = 12;
+        panel_.layer.backgroundColor = [NSColor colorWithWhite:0.11 alpha:1].CGColor;
+        caption_ = [NSTextField labelWithString:@""];
+        caption_.frame = NSMakeRect(20, 42, 380, 22);
+        caption_.font = [NSFont monospacedDigitSystemFontOfSize:14 weight:NSFontWeightMedium];
+        caption_.textColor = NSColor.whiteColor;
+        bar_ = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(20, 18, 380, 16)];
+        bar_.indeterminate = NO;
+        [panel_ addSubview:caption_];
+        [panel_ addSubview:bar_];
+        window.title = @"Martini — Preparing Metal";
+        [window.contentView addSubview:panel_];
+    }
+
+  public:
+    void update(NSWindow* window, const PresentPlanes& display) {
+        auto left = display.preparing.load();
+        const auto stamp = now();
+        if (previous_ == left && (!left || stamp - refreshed_ < NSEC_PER_SEC)) {
+            return;
+        }
+        refreshed_ = stamp;
+        previous_ = left;
+        if (!left) {
+            [panel_ removeFromSuperview];
+            panel_ = nil;
+            return;
+        }
+        if (!panel_) {
+            started_ = stamp;
+            attach(window);
+        }
+        const auto elapsed = (stamp - started_) / NSEC_PER_SEC;
+        window.title =
+            [NSString stringWithFormat:@"Martini — Preparing Metal · %llu:%02llu elapsed",
+                                       elapsed / 60, elapsed % 60];
+        auto total = display.pipelineCount.load();
+        bar_.maxValue = double(total);
+        bar_.doubleValue = double(total - left);
+        caption_.stringValue = [NSString
+            stringWithFormat:@"Preparing Metal pipelines   %zu / %zu", total - left, total];
     }
 };
 struct GuestLaunch {
@@ -439,7 +536,7 @@ struct GuestLaunch {
     int windowed(id<MTLDevice> device, const std::shared_ptr<Events>& events, Tick start) const {
         NSWindow* window = create_metal_window(device, CGSizeMake(1920, 1080));
         window.title = @"Martini";
-        GameMouse mouse(window);
+        WindowInput input(window);
         auto display = std::make_shared<PresentPlanes>();
         display->attach((CAMetalLayer*)window.contentView.layer.sublayers.firstObject);
         // The translated title needs the same native stack as its other workers.
@@ -465,12 +562,14 @@ struct GuestLaunch {
         }
         auto refreshed = now();
         uint64_t previous = 0;
+        PreparationBar progress;
         while (game.wait_for(std::chrono::milliseconds(2)) != std::future_status::ready) {
             @autoreleasepool {
+                progress.update(window, *display);
                 display->hide(window.miniaturized ||
                               !(window.occlusionState & NSWindowOcclusionStateVisible));
                 auto stamp = now();
-                if (stamp - refreshed >= 1'000'000'000) {
+                if (stamp - refreshed >= 1'000'000'000 && !display->preparing.load()) {
                     auto [requested, worst] = display->frameStats();
                     auto rate = (requested - previous) * 1.0e9 / double(stamp - refreshed);
                     window.title = [NSString

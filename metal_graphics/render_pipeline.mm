@@ -9,9 +9,9 @@
 #include <charconv>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
-#include <fcntl.h>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -24,6 +24,11 @@
 #include <sys/sysctl.h>
 #include <thread>
 #include <unistd.h>
+// Optional macOS extension. Reading a saved metallib always uses the public
+// MTLDevice API; a runtime without this selector just uses the normal compiler.
+@protocol MartiniLibraryContents
+- (NSData*)libraryDataContents;
+@end
 namespace martini::xbox {
 namespace {
 namespace fs = std::filesystem;
@@ -137,8 +142,18 @@ std::vector<ArchiveRun> archiveRuns(const fs::path& directory, const std::string
     });
     return result;
 }
+constexpr auto pipelinePlanFile = "martini-pipelines-v1";
 struct ArchiveCapacity {
-    uint64_t remaining = std::getenv("BAREMETAL_COMPUTE_AHEAD") ? 8ull << 30 : 2ull << 30;
+    // The title path enables AOT even without a launcher environment. Opening
+    // the same plan directly must not prune a previously prepared archive.
+    explicit ArchiveCapacity(const fs::path& directory) {
+        std::error_code ec;
+        if (std::getenv("BAREMETAL_COMPUTE_AHEAD") || std::getenv("MARTINI_AOT") ||
+            fs::is_regular_file(directory / pipelinePlanFile, ec)) {
+            remaining = 8ull << 30;
+        }
+    }
+    uint64_t remaining = 2ull << 30;
     size_t small = 0;
     bool full = false;
     bool keep(const ArchiveRun& run) {
@@ -157,82 +172,55 @@ NSURL* archiveUrl(const fs::path& path) {
                                           isDirectory:NO
                                         relativeToURL:nil];
 }
-// GPUArchiver can leave larger scratch trees than the actual archive. Only
-// sweep Martini's private bundle cache: the unbundled cache is shared with
-// unrelated clients and appearance during a write does not prove ownership.
-class ArchiveScratch {
-    fs::path directory_;
-    int fd_ = -1;
-    std::set<fs::path> before_;
-    std::set<fs::path> directories() const {
-        std::error_code ec;
-        std::set<fs::path> result;
-        for (fs::directory_iterator it(directory_, ec), end; it != end && !ec; it.increment(ec)) {
-            auto name = it->path().filename().string();
-            if (name.starts_with("gpuarchiver-") && fs::is_directory(it->symlink_status(ec))) {
-                result.insert(it->path());
-            }
-        }
-        return result;
+// A worker can create a gpuarchiver directory while another worker serializes
+// an unrelated archive. Only retire stale scratch at startup, never on a write.
+void sweepArchiveScratch() {
+    auto bundle = NSBundle.mainBundle.bundleIdentifier;
+    if (!bundle || ![bundle.lowercaseString hasSuffix:@".martini"] ||
+        [bundle containsString:@"/"]) {
+        return;
     }
-
-  public:
-    explicit ArchiveScratch(bool sweep = false) {
-        auto bundle = NSBundle.mainBundle.bundleIdentifier;
-        if (!bundle || ![bundle.lowercaseString hasSuffix:@".martini"] ||
-            [bundle containsString:@"/"]) {
-            return;
-        }
-        char path[PATH_MAX];
-        auto count = confstr(_CS_DARWIN_USER_CACHE_DIR, path, sizeof(path));
-        if (!count || count > sizeof(path)) {
-            return;
-        }
-        directory_ = fs::path(path) / bundle.fileSystemRepresentation / "com.apple.gpuarchiver";
-        fd_ = open(directory_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-        if (fd_ < 0) {
-            return;
-        }
-        if (flock(fd_, LOCK_EX | LOCK_NB) != 0) {
-            close(fd_);
-            fd_ = -1;
-            return;
-        }
-        before_ = directories();
-        if (sweep) {
-            cleanupOld();
+    char path[PATH_MAX];
+    auto count = confstr(_CS_DARWIN_USER_CACHE_DIR, path, sizeof(path));
+    if (!count || count > sizeof(path)) {
+        return;
+    }
+    auto directory = fs::path(path) / bundle.fileSystemRepresentation / "com.apple.gpuarchiver";
+    std::error_code ec;
+    if (!fs::is_directory(fs::symlink_status(directory, ec))) {
+        return;
+    }
+    auto cutoff = fs::file_time_type::clock::now() - std::chrono::hours(24);
+    for (fs::directory_iterator it(directory, ec), end; it != end && !ec; it.increment(ec)) {
+        std::error_code error;
+        if (it->path().filename().string().starts_with("gpuarchiver-") &&
+            fs::is_directory(it->symlink_status(error)) &&
+            fs::last_write_time(it->path(), error) < cutoff && !error) {
+            fs::remove_all(it->path(), error);
         }
     }
-    void cleanupOld() const {
-        for (auto& path : before_) {
-            std::error_code ec;
-            auto modified = fs::last_write_time(path, ec);
-            if (!ec && modified < fs::file_time_type::clock::now() - std::chrono::hours(1)) {
-                fs::remove_all(path, ec);
-            }
-        }
+}
+void archiveTiming(const char* stage, id descriptor, uint64_t start, bool ok, NSError* error) {
+    static const bool trace = archiveFlag("BAREMETAL_TRACE_ARCHIVE");
+    if (trace || !ok) {
+        std::fprintf(stderr, "Metal archive %s %s %.3fms %s\n", stage,
+                     [[descriptor label] UTF8String] ?: "unnamed", double(now() - start) / 1e6,
+                     ok ? "ok" : (error.localizedDescription.UTF8String ?: "failed"));
     }
-    ~ArchiveScratch() {
-        if (fd_ < 0) {
-            return;
-        }
-        for (auto& path : directories()) {
-            std::error_code ec;
-            if (!before_.contains(path)) {
-                fs::remove_all(path, ec);
-            }
-        }
-        close(fd_);
-    }
-};
-bool addFunctions(id<MTLBinaryArchive> archive, id descriptor) {
+}
+bool addFunctions(id<MTLBinaryArchive> archive, id descriptor, const char* stage) {
+    NSError* error = nil;
+    auto start = now();
+    bool ok;
     if ([descriptor isKindOfClass:MTLComputePipelineDescriptor.class]) {
-        return [archive addComputePipelineFunctionsWithDescriptor:descriptor error:nil];
+        ok = [archive addComputePipelineFunctionsWithDescriptor:descriptor error:&error];
+    } else if ([descriptor isKindOfClass:MTLMeshRenderPipelineDescriptor.class]) {
+        ok = [archive addMeshRenderPipelineFunctionsWithDescriptor:descriptor error:&error];
+    } else {
+        ok = [archive addRenderPipelineFunctionsWithDescriptor:descriptor error:&error];
     }
-    if ([descriptor isKindOfClass:MTLMeshRenderPipelineDescriptor.class]) {
-        return [archive addMeshRenderPipelineFunctionsWithDescriptor:descriptor error:nil];
-    }
-    return [archive addRenderPipelineFunctionsWithDescriptor:descriptor error:nil];
+    archiveTiming(stage, descriptor, start, ok, error);
+    return ok;
 }
 } // namespace
 struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
@@ -258,6 +246,7 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
     NSMutableArray* pending = [NSMutableArray new];
     size_t index = 0;
     unsigned writes = 0;
+    size_t saved = 0, abandoned = 0;
     bool ending = false;
     std::atomic_bool finishing = false;
     std::atomic_uint64_t hits = 0, misses = 0;
@@ -281,7 +270,7 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
         if (!binary) {
             return;
         }
-        ArchiveScratch sweep(true);
+        sweepArchiveScratch();
         load();
     }
     struct Input {
@@ -289,7 +278,7 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
         id<MTLBinaryArchive> result = nil;
     };
     void load() {
-        ArchiveCapacity capacity;
+        ArchiveCapacity capacity(directory);
         std::vector<Input> inputs;
         std::error_code ec;
         for (auto& runFiles : archiveRuns(directory, prefix)) {
@@ -306,20 +295,25 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
         // worker. Preserve lookup priority when the opens finish out of order.
         auto slots = inputs.data();
         auto dev = device;
-        dispatch_apply(inputs.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
-                       ^(size_t n) {
-                           @autoreleasepool {
-                               auto d = [MTLBinaryArchiveDescriptor new];
-                               d.url = archiveUrl(slots[n].path);
-                               slots[n].result = [dev newBinaryArchiveWithDescriptor:d error:nil];
-                           }
-                       });
+        dispatch_apply(
+            inputs.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t n) {
+                @autoreleasepool {
+                    auto d = [MTLBinaryArchiveDescriptor new];
+                    d.url = archiveUrl(slots[n].path);
+                    NSError* error = nil;
+                    slots[n].result = [dev newBinaryArchiveWithDescriptor:d error:&error];
+                    if (!slots[n].result) {
+                        std::fprintf(stderr, "Metal archive open %s: %s\n", slots[n].path.c_str(),
+                                     error.description.UTF8String);
+                    }
+                }
+            });
         auto archives = [NSMutableArray new];
         for (auto& entry : inputs) {
+            // An open failure can be transient. Let normal capacity eviction
+            // retire old parts, never discard a whole run on a service error.
             if (entry.result) {
                 [archives addObject:entry.result];
-            } else {
-                fs::remove(entry.path, ec);
             }
         }
         settled = [archives copy];
@@ -344,26 +338,37 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
     id<MTLBinaryArchive> fresh() const {
         return [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:nil];
     }
-    bool write(id<MTLBinaryArchive> archive) {
+    enum class Write { saved, split, failed };
+    Write write(id<MTLBinaryArchive> archive) {
         auto path = directory / (run + std::to_string(++index) + ".metalarchive");
         auto temp = path;
         temp += ".tmp";
         NSError* error = nil;
-        ArchiveScratch scratch;
         if (![archive serializeToURL:archiveUrl(temp) error:&error]) {
             std::error_code ec;
             fs::remove(temp, ec);
             auto info = std::string_view(error.localizedDescription.UTF8String ?: "");
+            std::fprintf(stderr, "Metal archive serialize part=%zu: %s\n", index,
+                         error.description.UTF8String ?: "unknown error");
             // A permissions or space error cannot be repaired by splitting.
-            return !info.contains("XPC_ERROR_CONNECTION_INTERRUPTED") &&
-                   !info.contains("Compiler encountered an internal error");
+            bool compiler = [error.domain isEqualToString:MTLBinaryArchiveDomain] &&
+                            (error.code == MTLBinaryArchiveErrorCompilationFailure ||
+                             error.code == MTLBinaryArchiveErrorInternalError);
+            return compiler || info.contains("XPC_ERROR_CONNECTION_INTERRUPTED") ||
+                           info.contains("Compiler encountered an internal error")
+                       ? Write::split
+                       : Write::failed;
         }
         std::error_code ec;
         fs::rename(temp, path, ec);
         if (ec) {
+            std::fprintf(stderr, "Metal archive rename part=%zu: %s\n", index,
+                         ec.message().c_str());
             fs::remove(temp, ec);
+            return Write::failed;
         }
-        return true;
+        ++writes;
+        return Write::saved;
     }
     // Put both halves back at the front. Retain the current partially rebuilt
     // archive between rounds, rather than recompiling its prefix every time.
@@ -380,12 +385,33 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
             return true;
         }
         while (part.at < part.batch.count) {
-            addFunctions(part.binary, part.batch[part.at++]);
+            if (!addFunctions(part.binary, part.batch[part.at++], "recover")) {
+                std::fprintf(stderr, "Metal archive rebuild failed at %zu/%zu\n", part.at,
+                             size_t(part.batch.count));
+                part.binary = nil;
+                return true;
+            }
             if (now() >= until && part.at < part.batch.count) {
                 return false;
             }
         }
         return true;
+    }
+    void persist(const Part& part) {
+        auto result = part.binary ? write(part.binary) : Write::split;
+        if (result == Write::split && part.batch.count > 1) {
+            split(part.batch);
+        } else if (result == Write::saved) {
+            saved += part.batch.count;
+            if (archiveFlag("BAREMETAL_TRACE_ARCHIVE")) {
+                std::fprintf(stderr, "Metal archive saved part=%zu descriptors=%zu\n", index,
+                             size_t(part.batch.count));
+            }
+        } else {
+            abandoned += part.batch.count;
+            std::fprintf(stderr, "Metal archive not saved: %zu descriptors\n",
+                         size_t(part.batch.count));
+        }
     }
     void drain() {
         auto until = now() + (ending ? 8ull : 1ull) * NSEC_PER_SEC;
@@ -396,9 +422,7 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
             }
             auto part = std::move(first);
             parts.pop_front();
-            if (part.binary && !write(part.binary) && part.batch.count > 1) {
-                split(part.batch);
-            }
+            persist(part);
         } while (!parts.empty() && now() < until);
         if (!ending && !parts.empty()) {
             auto owner = shared_from_this();
@@ -421,7 +445,6 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
                 settled = [settled arrayByAddingObject:adding];
                 adding = nil;
             }
-            writes += !ending;
         }
         if (!parts.empty()) {
             drain();
@@ -430,9 +453,10 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
         if (trace) {
             std::fprintf(stderr,
                          "Metal archive: hits=%llu misses=%llu parts=%zu writes=%u "
-                         "compiler_ms=%.1f overdue=%llu\n",
+                         "saved=%zu abandoned=%zu compiler_ms=%.1f overdue=%llu\n",
                          (unsigned long long)hits.load(), (unsigned long long)misses.load(),
-                         parts.size(), writes, double(compilerClock.advance(0)) / 1e6,
+                         parts.size(), writes, saved, abandoned,
+                         double(compilerClock.advance(0)) / 1e6,
                          (unsigned long long)compilerClock.overdue.load());
         }
     }
@@ -441,7 +465,16 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
         if (!adding) {
             adding = fresh();
         }
-        if (!adding || !addFunctions(adding, descriptor)) {
+        if (!adding || !addFunctions(adding, descriptor, "writer")) {
+            adding = nil;
+            ++abandoned;
+            if (pending.count) {
+                ++generation;
+                parts.push_back({nil, [pending copy]});
+                [pending removeAllObjects];
+                freeze.unlock();
+                drain();
+            }
             return;
         }
         freeze.unlock();
@@ -481,6 +514,89 @@ void PipelineArchive::open(id<MTLDevice> device) {
     if (fs::is_directory(configured, ec)) {
         storage_ = std::make_shared<Storage>(device, configured);
     }
+}
+// A preparation worker owns the only mutable reference to its archive. Build
+// the PSO there first so the writer need only serialize it, not compile it again.
+struct PipelineArchive::Batch {
+    std::shared_ptr<Storage> store;
+    id<MTLBinaryArchive> binary = nil;
+    NSMutableArray* inputs = [NSMutableArray new];
+    uint64_t started = 0;
+    explicit Batch(std::shared_ptr<Storage> storage) : store(std::move(storage)) {}
+    void publish() {
+        if (!inputs.count) {
+            return;
+        }
+        auto owner = store;
+        auto archive = binary;
+        NSArray* batch = [inputs copy];
+        binary = nil;
+        [inputs removeAllObjects];
+        dispatch_async(owner->writer, ^{
+            @autoreleasepool {
+                owner->parts.push_back({archive, batch, batch.count});
+                owner->drain();
+            }
+        });
+    }
+    ~Batch() {
+        publish();
+    }
+};
+PipelineArchive PipelineArchive::builder() const {
+    auto worker = *this;
+    if (storage_ && storage_->binary) {
+        worker.batch_ = std::make_shared<Batch>(storage_);
+    }
+    return worker;
+}
+void PipelineArchive::checkpoint() const {
+    if (batch_ && batch_->inputs.count &&
+        (batch_->inputs.count >= 64 || now() - batch_->started >= 30ull * NSEC_PER_SEC)) {
+        batch_->publish();
+    }
+}
+void PipelineArchive::finishPreparation() const {
+    auto store = storage_;
+    if (!store || !store->binary) {
+        return;
+    }
+    // All worker batches have been published. Drain even split retries before
+    // guest entry, so the archive writer never starts a compile during play.
+    dispatch_sync(store->writer, ^{
+        @autoreleasepool {
+            store->flush();
+            while (!store->parts.empty()) {
+                store->drain();
+            }
+        }
+    });
+}
+id<MTLBinaryArchive> PipelineArchive::precompile(id descriptor) const {
+    if (!batch_) {
+        return nil;
+    }
+    checkpoint();
+    if (!batch_->binary) {
+        batch_->started = now();
+        batch_->binary = storage_->fresh();
+    }
+    if (!batch_->binary) {
+        return nil;
+    }
+    ++compilerClock.started;
+    compilerClock.advance(1);
+    bool added = addFunctions(batch_->binary, descriptor, "add");
+    compilerClock.advance(-1);
+    if (!added) {
+        // A failed GPUArchiver session can fail every subsequent descriptor.
+        // Keep any completed entries but give the next request a fresh session.
+        batch_->publish();
+        batch_->binary = nil;
+        return nil;
+    }
+    [batch_->inputs addObject:[descriptor copy]];
+    return batch_->binary;
 }
 void PipelineArchive::finish() {
     auto store = storage_;
@@ -826,8 +942,12 @@ struct ColdCompilation {
     std::string failure;
     static constexpr int64_t seconds = 60;
     void wait() const {
+        // Only a live worker can park a request. During offline preparation the
+        // launch watchdog owns the deadline; a slow PSO must not be discarded.
         static const bool again = archiveFlag("BAREMETAL_COMPILE_AGAIN");
-        auto timeout = dispatch_time(DISPATCH_TIME_NOW, (again ? 10 : 1) * seconds * NSEC_PER_SEC);
+        auto timeout = parkCompiler ? dispatch_time(DISPATCH_TIME_NOW,
+                                                    (again ? 10 : 1) * seconds * NSEC_PER_SEC)
+                                    : DISPATCH_TIME_FOREVER;
         if (dispatch_semaphore_wait(done, timeout)) {
             if (!again) {
                 throw Error("Metal compiler exceeded 60 s; refused for this run");
@@ -850,23 +970,25 @@ struct ColdCompilation {
 template <class Desc, class Make> auto coldPipeline(Desc* d, PipelineArchive archive, Make make) {
     using State = decltype(make(MTLPipelineOptionNone, nullptr));
     auto job = std::make_shared<ColdCompilation>();
-    auto compile = dispatch_block_create_with_qos_class(DISPATCH_BLOCK_ENFORCE_QOS_CLASS,
-                                                        QOS_CLASS_DEFAULT, -15, ^{
-        @autoreleasepool {
-            NSError* __autoreleasing error = nil;
-            ++compilerClock.started;
-            compilerClock.advance(1);
-            job->result = make(MTLPipelineOptionNone, &error);
-            compilerClock.advance(-1);
-            if (job->result) {
-                archive.add(d);
-            } else {
-                job->failure = error.localizedDescription.UTF8String ?: "Metal pipeline";
-                rememberCrash(d.label, job->failure);
+    auto compile = dispatch_block_create_with_qos_class(
+        DISPATCH_BLOCK_ENFORCE_QOS_CLASS, QOS_CLASS_DEFAULT, -15, ^{
+            @autoreleasepool {
+                NSError* __autoreleasing error = nil;
+                ++compilerClock.started;
+                compilerClock.advance(1);
+                auto start = now();
+                job->result = make(MTLPipelineOptionNone, &error);
+                compilerClock.advance(-1);
+                archiveTiming("fallback", d, start, job->result != nil, error);
+                if (job->result) {
+                    archive.add(d);
+                } else {
+                    job->failure = error.localizedDescription.UTF8String ?: "Metal pipeline";
+                    rememberCrash(d.label, job->failure);
+                }
+                dispatch_semaphore_signal(job->done);
             }
-            dispatch_semaphore_signal(job->done);
-        }
-    });
+        });
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), compile);
     job->wait();
     return (State)job->result;
@@ -891,8 +1013,123 @@ auto cachedPipeline(Desc* d, const PipelineArchive* archive, Make make) {
     if (d.label && [NSUserDefaults.standardUserDefaults boolForKey:crashMarker(d.label)]) {
         throw Error("known Metal compiler crash on this OS build");
     }
+    if (archive) {
+        if (auto binary = archive->precompile(d)) {
+            d.binaryArchives = @[ binary ];
+            NSError* __autoreleasing error = nil;
+            auto start = now();
+            auto state = make(MTLPipelineOptionFailOnBinaryArchiveMiss, &error);
+            d.binaryArchives = nil;
+            archiveTiming("replay", d, start, state != nil, error);
+            if (state) {
+                return state;
+            }
+            // The worker already owns this descriptor. A second writer add
+            // would compile or archive the same pipeline twice.
+            return coldPipeline(d, PipelineArchive{}, make);
+        }
+    }
     return coldPipeline(d, archive ? *archive : PipelineArchive{}, make);
 }
+namespace {
+// Metal's source cache can evict an earlier stage during a single large build.
+// Preserve executable libraries alongside the pipeline archive, keyed on the
+// exact post-link source, device, compiler environment and compile options.
+struct PreparedLibraries {
+    fs::path directory;
+    std::string prefix;
+    std::atomic_size_t hits = 0, builds = 0, saved = 0;
+    using Hash = std::array<unsigned char, CC_SHA256_DIGEST_LENGTH>;
+    static constexpr size_t maxBytes = 128u << 20;
+    static Hash digest(const void* bytes, size_t count) {
+        Hash hash;
+        CC_SHA256(bytes, CC_LONG(count), hash.data());
+        return hash;
+    }
+    PreparedLibraries(id<MTLDevice> device, const fs::path& dir) : directory(dir) {
+        char build[128]{};
+        size_t length = sizeof(build);
+        if (sysctlbyname("kern.osversion", build, &length, nullptr, 0) ||
+            archiveFlag("MARTINI_NO_LIBRARY_CACHE")) {
+            return;
+        }
+        prefix = std::format("martini-air-1-{:x}-{}-safe-{}-", uint64_t(device.registryID), build,
+                             unsigned([MTLCompileOptions new].languageVersion));
+    }
+    NSURL* file(const Hash& key) const {
+        std::string name = prefix;
+        for (auto byte : key) {
+            std::format_to(std::back_inserter(name), "{:02x}", byte);
+        }
+        return archiveUrl(directory / name);
+    }
+    id<MTLLibrary> read(id<MTLDevice> device, const Hash& key) {
+        auto url = file(key);
+        std::error_code ec;
+        auto size = fs::file_size(url.fileSystemRepresentation, ec);
+        if (ec || size < 2 * sizeof(Hash) + 4 || size > maxBytes) {
+            return nil;
+        }
+        auto data = [NSData dataWithContentsOfURL:url];
+        if (data.length != size) {
+            return nil;
+        }
+        auto start = static_cast<const uint8_t*>(data.bytes);
+        auto payload = start + 2 * sizeof(Hash);
+        size_t count = size - 2 * sizeof(Hash);
+        if (std::memcmp(start, key.data(), sizeof(Hash)) || std::memcmp(payload, "MTLB", 4) ||
+            std::memcmp(start + sizeof(Hash), digest(payload, count).data(), sizeof(Hash))) {
+            return nil;
+        }
+        auto bytes =
+            dispatch_data_create(payload, count, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        auto lib = [device newLibraryWithData:bytes error:nil];
+        if (lib) {
+            ++hits;
+        }
+        return lib;
+    }
+    void publish(const fs::path& destination, const Hash& key, NSData* data) {
+        // Foundation's atomic writes may stage outside the sandbox grant.
+        // Create the temporary in the same private directory as the library.
+        static std::atomic_uint64_t serial;
+        auto temporary = destination;
+        temporary += std::format(".{}.{}.tmp", getpid(), serial.fetch_add(1));
+        auto check = digest(data.bytes, data.length);
+        std::ofstream out(temporary, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(key.data()), key.size());
+        out.write(reinterpret_cast<const char*>(check.data()), check.size());
+        out.write(static_cast<const char*>(data.bytes), data.length);
+        out.close();
+        std::error_code ec;
+        if (out) {
+            fs::rename(temporary, destination, ec);
+        }
+        if (!out || ec) {
+            fs::remove(temporary, ec);
+            return;
+        }
+        ++saved;
+    }
+    void save(id<MTLLibrary> lib, const Hash& key) {
+        if (![lib respondsToSelector:@selector(libraryDataContents)]) {
+            return;
+        }
+        @try {
+            auto data = [(id<MartiniLibraryContents>)lib libraryDataContents];
+            if (![data isKindOfClass:NSData.class] || data.length < 4 ||
+                data.length > maxBytes - 2 * sizeof(Hash) || std::memcmp(data.bytes, "MTLB", 4)) {
+                return;
+            }
+            publish(file(key).fileSystemRepresentation, key, data);
+        } @catch (NSException* exception) {
+            std::fprintf(stderr, "Metal library export unavailable: %s\n",
+                         exception.name.UTF8String);
+        }
+    }
+};
+thread_local PreparedLibraries* preparingLibraries = nullptr;
+} // namespace
 static id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string& code) {
     NSError* error = nil;
     id<MTLLibrary> library = nil;
@@ -901,6 +1138,15 @@ static id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string& code)
                                           DISPATCH_DATA_DESTRUCTOR_DEFAULT);
         library = [device newLibraryWithData:bytes error:&error];
     } else {
+        auto* cache = preparingLibraries;
+        PreparedLibraries::Hash key{};
+        if (cache) {
+            key = PreparedLibraries::digest(code.data(), code.size());
+            if (auto hit = cache->read(device, key)) {
+                return hit;
+            }
+            ++cache->builds;
+        }
         auto options = [MTLCompileOptions new];
         options.mathMode = MTLMathModeSafe;
         auto source = [[NSString alloc] initWithBytes:code.data()
@@ -908,6 +1154,9 @@ static id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string& code)
                                              encoding:NSUTF8StringEncoding];
         if (source) {
             library = [device newLibraryWithSource:source options:options error:&error];
+            if (library && cache) {
+                cache->save(library, key);
+            }
         }
     }
     if (!library) {
@@ -940,9 +1189,9 @@ void ComputePipeline::compile(id<MTLDevice> device, const Pipeline& pipeline, Ev
                               uint64_t frame, const PipelineArchive* archive,
                               const MetalShader& program) {
     auto& cs = computeStage(pipeline);
-    translated = *program;
-    auto bytes = shader::Bytes(reinterpret_cast<const uint8_t*>(translated.source.data()),
-                               translated.source.size());
+    translated = program;
+    auto bytes = shader::Bytes(reinterpret_cast<const uint8_t*>(program->source.data()),
+                               program->source.size());
     auto label =
         [NSString stringWithFormat:@"compute-%016llx-%s-%s", (unsigned long long)device.registryID,
                                    programKey(cs.code).c_str(), programKey(bytes).c_str()];
@@ -952,10 +1201,9 @@ void ComputePipeline::compile(id<MTLDevice> device, const Pipeline& pipeline, Ev
     id<MTLLibrary> library = nil;
     {
         Interval timer(events, Stage::shader, frame);
-        library = loadLibrary(device, translated.source);
+        library = loadLibrary(device, program->source);
     }
     Interval timer(events, Stage::pipeline, frame);
-    std::string{}.swap(translated.source);
     auto entry =
         program->source.starts_with("MTLB") ? library.functionNames.firstObject : @"guest_compute";
     auto function = entry ? [library newFunctionWithName:entry] : nil;
@@ -977,7 +1225,7 @@ void ComputePipeline::compile(id<MTLDevice> device, const Pipeline& pipeline, Ev
         state.threadExecutionWidth != 32) {
         throw Error("unsupported compute group");
     }
-    samplers = staticSamplers(device, translated);
+    samplers = staticSamplers(device, *program);
     group = MTLSizeMake(t[0], t[1], t[2]);
 }
 // resources.rs::Blend::second_source. D3D12 stores SRC1 colour/alpha and
@@ -1019,18 +1267,23 @@ static void dualSourceOutputs(std::string& msl) {
 }
 struct RasterStage {
     shader::MetalProgram program;
-    id<MTLLibrary> library = nil;
+    mutable id<MTLLibrary> library = nil;
+    mutable std::once_flag fragmentOnce;
+    MetalShader pixel;
+    bool dual = false;
     std::vector<id<MTLSamplerState>> samplers;
     unsigned meshThreads = 0;
 
-    RasterStage(id<MTLDevice> device, const shader::Program& stage,
-                const MetalShader& translation, bool dualSource = false) : program(*translation) {
+    RasterStage(id<MTLDevice> device, const shader::Program& stage, const MetalShader& translation,
+                bool dualSource = false)
+        : program(*translation) {
         bool mesh = stage.stage == shader::Program::ms;
         if (mesh) {
             meshThreads = stage.mesh.threads;
         }
-        if (dualSource && stage.stage == shader::Program::ps) {
-            dualSourceOutputs(program.source);
+        if (stage.stage == shader::Program::ps) {
+            pixel = translation;
+            dual = dualSource;
         }
         // gfx.rs::mesh_pipeline: even a depth-only Metal mesh pass requires
         // a fragment function. Keep the empty entry in the mesh library so
@@ -1038,9 +1291,25 @@ struct RasterStage {
         if (mesh) {
             program.source += "\nfragment void guest_fragment() {}\n";
         }
-        library = loadLibrary(device, program.source);
+        if (!pixel) {
+            library = loadLibrary(device, program.source);
+        }
         std::string{}.swap(program.source);
         samplers = staticSamplers(device, program);
+    }
+    // Select the actual export types first. The ordinary float library is
+    // never consumed by a pipeline whose output needs an integer variant.
+    id<MTLLibrary> fragmentLibrary(id<MTLDevice> device) const {
+        std::call_once(fragmentOnce, [&] {
+            if (dual) {
+                auto source = pixel->source;
+                dualSourceOutputs(source);
+                library = loadLibrary(device, source);
+            } else {
+                library = loadLibrary(device, pixel->source);
+            }
+        });
+        return library;
     }
 };
 unsigned RenderPipeline::meshThreads() const {
@@ -1232,10 +1501,11 @@ id<MTLRenderPipelineState> RenderPipeline::variant(id<MTLDevice> device,
     }
     Interval timer(events, Stage::pipeline, frame);
     checkRasterTargets(settings, variant);
-    tracePipeline(stageKey_, settings, variant, stage(false).globalMemory || stage(true).globalMemory);
+    tracePipeline(stageKey_, settings, variant,
+                  stage(false).globalMemory || stage(true).globalMemory);
     Passes passes;
     auto pixel = fragment(device, settings, variant);
-    auto library = pixel ? pixel->library : nil;
+    auto library = pixel ? pixel->fragmentLibrary(device) : nil;
     for (auto& pass : meshPasses_) {
         auto d = [MTLMeshRenderPipelineDescriptor new];
         d.meshFunction = [pass->library newFunctionWithName:@"guest_mesh"];
@@ -1293,6 +1563,9 @@ void RenderPipeline::bind(id<MTLRenderCommandEncoder> enc, const GraphicsSetting
     [enc setDepthStencilState:depth_];
     [enc setCullMode:MTLCullMode(p[1] ? index(p[1], 3) : 0)];
     [enc setFrontFacingWinding:p[2] ? MTLWindingCounterClockwise : MTLWindingClockwise];
+    // Only a supplied D3D rasterizer record has DepthClipEnable. A missing
+    // record has zero fill mode and uses the default clip state.
+    [enc setDepthClipMode:guessed_ || !p[0] || p[6] ? MTLDepthClipModeClip : MTLDepthClipModeClamp];
     [enc setDepthBias:float(int32_t(p[3]))
            slopeScale:std::bit_cast<float>(p[5])
                 clamp:std::bit_cast<float>(p[4])];
@@ -1390,6 +1663,9 @@ struct PipelineJob {
         // Both result paths hold the pool lock. Only the first title draw with
         // a completed graphics variant counts, never prewarm or a deferred acquire.
         auto& variant = it->second;
+        if (cached && (variant.state || variant.compute)) {
+            shaderStats().hit();
+        }
         if (variant.state && !std::exchange(variant.counted, true)) {
             shaderStats().countSolid(program->settings, boundColors(key),
                                      std::ranges::any_of(key.colors, integerFormat), cached);
@@ -1397,6 +1673,124 @@ struct PipelineJob {
         return {variant.compute, render, variant.state};
     }
 };
+namespace {
+// Persist inputs, not guest pointers or compiler output. Rebuild the exact PSOs
+// (including render-target formats) on this device before entering the title.
+struct PlanWriter {
+    std::string bytes;
+    void field(const auto& item) {
+        static_assert(std::is_trivially_copyable_v<std::remove_cvref_t<decltype(item)>>);
+        bytes.append(reinterpret_cast<const char*>(&item), sizeof(item));
+    }
+    void fields(const auto&... items) {
+        (field(items), ...);
+    }
+    void list(const auto& items, uint32_t limit, auto visit) {
+        if (items.size() > limit) {
+            throw Error("oversized pipeline plan field");
+        }
+        field(uint32_t(items.size()));
+        for (auto& item : items) {
+            visit(item);
+        }
+    }
+    void stage(const ShaderRef& part) {
+        fields(part->stage, part->digest);
+    }
+};
+struct PlanReader {
+    std::string_view bytes;
+    ShaderCache& cache;
+    void field(auto& item) {
+        if (bytes.size() < sizeof(item)) {
+            throw Error("truncated pipeline plan");
+        }
+        std::memcpy(&item, bytes.data(), sizeof(item));
+        bytes.remove_prefix(sizeof(item));
+    }
+    void fields(auto&... items) {
+        (field(items), ...);
+    }
+    void list(auto& items, uint32_t limit, auto visit) {
+        uint32_t count;
+        field(count);
+        if (count > limit) {
+            throw Error("invalid pipeline plan count");
+        }
+        items.resize(count);
+        for (auto& item : items) {
+            visit(item);
+        }
+    }
+    void stage(ShaderRef& part) {
+        ShaderStage kind;
+        ShaderDigest digest;
+        fields(kind, digest);
+        if (kind > ShaderStage::compute) {
+            throw Error("invalid pipeline plan stage");
+        }
+        std::string name;
+        for (auto byte : std::span(digest).first<8>()) {
+            std::format_to(std::back_inserter(name), "{:02x}", byte);
+        }
+        auto file = cache.files.directory / "containers" / name;
+        auto data = RetainedShaders::read(file);
+        part = cache.load({kind, {data.data(), data.size()}}, false);
+        if (!part || part->digest != digest) {
+            throw Error("missing or stale pipeline container: " + file.string());
+        }
+    }
+};
+template <class Codec, class Program> void description(Codec& io, Program& p) {
+    uint8_t flags = p.compute | (p.hasGraphics << 1) | (p.guessed << 2);
+    io.field(flags);
+    if constexpr (std::is_same_v<Codec, PlanReader>) {
+        p.compute = flags & 1;
+        p.hasGraphics = flags & 2;
+        p.guessed = flags & 4;
+    }
+    io.list(p.shaders, 8, [&](auto& part) { io.stage(part); });
+    io.list(p.root, 1 << 20, [&](auto& byte) { io.field(byte); });
+    auto& g = p.settings;
+    // Stream PSOs copy whole dwords, including three padding bytes after each
+    // byte-sized color write mask and two after the stencil masks. These bytes
+    // vary between launches. Keep the v1 layout, but never key on padding.
+    if constexpr (std::is_same_v<Codec, PlanWriter>) {
+        auto blend = g.blend;
+        for (size_t i = 11; i < blend.size(); i += 10) {
+            blend[i] &= 0xff;
+        }
+        auto depth = g.depth;
+        depth[4] &= 0xffff;
+        // Shadow bias varies with the scene. The encoder reads the live
+        // draw's values in RenderPipeline::bind, never the prepared job's.
+        auto raster = g.raster;
+        raster[3] = raster[4] = raster[5] = 0;
+        io.fields(blend, raster, depth);
+    } else {
+        io.fields(g.blend, g.raster, g.depth);
+    }
+    io.fields(g.colors, g.colorCount, g.depthFormat, g.samples, g.quality, g.topology,
+              g.sampleMask);
+    io.list(g.inputs, 64, [&](auto& input) {
+        io.list(input.name, 4096, [&](auto& byte) { io.field(byte); });
+        io.fields(input.index, input.format, input.slot, input.offset, input.instance, input.step);
+    });
+}
+std::string pipelineKey(const Pipeline& pipeline) {
+    PlanWriter out;
+    description(out, pipeline);
+    return std::move(out.bytes);
+}
+template <class Codec, class Variant> void variantFields(Codec& io, Variant& key) {
+    uint8_t flags = key.rectangle | (key.threadCounts << 1);
+    io.fields(key.colors, key.depth, key.stencil, key.samples, flags);
+    if constexpr (std::is_same_v<Codec, PlanReader>) {
+        key.rectangle = flags & 1;
+        key.threadCounts = flags & 2;
+    }
+}
+} // namespace
 struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
     struct Request {
         std::shared_ptr<PipelineJob> job;
@@ -1413,12 +1807,103 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
     FrameBudget budget, graphics;
     std::optional<unsigned> cap = positiveNumber("BAREMETAL_GRAPHICS_BUDGET_MS");
     unsigned workers = poolSize(), warmers = poolSize(true), extra = 0, active = 0;
+    unsigned aheadWorkers = positiveNumber("BAREMETAL_COMPUTE_AHEAD").value_or(0);
     size_t open = 0;
     bool behind = false;
     using ComputeKey = std::pair<ShaderDigest, std::vector<uint8_t>>;
     std::map<ComputeKey, std::weak_ptr<PipelineJob>> computing;
     std::map<ComputeKey, std::shared_ptr<PipelineJob>> ahead;
+    bool strict = false;
+    size_t missed = 0;
+    std::unique_ptr<FILE, decltype(&std::fclose)> plan{nullptr, std::fclose};
+    std::map<std::string, std::shared_ptr<PipelineJob>, std::less<>> prepared;
+    void record(PipelineJob& job, const RenderVariant& key) {
+        if (!plan) {
+            return;
+        }
+        ++missed;
+        job.variants.try_emplace(key);
+        auto files = archive.files();
+        for (auto& part : job.program->shaders) {
+            auto bytes = part->containerAgain();
+            if (!files.keep(*bytes)) {
+                throw Error("could not retain AOT pipeline input");
+            }
+        }
+        PlanWriter out{pipelineKey(*job.program)};
+        variantFields(out, key);
+        uint32_t size = uint32_t(out.bytes.size());
+        if (std::fwrite(&size, sizeof(size), 1, plan.get()) != 1 ||
+            std::fwrite(out.bytes.data(), 1, size, plan.get()) != size || std::fflush(plan.get())) {
+            throw Error("could not record AOT pipeline");
+        }
+        if (missed <= 5 || missed % 100 == 0) {
+            std::fprintf(stderr, "Metal AOT miss %zu: %s\n", missed,
+                         job.program->shaders.at(0)->hash.c_str());
+        }
+    }
+    using Group = std::pair<std::shared_ptr<PipelineJob>, std::set<RenderVariant>>;
+    bool nextRecord(std::string& bytes) {
+        const auto start = ftello(plan.get());
+        uint32_t size = 0;
+        auto header = std::fread(&size, 1, sizeof(size), plan.get());
+        if (!header && std::feof(plan.get()) && !std::ferror(plan.get())) {
+            return false;
+        }
+        if (size > (2 << 20)) {
+            throw Error("invalid AOT pipeline record");
+        }
+        bytes.resize(size);
+        if (header != sizeof(size) || std::fread(bytes.data(), 1, size, plan.get()) != size) {
+            // A terminated discovery run can leave a partial final append.
+            // Full but invalid records and I/O errors must still fail closed.
+            if (!std::feof(plan.get()) || std::ferror(plan.get()) || start < 0 ||
+                ftruncate(fileno(plan.get()), start)) {
+                throw Error("cannot recover AOT pipeline plan");
+            }
+            std::fprintf(stderr, "Metal AOT: ignored interrupted final record\n");
+            return false;
+        }
+        return true;
+    }
+    auto readPlan(ShaderCache& shaders) {
+        auto path = shaders.files.directory / pipelinePlanFile;
+        plan.reset(std::fopen(path.c_str(), "a+b"));
+        if (!plan || flock(fileno(plan.get()), LOCK_EX | LOCK_NB)) {
+            throw Error("cannot open AOT pipeline plan for exclusive recording");
+        }
+        std::rewind(plan.get());
+        std::map<PipelineJob*, Group> groups;
+        std::string bytes;
+        while (nextRecord(bytes)) {
+            PlanReader reader{bytes, shaders};
+            auto pipeline = std::make_shared<Pipeline>();
+            description(reader, *pipeline);
+            RenderVariant variant;
+            variantFields(reader, variant);
+            if (!reader.bytes.empty() || pipeline->shaders.empty() ||
+                pipeline->settings.colorCount > 8) {
+                throw Error("invalid AOT pipeline description");
+            }
+            auto job = planned(pipeline);
+            auto& group = groups[job.get()];
+            group.first = std::move(job);
+            open += group.second.insert(variant).second;
+        }
+        return groups;
+    }
+    void prepare(ShaderCache& shaders, std::atomic_size_t& remaining, std::atomic_size_t& total);
+    std::shared_ptr<PipelineJob> planned(const std::shared_ptr<const Pipeline>& pipeline) {
+        auto& job = prepared[pipelineKey(*pipeline)];
+        if (!job) {
+            job = std::make_shared<PipelineJob>(pipeline);
+        }
+        return job;
+    }
     std::shared_ptr<PipelineJob> lookup(const std::shared_ptr<const Pipeline>& pipeline) {
+        if (strict) {
+            return planned(pipeline);
+        }
         if (auto stage = pipeline->compute ? pipeline->computeShader() : nullptr) {
             ComputeKey key{stage->digest, pipeline->root};
             if (auto made = ahead.extract(key)) {
@@ -1443,10 +1928,33 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
         if ([device respondsToSelector:@selector(setShouldMaximizeConcurrentCompilation:)]) {
             device.shouldMaximizeConcurrentCompilation = YES;
         }
+        // Leave the render thread a core. Previously seen compute stages have
+        // a complete key at registration, so they can build during loading.
+        unsigned available = std::max(2u, std::thread::hardware_concurrency()) - 1;
+        aheadWorkers =
+            std::min({aheadWorkers, available,
+                      std::max(1u, unsigned(device.maximumConcurrentCompilationTaskCount))});
+        workers = std::max(workers, aheadWorkers);
+        warmers = std::max(warmers, aheadWorkers);
         archive.open(device);
         if (diagnostic) {
             std::fprintf(stderr, "Metal prewarm workers=%u compilers=%zu\n", workers,
                          size_t(device.maximumConcurrentCompilationTaskCount));
+        }
+    }
+    bool previouslyBound(const Pipeline& pipeline, bool priority) {
+        bool known = priority;
+        for (auto& part : pipeline.shaders) {
+            if (priority || archive.known(*part)) {
+                part->wanted.store(true, std::memory_order_relaxed);
+                known = true;
+            }
+        }
+        return known;
+    }
+    void trackBudget(const PipelineJob& job, const RenderVariant& key, uint64_t frame) {
+        if (!job.ready(key) && pastFrame == frame && !budget.left(frame, now()).count()) {
+            past = true;
         }
     }
     Duration waitFor(uint64_t frame, bool needed, bool builder) {
@@ -1538,6 +2046,9 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
         for (auto* queue : {&previous, &registered}) {
             auto it = std::ranges::find(*queue, job, &Request::job);
             if (it != queue->end()) {
+                if (it->variant) {
+                    --open;
+                }
                 queue->erase(it);
                 return true;
             }
@@ -1593,11 +2104,86 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
         }
         return ready;
     }
-    void compile(const Request& request);
+    void compile(const Request& request, const PipelineArchive* builder = nullptr);
+    void buildVariant(const std::shared_ptr<PipelineJob>& job, const RenderVariant& key,
+                      const PipelineArchive& builder, std::atomic_size_t& remaining) {
+        static const bool trace = archiveFlag("BAREMETAL_TRACE_ARCHIVE");
+        auto start = now();
+        const auto& id = job->program->shaders.front()->hash;
+        if (trace) {
+            std::fprintf(stderr, "Metal AOT begin %s job=%p\n", id.c_str(), job.get());
+        }
+        compile({job, key, 0}, &builder);
+        if (trace) {
+            std::fprintf(stderr, "Metal AOT done %s job=%p elapsed_ms=%.1f\n", id.c_str(),
+                         job.get(), double(now() - start) / 1e6);
+        }
+        builder.checkpoint();
+        const auto left = remaining.fetch_sub(1, std::memory_order_relaxed) - 1;
+        if (left % 16 == 0) {
+            std::fprintf(stderr, "Metal AOT progress: %zu remaining\n", left);
+        }
+    }
     CompiledWork acquire(std::shared_ptr<PipelineJob> job, uint64_t frame, const RenderVariant& key,
                          std::unique_lock<std::mutex>* lookupLock);
 };
-void PipelineCompiler::Pool::compile(const Request& request) {
+void PipelineCompiler::Pool::prepare(ShaderCache& shaders, std::atomic_size_t& remaining,
+                                     std::atomic_size_t& total) {
+    auto start = now();
+    if (shaders.files.directory.empty()) {
+        throw Error("AOT requires a writable Metal cache");
+    }
+    auto groups = readPlan(shaders);
+    std::fprintf(stderr, "Metal AOT preparing %zu variants\n", open);
+    std::vector<std::jthread> builders;
+    total = open;
+    remaining = open;
+    PreparedLibraries libraries(device, shaders.files.directory);
+    auto* cache = libraries.prefix.empty() ? nullptr : &libraries;
+    auto nextGroup = groups.begin();
+    for (size_t i = 0; i < std::min<size_t>(workers, groups.size()); ++i) {
+        builders.emplace_back([&] {
+            preparingLibraries = cache;
+            auto builder = archive.builder();
+            for (;;) {
+                std::unique_lock guard(lock);
+                if (nextGroup == groups.end()) {
+                    return;
+                }
+                auto& [job, keys] = (nextGroup++)->second;
+                guard.unlock();
+                for (auto& key : keys) {
+                    @autoreleasepool {
+                        buildVariant(job, key, builder, remaining);
+                    }
+                }
+            }
+        });
+    }
+    builders.clear();
+    archive.finishPreparation();
+    std::fprintf(stderr, "Metal AOT libraries: hits=%zu compiled=%zu saved=%zu\n",
+                 libraries.hits.load(), libraries.builds.load(), libraries.saved.load());
+    strict = true;
+    std::fprintf(stderr, "Metal AOT ready: built=%zu refused=%zu elapsed_ms=%.1f\n",
+                 completed - refused, refused, double(now() - start) / 1e6);
+}
+void PipelineCompiler::prepare(ShaderCache& shaders, std::atomic_size_t& remaining,
+                               std::atomic_size_t& total) {
+    current()->prepare(shaders, remaining, total);
+}
+bool PipelineCompiler::ready() {
+    auto pool = current();
+    if (!pool || !pool->strict) {
+        return true;
+    }
+    std::scoped_lock guard(pool->lock);
+    std::fprintf(stderr, "Metal AOT playback: misses=%zu refused=%zu\n", pool->missed,
+                 pool->refused);
+    return !pool->missed && !pool->refused;
+}
+void PipelineCompiler::Pool::compile(const Request& request, const PipelineArchive* builder) {
+    const auto* cache = builder ? builder : &archive;
     auto& job = *request.job;
     auto& program = *job.program;
     auto frame = request.frame;
@@ -1619,13 +2205,13 @@ void PipelineCompiler::Pool::compile(const Request& request) {
     try {
         if (program.compute) {
             variant.compute = std::make_shared<ComputePipeline>(
-                device, program, events.get(), frame, &archive, request.variant->threadCounts);
+                device, program, events.get(), frame, cache, request.variant->threadCounts);
         } else {
             if (!render) {
                 render = std::make_shared<RenderPipeline>(device, program, events.get(), frame);
             }
             variant.state = render->variant(device, program.settings, *request.variant,
-                                            events.get(), frame, &archive);
+                                            events.get(), frame, cache);
         }
     } catch (const std::exception& e) {
         variant.error = e.what();
@@ -1661,8 +2247,11 @@ CompiledWork PipelineCompiler::Pool::acquire(std::shared_ptr<PipelineJob> job, u
                                              std::unique_lock<std::mutex>* lookupLock) {
     std::unique_lock guard(lock);
     if (job->ready(key)) {
-        shaderStats().hit();
         return job->result(key, true);
+    }
+    if (strict) {
+        record(*job, key);
+        return {};
     }
     // A one-shot builder pass is never postponed to another frame: later
     // dispatches consume its output, including during a streaming transition.
@@ -1683,9 +2272,7 @@ CompiledWork PipelineCompiler::Pool::acquire(std::shared_ptr<PipelineJob> job, u
             break;
         }
     }
-    if (!job->ready(key) && pastFrame == frame && !budget.left(frame, now()).count()) {
-        past = true;
-    }
+    trackBudget(*job, key, frame);
     return job->result(key, false);
 }
 std::shared_ptr<PipelineCompiler::Pool> PipelineCompiler::current() {
@@ -1705,7 +2292,7 @@ RetainedShaders PipelineCompiler::files() {
 }
 void PipelineCompiler::bound(const Pipeline& pipeline, const void* object, uint64_t frame) {
     if (pipeline.bound(object, frame)) {
-        if (auto pool = current()) {
+        if (auto pool = current(); pool && !pool->strict) {
             pool->archive.bound(pipeline);
         }
     }
@@ -1722,13 +2309,10 @@ void PipelineCompiler::prewarm(std::shared_ptr<PipelineJob>& job,
         return;
     }
     auto& pool = *handle;
-    bool previous = priority;
-    for (auto& part : pipeline->shaders) {
-        if (priority || pool.archive.known(*part)) {
-            part->wanted.store(true, std::memory_order_relaxed);
-            previous = true;
-        }
+    if (pool.strict) {
+        return;
     }
+    bool previous = pool.previouslyBound(*pipeline, priority);
     std::scoped_lock guard(pool.lock);
     if (pool.stopped || job) {
         return;
@@ -1738,7 +2322,12 @@ void PipelineCompiler::prewarm(std::shared_ptr<PipelineJob>& job,
         return;
     }
     job->scheduled = true;
-    (previous ? pool.previous : pool.registered).push_back({job, std::nullopt, frame});
+    if (previous && pipeline->compute && pool.aheadWorkers) {
+        ++pool.open;
+        pool.previous.push_back({job, RenderVariant{}, frame});
+    } else {
+        (previous ? pool.previous : pool.registered).push_back({job, std::nullopt, frame});
+    }
     pool.schedule();
 }
 CompiledWork PipelineCompiler::acquire(std::shared_ptr<PipelineJob>& job,
@@ -1749,7 +2338,7 @@ CompiledWork PipelineCompiler::acquire(std::shared_ptr<PipelineJob>& job,
     if (!handle) {
         return {};
     }
-    if (pipeline->firstBind.exchange(false, std::memory_order_relaxed)) {
+    if (pipeline->firstBind.exchange(false, std::memory_order_relaxed) && !handle->strict) {
         handle->archive.bound(*pipeline);
     }
     if (!job) {
@@ -1787,7 +2376,7 @@ bool PipelineCompiler::makeAhead(const std::shared_ptr<const Pipeline>& pipeline
     std::shared_ptr<ComputePipeline> made;
     try {
         made = std::make_shared<ComputePipeline>(pool->device, *pipeline, pool->events.get(), 0,
-                                                  &pool->archive, threadCounts);
+                                                 &pool->archive, threadCounts);
     } catch (const std::exception& error) {
         if (archiveFlag("BAREMETAL_TRACE_WARM_FAILS")) {
             std::fprintf(stderr, "warm: compute pipeline %s failed before the title: %s\n",
@@ -1829,6 +2418,10 @@ void PipelineCompiler::interrupt() {
 void PipelineCompiler::finish() {
     interrupt();
     if (auto pool = current()) {
+        {
+            std::scoped_lock guard(pool->lock);
+            pool->plan.reset();
+        }
         pool->archive.finish();
     }
 }

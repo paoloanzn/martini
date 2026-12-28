@@ -605,7 +605,27 @@ void PresentPlanes::attach(CAMetalLayer* layer) {
     worker_ = layer ? std::make_shared<Acquisition>(layer) : nullptr;
     shown_ = std::make_shared<std::atomic_bool>(false);
 }
-bool PresentPlanes::build(id<MTLDevice> device, Events* events, Tick frame, MTLPixelFormat format) {
+bool PresentPlanes::prepare(id<MTLDevice> device, Events* events) {
+    // The title can switch between SDR and HDR planes during playback.
+    auto format = worker_ ? worker_->format : MTLPixelFormatBGRA8Unorm;
+    if (!composite(device, events, 0, format) ||
+        (worker_ && enabled("BAREMETAL_REPORT_HDR") &&
+         !composite(device, events, 0, MTLPixelFormatBGR10A2Unorm))) {
+        return false;
+    }
+    prepared_ = true;
+    return true;
+}
+const PresentPlanes::Composite* PresentPlanes::composite(id<MTLDevice> device, Events* events,
+                                                         Tick frame, MTLPixelFormat format) {
+    auto& result = format == MTLPixelFormatBGR10A2Unorm ? hdr_ : standard_;
+    if (result.format == format) {
+        return &result;
+    }
+    if (prepared_) {
+        std::fprintf(stderr, "unprepared presentation format %lu\n", (unsigned long)format);
+        return nullptr;
+    }
     Interval shader(events, Stage::shader, frame);
     NSError* error = nil;
     auto library = [device newLibraryWithSource:[NSString stringWithUTF8String:compositor]
@@ -613,18 +633,24 @@ bool PresentPlanes::build(id<MTLDevice> device, Events* events, Tick frame, MTLP
                                           error:&error];
     if (!library) {
         std::fprintf(stderr, "presentation shader: %s\n", error.localizedDescription.UTF8String);
-        return false;
+        return nullptr;
     }
     shader.end();
     Interval pipeline(events, Stage::pipeline, frame);
-    base_ = makeState(device, library, false, format);
-    overlay_ = makeState(device, library, true, format);
-    premultiplied_ = makeState(device, library, true, format, true);
-    format_ = format;
-    return base_ && overlay_ && premultiplied_;
+    Composite states{format, makeState(device, library, false, format),
+                     makeState(device, library, true, format),
+                     makeState(device, library, true, format, true)};
+    if (!states.base || !states.overlay || !states.premultiplied) {
+        return nullptr;
+    }
+    result = states;
+    return &result;
 }
 bool PresentPlanes::prepareOutput(id<MTLTexture> source, Events* events) {
-    if (output_ && output_.width == source.width && output_.height == source.height) {
+    // A previous window drawable belongs to Core Animation after presentation.
+    // Never use it as the private readback target when the window is hidden.
+    if (privateOutput_ && privateOutput_.width == source.width &&
+        privateOutput_.height == source.height) {
         return true;
     }
     auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -633,15 +659,17 @@ bool PresentPlanes::prepareOutput(id<MTLTexture> source, Events* events) {
                                                                mipmapped:NO];
     desc.storageMode = MTLStorageModePrivate;
     desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    output_ = [source.device newTextureWithDescriptor:desc];
-    if (events && output_) {
-        bytes_ = std::make_unique<Allocation>(*events, Owner::target, output_.allocatedSize);
+    privateOutput_ = [source.device newTextureWithDescriptor:desc];
+    if (events && privateOutput_) {
+        bytes_ = std::make_unique<Allocation>(*events, Owner::target, privateOutput_.allocatedSize);
     }
-    return output_ != nil;
+    return privateOutput_ != nil;
 }
-PresentPlanes::Result PresentPlanes::startRequest(bool hdr) {
+PresentPlanes::Result PresentPlanes::startRequest(bool hdr, bool inspectHidden) {
     if (hidden_) {
-        presented(nil, nil);
+        if (!inspectHidden) {
+            presented(nil, nil);
+        }
         return Result::hidden;
     }
     if (interpolation_->showing()) {
@@ -651,7 +679,8 @@ PresentPlanes::Result PresentPlanes::startRequest(bool hdr) {
     return Result::waiting;
 }
 PresentPlanes::Result PresentPlanes::acquire(id<MTLTexture> source,
-                                             id<CAMetalDrawable> __strong& drawable) {
+                                             id<CAMetalDrawable> __strong& drawable,
+                                             bool inspectHidden) {
     drawable = nil;
     if (!source || closed_) {
         return Result::failed;
@@ -663,7 +692,7 @@ PresentPlanes::Result PresentPlanes::acquire(id<MTLTexture> source,
         enabled("BAREMETAL_REPORT_HDR") && source.pixelFormat == MTLPixelFormatRGB10A2Unorm;
     std::scoped_lock guard(worker_->lock);
     if (!worker_->pending) {
-        return startRequest(hdr);
+        return startRequest(hdr, inspectHidden);
     }
     if (!worker_->returned) {
         return Result::waiting;
@@ -672,7 +701,9 @@ PresentPlanes::Result PresentPlanes::acquire(id<MTLTexture> source,
     id<CAMetalDrawable> result = worker_->result;
     worker_->result = nil;
     if (hidden_) {
-        presented(nil, nil);
+        if (!inspectHidden) {
+            presented(nil, nil);
+        }
         return Result::hidden;
     }
     if (!result) {
@@ -707,8 +738,8 @@ bool PresentPlanes::presentPair(id<MTLCommandBuffer> command, std::span<const Te
     const bool hdr =
         enabled("BAREMETAL_REPORT_HDR") && planes.front().pixelFormat == MTLPixelFormatRGB10A2Unorm;
     auto format = hdr ? MTLPixelFormatBGR10A2Unorm : worker_->format;
-    if ((!base_ || !overlay_ || !premultiplied_ || format_ != format) &&
-        !build(command.device, events, frame, format)) {
+    auto* pipeline = composite(command.device, events, frame, format);
+    if (!pipeline) {
         return false;
     }
     auto pair = interpolation_->take(command.device, worker_->surface.drawableSize, format);
@@ -717,7 +748,7 @@ bool PresentPlanes::presentPair(id<MTLCommandBuffer> command, std::span<const Te
     }
     auto inputs = std::exchange(inputs_, std::nullopt);
     auto generated = interpolation_->real(command, planes.front(), inputs);
-    Layers states{base_, overlay_, premultiplied_};
+    Layers states{pipeline->base, pipeline->overlay, pipeline->premultiplied};
     if (!states.draw(command, pair->real, displayValues(planes.front()), planes.subspan(1))) {
         return false;
     }
@@ -737,26 +768,27 @@ bool PresentPlanes::presentPair(id<MTLCommandBuffer> command, std::span<const Te
 }
 bool PresentPlanes::composeReady(id<MTLCommandBuffer> command,
                                  std::span<const id<MTLTexture>> planes,
-                                 id<CAMetalDrawable> drawable, Events* events, Tick frame) {
+                                 id<CAMetalDrawable> drawable, Events* events, Tick frame,
+                                 bool offscreenOnly) {
     std::scoped_lock lock(lock_);
     if (planes.empty() || !command) {
         return false;
     }
-    if (worker_ && interpolation_->showing()) {
+    if (!offscreenOnly && worker_ && interpolation_->showing()) {
         return presentPair(command, planes, events, frame);
     }
     if (!drawable && !prepareOutput(planes.front(), events)) {
         return false;
     }
-    auto target = drawable ? drawable.texture : output_;
+    auto target = drawable ? drawable.texture : privateOutput_;
     if (!target) {
         return false;
     }
-    if ((!base_ || !overlay_ || format_ != target.pixelFormat) &&
-        !build(command.device, events, frame, target.pixelFormat)) {
+    auto* pipeline = composite(command.device, events, frame, target.pixelFormat);
+    if (!pipeline) {
         return false;
     }
-    Layers states{base_, overlay_, premultiplied_};
+    Layers states{pipeline->base, pipeline->overlay, pipeline->premultiplied};
     if (interpolation_->mode == Interpolation::check) {
         interpolation_->real(command, planes.front(), {});
     }
