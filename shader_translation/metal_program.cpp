@@ -5082,26 +5082,29 @@ struct Emitter : DescriptorIndices {
                format("(pixelLane==({}&31u)?{}:{})", read(op, f.src[1]), read(op, f.src[0]), old));
     }
     // A guest whole-wave section can read lanes which do not physically
-    // exist in a fragment SIMD group. Follow an unsigned extremum backwards
+    // exist in a fragment SIMD group. Follow an idempotent reduction back
     // from its scalar result, tracking exactly which guest lanes contribute.
     // As in BMVI wave.rs, the masked seed already supplies the identity.
-    struct WaveExtremum {
+    struct WaveReduction {
         const Emitter& program;
-        Value exec, high;
-        std::optional<Value> seed;
+        Value exec;
+        std::optional<Value> high, seed;
         Name operation{};
         uint64_t covered = 0;
         unsigned remaining = 48;
 
         bool fullExec() const {
             const auto& defs = program.definitions;
-            if (!defs.contains(exec) || !defs.contains(high) || defs.at(exec) != defs.at(high)) {
+            if (!defs.contains(exec) ||
+                (high && (!defs.contains(*high) || defs.at(exec) != defs.at(*high)))) {
                 return false;
             }
             const auto& save = *defs.at(exec);
-            return save.machine.name() == "s_or_saveexec_b64" &&
-                   immediateWord(std::get<ScalarAlu>(save.fields).src[0], 1).bits == ~0u &&
-                   immediateWord(std::get<ScalarAlu>(save.fields).src[0], 0).bits == ~0u;
+            if (save.machine.name() != (high ? "s_or_saveexec_b64" : "s_or_saveexec_b32")) {
+                return false;
+            }
+            auto x = std::get<ScalarAlu>(save.fields).src[0];
+            return immediateWord(x, 0).bits == ~0u && (!high || immediateWord(x, 1).bits == ~0u);
         }
         static uint64_t mapped(uint64_t lanes, const auto& select) {
             uint64_t result = 0;
@@ -5123,12 +5126,12 @@ struct Emitter : DescriptorIndices {
             }
             return f.mode == VectorAlu::plain ? lanes : 0;
         }
-        bool combine(const Operation& op, const VectorAlu& f, uint64_t lanes) {
+        bool combine(const Operation& op, const VectorAlu& f, uint64_t lanes, Name reduction) {
             if (operation.empty()) {
-                operation = op.machine.name();
+                operation = reduction;
             }
             auto left = shuffled(f, lanes);
-            if (!left || op.machine.name() != operation) {
+            if (!left || operation != reduction) {
                 return false;
             }
             if (f.src[0] == f.src[1]) {
@@ -5138,13 +5141,19 @@ struct Emitter : DescriptorIndices {
         }
         bool step(Value id, const Operation& op, const VectorAlu& f, uint64_t lanes) {
             auto n = op.machine.name();
-            if (n == "v_min_u32" || n == "v_max_u32") {
-                return combine(op, f, lanes);
+            if (n == "v_min_u32") {
+                return combine(op, f, lanes, "simd_min");
+            }
+            if (n == "v_max_u32") {
+                return combine(op, f, lanes, "simd_max");
+            }
+            if (n == "v_or_b32") {
+                return combine(op, f, lanes, "simd_or");
             }
             if (f.mode != VectorAlu::plain) {
                 return false;
             }
-            if (n == "v_readlane_b32" && immediateWord(f.src[1], 0).bits == 32u) {
+            if (high && n == "v_readlane_b32" && immediateWord(f.src[1], 0).bits == 32u) {
                 return visit(op, f.src[0], uint64_t{1} << 32);
             }
             if (n == "v_permlanex16_b32" && immediateWord(f.src[1], 0).bits == 0u &&
@@ -5152,7 +5161,7 @@ struct Emitter : DescriptorIndices {
                 auto other = mapped(lanes, [](unsigned i) { return (i & ~15u) ^ 16u; });
                 return visit(op, f.src[0], other);
             }
-            auto identity = operation == "v_max_u32" ? 0u : ~0u;
+            auto identity = operation == "simd_min" ? ~0u : 0u;
             if (n != "v_cndmask_b32" || immediateWord(f.src[0], 0).bits != identity ||
                 (seed && *seed != id)) {
                 return false;
@@ -5175,24 +5184,25 @@ struct Emitter : DescriptorIndices {
             if (!f || f->dst != arg || f->neg || f->absolute || f->clamp || f->modifier) {
                 return false;
             }
-            return lookup(op.reads, 126) == exec && lookup(op.reads, 127) == high &&
+            return lookup(op.reads, 126) == exec && (!high || lookup(op.reads, 127) == *high) &&
                    step(input->value, op, *f, lanes);
         }
     };
-    std::optional<string> waveExtremum(const Operation& op, const VectorAlu& f) const {
-        if (stage != Program::ps || !values.wave64 || immediateWord(f.src[1], 0).bits != 0u) {
+    std::optional<string> waveReduction(const Operation& op, const VectorAlu& f) const {
+        if (stage != Program::ps || immediateWord(f.src[1], 0).bits != 0u) {
             return {};
         }
-        WaveExtremum proof{*this, lookup(op.reads, 126), lookup(op.reads, 127), {}};
-        if (proof.fullExec() && proof.visit(op, f.src[0], 1) && proof.covered == UINT64_MAX) {
-            auto name = proof.operation == "v_max_u32" ? "simd_max" : "simd_min";
-            return format("{}({})", name, fromValue(*proof.seed));
+        auto high = values.wave64 ? std::optional{lookup(op.reads, 127)} : std::nullopt;
+        WaveReduction proof{*this, lookup(op.reads, 126), high, {}};
+        if (proof.fullExec() && proof.visit(op, f.src[0], 1) &&
+            proof.covered == (values.wave64 ? UINT64_MAX : UINT32_MAX)) {
+            return format("{}({})", proof.operation, fromValue(*proof.seed));
         }
         return {};
     }
     void readLane(const Operation& op, const VectorAlu& f) {
-        if (auto extremum = waveExtremum(op, f)) {
-            return assign(op, f.dst, *extremum);
+        if (auto reduction = waveReduction(op, f)) {
+            return assign(op, f.dst, *reduction);
         }
         auto dest = lookup(op.writes, reg(f.dst));
         auto restored = termOf(dest);
