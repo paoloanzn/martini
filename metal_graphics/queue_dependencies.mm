@@ -639,13 +639,19 @@ MetalBackend::Buffer MetalBackend::wrap(void* base, size_t bytes, std::shared_pt
     return buffer;
 }
 id<MTLBuffer> MetalBackend::alias(void* base, size_t bytes,
-                                  std::shared_ptr<std::atomic_bool> released) const {
+                                  std::shared_ptr<std::atomic_bool> released,
+                                  std::shared_ptr<uint8_t> owner) const {
     if (!base) {
         return nil;
     }
     void (^done)(void*, NSUInteger) = nil;
-    if (released) {
-        done = ^(void*, NSUInteger) { released->store(true, std::memory_order_release); };
+    if (released || owner) {
+        done = ^(void*, NSUInteger) {
+            (void)owner;
+            if (released) {
+                released->store(true, std::memory_order_release);
+            }
+        };
     }
     auto memory = newPoolBuffer(device_, base, bytes, PoolTrace::alias, done);
     noteAddress(memory, "alias");
@@ -931,54 +937,65 @@ bool MetalBackend::makeResident(id<MTLCommandQueue> queue, std::span<const Buffe
     }
     return true;
 }
-bool MetalBackend::useHeap(id<MTLCommandBuffer> command, Heap& heap, id<MTLBuffer> data,
-                           Resources reads, Resources writes) {
+bool MetalBackend::collectHeap(CommandHeaps& heaps, HeapCursor& cursor, id<MTLBuffer> data,
+                               Resources reads, Resources writes) {
     if (!mode_.heaps || !data) {
         std::scoped_lock guard(sets_->lock);
         sets_->counts.heapResources += reads.size() + writes.size();
         return false;
     }
-    bool first = !heap.set;
-    if (!first && reads.size() == heap.reads && writes.size() == heap.writes) {
+    if (cursor.added && reads.size() == cursor.reads && writes.size() == cursor.writes) {
         return true;
     }
-    if (first) {
-        heap.set = [device_ newResidencySetWithDescriptor:[MTLResidencySetDescriptor new]
-                                                    error:nil];
-        if (!heap.set) {
+    if (!heaps.set) {
+        heaps.set = [device_ newResidencySetWithDescriptor:[MTLResidencySetDescriptor new]
+                                                     error:nil];
+        if (!heaps.set) {
             return false;
         }
-        [heap.set addAllocation:data];
     }
-    auto set = heap.set;
-    for (auto resource : reads.subspan(heap.reads)) {
+    auto set = heaps.set;
+    if (!cursor.added) {
+        [set addAllocation:data];
+        ++heaps.tables;
+    }
+    for (auto resource : reads.subspan(cursor.reads)) {
         [set addAllocation:resource];
     }
-    for (auto resource : writes.subspan(heap.writes)) {
+    for (auto resource : writes.subspan(cursor.writes)) {
         [set addAllocation:resource];
+    }
+    heaps.entries += reads.size() + writes.size() - cursor.reads - cursor.writes;
+    cursor = {reads.size(), writes.size(), true};
+    return true;
+}
+void MetalBackend::commitHeaps(CommandHeaps& heaps) {
+    auto set = heaps.set;
+    if (!set) {
+        return;
     }
     residencyTimed("heap_commit", set, [&] { [set commit]; });
-    if (sets_->request) {
-        residencyTimed("request", set, [&] { [set requestResidency]; });
-    }
-    if (first) {
-        [command useResidencySet:set];
-        if (sets_->request) {
-            [command addCompletedHandler:^(id<MTLCommandBuffer>) { [set endResidency]; }];
-        }
-    }
+    heaps.bytes = set.allocatedSize;
     std::scoped_lock guard(sets_->lock);
     auto& c = sets_->counts;
-    auto added = reads.size() + writes.size() - heap.reads - heap.writes;
-    c.setAdds += first + added;
-    c.entryWrites += added;
-    c.heapEntries = std::max<uint64_t>(c.heapEntries, reads.size() + writes.size());
+    c.setAdds += heaps.tables + heaps.entries;
+    c.entryWrites += heaps.entries;
+    c.heapEntries = std::max<uint64_t>(c.heapEntries, heaps.entries);
     c.heapAllocations = std::max<uint64_t>(c.heapAllocations, set.allocationCount);
-    c.heapSetBytes = std::max<uint64_t>(c.heapSetBytes, set.allocatedSize);
-    c.requests += sets_->request;
-    heap.reads = reads.size();
-    heap.writes = writes.size();
-    return true;
+    c.heapSetBytes = std::max<uint64_t>(c.heapSetBytes, heaps.bytes);
+}
+void MetalBackend::bindHeaps(id<MTLCommandBuffer> command, const CommandHeaps& heaps) {
+    auto set = heaps.set;
+    if (!set) {
+        return;
+    }
+    if (sets_->request) {
+        residencyTimed("request", set, [&] { [set requestResidency]; });
+        [command addCompletedHandler:^(id<MTLCommandBuffer>) { [set endResidency]; }];
+        std::scoped_lock guard(sets_->lock);
+        ++sets_->counts.requests;
+    }
+    [command useResidencySet:set];
 }
 MetalBackend::Counts MetalBackend::counts() const {
     std::scoped_lock guard(sets_->lock);

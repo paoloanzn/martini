@@ -201,18 +201,25 @@ class MetalBackend {
     // Only callers that rebase their offsets may share a larger physical suffix.
     Buffer wrap(void* base, size_t bytes, std::shared_ptr<uint8_t> owner = {},
                 bool allowSuffix = false) const;
-    id<MTLBuffer> alias(void* base, size_t bytes,
-                        std::shared_ptr<std::atomic_bool> released = {}) const;
+    id<MTLBuffer> alias(void* base, size_t bytes, std::shared_ptr<std::atomic_bool> released = {},
+                        std::shared_ptr<uint8_t> owner = {}) const;
     Buffer stitch(size_t bytes, std::span<const Piece> pieces) const;
     Buffer host(size_t bytes) const;
     bool makeResident(id<MTLCommandQueue> queue, std::span<const Buffer> buffers);
-    struct Heap {
+    struct CommandHeaps {
         id<MTLResidencySet> set = nil;
+        size_t tables = 0, entries = 0;
+        uint64_t bytes = 0;
+    };
+    struct HeapCursor {
         size_t reads = 0, writes = 0;
+        bool added = false;
     };
     using Resources = std::span<const __unsafe_unretained id<MTLResource>>;
-    bool useHeap(id<MTLCommandBuffer> command, Heap& heap, id<MTLBuffer> data, Resources reads,
-                 Resources writes);
+    bool collectHeap(CommandHeaps& heaps, HeapCursor& cursor, id<MTLBuffer> data, Resources reads,
+                     Resources writes);
+    void commitHeaps(CommandHeaps& heaps);
+    void bindHeaps(id<MTLCommandBuffer> command, const CommandHeaps& heaps);
     Counts counts() const;
     void namePipeline(uint32_t tag, std::string_view name) const;
     void noteFill(uint64_t address, std::string name);

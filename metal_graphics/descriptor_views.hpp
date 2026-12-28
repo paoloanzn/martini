@@ -405,13 +405,16 @@ class DescriptorViews {
         // A missing generation can become valid later. Never cache misses.
         return {};
     }
-    std::optional<View> lookup(uint64_t at) {
+    std::optional<View> lookup(uint64_t at, uint32_t* identity = nullptr) {
         if (!at) {
             return {};
         }
         std::scoped_lock guard(lock_);
-        if (auto* view = lookupLocked(at)) {
-            return *view;
+        if (auto* entry = entryLocked(at)) {
+            if (identity) {
+                *identity = entry->identity;
+            }
+            return *entry->view;
         }
         return {};
     }
