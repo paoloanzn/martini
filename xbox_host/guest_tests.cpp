@@ -1263,11 +1263,41 @@ void testViewSlots() {
     views.record(at, original);
     views.record(at + 32, original);
     check(slots[0][0] == slots[1][0] && views.lookup(at + 32) == original, "view interning");
+    auto before = views.snapshot<xbox::DescriptorViews::Mirror>(at, 3);
     views.erase(2);
     views.record(at + 64, original);
     check(!views.lookup(at) && views.lookup(at + 64) == original, "stale descriptor generation");
+    auto after = views.snapshot<xbox::DescriptorViews::Mirror>(at, 3);
     views.erase(1);
     check(!views.lookup(at + 64), "resource release invalidates UAV");
+    check(before.slots.size() == 2 && before.slots[0].second == before.slots[1].second &&
+              before.slots[0].identity == before.slots[1].identity && after.slots.size() == 1 &&
+              after.slots[0].first == 2 && before.slots[0].identity != after.slots[0].identity &&
+              *before.slots[0].second == original && *after.slots[0].second == original,
+          "in-flight descriptors survive release and slot reuse");
+    std::vector<std::array<uint64_t, 4>> heap(65536);
+    auto base = pointer(heap.data());
+    views.record(base + 32, original);
+    auto snap = [&] { return views.snapshot<xbox::DescriptorViews::Mirror>(base, 65536); };
+    auto first = snap();
+    heap[1024] = heap[1];
+    auto changed = snap();
+    check(changed.size() == 2 && changed.find(1024) && !first.find(1024) &&
+              changed.reusedSlots == 65536 - 1024,
+          "unmarked copy refreshes the changed block");
+    views.record(at, {xbox::DescriptorViews::unordered, false, 3, 0});
+    views.erase(3);
+    check(snap().reusedSlots == heap.size(), "unrelated release preserves decoded pages");
+    views.erase(2);
+    auto empty = snap();
+    check(!empty.size() && empty.reusedSlots == heap.size() - 2048 &&
+              *first.find(1)->second == original,
+          "released descriptors expire even with identical heap bytes");
+    check(snap().reusedSlots == heap.size(), "retired handles remain invalid between scans");
+    ++heap[1][1];
+    check(!snap().size(), "not-yet-issued handle stays empty");
+    views.record(at, original);
+    check(snap().find(1), "newly issued handle resolves without a heap write");
 }
 void testDescriptorHeap(GuestObject root) {
     constexpr GuestIid id{0x4f49616c8efb471d, 0x51fa63b77b12f790};

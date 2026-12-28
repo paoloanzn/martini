@@ -5,11 +5,16 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
+#include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -178,6 +183,12 @@ class DescriptorViews {
             }
             return (kind == shader || kind == unordered) && (!described || descriptor()[1] == 1);
         }
+        // A placed buffer has no image words. A deliberately different view
+        // dimension can still carry image controls, so keep those candidates.
+        constexpr bool needsImageMetadata() const {
+            return kind != constant &&
+                   (!placed() || !isBuffer() || (described && descriptor()[1] >= 2));
+        }
         // Only views whose shader-visible shape is fully described by a V#
         // can bypass the host mirror. Typed formats and counters need it.
         constexpr Words guestWords(uint64_t base, uint64_t width, bool owned) const {
@@ -308,12 +319,10 @@ class DescriptorViews {
         if (!at) {
             return;
         }
+        auto key = viewKey(view);
         std::scoped_lock guard(lock_);
-        auto [it, created] = indices_.try_emplace(view, 0u);
-        if (created) {
-            it->second = allocate(&it->first);
-        }
-        auto index = it->second, generation = slots_[index].generation;
+        auto index = intern(key);
+        auto generation = slots_[index].generation;
         std::array<uint32_t, 8> slot{tag, index, generation};
         size_t count = 3;
         if (guest) {
@@ -335,13 +344,20 @@ class DescriptorViews {
         byObject_.erase(it);
         for (auto index : stale) {
             auto& entry = slots_[index];
+            invalidatePages(entry);
             for (auto other : {entry.view->resource, entry.view->counter}) {
                 if (other && other != resource) {
                     byObject_[other].erase(index);
                 }
             }
-            indices_.erase(*entry.view);
-            entry.view = nullptr;
+            indices_.erase(viewKey(*entry.view));
+            // Invalidate the handle immediately, but do not invalidate a
+            // snapshot's pointers while an encoder is still reading them.
+            if (auto held = readers_.lock()) {
+                held->push_back(std::move(entry.view));
+            } else {
+                entry.view.reset();
+            }
             if (++entry.generation) {
                 free_.push_back(index);
             }
@@ -352,18 +368,125 @@ class DescriptorViews {
             return {};
         }
         std::scoped_lock guard(lock_);
-        return lookupLocked(at);
+        if (auto* view = lookupLocked(at)) {
+            return *view;
+        }
+        return {};
     }
     // A heap can be populated by guest memcpy. Resolve the generation of
     // each live slot under one lock, then drop it before looking up objects.
     using Snapshot = std::vector<std::pair<uint32_t, View>>;
-    Snapshot snapshot(uint64_t at, uint32_t count, size_t stride = 32) {
-        std::scoped_lock guard(lock_);
-        Snapshot result;
-        for (uint32_t n = 0; n < count; ++n) {
-            if (auto view = lookupLocked(at + stride * n)) {
-                result.emplace_back(n, *view);
+    // A command keeps one read lease, not one refcount per descriptor. Values
+    // in the index are immutable. Only erased values need to be retained.
+    using Retired = std::vector<std::unique_ptr<const View>>;
+    static constexpr uint32_t blockSlots = 1024;
+    struct Index {
+        uint64_t revision = 0;
+        struct Entry {
+            uint32_t first, identity;
+            const View* second;
+        };
+        std::vector<Entry> slots;
+        std::vector<uint32_t> imageEntries;
+        void append(uint32_t slot, uint32_t identity, const View& view, bool image) {
+            if (image) {
+                imageEntries.push_back(uint32_t(slots.size()));
             }
+            slots.emplace_back(slot, identity, &view);
+        }
+    };
+    struct Mirror : Index {
+        std::deque<View> copies;
+        std::shared_ptr<Retired> retired;
+        std::vector<std::shared_ptr<const Index>> pages;
+        size_t reusedSlots = 0, pageEntries = 0, pageImages = 0;
+        Mirror() = default;
+        Mirror(Mirror&&) = default;
+        Mirror& operator=(Mirror&&) = default;
+        size_t size() const {
+            return pages.empty() ? slots.size() : pageEntries;
+        }
+        size_t images() const {
+            return pages.empty() ? imageEntries.size() : pageImages;
+        }
+        void eachIndex(const auto& visit) const {
+            if (pages.empty()) {
+                visit(static_cast<const Index&>(*this));
+                return;
+            }
+            for (const auto& page : pages) {
+                visit(*page);
+            }
+        }
+        void eachImage(const auto& visit) const {
+            eachIndex([&](const Index& index) {
+                for (auto i : index.imageEntries) {
+                    visit(index.slots[i]);
+                }
+            });
+        }
+        std::span<const Entry> range(uint32_t first, uint32_t count) const {
+            // Caller limits each lookup to one page.
+            if (!pages.empty() && first / blockSlots >= pages.size()) {
+                return {};
+            }
+            const auto& group = pages.empty() ? slots : pages[first / blockSlots]->slots;
+            auto begin = std::ranges::lower_bound(group, first, {}, &Entry::first);
+            auto end = begin;
+            while (end != group.end() && end->first - first < count) {
+                ++end;
+            }
+            return {begin, end};
+        }
+        const Entry* find(uint32_t slot) const {
+            auto result = range(slot, 1);
+            return result.empty() ? nullptr : result.data();
+        }
+        void flatten() {
+            if (pages.empty()) {
+                return;
+            }
+            slots.reserve(pageEntries);
+            imageEntries.reserve(pageImages);
+            for (const auto& page : pages) {
+                auto base = uint32_t(slots.size());
+                slots.append_range(page->slots);
+                for (auto index : page->imageEntries) {
+                    imageEntries.push_back(base + index);
+                }
+            }
+            pages.clear();
+        }
+    };
+    struct Run {
+        uint64_t address;
+        uint32_t count;
+    };
+    template <class Result = Snapshot>
+    Result snapshot(uint64_t at, uint32_t count, size_t stride = 32) {
+        const Run run{at, count};
+        return snapshot<Result>({&run, 1}, stride);
+    }
+    template <class Result = Snapshot> Result snapshot(std::span<const Run> runs, size_t stride) {
+        std::scoped_lock guard(lock_);
+        Result result;
+        if constexpr (std::is_same_v<Result, Mirror>) {
+            if (setupMirror(result, runs, stride)) {
+                return result;
+            }
+        }
+        uint32_t slot = 0;
+        for (auto run : runs) {
+            for (uint32_t n = 0; n < run.count; ++n) {
+                if (auto* entry = entryLocked(run.address + stride * n)) {
+                    if constexpr (std::is_same_v<Result, Mirror>) {
+                        result.append(slot + n, entry->identity, *entry->view, entry->image);
+                    } else {
+                        result.emplace_back(slot + n, *entry->view);
+                    }
+                }
+            }
+            slot += run.count;
         }
         return result;
     }
@@ -400,8 +523,7 @@ class DescriptorViews {
             std::scoped_lock lock(mutex_, views.lock_);
             for (uint32_t n = 0; n < count; ++n) {
                 auto at = start + uint64_t(n) * 32;
-                auto view = views.lookupLocked(at);
-                writeLocked(at, view ? &*view : nullptr, false);
+                writeLocked(at, views.lookupLocked(at), false);
             }
         }
         template <class Apply> void drain(Apply apply) {
@@ -491,15 +613,149 @@ class DescriptorViews {
   private:
     static constexpr uint32_t tag = 0x45495676; // vVIE
     struct Entry {
-        const View* view = nullptr;
-        uint32_t generation = 1;
+        std::unique_ptr<const View> view;
+        uint32_t generation = 1, identity = 0;
+        uint16_t firstPage = UINT16_MAX, endPage = 0;
+        bool image = false;
     };
+    bool setupMirror(Mirror& result, std::span<const Run> runs, size_t stride) {
+        size_t count = 0;
+        bool aligned = stride == 32;
+        for (auto run : runs) {
+            aligned &= count % blockSlots == 0;
+            count += run.count;
+        }
+        result.retired = readers_.lock();
+        if (!result.retired) {
+            result.retired = std::make_shared<Retired>();
+            readers_ = result.retired;
+        }
+        if (aligned && count >= 65536 && count <= (2u << 20)) {
+            scanBlocks(result, runs, count);
+            return true;
+        }
+        result.slots.reserve(count - count / 4);
+        result.imageEntries.reserve(count / 4);
+        return false;
+    }
+    // Guest memcpy bypasses the store watch. Compare every byte, including
+    // invalid slots, before borrowing a decoded block. Decode the copy on a
+    // miss so that the cached bytes and pointers always describe one read.
+    struct DecodedBlock {
+        std::array<uint8_t, blockSlots * 32> bytes;
+        std::shared_ptr<Index> index;
+        uint32_t count = 0;
+    };
+    uint64_t nextRevision_ = 1;
+    std::vector<std::unique_ptr<DecodedBlock>> blocks_;
+    void invalidatePages(Entry& entry) {
+        // A copied handle can appear in more than one decoded page.
+        // Invalidate its entire observed interval, including copies that
+        // predate a heap switch, before retiring any borrowed pointer.
+        for (size_t i = entry.firstPage; i < entry.endPage && i < blocks_.size(); ++i) {
+            if (blocks_[i]) {
+                blocks_[i]->count = 0;
+            }
+        }
+        entry.firstPage = UINT16_MAX;
+        entry.endPage = 0;
+    }
+    void decode(DecodedBlock& block, Run run, uint32_t first) {
+        if (!block.index || block.index.use_count() > 1) {
+            block.index = std::make_shared<Index>();
+        }
+        block.index->revision = nextRevision_ ? nextRevision_++ : 0;
+        block.index->slots.clear();
+        block.index->imageEntries.clear();
+        block.count = 0;
+        std::memcpy(block.bytes.data(), reinterpret_cast<const void*>(run.address), run.count * 32);
+        static_assert((2u << 20) / blockSlots < UINT16_MAX);
+        auto page = uint16_t(first / blockSlots);
+        bool reusable = true;
+        for (uint32_t i = 0; i < run.count; ++i) {
+            auto ptr = block.bytes.data() + i * 32;
+            if (auto* entry = entryLocked(reinterpret_cast<uint64_t>(ptr))) {
+                entry->firstPage = std::min(entry->firstPage, page);
+                entry->endPage = std::max(entry->endPage, uint16_t(page + 1));
+                block.index->append(first + i, entry->identity, *entry->view, entry->image);
+            } else {
+                // A future handle can become valid without a byte change.
+                // A retired generation cannot: on wrap the slot is retired.
+                uint32_t token[3];
+                std::memcpy(token, ptr, sizeof(token));
+                reusable &= token[0] != tag ||
+                            (token[1] < slots_.size() && token[2] < slots_[token[1]].generation);
+            }
+        }
+        block.count = reusable ? run.count : 0;
+    }
+    void appendBlock(Mirror& result, uint32_t first, Run run) {
+        auto& owner = blocks_[first / blockSlots];
+        if (!owner) {
+            owner = std::make_unique_for_overwrite<DecodedBlock>();
+        }
+        auto& block = *owner;
+        if (block.count != run.count ||
+            std::memcmp(block.bytes.data(), reinterpret_cast<const void*>(run.address),
+                        run.count * 32)) {
+            decode(block, run, first);
+        } else {
+            result.reusedSlots += run.count;
+        }
+        result.pages.push_back(block.index);
+        result.pageEntries += block.index->slots.size();
+        result.pageImages += block.index->imageEntries.size();
+    }
+    void scanBlocks(Mirror& result, std::span<const Run> runs, size_t count) {
+        blocks_.resize((count + blockSlots - 1) / blockSlots);
+        result.pages.reserve(blocks_.size());
+        uint32_t first = 0;
+        for (auto run : runs) {
+            while (run.count) {
+                auto size = std::min(run.count, blockSlots);
+                appendBlock(result, first, {run.address, size});
+                first += size;
+                run.count -= size;
+                run.address += size * 32;
+            }
+        }
+    }
+    // Hash the incoming value before taking the snapshot lock. Only an immutable,
+    // slot-owned pointer is ever inserted; hash collisions still compare every field.
+    struct ViewKey {
+        const View* view;
+        size_t digest;
+        bool operator==(const ViewKey& other) const {
+            return *view == *other.view;
+        }
+    };
+    struct ViewHash {
+        size_t operator()(const ViewKey& key) const noexcept {
+            return key.digest;
+        }
+    };
+    static ViewKey viewKey(const View& view) {
+        // Do not hash padding between described and resource.
+        uint64_t header[] = {uint64_t(view.kind) * 2 + view.described, view.resource, view.counter};
+        char bytes[sizeof(header) + sizeof(view.words)];
+        std::memcpy(bytes, header, sizeof(header));
+        std::memcpy(bytes + sizeof(header), &view.words, sizeof(view.words));
+        return {&view, std::hash<std::string_view>{}({bytes, sizeof(bytes)})};
+    }
     std::mutex lock_;
-    std::map<View, uint32_t> indices_;
+    // Distinguish re-interned handles even when the allocator reuses a View's
+    // address. After exhaustion new handles are simply ineligible for reuse.
+    uint32_t nextIdentity_ = 1;
+    std::weak_ptr<Retired> readers_;
+    std::unordered_map<ViewKey, uint32_t, ViewHash> indices_;
     std::vector<Entry> slots_;
     std::vector<uint32_t> free_;
     std::map<uint64_t, std::set<uint32_t>> byObject_;
-    std::optional<View> lookupLocked(uint64_t at) const {
+    const View* lookupLocked(uint64_t at) {
+        auto* entry = entryLocked(at);
+        return entry ? entry->view.get() : nullptr;
+    }
+    Entry* entryLocked(uint64_t at) {
         uint32_t data[3];
         std::memcpy(data, reinterpret_cast<const void*>(at), sizeof(data));
         if (data[0] != tag || data[1] >= slots_.size()) {
@@ -509,9 +765,13 @@ class DescriptorViews {
         if (!slot.view || slot.generation != data[2]) {
             return {};
         }
-        return *slot.view;
+        return &slot;
     }
-    uint32_t allocate(const View* view) {
+    uint32_t intern(ViewKey key) {
+        if (auto it = indices_.find(key); it != indices_.end()) {
+            return it->second;
+        }
+        const auto& view = *key.view;
         uint32_t index = slots_.size();
         if (free_.empty()) {
             slots_.emplace_back();
@@ -519,8 +779,12 @@ class DescriptorViews {
             index = free_.back();
             free_.pop_back();
         }
-        slots_[index].view = view;
-        for (auto object : {view->resource, view->counter}) {
+        slots_[index].view = std::make_unique<const View>(view);
+        slots_[index].identity = nextIdentity_ ? nextIdentity_++ : 0u;
+        slots_[index].image = view.needsImageMetadata();
+        key.view = slots_[index].view.get();
+        indices_.emplace(key, index);
+        for (auto object : {view.resource, view.counter}) {
             if (object) {
                 byObject_[object].insert(index);
             }
