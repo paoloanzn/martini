@@ -5721,9 +5721,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             recent.erase(it);
         }
     } uploadCache_;
-    std::optional<RegisteredUpload> registeredUpload(UploadKey key) {
+    static bool cacheUploads(bool grouped) {
         static const bool enabled = ProbeRound::enabled("MARTINI_CACHE_UPLOADS");
-        if (!enabled) {
+        static const bool groups = ProbeRound::enabled("MARTINI_GROUPED_UPLOADS");
+        return enabled || (grouped && groups);
+    }
+    std::optional<RegisteredUpload> registeredUpload(UploadKey key, bool grouped = false) {
+        if (!cacheUploads(grouped)) {
             return std::nullopt;
         }
         auto& cache = uploadCache_;
@@ -6860,8 +6864,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             static const bool chunks = ProbeRound::enabled("MARTINI_UPLOAD_CHUNKS") &&
                                        ProbeRound::enabled("MARTINI_CACHE_UPLOADS");
-            auto pinned =
-                chunks && !singleRegion ? directUpload(key) : device.registeredUpload(key);
+            auto pinned = chunks && !singleRegion ? directUpload(key)
+                                                  : device.registeredUpload(key, singleRegion);
             if (pinned) {
                 if (!pinned->buffer) {
                     return {};
@@ -10996,6 +11000,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             id<MTLBuffer> data = nil;
             uint32_t count = 0;
             std::weak_ptr<PoolBindings> bindings, overlay;
+            // Addresses describe the last completed table. Each new command
+            // independently validates and retains its own upload registrations.
+            std::vector<uint64_t> bases;
             std::unique_ptr<SlotRuns> runs;
             bool partial = false;
             // A list-only command never reached mapSlotRuns. Retire its dual
@@ -11154,7 +11161,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // descriptor page and binding set. Only its base GPU address moves.
         // Missing backing requires a full page rebuild, including null slots.
         static bool rebaseUploads(const BoundPages::Page& page, BufferEntry* entries,
-                                  PoolReuse& reuse) {
+                                  PoolReuse& reuse, bool sameBases) {
+            if (sameBases) {
+                reuse.hits += page.uploads.size();
+                return true;
+            }
             for (auto [slot, range] : page.uploads) {
                 auto address = reuse.addresses[range];
                 if (!address) {
@@ -11331,6 +11342,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             bool validated = reuse.saved && storage.bindings.lock() == reuse.saved;
             bool sameOverlay = recent.saved && storage.overlay.lock() == recent.saved;
+            bool sameBases = validated && cacheUploads(true) && storage.bases == reuse.addresses;
             storage.bindings = reuse.saved;
             storage.overlay = recent.saved;
             constexpr uint32_t pageSize = DescriptorViews::blockSlots;
@@ -11340,7 +11352,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 if (validated && !reuse.invalidPages[i] && page.revision &&
                     page.revision == index.revision &&
                     (!page.overlayHits || (sameOverlay && !recent.invalidPages[i])) &&
-                    rebaseUploads(page, entries, reuse)) {
+                    rebaseUploads(page, entries, reuse, sameBases)) {
                     reusePage(page, index, mirror, entries, reuse, recent, batch);
                     continue;
                 }
@@ -11350,6 +11362,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                                 sizeof(BufferEntry) * std::min(storage.count - first, pageSize));
                 }
                 rebuildPage(page, index, mirror, entries, reuse, recent, batch);
+            }
+            if (cacheUploads(true) && !sameBases) {
+                storage.bases = reuse.addresses;
             }
         }
         void fullBufferTable(HeapMirror& mirror, uint32_t count, BufferEntry* entries,
