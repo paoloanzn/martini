@@ -5409,8 +5409,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
     };
     using MappingList = std::vector<Host::GpuMapping>;
-    // One immutable GPU address space per mapping epoch. Only commands own
-    // the registrations; an idle epoch cannot pin the entire guest pool.
+    // An immutable GPU address space for a single mapping epoch. The snapshot
+    // itself cannot pin registrations through unrelated descriptor caches.
     struct AddressSpace {
         id<MTLBuffer> data = nil;
         std::vector<MetalBackend::Buffer> allocations;
@@ -10326,6 +10326,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::set<uint32_t> visited;
             std::map<unsigned, uint32_t> untyped;
             std::vector<BufferView> writes;
+            // Borrow only until publication. The command keeps each retired
+            // page out of the free list until after its completion callback.
+            std::vector<std::span<const BufferView>> borrowedWrites;
             bool published = false, allBuffers = false;
             __unsafe_unretained id<MTLBuffer> lastBuffer = nil;
             uint64_t lastAddress = 0;
@@ -11016,6 +11019,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     uint32_t slot, range;
                 };
                 std::vector<Upload> uploads;
+                std::vector<BufferView> writes;
             };
             std::vector<Page> pages;
         };
@@ -11146,7 +11150,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
             }
         }
-        // A read-only upload keeps its layout for the lifetime of the
+        // An upload keeps its layout for the lifetime of the
         // descriptor page and binding set. Only its base GPU address moves.
         // Missing backing requires a full page rebuild, including null slots.
         static bool rebaseUploads(const BoundPages::Page& page, BufferEntry* entries,
@@ -11168,6 +11172,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             reuse.hits += page.baseHits;
             recent.hits += page.overlayHits;
             heapTimes.staticSlots += page.baseHits + page.overlayHits;
+            if (!page.writes.empty()) {
+                mirror.borrowedWrites.emplace_back(page.writes);
+            }
             for (auto position : page.patches) {
                 auto [slot, identity, view] = index.slots[position];
                 entries[slot] = {};
@@ -11190,24 +11197,29 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 mapEntry(mirror, entries, slot, *view, batch, identity);
                 return true;
             }
-            const auto& binding = (base ? reuse : recent).saved->slots[slot];
-            if (binding.write) {
+            const auto& owner = *(base ? reuse : recent).saved;
+            const auto& binding = owner.slots[slot];
+            if (!base && (binding.run & PoolBindings::uploadBit)) {
                 return true;
+            }
+            if (binding.write) {
+                // The GPU address still follows the page and upload checks.
+                // Only the command-local alias notification must be repeated.
+                page.writes.push_back(owner.pins.writes[binding.write - 1]);
             }
             if (!(binding.run & PoolBindings::uploadBit)) {
                 ++(base ? page.baseHits : page.overlayHits);
                 return false;
             }
-            if (base) {
-                page.uploads.push_back({slot, binding.run ^ PoolBindings::uploadBit});
-            }
-            return !base;
+            page.uploads.push_back({slot, binding.run ^ PoolBindings::uploadBit});
+            return false;
         }
         void rebuildPage(BoundPages::Page& page, const DescriptorViews::Index& index,
                          HeapMirror& mirror, BufferEntry* entries, PoolReuse& reuse,
                          PoolReuse& recent, std::vector<HeapBinding>* batch) {
             page.patches.clear();
             page.uploads.clear();
+            page.writes.clear();
             page.baseHits = page.overlayHits = 0;
             page.populated = !index.slots.empty();
             page.revision = reuse.saved ? index.revision : 0;
@@ -11215,8 +11227,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 mapIndex(index, mirror, entries, reuse, recent, batch);
                 return;
             }
-            // Patch uploads, writable views and uncached descriptors in
-            // slot order on every reuse. Pure image slots stay zero.
+            // Patch unvalidated views in slot order on every reuse.
+            // Pure image slots stay zero.
             for (uint32_t j = 0; j < index.slots.size(); ++j) {
                 if (patchRequired(index.slots[j], page, mirror, entries, reuse, recent, batch)) {
                     page.patches.push_back(uint16_t(j));
@@ -12238,7 +12250,15 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         void publishHeapWrites(HeapMirror& mirror, bool writes) {
             if (writes && !mirror.published) {
+                auto size = bufferWrites.size() + mirror.writes.size();
+                for (auto page : mirror.borrowedWrites) {
+                    size += page.size();
+                }
+                bufferWrites.reserve(size);
                 bufferWrites.insert(bufferWrites.end(), mirror.writes.begin(), mirror.writes.end());
+                for (auto page : mirror.borrowedWrites) {
+                    bufferWrites.insert(bufferWrites.end(), page.begin(), page.end());
+                }
                 mirror.published = true;
             }
         }
