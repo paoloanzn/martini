@@ -40,6 +40,20 @@ std::string programKey(shader::Bytes bytes) {
     std::memcpy(&prefix, hash, sizeof(prefix));
     return std::format("{:016x}", std::byteswap(prefix));
 }
+// A registry ID identifies a live device, not a persistent target. Keep
+// binaries separate by driver build, GPU model and Metal architecture.
+std::string binaryTarget(id<MTLDevice> device) {
+    char build[128]{};
+    size_t length = sizeof(build);
+    auto model = device.name.UTF8String;
+    auto arch = device.architecture.name.UTF8String;
+    if (!model || !*model || !arch || !*arch ||
+        sysctlbyname("kern.osversion", build, &length, nullptr, 0)) {
+        return std::format("session-{:016x}", uint64_t(device.registryID));
+    }
+    auto target = std::format("{}:{}:{}", model, arch, build);
+    return programKey({reinterpret_cast<const uint8_t*>(target.data()), target.size()});
+}
 std::string stageHash(const PipelineShader& stage) {
     return stage.hash;
 }
@@ -252,7 +266,7 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
     std::atomic_uint64_t hits = 0, misses = 0;
     uint64_t generation = 0;
     Storage(id<MTLDevice> dev, fs::path path) : device(dev), directory(std::move(path)) {
-        prefix = std::format("martini-{:016x}-", uint64_t(device.registryID));
+        prefix = std::format("martini-gpu-{}-", binaryTarget(device));
         run = std::format("{}{}-{}-", prefix, now(), getpid());
         auto disabled = std::getenv("BAREMETAL_NO_SHADER_CACHE");
         if (!disabled || !*disabled || std::string_view(disabled) == "0") {
@@ -1047,13 +1061,10 @@ struct PreparedLibraries {
         return hash;
     }
     PreparedLibraries(id<MTLDevice> device, const fs::path& dir) : directory(dir) {
-        char build[128]{};
-        size_t length = sizeof(build);
-        if (sysctlbyname("kern.osversion", build, &length, nullptr, 0) ||
-            archiveFlag("MARTINI_NO_LIBRARY_CACHE")) {
+        if (archiveFlag("MARTINI_NO_LIBRARY_CACHE")) {
             return;
         }
-        prefix = std::format("martini-air-1-{:x}-{}-safe-{}-", uint64_t(device.registryID), build,
+        prefix = std::format("martini-air-2-{}-safe-{}-", binaryTarget(device),
                              unsigned([MTLCompileOptions new].languageVersion));
     }
     NSURL* file(const Hash& key) const {
