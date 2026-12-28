@@ -6117,6 +6117,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return arg.address + binding.offset;
         }
         std::map<uint64_t, ViewRecord> mirroredRecords{};
+        DescriptorViews::DecodeCache decoded{};
         std::optional<DescriptorViews::View>
         entryView(uint64_t at, const DescriptorViews::Words* words = nullptr) {
             ViewRecord record{};
@@ -6125,7 +6126,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             } else if (!device.readDescriptor(at, record)) {
                 record = {};
             }
-            auto view = device.views_.lookup(reinterpret_cast<uint64_t>(record.data()));
+            auto view = device.views_.decode(record, decoded);
             if (keepPlacedSrv()) {
                 std::scoped_lock guard(device.lock_);
                 if (view) {

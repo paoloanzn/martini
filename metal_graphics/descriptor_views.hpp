@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -348,6 +349,9 @@ class DescriptorViews {
         if (it == byObject_.end()) {
             return;
         }
+        // Only erase can retire a successful tag/index/generation decode.
+        // Publish invalidation before changing slots, under the resolver lock.
+        ++decodeEpoch_;
         auto stale = std::move(it->second);
         byObject_.erase(it);
         for (auto index : stale) {
@@ -370,6 +374,36 @@ class DescriptorViews {
                 free_.push_back(index);
             }
         }
+    }
+    // One encoder, one descriptor registry. Cache immutable values, never a
+    // guest address. The caller has already copied the live tag for this bind.
+    struct DecodeCache {
+        struct Hit {
+            uint64_t epoch = 0;
+            uint32_t index = 0, generation = 0;
+            View view{};
+        };
+        std::vector<Hit> hits;
+    };
+    std::optional<View> decode(const std::array<uint32_t, 3>& record, DecodeCache& cache) {
+        if (record[0] != tag) {
+            return {};
+        }
+        if (cache.hits.empty()) {
+            cache.hits.resize(128);
+        }
+        auto& hit = cache.hits[record[1] % cache.hits.size()];
+        if (hit.index == record[1] && hit.generation == record[2] &&
+            hit.epoch == decodeEpoch_.load(std::memory_order_acquire)) {
+            return hit.view;
+        }
+        std::scoped_lock guard(lock_);
+        if (auto* view = lookupLocked(reinterpret_cast<uint64_t>(record.data()))) {
+            hit = {decodeEpoch_.load(std::memory_order_relaxed), record[1], record[2], *view};
+            return hit.view;
+        }
+        // A missing generation can become valid later. Never cache misses.
+        return {};
     }
     std::optional<View> lookup(uint64_t at) {
         if (!at) {
@@ -766,6 +800,7 @@ class DescriptorViews {
     // Distinguish re-interned handles even when the allocator reuses a View's
     // address. After exhaustion new handles are simply ineligible for reuse.
     uint32_t nextIdentity_ = 1;
+    std::atomic<uint64_t> decodeEpoch_{1};
     std::weak_ptr<Retired> readers_;
     std::unordered_map<ViewKey, uint32_t, ViewHash> indices_;
     std::vector<Entry> slots_;
