@@ -5082,13 +5082,14 @@ struct Emitter : DescriptorIndices {
                format("(pixelLane==({}&31u)?{}:{})", read(op, f.src[1]), read(op, f.src[0]), old));
     }
     // A guest whole-wave section can read lanes which do not physically
-    // exist in a fragment SIMD group. Follow the unsigned minimum backwards
+    // exist in a fragment SIMD group. Follow an unsigned extremum backwards
     // from its scalar result, tracking exactly which guest lanes contribute.
     // As in BMVI wave.rs, the masked seed already supplies the identity.
-    struct WaveMinimum {
+    struct WaveExtremum {
         const Emitter& program;
         Value exec, high;
         std::optional<Value> seed;
+        Name operation{};
         uint64_t covered = 0;
         unsigned remaining = 48;
 
@@ -5122,9 +5123,12 @@ struct Emitter : DescriptorIndices {
             }
             return f.mode == VectorAlu::plain ? lanes : 0;
         }
-        bool minimum(const Operation& op, const VectorAlu& f, uint64_t lanes) {
+        bool combine(const Operation& op, const VectorAlu& f, uint64_t lanes) {
+            if (operation.empty()) {
+                operation = op.machine.name();
+            }
             auto left = shuffled(f, lanes);
-            if (!left) {
+            if (!left || op.machine.name() != operation) {
                 return false;
             }
             if (f.src[0] == f.src[1]) {
@@ -5134,8 +5138,8 @@ struct Emitter : DescriptorIndices {
         }
         bool step(Value id, const Operation& op, const VectorAlu& f, uint64_t lanes) {
             auto n = op.machine.name();
-            if (n == "v_min_u32") {
-                return minimum(op, f, lanes);
+            if (n == "v_min_u32" || n == "v_max_u32") {
+                return combine(op, f, lanes);
             }
             if (f.mode != VectorAlu::plain) {
                 return false;
@@ -5148,7 +5152,8 @@ struct Emitter : DescriptorIndices {
                 auto other = mapped(lanes, [](unsigned i) { return (i & ~15u) ^ 16u; });
                 return visit(op, f.src[0], other);
             }
-            if (n != "v_cndmask_b32" || immediateWord(f.src[0], 0).bits != ~0u ||
+            auto identity = operation == "v_max_u32" ? 0u : ~0u;
+            if (n != "v_cndmask_b32" || immediateWord(f.src[0], 0).bits != identity ||
                 (seed && *seed != id)) {
                 return false;
             }
@@ -5174,19 +5179,20 @@ struct Emitter : DescriptorIndices {
                    step(input->value, op, *f, lanes);
         }
     };
-    std::optional<Value> waveMinimum(const Operation& op, const VectorAlu& f) const {
+    std::optional<string> waveExtremum(const Operation& op, const VectorAlu& f) const {
         if (stage != Program::ps || !values.wave64 || immediateWord(f.src[1], 0).bits != 0u) {
             return {};
         }
-        WaveMinimum proof{*this, lookup(op.reads, 126), lookup(op.reads, 127), {}};
+        WaveExtremum proof{*this, lookup(op.reads, 126), lookup(op.reads, 127), {}};
         if (proof.fullExec() && proof.visit(op, f.src[0], 1) && proof.covered == UINT64_MAX) {
-            return proof.seed;
+            auto name = proof.operation == "v_max_u32" ? "simd_max" : "simd_min";
+            return format("{}({})", name, fromValue(*proof.seed));
         }
         return {};
     }
     void readLane(const Operation& op, const VectorAlu& f) {
-        if (auto seed = waveMinimum(op, f)) {
-            return assign(op, f.dst, format("simd_min({})", fromValue(*seed)));
+        if (auto extremum = waveExtremum(op, f)) {
+            return assign(op, f.dst, *extremum);
         }
         auto dest = lookup(op.writes, reg(f.dst));
         auto restored = termOf(dest);

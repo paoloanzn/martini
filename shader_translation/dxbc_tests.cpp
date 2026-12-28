@@ -245,31 +245,41 @@ void testLaneTransfers() {
     check(packed.source.contains("v[2]>>16u") && packed.source.contains("v[2]>>0u") &&
           packed.source.contains("v[1]>>16u") && packed.source.contains("&15u)"));
 }
-void testFragmentMinimum() {
-    // Synthetic wave64: save EXEC to s4:s5 and select UINT_MAX for inactive
+void testFragmentExtremum(bool maximum) {
+    // Synthetic wave64: save EXEC to s4:s5 and mask inactive guest
     // lanes. Combine pairs, quads, octets, rows, half waves and finally s6.
-    const uint32_t code[]{0xbe8425c1, 0xd5010001, 0x001200c1, 0x260202e9, 0xde54c101, 0x260202e9,
-                          0x93601201, 0x260202e9, 0x00092401, 0x260202fa, 0xff094001, 0xd7780002,
-                          0x02010101, 0x26020302, 0xd7600006, 0x00014101, 0x26020206, 0xd7600006,
-                          0x00010101, 0xbefe0404, 0x7e080206, 0xf800080f, 0x04040404, 0xbf810000};
+    uint32_t code[]{0xbe8425c1, 0xd5010001, 0x001200c1, 0x260202e9, 0xde54c101, 0x260202e9,
+                    0x93601201, 0x260202e9, 0x00092401, 0x260202fa, 0xff094001, 0xd7780002,
+                    0x02010101, 0x26020302, 0xd7600006, 0x00014101, 0x26020206, 0xd7600006,
+                    0x00010101, 0xbefe0404, 0x7e080206, 0xf800080f, 0x04040404, 0xbf810000};
+    if (maximum) {
+        code[2] = 0x00120080; // v_cndmask: zero instead of UINT_MAX
+        for (auto i : {3, 5, 7, 9, 13, 16}) {
+            code[i] += 1u << 25; // VOP2 v_min_u32 -> v_max_u32
+        }
+    }
     auto graph = buildValues({reinterpret_cast<const uint8_t*>(code), sizeof(code)}, true, 8);
     auto& ops = graph.bodies.at(0).operations;
     auto source = [&] { return metalProgram(Program::ps, graph).source; };
     auto seed = std::to_string(ops.at(1).writes.front().value);
     auto result = source();
-    check(result.contains("simd_min(t" + seed + ");"));
+    std::string reduction = maximum ? "simd_max(" : "simd_min(";
+    check(result.contains(reduction + "t" + seed + ");"));
+    // A sparse fragment group need not have a physical lane zero.
     check(!result.contains("ushort(0u&31u)"));
     // Reading only one guest half, missing a pair, or replacing the neutral
     // seed must not introduce a whole-group operation.
     auto rejectsChange = [&](size_t i, auto change) {
         auto saved = ops.at(i).fields;
         change(std::get<VectorAlu>(ops.at(i).fields));
-        check(!source().contains("simd_min("));
+        check(!source().contains(reduction));
         ops.at(i).fields = saved;
     };
     rejectsChange(8, [](auto& alu) { alu.src[1].value = 128; });
     rejectsChange(2, [](auto& alu) { alu.control = 0xfac688; }); // DPP8 identity
-    rejectsChange(1, [](auto& alu) { alu.src[0].value = 128; });
+    rejectsChange(1, [maximum](auto& alu) { alu.src[0].value = maximum ? 193 : 128; });
+    ops.at(3).machine.opcode = maximum ? 19 : 20; // Mixed min/max tree
+    check(!source().contains(reduction));
 }
 void testScaledIndex() {
     // s_mulk_i32 reads the old s6. s_addk_i32 sign extends its immediate.
@@ -1295,7 +1305,8 @@ int main() {
         testImageWordAliases();
         testRasterImageWordAliases();
         testLaneTransfers();
-        testFragmentMinimum();
+        testFragmentExtremum(false);
+        testFragmentExtremum(true);
         testScaledIndex();
         testSplitTileReduction();
         testFullShared();
