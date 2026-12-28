@@ -121,6 +121,7 @@ struct NativeOptions {
     unsigned bvhBranch = branch();
     bool reduceGuards = option("MARTINI_REDUCE_PC_GUARDS") == "1";
     bool groupActive = option("MARTINI_GROUP_ACTIVE") == "1";
+    bool reducePixelGuards = option("MARTINI_REDUCE_PS_GUARDS") == "1";
     uint64_t key() const {
         return uint64_t(builder) | (uint64_t(paired) << 1) | (uint64_t(graphicsMemory) << 2) |
                (uint64_t(half) << 3) | (uint64_t(volume) << 4) | (uint64_t(init) << 5) |
@@ -130,7 +131,7 @@ struct NativeOptions {
                (uint64_t(commWaves) << 15) | (uint64_t(wideExits) << 16) |
                (uint64_t(waterLighting) << 17) | (uint64_t(typedUnchecked) << 19) |
                (uint64_t(reduceGuards) << 20) | (uint64_t(groupActive) << 21) |
-               (uint64_t(shaderBits) << 32);
+               (uint64_t(reducePixelGuards) << 22) | (uint64_t(shaderBits) << 32);
     }
 };
 const NativeOptions& nativeOptions() {
@@ -3976,6 +3977,27 @@ uint2 volumeBounds(uint word,uint depth){
             }
         }
     }
+    // Descriptor reads reserve the same slot as a sampled 2D view. A real
+    // access wins in either order; other dimensions keep their own slots.
+    static unsigned bindImage(std::vector<ImageBinding>& images, const ImageBinding& image,
+                              size_t limit = SIZE_MAX) {
+        auto sameView = [&](ImageBinding prior) {
+            prior.metadataOnly = image.metadataOnly;
+            prior.byteOr = image.byteOr;
+            return prior == image;
+        };
+        auto it = std::ranges::find_if(images, sameView);
+        if (it != images.end()) {
+            it->metadataOnly &= image.metadataOnly;
+            it->byteOr &= image.byteOr;
+            return it - images.begin();
+        }
+        if (images.size() >= limit) {
+            throw Error("Metal image limit");
+        }
+        images.push_back(image);
+        return images.size() - 1;
+    }
     static string metadataExpr(const string& record, unsigned word) {
         if (word == 5) {
             return format("(0x400000u|(({0}.w>>20u)&1u)|(((({0}.w>>16u)-({0}.w>>12u))&15u)<<4u))",
@@ -4173,6 +4195,7 @@ uint2 volumeBounds(uint word,uint depth){
 // blocks, and only a jump to a loop header repeats that interval.
 struct BlockLoops {
     std::vector<size_t> layout, tail, starts, position;
+    std::vector<string> guards;
     explicit operator bool() const {
         return !tail.empty();
     }
@@ -4205,7 +4228,7 @@ struct BlockLoops {
             }
         }
     }
-    void plan(const ControlFlow& flow) {
+    void findLoops(const ControlFlow& flow) {
         orderBlocks(flow);
         tail.resize(layout.size());
         position.resize(layout.size());
@@ -4232,7 +4255,7 @@ struct BlockLoops {
             return format("case {}u:{{\n", pc);
         }
         starts.push_back(offset);
-        return format("if(pc=={}u){{\n", pc);
+        return guards.empty() ? format("if(pc=={}u){{\n", pc) : "{\n";
     }
     void inserted(size_t at, size_t count) {
         for (auto& start : starts) {
@@ -4241,8 +4264,8 @@ struct BlockLoops {
             }
         }
     }
-    // Only unscheduled compute blocks terminate with a real return. A pixel
-    // block can instead jump to a shared epilogue, outside this graph.
+    // Plan the control text between bodies before lowering any instructions.
+    // A rejected plan can then keep the original switch, including its exits.
     struct GuardPlan {
         using Pending = std::set<size_t>;
         struct Step {
@@ -4251,22 +4274,19 @@ struct BlockLoops {
         };
         const BlockLoops& plan;
         const ControlFlow& flow;
-        std::span<const Name> bodies;
         std::vector<Step> steps;
         std::vector<size_t> after;
-        string text;
-        GuardPlan(const BlockLoops& p, const ControlFlow& f, std::span<const Name> b)
-            : plan(p), flow(f), bodies(b) {}
+        std::vector<string> gaps{1};
+        GuardPlan(const BlockLoops& p, const ControlFlow& f) : plan(p), flow(f) {}
 
         // Pending contains positions in layout, never guest PC values. A
         // backward target stays pending until its matching loop closes.
         bool blockAt(size_t i, Pending& pending) {
             size_t pc = plan.layout[i];
-            auto prefix = format("if(pc=={}u)", pc);
-            if (i != after.size() || !bodies[pc].starts_with(prefix)) {
+            if (i != after.size()) {
                 return false;
             }
-            text += bodies[pc].substr(prefix.size());
+            gaps.emplace_back();
             steps.push_back({Step::body, i, 0});
             after.push_back(steps.size());
             pending.clear();
@@ -4281,12 +4301,12 @@ struct BlockLoops {
             }
             size_t at = steps.size();
             steps.push_back({Step::guard, i, 0});
-            text += format("if(pc=={}u){{\n", plan.layout[i]);
+            gaps.back() += format("if(pc=={}u){{\n", plan.layout[i]);
             Pending taken{i};
             if (!range(i, limit, depth + 1, false, taken)) {
                 return false;
             }
-            text += "}\n";
+            gaps.back() += "}\n";
             steps[at].jump = steps.size();
             pending.erase(i);
             pending.merge(taken);
@@ -4294,11 +4314,11 @@ struct BlockLoops {
         }
         bool loop(size_t i, unsigned depth, Pending& pending) {
             size_t at = steps.size();
-            text += "do{\n";
+            gaps.back() += "do{\n";
             if (!range(i, plan.tail[i], depth + 1, true, pending)) {
                 return false;
             }
-            text += format("}}while(pc=={}u);\n", plan.layout[i]);
+            gaps.back() += format("}}while(pc=={}u);\n", plan.layout[i]);
             steps.push_back({Step::repeat, i, at});
             pending.erase(i);
             return true;
@@ -4345,12 +4365,19 @@ struct BlockLoops {
                 bool branch = kind == Step::repeat ? block == target : block != target;
                 at = branch ? jump : at + 1;
             }
-            return false;
+            return at == steps.size() && target == plan.layout.size();
+        }
+        // Unlike a compute return, pc=~0u falls through to a shared pixel
+        // epilogue. No other body may run between that exit and the epilogue.
+        bool singleFinalExit() const {
+            return flow.blocks[plan.layout.back()].exit == Block::end &&
+                   std::ranges::count(flow.blocks, Block::end, &Block::exit) == 1 &&
+                   reaches(after.back(), plan.layout.size());
         }
         bool build() {
             Pending pending{0};
-            if (!range(0, bodies.size(), 0, false, pending) || !pending.empty() ||
-                after.size() != bodies.size() || !reaches(0, plan.position[0])) {
+            if (!range(0, plan.layout.size(), 0, false, pending) || !pending.empty() ||
+                after.size() != plan.layout.size() || !reaches(0, plan.position[0])) {
                 return false;
             }
             for (auto pc : plan.layout) {
@@ -4363,21 +4390,40 @@ struct BlockLoops {
             return true;
         }
     };
+    void plan(const ControlFlow& flow, Program::Stage stage) {
+        bool pixel = stage == Program::ps;
+        bool useSwitch = pixel && flow.blocks.size() < 512;
+        bool reduce = pixel ? nativeOptions().reducePixelGuards && flow.blocks.size() >= 128
+                            : nativeOptions().reduceGuards;
+        if (useSwitch && !reduce) {
+            return;
+        }
+        findLoops(flow);
+        if (reduce) {
+            GuardPlan candidate(*this, flow);
+            if (candidate.build() && (!pixel || candidate.singleFinalExit())) {
+                guards = std::move(candidate.gaps);
+            } else if (useSwitch) {
+                *this = {};
+            }
+        }
+    }
     // Lower in dominance order so descriptor and phi inference is unchanged.
     // Reorder only the final text. PC and predecessor IDs stay unchanged.
-    string arrange(const ControlFlow& flow, Name text, bool reduce = false) const {
+    string arrange(const ControlFlow& flow, Name text) const {
         std::vector<Name> bodies(tail.size());
         for (size_t i = 0; i < starts.size(); ++i) {
             size_t end = i + 1 == starts.size() ? text.size() : starts[i + 1];
             bodies[flow.order[i]] = text.substr(starts[i], end - starts[i]);
         }
         string result(text.substr(0, starts.front()));
-        if (reduce) {
-            GuardPlan candidate(*this, flow, bodies);
-            if (candidate.build()) {
-                result += candidate.text;
-                return result;
+        if (!guards.empty()) {
+            for (size_t i = 0; i < layout.size(); ++i) {
+                result += guards[i];
+                result += bodies[layout[i]];
             }
+            result += guards.back();
+            return result;
         }
         std::vector<size_t> open;
         for (size_t i = 0; i < bodies.size(); ++i) {
@@ -4394,6 +4440,21 @@ struct BlockLoops {
         return result;
     }
 };
+// VS and mesh parameters use the same console layout. A packed dword
+// contains two signature channels; an unpacked dword has only a low half.
+void halfExports(const Export& f, const ParameterOutput& out, auto&& write) {
+    bool packed = out.flags & 2;
+    if (out.row >= 32 || (packed && out.halves == HalfSlots{})) {
+        throw Error("missing packed output signature");
+    }
+    for (unsigned h = 0; h < 8; h++) {
+        auto input = f.src[h / 2];
+        unsigned slot = packed ? out.halves[h] : (h % 2 ? 0 : 1 + 4 * out.row + h / 2);
+        if (input && slot) {
+            write((slot - 1) / 4, (slot - 1) % 4, input, h % 2);
+        }
+    }
+}
 struct Emitter : DescriptorIndices {
     BlockLoops loops;
     Program::Stage stage;
@@ -4903,13 +4964,40 @@ struct Emitter : DescriptorIndices {
         }
         writeHalf(op, f, expr, (f.select & 8) != 0);
     }
+    string flatHalf(const PixelInput& input, unsigned channel) {
+        auto readHalf = [&](unsigned h) -> string {
+            unsigned slot =
+                input.flags & 16 ? input.halves[h] : (h % 2 ? 0 : 1 + 4 * input.row + h / 2);
+            if (!slot) {
+                return "0u";
+            }
+            unsigned row = (slot - 1) / 4, col = (slot - 1) % 4;
+            inputChannel(row, col);
+            flat |= 1u << row;
+            halfRows |= 1u << row;
+            return format("uint(as_type<ushort>(in.p{}[{}]))", row, col);
+        };
+        if (!(input.flags & 16)) {
+            return readHalf(channel * 2);
+        }
+        if (input.halves == HalfSlots{}) {
+            throw Error("missing packed fp16 input");
+        }
+        return format("({}|({}<<16u))", readHalf(channel * 2), readHalf(channel * 2 + 1));
+    }
     void emit(const Operation& op, const Interpolate& f) {
         auto n = f.attr.value & 63;
         if (stage != Program::ps || n >= 32 || f.attr.value >= 256) {
             throw Error("bad fragment input");
         }
+        auto index = n;
         n = signatureRow(n, pixelLayout, &PixelInput::index);
         if (op.machine.name() == "v_interp_mov_f32" && f.src.value == 2) {
+            // Flat MOV reads a whole guest dword, including both halves of a packed row.
+            auto input = std::ranges::find(pixelLayout, index, &PixelInput::index);
+            if (input != pixelLayout.end() && (input->flags & 8)) {
+                return assign(op, f.dst, flatHalf(*input, f.attr.value >> 6));
+            }
             flat |= 1u << n;
         } else if (op.machine.name() != "v_interp_p1_f32" &&
                    op.machine.name() != "v_interp_p2_f32") {
@@ -4993,7 +5081,113 @@ struct Emitter : DescriptorIndices {
         define(lookup(op.writes, reg(f.dst)),
                format("(pixelLane==({}&31u)?{}:{})", read(op, f.src[1]), read(op, f.src[0]), old));
     }
+    // A guest whole-wave section can read lanes which do not physically
+    // exist in a fragment SIMD group. Follow the unsigned minimum backwards
+    // from its scalar result, tracking exactly which guest lanes contribute.
+    // As in BMVI wave.rs, the masked seed already supplies the identity.
+    struct WaveMinimum {
+        const Emitter& program;
+        Value exec, high;
+        std::optional<Value> seed;
+        uint64_t covered = 0;
+        unsigned remaining = 48;
+
+        bool fullExec() const {
+            const auto& defs = program.definitions;
+            if (!defs.contains(exec) || !defs.contains(high) || defs.at(exec) != defs.at(high)) {
+                return false;
+            }
+            const auto& save = *defs.at(exec);
+            return save.machine.name() == "s_or_saveexec_b64" &&
+                   immediateWord(std::get<ScalarAlu>(save.fields).src[0], 1).bits == ~0u &&
+                   immediateWord(std::get<ScalarAlu>(save.fields).src[0], 0).bits == ~0u;
+        }
+        static uint64_t mapped(uint64_t lanes, const auto& select) {
+            uint64_t result = 0;
+            while (lanes) {
+                result |= uint64_t{1} << select(std::countr_zero(lanes));
+                lanes &= lanes - 1;
+            }
+            return result;
+        }
+        static uint64_t shuffled(const VectorAlu& f, uint64_t lanes) {
+            if (f.mode == VectorAlu::lanes) {
+                return mapped(lanes, [&](unsigned i) {
+                    return (i & ~7u) | ((f.control >> (3 * (i & 7))) & 7u);
+                });
+            }
+            if (f.mode == VectorAlu::row && f.control == 0x140 && f.bound && f.rowMask == 15 &&
+                f.bankMask == 15) {
+                return mapped(lanes, [](unsigned i) { return i ^ 15u; });
+            }
+            return f.mode == VectorAlu::plain ? lanes : 0;
+        }
+        bool minimum(const Operation& op, const VectorAlu& f, uint64_t lanes) {
+            auto left = shuffled(f, lanes);
+            if (!left) {
+                return false;
+            }
+            if (f.src[0] == f.src[1]) {
+                return visit(op, f.src[0], left | lanes);
+            }
+            return visit(op, f.src[0], left) && visit(op, f.src[1], lanes);
+        }
+        bool step(Value id, const Operation& op, const VectorAlu& f, uint64_t lanes) {
+            auto n = op.machine.name();
+            if (n == "v_min_u32") {
+                return minimum(op, f, lanes);
+            }
+            if (f.mode != VectorAlu::plain) {
+                return false;
+            }
+            if (n == "v_readlane_b32" && immediateWord(f.src[1], 0).bits == 32u) {
+                return visit(op, f.src[0], uint64_t{1} << 32);
+            }
+            if (n == "v_permlanex16_b32" && immediateWord(f.src[1], 0).bits == 0u &&
+                immediateWord(f.src[2], 0).bits == 0u) {
+                auto other = mapped(lanes, [](unsigned i) { return (i & ~15u) ^ 16u; });
+                return visit(op, f.src[0], other);
+            }
+            if (n != "v_cndmask_b32" || immediateWord(f.src[0], 0).bits != ~0u ||
+                (seed && *seed != id)) {
+                return false;
+            }
+            seed = id;
+            covered |= lanes;
+            return true;
+        }
+        bool visit(const Operation& use, Operand arg, uint64_t lanes) {
+            if (!remaining || (arg.kind != Operand::vector && arg.kind != Operand::scalar)) {
+                return false;
+            }
+            --remaining;
+            auto input = std::ranges::find(use.reads, reg(arg), &Binding::reg);
+            if (input == use.reads.end() || !program.definitions.contains(input->value)) {
+                return false;
+            }
+            const auto& op = *program.definitions.at(input->value);
+            auto* f = std::get_if<VectorAlu>(&op.fields);
+            if (!f || f->dst != arg || f->neg || f->absolute || f->clamp || f->modifier) {
+                return false;
+            }
+            return lookup(op.reads, 126) == exec && lookup(op.reads, 127) == high &&
+                   step(input->value, op, *f, lanes);
+        }
+    };
+    std::optional<Value> waveMinimum(const Operation& op, const VectorAlu& f) const {
+        if (stage != Program::ps || !values.wave64 || immediateWord(f.src[1], 0).bits != 0u) {
+            return {};
+        }
+        WaveMinimum proof{*this, lookup(op.reads, 126), lookup(op.reads, 127), {}};
+        if (proof.fullExec() && proof.visit(op, f.src[0], 1) && proof.covered == UINT64_MAX) {
+            return proof.seed;
+        }
+        return {};
+    }
     void readLane(const Operation& op, const VectorAlu& f) {
+        if (auto seed = waveMinimum(op, f)) {
+            return assign(op, f.dst, format("simd_min({})", fromValue(*seed)));
+        }
         auto dest = lookup(op.writes, reg(f.dst));
         auto restored = termOf(dest);
         if (restored.bits) {
@@ -5907,7 +6101,8 @@ struct Emitter : DescriptorIndices {
             expr = heapWords("textureHeap", at);
         } else {
             result.imageWords = true;
-            expr = format("imageWords[{}]", bindImage(binding));
+            binding.metadataOnly = true;
+            expr = format("imageWords[{}]", bindImage(result.images, binding, 128));
         }
         define(id, metadataExpr(expr, word));
         numericWords.insert(id);
@@ -5973,18 +6168,10 @@ struct Emitter : DescriptorIndices {
                              comparisonSample(op.machine.name()),
                              atomic,
                              atomic && wideImage(op.machine.name(), f)};
-        return bindImage(binding);
-    }
-    unsigned bindImage(const ImageBinding& binding) {
-        auto it = std::ranges::find(result.images, binding);
-        if (it != result.images.end()) {
-            return it - result.images.begin();
-        }
-        if (result.images.size() >= 128) {
-            throw Error("Metal image limit");
-        }
-        result.images.push_back(binding);
-        return result.images.size() - 1;
+        // Only a non-returning OR is eligible for the byte-plane backing.
+        // GLC consumes the previous pixel and must retain the native path.
+        binding.byteOr = op.machine.name() == "image_atomic_or" && !f.cache.glc;
+        return bindImage(result.images, binding, 128);
     }
     string sampleCoords(const Operation& op, const ImageAccess& f, unsigned kind,
                         const string& tex) const {
@@ -6904,7 +7091,28 @@ struct Emitter : DescriptorIndices {
             }
         }
     }
+    bool vertexHalf(const Operation& op, const Export& f) {
+        auto it = std::ranges::find(outputLayout, f.target - 32, &ParameterOutput::target);
+        if (it == outputLayout.end() || !(it->flags & 1)) {
+            return false;
+        }
+        halfExports(f, *it, [&](unsigned row, unsigned col, Operand input, unsigned side) {
+            // A separately exported row owns its channels, even if it follows
+            // a packed row in the signature and fills the latter's padding.
+            if (row != it->row && std::ranges::contains(outputLayout, row, &ParameterOutput::row)) {
+                return;
+            }
+            result.parameters |= 1u << row;
+            halfRows |= 1u << row;
+            lines +=
+                format("out.p{}[{}]=as_type<half2>({})[{}];\n", row, col, read(op, input), side);
+        });
+        return true;
+    }
     void emit(const Operation& op, const Export& f) {
+        if (stage == Program::vs && f.target >= 32 && vertexHalf(op, f)) {
+            return;
+        }
         if (stage == Program::vs && (f.target == 13 || f.target == 14)) {
             return positionDistances(op, f);
         }
@@ -7071,7 +7279,8 @@ struct Emitter : DescriptorIndices {
         }
         for (unsigned i = 0; i < 32; ++i) {
             if ((result.parameters >> i) & 1) {
-                signature += format("float4 p{0} [[user(locn{0})]];\n", i);
+                signature += format("{1}4 p{0} [[user(locn{0})]];\n", i,
+                                    halfRows & (1u << i) ? "half" : "float");
             }
         }
         return signature + "};\nRaster runVertex(uint vertexId,uint instanceId" + resources(false) +
@@ -7203,8 +7412,8 @@ struct Emitter : DescriptorIndices {
                 std::visit([&](auto& f) { emit(op, f); }, op.fields);
             }
         } else {
-            if (stage == Program::ps && values.bodies.size() >= 512) {
-                loops.plan(values.flow);
+            if (stage == Program::ps) {
+                loops.plan(values.flow, stage);
             }
             lines = loops ? "uint pc=0;" : "uint pc=0;while(true){switch(pc){\n";
             for (auto i : values.flow.order) {
@@ -7552,6 +7761,7 @@ struct Compute : DescriptorIndices {
                "mem_texture);\n";
     }
     void synchronize() {
+        lastLds = {};
         if (scheduled) {
             pause(true);
         } else {
@@ -7661,7 +7871,25 @@ struct Compute : DescriptorIndices {
         }
         return false;
     }
+    // A single guest wave64 spans two independently scheduled SIMD groups.
+    // Relaxed atomics protect individual words, not the clear/reduce/read order.
+    // Limit this to tile reduction boundaries; keep the atomic phase intact.
+    Name lastLds;
+    static bool tileReduction(Name n) {
+        return n == "ds_or_b32" || n == "ds_min_u32" || n == "ds_max_u32";
+    }
+    void orderTileAccess(Name n) {
+        if (stage.stage != Program::cs || stage.waveSize != 64 || lanes <= 32 || lanes > 64) {
+            return;
+        }
+        if ((lastLds.starts_with("ds_write") && tileReduction(n)) ||
+            (tileReduction(lastLds) && n.starts_with("ds_read"))) {
+            exchangePoint();
+        }
+        lastLds = n;
+    }
     void exchangePoint() {
+        lastLds = {};
         if (scheduled) {
             pause(false);
         } else {
@@ -7816,6 +8044,7 @@ struct Compute : DescriptorIndices {
         if (f.gds || !bytes) {
             throw Error("shared memory size");
         }
+        orderTileAccess(n);
         if (n == "ds_append" || n == "ds_consume") {
             return counter(f, n == "ds_consume");
         }
@@ -7850,6 +8079,7 @@ struct Compute : DescriptorIndices {
         lines += "}\n";
     }
     void vote(const VectorAlu& f) {
+        lastLds = {};
         if (scheduled) {
             lines += borrowShared ? "pendingVote=vote; }\n"
                                   : "if((tid&31u)==0u)votes[tid>>5u]=vote; }\n";
@@ -9895,6 +10125,7 @@ struct Compute : DescriptorIndices {
             record = heapWords("textureHeap", heapSlot(source));
         } else {
             result.imageWords = true;
+            image.metadataOnly = true;
             record = format("imageWords[{}]", imageSlot(image));
         }
         store(f.data, metadataExpr(record, k % 8), k);
@@ -10197,7 +10428,10 @@ struct Compute : DescriptorIndices {
     }
     std::unordered_set<unsigned> readWrites;
     unsigned imageSlot(ImageBinding image) {
-        if (image.sampled || image.atomic) {
+        if (image.sampled) {
+            return bindImage(result.images, image);
+        }
+        if (image.atomic) {
             return binding(result.images, image);
         }
         for (unsigned n = 0; n < result.images.size(); n++) {
@@ -10552,28 +10786,15 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
     bool exportedPosition = false, exportedPrimitive = false;
     unsigned halfRows = 0;
     void meshHalf(const Export& f, const ParameterOutput& out) {
-        bool packed = out.flags & 2;
-        if (packed && out.halves == HalfSlots{}) {
-            throw Error("missing packed output signature");
-        }
-        for (unsigned h = 0; h < 8; h++) {
-            auto input = f.src[h / 2];
-            if (!input) {
-                continue;
-            }
-            unsigned slot = packed ? out.halves[h] : (h % 2 ? 0 : 1 + 4 * out.row + h / 2);
-            if (!slot) {
-                continue;
-            }
-            auto row = (slot - 1) / 4, col = (slot - 1) % 4;
+        halfExports(f, out, [&](unsigned row, unsigned col, Operand input, unsigned side) {
             if (col >= outputWidth(row)) {
-                continue;
+                return;
             }
             result.parameters |= 1u << row;
             halfRows |= 1u << row;
             lines += format("if(active)corner.p{}[{}]=as_type<half2>({})[{}];\n", row, col,
-                            operand(input), h % 2);
-        }
+                            operand(input), side);
+        });
     }
     void meshParameter(const Export& f) {
         auto it = std::ranges::find(stage.outputs, f.target - 32, &ParameterOutput::target);
@@ -10742,6 +10963,12 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
                 lines += "active=((s[126u+halfWave]>>(tid&31u))&1u)!=0u;\n";
             }
         }
+        // Publish before either successor can consume the result, regardless
+        // of EXEC. Emission order is not the order taken through the CFG.
+        if (tileReduction(lastLds) && block.exit != Block::end) {
+            exchangePoint();
+        }
+        lastLds = {};
     }
     void body(size_t index) {
         const auto& block = values.flow.blocks.at(index);
@@ -10900,7 +11127,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
             body(index);
         }
         if (loops) {
-            lines = loops.arrange(values.flow, lines, nativeOptions().reduceGuards);
+            lines = loops.arrange(values.flow, lines);
             if (nativeOptions().groupActive) {
                 lines = groupAssignments(lines);
             }
@@ -11093,7 +11320,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
                      "pc=0;while(true){if(!waiting&&!done){switch(pc){\n";
         } else if (stage.stage == Program::cs && stage.waveSize == 32 &&
                    values.bodies.size() >= 512 && values.bodies.size() < 4096) {
-            loops.plan(values.flow);
+            loops.plan(values.flow, stage.stage);
             lines += "uint pc=0;";
         } else {
             lines += "uint pc=0;while(true){";

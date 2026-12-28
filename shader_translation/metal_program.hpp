@@ -65,6 +65,8 @@ struct ImageBinding {
     bool comparison = false;
     bool atomic = false;
     bool wideAtomic = false;
+    bool metadataOnly = false;
+    bool byteOr = false;
     bool operator==(const ImageBinding&) const = default;
 };
 struct StaticSampler {

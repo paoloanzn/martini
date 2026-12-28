@@ -104,6 +104,21 @@ set_property(TARGET xbox-host APPEND PROPERTY INTERFACE_LINK_DEPENDS "${BCPACK_T
 find_library(LLVM_SUPPORT LLVMSupport HINTS "${LLVM_BIN}/../lib" REQUIRED)
 find_path(LLVM_C_INCLUDE llvm-c/blake3.h HINTS "${LLVM_BIN}/../include" REQUIRED)
 set_property(SOURCE metal_graphics/pipeline_shaders.cpp APPEND PROPERTY COMPILE_OPTIONS "-isystem${LLVM_C_INCLUDE}")
+# Keep captured pipeline descriptions across translator revisions, but never
+# reuse a translation (including a cached refusal) from an older emitter.
+get_target_property(msl_sources dxbc SOURCES)
+set(msl_key "${CMAKE_CXX_COMPILER_VERSION};${CMAKE_CXX_FLAGS};${CMAKE_BUILD_TYPE}")
+foreach(input IN ITEMS ${msl_sources} shader_translation/control_flow.hpp shader_translation/dxbc.hpp
+        shader_translation/gfx10.hpp shader_translation/instruction_operands.hpp
+        shader_translation/metal_program.hpp shader_translation/register_values.hpp
+        metal_graphics/pipeline_shaders.cpp metal_graphics/pipeline_shaders.hpp)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/${input}")
+    file(SHA256 "${PROJECT_SOURCE_DIR}/${input}" input_key)
+    string(APPEND msl_key "${input_key}")
+endforeach()
+string(SHA256 msl_key "${msl_key}")
+set_property(SOURCE metal_graphics/pipeline_shaders.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    MARTINI_MSL_ID="${msl_key}")
 target_link_libraries(xbox-host PRIVATE ${LLVM_SUPPORT})
 target_include_directories(xbox-host SYSTEM PUBLIC ${OPUS_INCLUDE})
 target_link_libraries(xbox-host PUBLIC ${OPUS} dxbc "-framework GameController" "-framework CoreHaptics" "-framework Accelerate" "-framework AudioToolbox" ${FFI} ZLIB::ZLIB frame-events)

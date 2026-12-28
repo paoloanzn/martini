@@ -1193,7 +1193,8 @@ class ProgramRecord {
         fields(b.vertex, b.offset, b.slot, b.direct, b.attribute, b.heap, b.index, b.samplerHeap);
     }
     void field(shader::ImageBinding& b) {
-        fields(b.origin, b.dimension, b.writable, b.sampled, b.comparison, b.atomic, b.wideAtomic);
+        fields(b.origin, b.dimension, b.writable, b.sampled, b.comparison, b.atomic, b.wideAtomic,
+               b.metadataOnly, b.byteOr);
     }
     void field(shader::SamplerIndex& s) {
         fields(s.offset, s.index);
@@ -1257,7 +1258,7 @@ fs::path cacheFile(const RetainedShaders& files, const PipelineShader& stage,
         return {};
     }
     auto settings = std::format(
-        "martini-msl-9:{}:{}:{}:{}:{}:{}:{}", stage.name(), form, shader::nativeOptionKey(),
+        "martini-msl-12:{}:{}:{}:{}:{}:{}:{}", stage.name(), form, shader::nativeOptionKey(),
         shader::earlyDepthEnabled(), shader::quadMaskEnabled(),
         shader::MetalProgram::packedBufferFormats, shader::MetalProgram::heightOneTextures);
     std::format_to(std::back_inserter(settings), ":{}:{}:{}",
@@ -1271,6 +1272,7 @@ fs::path cacheFile(const RetainedShaders& files, const PipelineShader& stage,
         std::format_to(std::back_inserter(settings), ":queries:{}:{}:{}", rays.reach, rays.seated,
                        rays.alternating);
     }
+    settings += MARTINI_MSL_ID;
     settings.append(reinterpret_cast<const char*>(stage.digest.data()), stage.digest.size());
     if (pixel) {
         settings.append(reinterpret_cast<const char*>(pixel->digest.data()), pixel->digest.size());

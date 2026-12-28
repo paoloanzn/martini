@@ -68,6 +68,47 @@ void testRootAddressPair() {
     check(src.buffers.size() == 1 && src.buffers.front().direct && src.buffers.front().slot == 3);
     check(src.source.contains("ranges[1][1]") && src.source.contains("read32(b0"));
 }
+void testVertexHalfExports() {
+    // Two packed words carry the four channels of row 8. The next row has
+    // its own export, one low half per word, even if it shares a packed slot.
+    const uint32_t words[] = {0x7e080280, 0x7e0a0281, 0xf800020f, 0x04040504, 0xf800021f,
+                              0x05050505, 0xf80008cf, 0x04040404, 0xbf810000};
+    auto ssa = buildValues({reinterpret_cast<const uint8_t*>(words), sizeof(words)}, true, 8);
+    ParameterOutput rows[] = {{6, 8, 0, 3, {33, 34, 35, 36, 37, 38, 39, 40}}, {6, 9, 1, 1}};
+    auto translate = [&] {
+        return metalProgram(Program::vs, ssa, {}, 0, {}, {}, 0, false, false, rows);
+    };
+    auto vs = translate();
+    check(vs.parameters == 0x300u);
+    check(vs.source.contains("half4 p8 [[user(locn8)]];"));
+    check(vs.source.contains("half4 p9 [[user(locn9)]];"));
+    check(vs.source.contains("out.p8[1]=as_type<half2>(") && vs.source.contains(")[1];"));
+    check(vs.source.find("out.p9[0]=") == vs.source.rfind("out.p9[0]="));
+    rows[0].halves = {};
+    rejects([&] { translate(); }, "missing packed output signature");
+    rows[0].flags = 0;
+    check(translate().source.contains("float4 p8 [[user(locn8)]];"));
+}
+void testFlatHalfInputs() {
+    // A flat MOV returns the bits of a whole word, not the float value of
+    // a converted half. The packed high channel can live on a different row.
+    const uint32_t words[] = {0xc81a0002, 0xf800080f, 0x06060606, 0xbf810000};
+    auto ssa = buildValues({reinterpret_cast<const uint8_t*>(words), sizeof(words)}, true, 8);
+    PixelInput input{9, 15, 0, 9};
+    auto translate = [&] { return metalProgram(Program::ps, ssa, {}, 0, {}, {&input, 1}); };
+    auto low = translate();
+    check(low.attributes == (1u << 9));
+    check(low.source.contains("half4 p9 [[user(locn9), flat]];"));
+    check(low.source.contains("uint(as_type<ushort>(in.p9[0]))"));
+    input.flags = 25;
+    input.halves = {37, 41};
+    auto packed = translate();
+    check(packed.attributes == (3u << 9));
+    check(packed.source.contains("half4 p10 [[user(locn10), flat]];"));
+    check(packed.source.contains("uint(as_type<ushort>(in.p10[0]))<<16u"));
+    input.flags = 1;
+    check(translate().source.contains("float4 p9 [[user(locn9), flat]];"));
+}
 void testExposureInterval() {
     // A two-dword CBV read at 0x3a0. Replace only the high dword with the
     // measured step and leave the stock translation free of the extra root.
@@ -204,6 +245,32 @@ void testLaneTransfers() {
     check(packed.source.contains("v[2]>>16u") && packed.source.contains("v[2]>>0u") &&
           packed.source.contains("v[1]>>16u") && packed.source.contains("&15u)"));
 }
+void testFragmentMinimum() {
+    // Synthetic wave64: save EXEC to s4:s5 and select UINT_MAX for inactive
+    // lanes. Combine pairs, quads, octets, rows, half waves and finally s6.
+    const uint32_t code[]{0xbe8425c1, 0xd5010001, 0x001200c1, 0x260202e9, 0xde54c101, 0x260202e9,
+                          0x93601201, 0x260202e9, 0x00092401, 0x260202fa, 0xff094001, 0xd7780002,
+                          0x02010101, 0x26020302, 0xd7600006, 0x00014101, 0x26020206, 0xd7600006,
+                          0x00010101, 0xbefe0404, 0x7e080206, 0xf800080f, 0x04040404, 0xbf810000};
+    auto graph = buildValues({reinterpret_cast<const uint8_t*>(code), sizeof(code)}, true, 8);
+    auto& ops = graph.bodies.at(0).operations;
+    auto source = [&] { return metalProgram(Program::ps, graph).source; };
+    auto seed = std::to_string(ops.at(1).writes.front().value);
+    auto result = source();
+    check(result.contains("simd_min(t" + seed + ");"));
+    check(!result.contains("ushort(0u&31u)"));
+    // Reading only one guest half, missing a pair, or replacing the neutral
+    // seed must not introduce a whole-group operation.
+    auto rejectsChange = [&](size_t i, auto change) {
+        auto saved = ops.at(i).fields;
+        change(std::get<VectorAlu>(ops.at(i).fields));
+        check(!source().contains("simd_min("));
+        ops.at(i).fields = saved;
+    };
+    rejectsChange(8, [](auto& alu) { alu.src[1].value = 128; });
+    rejectsChange(2, [](auto& alu) { alu.control = 0xfac688; }); // DPP8 identity
+    rejectsChange(1, [](auto& alu) { alu.src[0].value = 128; });
+}
 void testScaledIndex() {
     // s_mulk_i32 reads the old s6. s_addk_i32 sign extends its immediate.
     auto program = translated({0xb8060020, 0xb786fffc, 0xf42001c4, 0x0c000000, 0x8f078507,
@@ -218,6 +285,39 @@ void testScaledIndex() {
     };
     check(ix.evaluate(2, read) == 60u * 32u);
     check(ix.evaluate(0, read) == 0xffffff80u);
+}
+void testSplitTileReduction() {
+    // Lane zero clears two words. All lanes reduce both words, then only
+    // lane zero reads them in a successor. Each barrier must ignore EXEC.
+    constexpr uint32_t wait = 0xbf8cc07f, barrier = 0xbf8a0000;
+    auto translate = [](unsigned wave, unsigned rows, uint32_t sync, uint32_t reduce) {
+        uint32_t code[] = {0xbefe0481,  0xd8380100, 0x00000000, 0xbefe04c1, sync,
+                           reduce | 4u, 0x00000100, reduce,     0x00000200, 0xbefe0481,
+                           sync,        0xbf880002, 0xd8dc0100, 0x04000000, 0xbf810000};
+        Program p{};
+        p.stage = Program::cs;
+        p.threads = {8, rows, 1};
+        p.waveSize = wave;
+        p.vectorRegisters = 8;
+        p.configuration = 1u << 15;
+        p.code.resize(sizeof(code));
+        std::memcpy(p.code.data(), code, sizeof(code));
+        return computeProgram(p, buildValues(p.code, wave == 64, 8)).source;
+    };
+    constexpr std::string_view fence = "\nthreadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    // ds_or_b32, ds_min_u32, ds_max_u32
+    for (auto op : {0xd8280000u, 0xd81c0000u, 0xd8200000u}) {
+        auto src = translate(64, 8, wait, op);
+        auto first = src.find(fence), last = src.rfind(fence);
+        check(src.rfind("atomic_store_explicit(lds") < first && first < src.find("atomic_fetch_"));
+        check(src.rfind("atomic_fetch_") < last && last < src.find("previous=0u;pc="));
+        check(src.contains("atomic_load_explicit(lds") &&
+              src.find("previous=0u;pc=") < src.find("atomic_load_explicit(lds"));
+        check(src.find(fence, first + 1) == last);
+        check(src == translate(64, 8, barrier, op));
+        check(!translate(64, 4, wait, op).contains(fence));
+        check(!translate(32, 4, wait, op).contains(fence));
+    }
 }
 void testFullShared() {
     uint32_t words[] = {0xbf8a0000, 0xbf810000};
@@ -251,6 +351,25 @@ void testAtomicResults() {
     check(pixel.images.size() == 1 && pixel.images[0].wideAtomic && pixel.atomicLocks);
     check(pixel.source.contains("thread_scope_device") && pixel.source.contains("=pair;") &&
           !pixel.source.contains(".atomic_max("));
+}
+void testByteOrBinding() {
+    constexpr uint32_t bitOr = 0xf0640108, returning = bitOr | 0x2000, add = 0xf0440108;
+    const std::vector<RootParameter> roots{{3, 0, 1, 0, 8, 0}};
+    auto eligible = [&](uint32_t a, uint32_t b) {
+        uint32_t words[]{0xf40c0404, 0xfa000000, a, 0x00040400, b, 0x00040400, 0xbf810000};
+        auto values =
+            buildValues({reinterpret_cast<const uint8_t*>(words), sizeof(words)}, false, 8);
+        auto pixel = metalProgram(Program::ps, values, roots);
+        check(pixel.images.size() == 1 && pixel.images[0].atomic);
+        check(pixel.source.contains("tex0.atomic_fetch_or("));
+        return pixel.images[0].byteOr;
+    };
+    check(eligible(bitOr, bitOr));
+    for (auto op : {returning, add}) {
+        check(!eligible(bitOr, op) && !eligible(op, bitOr));
+    }
+    auto cs = translated({0xf40c0404, 0xfa000000, bitOr, 0x00040400, 0xbf810000}, roots);
+    check(cs.images.size() == 1 && !cs.images[0].byteOr);
 }
 void testImageViewControls() {
     // s[16:23] is a direct image. Mips follow the last address component,
@@ -561,6 +680,7 @@ void testDescriptorData() {
     const std::vector<RootParameter> roots{{3, 0, 1, 0, 8, 0}, {6, 0, 1, 0, 14, 254}};
     auto image = translated({0xf40c0404, 0xfa000000, 0x87018315, 0xbf810000}, roots);
     check(image.imageWords && !image.samplerWords && image.images.size() == 1);
+    check(image.images[0].metadataOnly);
     check(image.source.contains("imageWords [[buffer(23)]]") && image.source.contains("0x400000u"));
     auto sampler = translated({0xf4080407, 0xfa000030, 0x87018311, 0xbf810000}, roots);
     check(sampler.samplerWords && sampler.heapSamplers && !sampler.imageWords);
@@ -568,6 +688,65 @@ void testDescriptorData() {
           sampler.source.contains("header.y>>4u"));
     auto plain = translated({0xf40c0404, 0xfa000000, 0xbf810000}, roots);
     check(!plain.imageWords && !plain.samplerWords && plain.images.empty());
+}
+void testImageWordAliases() {
+    const std::vector<RootParameter> roots{{3, 0, 1, 0, 8, 0}};
+    // s[16:23] is consumed as both descriptor bits and a sampled texture.
+    // Re-load the same table offset to exercise both discovery orders.
+    auto metadataFirst = translated({0xf40c0404, 0xfa000000, 0x87018315, 0xf4080604, 0xfa000020,
+                                     0xf09c0108, 0x00c40400, 0xbf810000},
+                                    roots);
+    auto sampleFirst = translated({0xf40c0404, 0xfa000000, 0xf4080604, 0xfa000020, 0xf09c0108,
+                                   0x00c40400, 0xf40c0404, 0xfa000000, 0x87018315, 0xbf810000},
+                                  roots);
+    for (auto* p : {&metadataFirst, &sampleFirst}) {
+        check(p->images.size() == 1 && !p->images[0].metadataOnly);
+        check(p->source.contains("imageWords[0]") && p->source.contains("tex0.sample("));
+    }
+    // A real volume read has a different Metal argument type. Keep both
+    // slots and the original order; only the placeholder skips texture binding.
+    auto volume =
+        translated({0xf40c0404, 0xfa000000, 0x87018315, 0xf0000110, 0x00040400, 0xbf810000}, roots);
+    check(volume.images.size() == 2 && volume.images[0].metadataOnly);
+    check(!volume.images[1].metadataOnly && volume.images[1].dimension == 2);
+    check(volume.source.contains("texture2d<float,access::sample> tex0") &&
+          volume.source.contains("texture3d<float,access::read> tex1"));
+}
+void testRasterImageWordAliases() {
+    // One descriptor at table 1 + 288 supplies mip metadata and a sample.
+    // Reload it on either side of the sample to vary the discovery order.
+    auto pixel = [](bool wordsFirst, uint32_t sample) {
+        std::vector<uint32_t> code;
+        auto metadata = [&] { code.insert(code.end(), {0xf40c0404, 0xfa000120, 0x87018315}); };
+        if (wordsFirst) {
+            metadata();
+        }
+        // Load s[16:23] and use a static sampler in s[24:27].
+        code.insert(code.end(), {0xf40c0404, 0xfa000120, 0xbe980380, 0xbe990380, 0xbe9a0380,
+                                 0xbe9b0380, sample, 0x00c40400});
+        if (!wordsFirst) {
+            metadata();
+        }
+        code.insert(code.end(), {0xf800080f, 0x04040404, 0xbf810000});
+        RootParameter table{3, 0, 1, 0, 8, 1};
+        auto ssa =
+            buildValues({reinterpret_cast<const uint8_t*>(code.data()), code.size() * 4}, false, 8);
+        return metalProgram(Program::ps, ssa, {&table, 1});
+    };
+    for (bool first : {true, false}) {
+        auto flat = pixel(first, 0xf09c0108);
+        check(flat.images.size() == 1 && !flat.images[0].metadataOnly);
+        check(flat.source.contains("imageWords[0]") && flat.source.contains("tex0.sample("));
+        auto volume = pixel(first, 0xf09c0110);
+        check(volume.images.size() == 2);
+        auto& placeholder = volume.images[!first];
+        auto& texture = volume.images[first];
+        check(placeholder.origin.slot == 1 && placeholder.origin.offset == 288);
+        check(placeholder.metadataOnly && placeholder.origin == texture.origin);
+        check(!texture.metadataOnly && texture.dimension == 2);
+        check(volume.source.contains(first ? "tex1.sample(" : "tex0.sample("));
+        check(volume.source.contains(first ? "imageWords[0]" : "imageWords[1]"));
+    }
 }
 void testDecoder() {
     constexpr uint32_t stop = 0xbf810000, branch = 0xbf820001, conditional = 0xbf840001;
@@ -632,6 +811,9 @@ void testCompactDispatch() {
 bool reduceGuards() {
     return (nativeOptionKey() & (1ull << 20)) != 0;
 }
+bool reducePixelGuards() {
+    return (nativeOptionKey() & (1ull << 22)) != 0;
+}
 void testBlockLoops() {
     // Backward edges 3 -> 1 and 5 -> 2 cross. The outer loop must wait
     // for both latches. Jumping straight to 1 must skip blocks 4 and 5.
@@ -653,7 +835,7 @@ void testBlockLoops() {
     for (auto* source : {&compute, &pixel}) {
         check(!source->contains("switch(pc)"));
         check(source->contains("}while(pc==2u);\n}while(pc==1u);\n"));
-        bool guarded = source == &pixel || !reduceGuards();
+        bool guarded = source == &pixel ? !reducePixelGuards() : !reduceGuards();
         check(source->contains("do{\nif(pc==1u)") == guarded);
         check(source->contains("do{\nif(pc==2u)") == guarded);
         check(source->contains("if(pc==6u)") == guarded);
@@ -692,11 +874,44 @@ void testGuardFallback() {
     p.threads = {32, 1, 1};
     p.code.resize(words.size() * 4);
     std::memcpy(p.code.data(), words.data(), p.code.size());
-    auto text = computeProgram(p, buildValues(p.code, false, 8)).source;
+    auto graph = buildValues(p.code, false, 8);
+    auto pixel = metalProgram(Program::ps, graph, {}).source;
+    check(pixel.contains("if(pc==511u){\npc=~0u;"));
+    auto text = computeProgram(p, graph).source;
     check(text.contains("uint pc=0;if(pc==0u){"));
     check(text.contains("do{\nif(pc==33u){"));
     check(text.contains("}while(pc==1u);\nif(pc==67u)"));
     check(text.contains("if(pc==511u){\nreturn;"));
+}
+void testPixelExitLayout() {
+    // Block 0 can jump over a terminal block at 1. Whether 1 is last in
+    // layout depends on the final edge, not its numeric ID.
+    std::vector<uint32_t> words(129, 0xbf820000u);
+    words[0] = 0xbf068080u;
+    words[1] = 0xbf840001u;
+    words[2] = 0xbf810000u;
+    auto translate = [&] {
+        std::vector<uint8_t> code(words.size() * 4);
+        std::memcpy(code.data(), words.data(), code.size());
+        return metalProgram(Program::ps, buildValues(code, false, 8), {}).source;
+    };
+    words.back() = 0xbf810000u; // Two exits.
+    check(translate().contains("switch(pc)"));
+    words.back() = 0xbf82ffffu; // Sole exit, followed by a self-loop.
+    check(translate().contains("switch(pc)"));
+    words.back() = 0xbf82ff81u; // Jump to block 1, now the final block in layout.
+    auto source = translate();
+    check(source.contains("switch(pc)") != reducePixelGuards());
+    check(source.contains("pc=~0u;") == reducePixelGuards());
+    check(source.contains("uint pc=0;{\n") == reducePixelGuards());
+    words.resize(513, 0xbf820000u);
+    words[128] = 0xbf820000u;
+    words.back() = 0xbf810000u;
+    // Large fragments already use a guarded layout. Retain every original guard.
+    auto multiple = translate();
+    check(multiple.contains("uint pc=0;if(pc==0u){"));
+    check(multiple.contains("if(pc==1u){\npc=~0u;"));
+    check(multiple.contains("if(pc==511u){\npc=~0u;"));
 }
 void testActiveGroups() {
     auto enabled = [](const char* key) {
@@ -704,6 +919,7 @@ void testActiveGroups() {
         return value && std::string_view(value) == "1";
     };
     check(reduceGuards() == enabled("MARTINI_REDUCE_PC_GUARDS"));
+    check(reducePixelGuards() == enabled("MARTINI_REDUCE_PS_GUARDS"));
     bool group = enabled("MARTINI_GROUP_ACTIVE");
     check(((nativeOptionKey() >> 21) & 1u) == group);
     // Two adjacent vector writes followed by a scalar write, then one
@@ -1076,10 +1292,15 @@ int main() {
         testDecoder();
         testDescriptorPaths();
         testDescriptorData();
+        testImageWordAliases();
+        testRasterImageWordAliases();
         testLaneTransfers();
+        testFragmentMinimum();
         testScaledIndex();
+        testSplitTileReduction();
         testFullShared();
         testAtomicResults();
+        testByteOrBinding();
         testImageViewControls();
         testSamplingOperands();
         testRawBufferOperations();
@@ -1097,6 +1318,8 @@ int main() {
         testLoopBindings();
         testNextRecordBindings();
         testRootAddressPair();
+        testVertexHalfExports();
+        testFlatHalfInputs();
         testOperands();
         testFlow();
         testCompactDispatch();
@@ -1104,6 +1327,7 @@ int main() {
         testBlockLoops();
         testActiveGroups();
         testGuardFallback();
+        testPixelExitLayout();
         testRegisterValues();
         return 0;
     } catch (const std::exception& e) {
