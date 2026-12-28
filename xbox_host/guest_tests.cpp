@@ -3476,6 +3476,25 @@ void testHostStartup() {
           "event registration lifetime");
     check(guest_load(call(10) + 2 * 'A', 16) == 0x181, "guest character class bits");
 }
+void testUploadReplacement(xbox::Host& host, const auto& call) {
+    constexpr uint64_t page = 65536;
+    auto base = call(0, 0, page * 3, 0x3000, 4);
+    check(base != 0, "allocate upload replacement views");
+    guest_store(base + page, 64, 31);
+    guest_store(base + page * 2, 64, 47);
+    auto prior = xbox::UploadPin::acquire(host, base, 2 * page);
+    check(prior && prior->backing, "pin multi-page upload");
+    const xbox::Host::PageRun swap{base + page, base + 2 * page, page};
+    check(host.mapPool({&swap, 1}) && prior->current.expired() && prior->backing.get()[page] == 31,
+          "partial replacement retires the whole old pin");
+    auto next = xbox::UploadPin::acquire(host, base + page, page);
+    check(next && next->backing && *next->backing == 47, "new pin sees remapped bytes");
+    check(call(0, base + page, page, 0x1000, 1) && next->current.expired(),
+          "protection change invalidates reuse");
+    auto denied = xbox::UploadPin::acquire(host, base + page, page);
+    check(denied && !denied->backing, "protected upload does not fall back to a raw alias");
+    check(call(1, base, 0, 0x8000), "free upload replacement views");
+}
 void testReservations() {
     xbox::Image main;
     main.size = 0x3000;
@@ -3488,6 +3507,7 @@ void testReservations() {
     auto call = [&](unsigned i, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0, uint64_t d = 0) {
         return host.invoke(imports[i].rva, std::array{a, b, c, d}).value().r[0];
     };
+    testUploadReplacement(host, call);
     auto base = call(0, 0, 3 * 65536, 0x2000, 4);
     check(base && !(base % 65536), "aligned reservation");
     uint64_t info[6];
@@ -3502,14 +3522,25 @@ void testReservations() {
     check(call(0, second, 16, 0x1000, 4) == second && query(base) == 48 && info[3] == 65536,
           "split reservation");
     guest_store(second, 64, 123);
+    auto old = xbox::UploadPin::acquire(host, second, 65536);
+    check(old && old->backing && !old->current.expired() && *old->backing == 123,
+          "committed upload has a live independent alias");
+    guest_store(second, 64, 124);
+    check(*old->backing == 124, "upload pin is not a copy");
+    guest_store(second, 64, 123);
     check(!call(0, second, 16, 0x3000, 4) && guest_load(second, 64) == 123,
           "fixed overlap rejected");
     check(call(1, second, 65536, 0x4000) && query(base) == 48 && info[3] == 3 * 65536,
           "decommit coalesces runs");
     check(call(0, second, 16, 0x1000, 4) == second && !guest_load(second, 64),
           "fresh backing on recommit");
+    auto fresh = xbox::UploadPin::acquire(host, second, 65536);
+    check(old->current.expired() && *old->backing == 123 && fresh && fresh->backing &&
+              !fresh->current.expired() && !*fresh->backing,
+          "recommit invalidates reuse without destroying the earlier pin");
     check(!call(1, second, 0, 0x8000) && call(1, base, 0, 0x8000),
           "release requires allocation base");
+    check(fresh->current.expired() && !*fresh->backing, "release retires only the guest view");
 }
 void testPageRelease(xbox::Host& host, const auto& call, const auto& ptr, uint64_t base,
                      uint64_t* ids, uint64_t* dest, uint64_t* info, const auto& window) {

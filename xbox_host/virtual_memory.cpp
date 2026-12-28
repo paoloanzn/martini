@@ -1,3 +1,4 @@
+#include "metal_graphics/descriptor_views.hpp"
 #include "metal_graphics/texture_computer.hpp"
 #include "xbox_host/game_runtime.hpp"
 #include "xbox_host/import_dispatch.hpp"
@@ -58,6 +59,18 @@ struct Region {
     uint64_t end, flags;
     uint32_t initial;
     std::map<uint64_t, uint32_t> runs;
+    // Never hand out a strong reference. Invalidate before changing even a
+    // subrange: a cached registration may straddle either boundary.
+    std::shared_ptr<const uint8_t> uploads{};
+    bool readable(uint64_t start, uint64_t last) const {
+        auto it = std::prev(runs.upper_bound(start));
+        for (; it != runs.end() && it->first < last; ++it) {
+            if (protection(it->second) <= 0) {
+                return false;
+            }
+        }
+        return true;
+    }
     void update(uint64_t start, uint64_t last, uint32_t access) {
         // A scatter can touch thousands of disjoint ranges. Only the two
         // boundaries of this replacement can join an existing run.
@@ -120,6 +133,7 @@ class VirtualMemory {
         if (it == regions_.end()) {
             return report ? fail(487) : 0;
         }
+        it->second.uploads.reset();
         auto task = mach_task_self();
         if (!access) {
             // Return pages without destroying the reservation. A recommit
@@ -195,6 +209,7 @@ class VirtualMemory {
         if (it == self.regions_.end()) {
             return fail(87);
         }
+        it->second.uploads.reset();
         if (mach_vm_deallocate(mach_task_self(), at, it->second.end - at) != KERN_SUCCESS) {
             return fail(487);
         }
@@ -937,6 +952,8 @@ class VirtualMemory {
             return change(run.at, run.length, 0, false) != 0;
         }
         auto task = mach_task_self();
+        auto& target = region(run.at, run.at + run.length)->second;
+        target.uploads.reset();
         mach_vm_address_t where = run.at;
         vm_prot_t currentProt = 0, maxProt = 0;
         if (mach_vm_remap(task, &where, run.length, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, task,
@@ -944,7 +961,7 @@ class VirtualMemory {
                           VM_INHERIT_NONE) != KERN_SUCCESS) {
             return false;
         }
-        region(run.at, run.at + run.length)->second.update(run.at, run.at + run.length, 4);
+        target.update(run.at, run.at + run.length, 4);
         return true;
     }
     bool alias(const Host::PageRun& run) {
@@ -1054,6 +1071,7 @@ class VirtualMemory {
     }
 
   public:
+    static std::optional<UploadPin> pin(Host& host, uint64_t address, size_t bytes);
     static uint64_t graphics(size_t size, size_t alignment, bool low) {
         // arm64 macOS reserves the first 4 GiB. Keep requests for the low
         // address space in the same 40-bit range as the reference host.
@@ -1085,6 +1103,7 @@ class VirtualMemory {
     }
     ~VirtualMemory() {
         for (auto& [base, r] : regions_) {
+            r.uploads.reset();
             mach_vm_deallocate(mach_task_self(), base, r.end - base);
         }
     }
@@ -1138,6 +1157,56 @@ bool Host::mapPool(std::span<const PageRun> plan) {
         }
     }
     return true;
+}
+// nullopt means ordinary host memory (the existing command-local path).
+// Never fall through to borrowing a guest pointer when a pin fails.
+std::optional<UploadPin> UploadPin::acquire(Host& host, uint64_t address, size_t bytes) {
+    return VirtualMemory::pin(host, address, bytes);
+}
+std::optional<UploadPin> VirtualMemory::pin(Host& host, uint64_t address, size_t bytes) {
+    if (!bytes || bytes > UINT64_MAX - address || (address | bytes) % vm_page_size) {
+        return UploadPin{};
+    }
+    auto& memory = *host.memoryManager_;
+    std::scoped_lock guard(memory.lock_);
+    auto end = address + bytes;
+    auto it = memory.region(address, end);
+    if (it == memory.regions_.end()) {
+        auto after = memory.regions_.lower_bound(end);
+        if (after != memory.regions_.begin() && std::prev(after)->second.end > address) {
+            return UploadPin{};
+        }
+        return std::nullopt;
+    }
+    if (!it->second.readable(address, end)) {
+        return UploadPin{};
+    }
+    // Physical pages have their own mapping snapshot and GPU identity.
+    auto next = memory.gpuRuns_.lower_bound(end);
+    if (next != memory.gpuRuns_.begin()) {
+        auto& run = std::prev(next)->second;
+        if (run.address + run.size > address) {
+            return UploadPin{};
+        }
+    }
+    mach_vm_address_t view = 0;
+    vm_prot_t current = 0, maximum = 0;
+    auto task = mach_task_self();
+    if (mach_vm_remap(task, &view, bytes, 0, VM_FLAGS_ANYWHERE, task, address, false, &current,
+                      &maximum, VM_INHERIT_NONE) != KERN_SUCCESS) {
+        return UploadPin{};
+    }
+    std::shared_ptr<uint8_t> backing(reinterpret_cast<uint8_t*>(view), [bytes](uint8_t* p) {
+        mach_vm_deallocate(mach_task_self(), reinterpret_cast<uint64_t>(p), bytes);
+    });
+    if (!(current & VM_PROT_READ)) {
+        return UploadPin{};
+    }
+    auto& token = it->second.uploads;
+    if (!token) {
+        token = std::make_shared<uint8_t>(0);
+    }
+    return UploadPin{token, std::move(backing)};
 }
 // A title wait needs one live linear mapping, not a snapshot of all GPU pages.
 std::shared_ptr<uint8_t> Host::gpuBacking(uint64_t address, size_t bytes) const {
