@@ -62,6 +62,9 @@ struct Region {
     // Never hand out a strong reference. Invalidate before changing even a
     // subrange: a cached registration may straddle either boundary.
     std::shared_ptr<const uint8_t> uploads{};
+    // Pool aliases retain source permissions even though guest metadata
+    // reports read/write. Reject direct reads if a remap was not all readable.
+    bool trustedTextureReads = true;
     bool readable(uint64_t start, uint64_t last) const {
         auto it = std::prev(runs.upper_bound(start));
         for (; it != runs.end() && it->first < last; ++it) {
@@ -961,6 +964,9 @@ class VirtualMemory {
                           VM_INHERIT_NONE) != KERN_SUCCESS) {
             return false;
         }
+        if (!(currentProt & VM_PROT_READ)) {
+            target.trustedTextureReads = false;
+        }
         target.update(run.at, run.at + run.length, 4);
         return true;
     }
@@ -1072,6 +1078,7 @@ class VirtualMemory {
 
   public:
     static std::optional<UploadPin> pin(Host& host, uint64_t address, size_t bytes);
+    static UploadPin texturePin(Host& host, uint64_t address, size_t bytes);
     static uint64_t graphics(size_t size, size_t alignment, bool low) {
         // arm64 macOS reserves the first 4 GiB. Keep requests for the low
         // address space in the same 40-bit range as the reference host.
@@ -1163,6 +1170,68 @@ bool Host::mapPool(std::span<const PageRun> plan) {
 std::optional<UploadPin> UploadPin::acquire(Host& host, uint64_t address, size_t bytes) {
     return VirtualMemory::pin(host, address, bytes);
 }
+UploadPin UploadPin::texture(Host& host, uint64_t address, size_t bytes) {
+    auto mask = uint64_t(vm_page_size) - 1;
+    if (!address || !bytes || address > UINT64_MAX - mask || bytes > UINT64_MAX - mask - address) {
+        return {};
+    }
+    auto base = address & ~mask;
+    auto extent = ((address + bytes + mask) & ~mask) - base;
+    auto pin = VirtualMemory::texturePin(host, base, extent);
+    if (!pin.backing) {
+        return {};
+    }
+    auto* start = pin.backing.get() + (address - base);
+    pin.backing = {std::move(pin.backing), start};
+    return pin;
+}
+static UploadPin pinAlias(Region& region, uint64_t address, size_t bytes) {
+    mach_vm_address_t view = 0;
+    vm_prot_t current = 0, maximum = 0;
+    auto task = mach_task_self();
+    if (mach_vm_remap(task, &view, bytes, 0, VM_FLAGS_ANYWHERE, task, address, false, &current,
+                      &maximum, VM_INHERIT_NONE) != KERN_SUCCESS) {
+        return UploadPin{};
+    }
+    std::shared_ptr<uint8_t> backing(reinterpret_cast<uint8_t*>(view), [bytes](uint8_t* p) {
+        mach_vm_deallocate(mach_task_self(), reinterpret_cast<uint64_t>(p), bytes);
+    });
+    if (!(current & VM_PROT_READ)) {
+        return UploadPin{};
+    }
+    auto& token = region.uploads;
+    if (!token) {
+        token = std::make_shared<uint8_t>(0);
+    }
+    return UploadPin{token, std::move(backing), true};
+}
+UploadPin VirtualMemory::texturePin(Host& host, uint64_t address, size_t bytes) {
+    auto& memory = *host.memoryManager_;
+    std::unique_lock guard(memory.lock_, std::try_to_lock);
+    if (!guard) {
+        return {};
+    }
+    auto end = address + bytes;
+    auto it = memory.region(address, end);
+    if (it == memory.regions_.end() || !it->second.trustedTextureReads ||
+        !it->second.readable(address, end)) {
+        return {};
+    }
+    // A linear allocation can be borrowed until this job finishes. Any
+    // reservation mutation revokes the token before changing the mapping.
+    if (auto* run = memory.runAt(address); run && bytes <= run->size - (address - run->address)) {
+        auto& current = it->second.uploads;
+        if (!current) {
+            current = std::make_shared<uint8_t>(0);
+        }
+        return {current, {run->backing, run->backing.get() + (address - run->address)}};
+    }
+    // Avoid remapping thousands of tiny non-linear or private sources.
+    if (bytes <= granule || bytes > (8u << 20)) {
+        return {};
+    }
+    return pinAlias(it->second, address, bytes);
+}
 std::optional<UploadPin> VirtualMemory::pin(Host& host, uint64_t address, size_t bytes) {
     if (!bytes || bytes > UINT64_MAX - address || (address | bytes) % vm_page_size) {
         return UploadPin{};
@@ -1189,24 +1258,7 @@ std::optional<UploadPin> VirtualMemory::pin(Host& host, uint64_t address, size_t
             return UploadPin{};
         }
     }
-    mach_vm_address_t view = 0;
-    vm_prot_t current = 0, maximum = 0;
-    auto task = mach_task_self();
-    if (mach_vm_remap(task, &view, bytes, 0, VM_FLAGS_ANYWHERE, task, address, false, &current,
-                      &maximum, VM_INHERIT_NONE) != KERN_SUCCESS) {
-        return UploadPin{};
-    }
-    std::shared_ptr<uint8_t> backing(reinterpret_cast<uint8_t*>(view), [bytes](uint8_t* p) {
-        mach_vm_deallocate(mach_task_self(), reinterpret_cast<uint64_t>(p), bytes);
-    });
-    if (!(current & VM_PROT_READ)) {
-        return UploadPin{};
-    }
-    auto& token = it->second.uploads;
-    if (!token) {
-        token = std::make_shared<uint8_t>(0);
-    }
-    return UploadPin{token, std::move(backing)};
+    return pinAlias(it->second, address, bytes);
 }
 // A title wait needs one live linear mapping, not a snapshot of all GPU pages.
 std::shared_ptr<uint8_t> Host::gpuBacking(uint64_t address, size_t bytes) const {

@@ -27,7 +27,10 @@ class Host;
 struct UploadPin {
     std::weak_ptr<const uint8_t> current;
     std::shared_ptr<uint8_t> backing;
+    bool independentView = false;
     static std::optional<UploadPin> acquire(Host& host, uint64_t address, size_t bytes);
+    // CPU verification only. Never use as a replacement for a GPU registration.
+    static UploadPin texture(Host& host, uint64_t address, size_t bytes);
 };
 // One native/twin.rs index per resource-heap snapshot. A descriptor can be
 // mirrored before its first writable view creates a twin. The source lists

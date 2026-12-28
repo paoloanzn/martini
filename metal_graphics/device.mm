@@ -613,8 +613,20 @@ struct TextureProbe {
         skipped = std::min(every, skipped + 1);
         return skipped >= every && round.periodic(residentBytes, sampledWrites);
     }
+    TextureHash samplePinned(const ResourceDesc& desc, const TextureLayout& layout,
+                             uint64_t address, const UploadPin* lease) const {
+        if (lease && lease->backing && !lease->current.expired()) {
+            auto value = sample(desc, layout, address, {lease->backing.get(), layout.size});
+            std::atomic_thread_fence(std::memory_order_acq_rel);
+            if (!lease->current.expired()) {
+                return value;
+            }
+        }
+        return sample(desc, layout, address);
+    }
+    template <class Pin>
     bool due(const ResourceDesc& desc, const TextureLayout& layout, uint64_t address,
-             ProbeRound& round) {
+             ProbeRound& round, Pin&& pin) {
         static const bool once = ProbeRound::enabled("BAREMETAL_PROBE_ONCE_A_FRAME", true);
         static const bool everyFilm = ProbeRound::enabled("BAREMETAL_FILMS_EACH_SUBMISSION");
         bool video = everyFilm && film(desc) && round.films++ < 64;
@@ -633,7 +645,7 @@ struct TextureProbe {
             return false;
         }
         auto start = now();
-        bool differs = samples != sample(desc, layout, address);
+        bool differs = samples != samplePinned(desc, layout, address, pin());
         round.charge(blank, now() - start);
         return differs || (!blank && periodic(round));
     }
@@ -3603,7 +3615,8 @@ fragment Result copy_red(float4 position [[position]],
             }
             layout.size = next.residentBytes;
             try {
-                changed = next.due(desc, layout, address, round);
+                changed = next.due(desc, layout, address, round,
+                                   []() -> const UploadPin* { return nullptr; });
             } catch (const shader::Error&) {
                 changed = true;
             }
@@ -3632,6 +3645,36 @@ fragment Result copy_red(float4 position [[position]],
         std::atomic_bool ready = false;
     };
     std::shared_ptr<ProbeReads> runningProbes_;
+    // CPU-only views: retain no guest VA. Only the reservation owns the strong
+    // validity token. The cache bounds live aliases to 64 x 8 MiB requested.
+    struct NamedLease {
+        uint64_t address = 0;
+        size_t bytes = 0;
+        UploadPin pin{};
+    };
+    std::array<NamedLease, 64> namedLeases_{};
+    std::mutex namedLeaseLock_;
+    UploadPin namedLease(uint64_t at, size_t bytes) {
+        if (bytes <= (64u << 10) || bytes > (8u << 20)) {
+            return UploadPin::texture(host_, at, bytes);
+        }
+        auto& slot = namedLeases_[((at >> 14) * 11400714819323198485ull) >> 58];
+        {
+            std::scoped_lock lock(namedLeaseLock_);
+            if (slot.address == at && slot.bytes == bytes && !slot.pin.current.expired()) {
+                return slot.pin;
+            }
+        }
+        auto pin = UploadPin::texture(host_, at, bytes);
+        // An aliasing shared_ptr to a single physical slice owns the whole
+        // page allocation, possibly far larger than the requested range.
+        if (pin.independentView && pin.backing && !pin.current.expired()) {
+            NamedLease retired{at, bytes, pin};
+            std::scoped_lock lock(namedLeaseLock_);
+            std::swap(retired, slot);
+        }
+        return pin;
+    }
     uint64_t lastProbeFrame_ = 0;
     static bool asyncProbes() {
         static const bool enabled = ProbeRound::enabled("BAREMETAL_PROBES_ASYNC") &&
@@ -8745,6 +8788,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 trace.record(data);
             }
         }
+        static bool namedPins() {
+            static const bool enabled = ProbeRound::enabled("MARTINI_NAMED_PINS");
+            return enabled;
+        }
         struct TextureJob {
             Payload& data;
             id<MTLTexture> texture;
@@ -8755,23 +8802,37 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::vector<uint8_t> snapshot{};
             bool changed = false;
             bool error = false;
+            UploadPin lease{};
+            bool verified = false;
             void prepare(uint64_t submission) {
                 // No Metal or mutable device state on the readers. The watch
                 // sees a new baseline only after the parent is revalidated.
                 next.watch.reset();
+                if (lease.backing && !lease.current.expired()) {
+                    auto hash = textureHash({lease.backing.get(), next.residentBytes});
+                    std::atomic_thread_fence(std::memory_order_acq_rel);
+                    if (hash == next.full && !lease.current.expired()) {
+                        next.skipped = 0;
+                        next.unchanged();
+                        verified = true;
+                        return;
+                    }
+                }
+                // Re-read a changed source once into stable detile storage.
                 changed =
                     next.readChanged(data.resource, layout, data.address, snapshot, submission);
             }
         };
         std::shared_ptr<ProbeReads> nextReads{};
+        template <class Pin>
         bool probeDue(Payload& data, const TextureLayout& layout,
-                      const std::shared_ptr<Object>& owner) {
+                      const std::shared_ptr<Object>& owner, Pin&& pin) {
             auto& probe = data.probe;
             if (probe.requiresCopy(layout, data.address, probes, dirtyWatch(probe))) {
                 return true;
             }
             if (!owner || !asyncProbes()) {
-                return probe.due(data.resource, layout, data.address, probes);
+                return probe.due(data.resource, layout, data.address, probes, pin);
             }
             if (nextReads) {
                 nextReads->jobs.push_back(
@@ -8805,10 +8866,22 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 device.textureScanner_.follow(probe, data.address, layout.size,
                                               data.resource.flags & 1);
             }
-            if (!probeDue(data, layout, owner)) {
+            UploadPin lease{};
+            bool tryPin = owner && namedPins() && probe.loaded && !probe.sparse &&
+                          probe.residentBytes == layout.size;
+            auto pin = [&] {
+                if (std::exchange(tryPin, false)) {
+                    lease = device.namedLease(data.address, layout.size);
+                }
+                return &lease;
+            };
+            if (!probeDue(data, layout, owner, pin)) {
                 return {};
             }
-            return TextureJob{data, tex, layout, probe, data.writeSerial, direct};
+            pin();
+            TextureJob job{data, tex, layout, probe, data.writeSerial, direct};
+            job.lease = std::move(lease);
+            return job;
         }
         void applyTexture(TextureJob& job) {
             auto& data = job.data;
@@ -8902,7 +8975,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto& data = job.data;
             std::scoped_lock lock(data.lock);
             auto& probe = data.probe;
-            if (job.error || data.gpuOwned || data.texture != job.texture ||
+            bool revoked = job.verified && job.lease.current.expired();
+            if (revoked || job.error || data.gpuOwned || data.texture != job.texture ||
                 job.writes != data.writeSerial || probe.uploads != job.next.uploads ||
                 probe.first != job.next.first || probe.forceWhole ||
                 textureWrittenSince(job.next.cursor, data.address, job.layout.size)) {

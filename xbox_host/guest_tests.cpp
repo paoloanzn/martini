@@ -3483,11 +3483,16 @@ void testUploadReplacement(xbox::Host& host, const auto& call) {
     check(base != 0, "allocate upload replacement views");
     guest_store(base + page, 64, 31);
     guest_store(base + page * 2, 64, 47);
+    auto texture = xbox::UploadPin::texture(host, base + 1, 2 * page - 1);
+    check(texture.backing && texture.independentView && !texture.current.expired(),
+          "ordinary texture alias retains independent pages");
     auto prior = xbox::UploadPin::acquire(host, base, 2 * page);
     check(prior && prior->backing, "pin multi-page upload");
     const xbox::Host::PageRun swap{base + page, base + 2 * page, page};
     check(host.mapPool({&swap, 1}) && prior->current.expired() && prior->backing.get()[page] == 31,
           "partial replacement retires the whole old pin");
+    check(texture.current.expired() && texture.backing.get()[page - 1] == 31,
+          "partial remap revokes old texture without unmapping its bytes");
     auto next = xbox::UploadPin::acquire(host, base + page, page);
     check(next && next->backing && *next->backing == 47, "new pin sees remapped bytes");
     check(call(0, base + page, page, 0x1000, 1) && next->current.expired(),
@@ -3606,6 +3611,24 @@ void testPhysicalRunSplit(xbox::Host& host, const auto& call, const auto& ptr, u
               host.gpuBacking(base, 2 * page) == both && mappedSize() == 2 * page - 3,
           "mapping the adjacent physical page again rejoins the GPU range");
 }
+void testTexturePins(xbox::Host& host, const auto& call, uint64_t base) {
+    constexpr uint64_t page = 65536;
+    auto direct = xbox::UploadPin::texture(host, base + 3, 5);
+    check(direct.backing && !direct.independentView && !direct.current.expired(),
+          "interior physical texture pin is job-local");
+    auto dst = call(6, 0, page, 0x2000, 3, 4);
+    check(dst && call(6, base, page, 0x1000, 3, 1) == base && direct.current.expired(),
+          "protecting physical page revokes pin");
+    check(!xbox::UploadPin::texture(host, base, page).backing,
+          "unreadable physical page cannot bypass permission through backing");
+    const xbox::Host::PageRun alias{dst, base, page};
+    if (host.mapPool({&alias, 1})) {
+        check(!xbox::UploadPin::texture(host, dst, page).backing,
+              "alias of protected physical page must also refuse direct reads");
+    }
+    check(call(7, dst, 0, 0x8000) && call(6, base, page, 0x1000, 3, 4) == base,
+          "release texture alias and restore physical access");
+}
 void testPhysicalPages() {
     xbox::Image main;
     main.size = 0x3000;
@@ -3636,6 +3659,7 @@ void testPhysicalPages() {
     auto base = call(6, 0, page * 4, 0x20402000, 3, 4);
     check(base && call(2, base, 2, ptr(ids)) == base, "physical map");
     testPhysicalRunSplit(host, call, ptr, base, ids);
+    testTexturePins(host, call, base);
     auto window = host.pageWindow(ids, page - 1, 2);
     uint64_t reverse[] = {ids[1], ids[0]};
     check(window && !host.pageWindow(reverse, page - 1, 2), "contiguous storage window");
