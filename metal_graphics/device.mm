@@ -12250,7 +12250,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 // Only the recovered list path enumerates buffer indices. If
                 // the list was not scanned or its extent is uncertain, cover
                 // every live slot, including every out-of-table culling view.
-                bool listed = program.textureList && !program.heapBufferWrites;
+                // In mixed segments a list-only allocation can force a second,
+                // full population later. Reuse a retired full table up front.
+                static const bool fullLists = ProbeRound::enabled("MARTINI_FULL_LISTS");
+                bool listed = !fullLists && program.textureList && !program.heapBufferWrites;
                 if (slotRunsEnabled()) {
                     listed = listed && slots.bufferListComplete;
                 }
