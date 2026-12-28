@@ -651,6 +651,9 @@ class DescriptorViews {
     // miss so that the cached bytes and pointers always describe one read.
     struct DecodedBlock {
         std::array<uint8_t, blockSlots * 32> bytes;
+        // A token copied before publication may become valid with no change
+        // to the heap bytes. Recheck just these generations on a cache hit.
+        std::vector<std::pair<uint32_t, uint32_t>> pending;
         std::shared_ptr<Index> index;
         uint32_t count = 0;
     };
@@ -679,7 +682,7 @@ class DescriptorViews {
         std::memcpy(block.bytes.data(), reinterpret_cast<const void*>(run.address), run.count * 32);
         static_assert((2u << 20) / blockSlots < UINT16_MAX);
         auto page = uint16_t(first / blockSlots);
-        bool reusable = true;
+        block.pending.clear();
         for (uint32_t i = 0; i < run.count; ++i) {
             auto ptr = block.bytes.data() + i * 32;
             if (auto* entry = entryLocked(reinterpret_cast<uint64_t>(ptr))) {
@@ -691,11 +694,20 @@ class DescriptorViews {
                 // A retired generation cannot: on wrap the slot is retired.
                 uint32_t token[3];
                 std::memcpy(token, ptr, sizeof(token));
-                reusable &= token[0] != tag ||
-                            (token[1] < slots_.size() && token[2] < slots_[token[1]].generation);
+                if (token[0] == tag &&
+                    (token[1] >= slots_.size() || token[2] >= slots_[token[1]].generation)) {
+                    block.pending.emplace_back(token[1], token[2]);
+                }
             }
         }
-        block.count = reusable ? run.count : 0;
+        block.count = run.count;
+    }
+    bool newlyPublished(const DecodedBlock& block) const {
+        return std::ranges::any_of(block.pending, [&](auto token) {
+            auto [index, generation] = token;
+            return index < slots_.size() && slots_[index].generation == generation &&
+                   slots_[index].view;
+        });
     }
     void appendBlock(Mirror& result, uint32_t first, Run run) {
         auto& owner = blocks_[first / blockSlots];
@@ -703,7 +715,7 @@ class DescriptorViews {
             owner = std::make_unique_for_overwrite<DecodedBlock>();
         }
         auto& block = *owner;
-        if (block.count != run.count ||
+        if (block.count != run.count || newlyPublished(block) ||
             std::memcmp(block.bytes.data(), reinterpret_cast<const void*>(run.address),
                         run.count * 32)) {
             decode(block, run, first);

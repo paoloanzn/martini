@@ -1296,6 +1296,7 @@ void testViewSlots() {
     check(snap().reusedSlots == heap.size(), "retired handles remain invalid between scans");
     ++heap[1][1];
     check(!snap().size(), "not-yet-issued handle stays empty");
+    check(snap().reusedSlots == heap.size(), "pending handle preserves an unchanged page");
     views.record(at, original);
     check(snap().find(1), "newly issued handle resolves without a heap write");
 }
