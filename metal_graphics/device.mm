@@ -1173,6 +1173,7 @@ class GraphicsDevice {
                          dispatches.load());
         }
     } recorded_, encoded_, refused_, deferred_;
+    std::atomic_uint64_t previousMeshCount_ = 0;
     std::atomic_flag capturedBatch_;
     // A boot probe needs to distinguish an empty guest stream from missing
     // Metal commands without enabling plane readbacks on every probe.
@@ -7203,7 +7204,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return device.compiler_.acquire(data.compilation, data.program,
                                                 device.frame_.load(), key, &lock);
             };
-            if (data.program->isBuilder()) {
+            // Discovery deliberately returns no PSO. Do not interpret that as
+            // a builder failure and suppress the rest of the builder family.
+            if (data.program->isBuilder() && !device.presenter_->collecting) {
                 return acquireBuilder(compiler);
             }
             auto state = compiler();
@@ -13266,6 +13269,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         presenter_->requested(now());
         auto number = presents_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (presenter_->collecting) {
+            const auto mesh = recorded_.mesh.load(std::memory_order_relaxed);
+            if (mesh > previousMeshCount_.exchange(mesh)) {
+                ++presenter_->meshFrames;
+            }
+        }
         inspectWork(number);
         auto [planes, frame] = presentSources(count, plane);
         if (planes.empty()) {
@@ -13527,7 +13536,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             !presenter_->prepare(metal_, events_.get())) {
             throw std::runtime_error("Metal preparation failed");
         }
-        compiler_.prepare(shaders_, presenter_->preparing, presenter_->pipelineCount);
+        compiler_.prepare(shaders_, presenter_->preparing, presenter_->pipelineCount,
+                          presenter_->collecting);
     }
     bool pipelinesReady() {
         return compiler_.ready();

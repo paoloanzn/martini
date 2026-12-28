@@ -40,6 +40,9 @@ class PresentPlanes {
     PresentPlanes();
     bool prepare(id<MTLDevice> device, Events* events);
     std::atomic_size_t preparing = 0, pipelineCount = 0;
+    std::shared_ptr<std::atomic_size_t> collecting;
+    std::atomic<Tick> collectionStarted = 0;
+    std::atomic_uint meshFrames = 0;
     std::atomic_bool passKey = false;
     void frameInputs(std::optional<Inputs> inputs) {
         std::scoped_lock guard(lock_);

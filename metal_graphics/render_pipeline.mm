@@ -1825,7 +1825,9 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
     std::map<ComputeKey, std::weak_ptr<PipelineJob>> computing;
     std::map<ComputeKey, std::shared_ptr<PipelineJob>> ahead;
     bool strict = false;
-    size_t missed = 0;
+    size_t missed = 0, retained = 0;
+    bool collectionSaved = false;
+    std::shared_ptr<std::atomic_size_t> collecting;
     std::unique_ptr<FILE, decltype(&std::fclose)> plan{nullptr, std::fclose};
     std::map<std::string, std::shared_ptr<PipelineJob>, std::less<>> prepared;
     void record(PipelineJob& job, const RenderVariant& key) {
@@ -1847,6 +1849,10 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
         if (std::fwrite(&size, sizeof(size), 1, plan.get()) != 1 ||
             std::fwrite(out.bytes.data(), 1, size, plan.get()) != size || std::fflush(plan.get())) {
             throw Error("could not record AOT pipeline");
+        }
+        if (collecting) {
+            ++retained;
+            ++*collecting;
         }
         if (missed <= 5 || missed % 100 == 0) {
             std::fprintf(stderr, "Metal AOT miss %zu: %s\n", missed,
@@ -1902,6 +1908,19 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
             open += group.second.insert(variant).second;
         }
         return groups;
+    }
+    void beginCollection(const std::map<PipelineJob*, Group>& groups) {
+        // Discovery only records unique variants. Reuse the normal strict-miss
+        // placeholders so a resumed collection never re-appends a known key.
+        for (auto& [_, group] : groups) {
+            for (const auto& key : group.second) {
+                group.first->variants.try_emplace(key);
+            }
+        }
+        collecting->store(open);
+        std::fprintf(stderr, "Metal AOT collecting: %zu known variants\n", open);
+        open = 0;
+        strict = true;
     }
     void prepare(ShaderCache& shaders, std::atomic_size_t& remaining, std::atomic_size_t& total);
     std::shared_ptr<PipelineJob> planned(const std::shared_ptr<const Pipeline>& pipeline) {
@@ -2145,6 +2164,10 @@ void PipelineCompiler::Pool::prepare(ShaderCache& shaders, std::atomic_size_t& r
         throw Error("AOT requires a writable Metal cache");
     }
     auto groups = readPlan(shaders);
+    if (collecting) {
+        beginCollection(groups);
+        return;
+    }
     std::fprintf(stderr, "Metal AOT preparing %zu variants\n", open);
     std::vector<std::jthread> builders;
     total = open;
@@ -2180,8 +2203,11 @@ void PipelineCompiler::Pool::prepare(ShaderCache& shaders, std::atomic_size_t& r
                  completed - refused, refused, double(now() - start) / 1e6);
 }
 void PipelineCompiler::prepare(ShaderCache& shaders, std::atomic_size_t& remaining,
-                               std::atomic_size_t& total) {
-    current()->prepare(shaders, remaining, total);
+                               std::atomic_size_t& total,
+                               std::shared_ptr<std::atomic_size_t> collecting) {
+    auto pool = current();
+    pool->collecting = std::move(collecting);
+    pool->prepare(shaders, remaining, total);
 }
 bool PipelineCompiler::ready() {
     auto pool = current();
@@ -2189,6 +2215,12 @@ bool PipelineCompiler::ready() {
         return true;
     }
     std::scoped_lock guard(pool->lock);
+    if (pool->collecting) {
+        std::fprintf(stderr, "Metal AOT collected: %zu variants (%zu new)\n",
+                     pool->collecting->load(), pool->missed);
+        return !pool->refused && pool->collecting->load() && pool->retained == pool->missed &&
+               pool->collectionSaved;
+    }
     std::fprintf(stderr, "Metal AOT playback: misses=%zu refused=%zu\n", pool->missed,
                  pool->refused);
     return !pool->missed && !pool->refused;
@@ -2431,6 +2463,12 @@ void PipelineCompiler::finish() {
     if (auto pool = current()) {
         {
             std::scoped_lock guard(pool->lock);
+            if (pool->collecting && pool->plan) {
+                // Host::stopThreads closes the plan before ready() is checked.
+                auto* file = pool->plan.get();
+                pool->collectionSaved =
+                    !std::ferror(file) && !std::fflush(file) && !fsync(fileno(file));
+            }
             pool->plan.reset();
         }
         pool->archive.finish();

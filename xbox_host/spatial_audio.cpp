@@ -251,6 +251,7 @@ struct ReleaseMeter {
 };
 class Output {
     AudioUnit unit_ = nullptr;
+    const bool collecting_ = std::getenv("MARTINI_COLLECTING") != nullptr;
     std::vector<Stereo> ring_;
     std::unique_ptr<WaveWriter> wav_;
     std::optional<ReleaseMeter> meter_;
@@ -280,9 +281,14 @@ class Output {
         auto count = std::min<size_t>(write_.load(std::memory_order_acquire) - head, out.size());
         size_t at = head % ring_.size();
         auto first = std::min(count, ring_.size() - at);
-        std::copy_n(ring_.data() + at, first, out.begin());
-        std::copy_n(ring_.data(), count - first, out.begin() + first);
-        std::fill(out.begin() + count, out.end(), Stereo{});
+        // Preserve the audio clock and guest notifications during discovery.
+        if (collecting_) {
+            std::ranges::fill(out, Stereo{});
+        } else {
+            std::copy_n(ring_.data() + at, first, out.begin());
+            std::copy_n(ring_.data(), count - first, out.begin() + first);
+            std::fill(out.begin() + count, out.end(), Stereo{});
+        }
         read_.store(head + count, std::memory_order_release);
         played_.fetch_add(out.size(), std::memory_order_release);
         if (wav_) {

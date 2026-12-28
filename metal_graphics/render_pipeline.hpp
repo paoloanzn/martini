@@ -112,7 +112,8 @@ class PipelineCompiler {
   public:
     void open(id<MTLDevice> device, const std::shared_ptr<Events>& events, bool diagnostic);
     RetainedShaders files();
-    void prepare(ShaderCache& shaders, std::atomic_size_t& remaining, std::atomic_size_t& total);
+    void prepare(ShaderCache& shaders, std::atomic_size_t& remaining, std::atomic_size_t& total,
+                 std::shared_ptr<std::atomic_size_t> collecting = {});
     bool ready();
     void bound(const Pipeline& pipeline, const void* object, uint64_t frame);
     void prewarm(std::shared_ptr<PipelineJob>& job, const std::shared_ptr<const Pipeline>& pipeline,

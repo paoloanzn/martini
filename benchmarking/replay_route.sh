@@ -59,7 +59,7 @@ from pathlib import Path
 from datetime import datetime
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
-import json, math, os, re, shutil, signal, statistics, subprocess, sys
+import hashlib, json, math, os, re, shutil, signal, statistics, subprocess, sys
 ref,out,lift,exe,archive,settings=map(lambda s:Path(s).resolve(),sys.argv[1:7]); mode=sys.argv[7]
 if out.is_relative_to(Path.cwd()) or out.is_relative_to(ref): raise SystemExit('Use an out-of-tree measurements folder')
 profile=Path.home()/'Library/Application Support/martini'
@@ -219,10 +219,10 @@ def seed_files(unit,units):
         args+=['-D',key+'='+str(path)]
     return args
 
-def pipeline_cache(build):
+def pipeline_cache():
     # Share only the private AOT outputs across isolated probes. Never grant
     # the title write access to the build, the installation or user profiles.
-    cache=build/'martini-aot'
+    cache=Path(metal_libraries())/'martini-aot'
     if cache.is_symlink(): raise SystemExit('AOT cache must not be a symlink')
     cache.mkdir(mode=0o700,exist_ok=True)
     if cache.stat().st_uid!=os.getuid() or cache.stat().st_mode & 0o077:
@@ -239,6 +239,65 @@ def metal_libraries():
     if directory.stat().st_uid!=os.getuid() or directory.stat().st_mode & 0o022:
         raise SystemExit('Metal cache must belong to this user')
     return str(directory)
+
+def window_command(build,unit,units,cache,data):
+    return ['/usr/bin/sandbox-exec','-D','CACHE='+str(cache),'-D','METAL='+metal_libraries(),*seed_files(unit,units),'-D','SAVES='+str(data),'-p',
+         '(version 1)(allow default)(deny network-outbound)(deny file-write*)(allow file-write* (subpath (param "CACHE")) (subpath (param "METAL")) (literal (param "MAINSEEDS")) (literal (param "DLLSEEDS")) (subpath (param "SAVES")))',
+         build/'martini','guest',exe,unit,units,'--title-data',data/'7952987A','--window','--telemetry','off']
+
+def digest_file(path):
+    digest=hashlib.sha256()
+    with path.open('rb') as src:
+        while block:=src.read(1024*1024): digest.update(block)
+    return digest.hexdigest()
+
+def collection_ready(plan,receipt,identity):
+    # Normal play can append new variants. Only the collected prefix must
+    # still be intact, and a partial menu capture has no completion receipt.
+    try:
+        info=json.loads(receipt.read_bytes())
+        length=info['length']
+        if info['identity']!=identity or not 0<length<=plan.stat().st_size: return False
+        with plan.open('rb') as src:
+            return hashlib.sha256(src.read(length)).hexdigest()==info['digest']
+    except (FileNotFoundError,KeyError,TypeError,ValueError):
+        return False
+
+def ensure_collection(build,unit,units,cache,env):
+    plan=cache/'martini-pipelines-v1'
+    receipt=cache/'freeroam-collection-v1.json'
+    if plan.is_symlink() or receipt.is_symlink(): raise SystemExit('Linked AOT plan or receipt')
+    identity=[digest_file(exe),digest_file(settings),*(env.get('BAREMETAL_'+key) for key in
+              ('OUTPUT','RENDER_SCALE','UPSCALER','CONSOLE_PIPELINES'))]
+    if env.get('MARTINI_RECOLLECT')!='1' and collection_ready(plan,receipt,identity):
+        print('Martini: using saved FreeRoam pipeline plan',flush=True)
+        return
+    target=int(env.get('MARTINI_COLLECTION_SECONDS','240'))
+    entry=int(env.get('MARTINI_DIAGNOSTIC_ENTER','42'))
+    if not 0<=entry<target: raise SystemExit('Collection target must be after the menu input')
+    with TemporaryDirectory(dir=out,prefix='isolated-save-') as tmp:
+        data=Path(tmp)
+        restore(data)
+        cmd=window_command(build,unit,units,cache,data)+['--collect-seconds',str(target)]
+        discovery=dict(env,MARTINI_KEYS=f'{entry}:Enter:0.25')
+        for key in ('MARTINI_LIVE_AFTER_KEYS','MARTINI_FAILED_SHADER','MARTINI_FAILED_BATCH','MARTINI_FINAL_FRAME'):
+            discovery.pop(key,None)
+        print(f'Martini: collecting FreeRoam pipelines (target {target}s)',flush=True)
+        result=subprocess.run(cmd,env=discovery,stdout=subprocess.PIPE)
+        # AppKit Quit can terminate successfully without ever reaching world.
+        if result.returncode or b'Martini collection complete' not in result.stdout.splitlines():
+            raise SystemExit(f'Collection interrupted (status {result.returncode}); partial plan retained, not launching')
+    size=plan.stat().st_size
+    if not size: raise SystemExit('Pipeline collection did not produce a plan')
+    info=dict(identity=identity,length=size,digest=digest_file(plan))
+    with TemporaryDirectory(dir=cache,prefix='collection-') as tmp:
+        pending=Path(tmp)/receipt.name
+        with pending.open('x') as dst:
+            json.dump(info,dst)
+            dst.flush()
+            os.fsync(dst.fileno())
+        pending.replace(receipt)
+    print('Martini: collection complete, restarting for Metal preparation',flush=True)
 
 def candidate(label,start,diagnostic=False):
     report=out/(label+'.jsonl')
@@ -258,7 +317,7 @@ def candidate(label,start,diagnostic=False):
         failed=out/'failed.dxbc' if diagnostic and os.getenv('MARTINI_CAPTURE_FAILURE','1')=='1' else None
         batch=out/'failed.dxbc.batch' if failed else None
         snapshot=out/'final.ppm' if diagnostic and os.getenv('MARTINI_READBACK')=='1' else None
-        cache=pipeline_cache(build)
+        cache=pipeline_cache()
         sandbox=['/usr/bin/sandbox-exec','-D','CACHE='+str(cache),'-D','METAL='+metal_libraries(),*seed_files(unit,units),'-D','SNAPSHOT='+str(snapshot or report),'-D','FAILED='+str(failed if failed else report),'-D','BATCH='+str(batch or report),'-D','PIXEL='+str(failed if failed else report)+('.ps' if failed else ''),'-D','SAVES='+str(Path(tmp).resolve()),'-D','REPORT='+str(report.resolve()),
                  '-p','(version 1)(allow default)(deny network-outbound)(deny file-write*)(allow file-write* (subpath (param "CACHE")) (subpath (param "METAL")) (literal (param "MAINSEEDS")) (literal (param "DLLSEEDS")) (subpath (param "SAVES")) (literal (param "REPORT")) (literal (param "FAILED")) (literal (param "PIXEL")) (literal (param "BATCH")) (literal (param "SNAPSHOT")))']
         cmd=sandbox+[build/'martini','probe-entry' if diagnostic else 'guest',exe,unit,units,
@@ -279,6 +338,7 @@ def candidate(label,start,diagnostic=False):
         if failed:
             env['MARTINI_FAILED_SHADER']=str(failed)
             env['MARTINI_FAILED_BATCH']=str(batch)
+        if '--window' in cmd: ensure_collection(build,unit,units,cache,env)
         log_path=out/(label+'.log')
         with log_path.open('xb') as log, log_path.open('rb') as progress, \
              subprocess.Popen(cmd,stdout=log,stderr=subprocess.STDOUT,env=env) as res:
@@ -395,11 +455,10 @@ elif mode=='play':
     build=Path(env['MARTINI_BUILD']).resolve(strict=True)
     unit=Path(env['MARTINI_UNIT']).resolve(strict=True)
     units=Path(env['MARTINI_DLLS']).resolve(strict=True)
-    cache=pipeline_cache(build)
+    cache=pipeline_cache()
     env.update(MARTINI_CACHE=str(cache),MARTINI_AOT='1')
-    cmd=['/usr/bin/sandbox-exec','-D','CACHE='+str(cache),'-D','METAL='+metal_libraries(),*seed_files(unit,units),'-D','SAVES='+str(data),'-p',
-         '(version 1)(allow default)(deny network-outbound)(deny file-write*)(allow file-write* (subpath (param "CACHE")) (subpath (param "METAL")) (literal (param "MAINSEEDS")) (literal (param "DLLSEEDS")) (subpath (param "SAVES")))',
-         build/'martini','guest',exe,unit,units,'--title-data',data/'7952987A','--window','--telemetry','off']
+    ensure_collection(build,unit,units,cache,env)
+    cmd=window_command(build,unit,units,cache,data)
     print('Martini: playing from copied save:',data,flush=True)
     raise SystemExit(subprocess.run(cmd,env=env).returncode)
 elif mode=='diagnose':

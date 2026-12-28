@@ -19,6 +19,18 @@
 #include <stdexcept>
 #include <thread>
 
+// AppKit's default Quit can destroy input state while guest workers still
+// access it. Use the same shutdown path as the close button instead.
+@interface MartiniGuestQuit : NSObject <NSApplicationDelegate>
+@property(nonatomic, weak) NSWindow* window;
+@end
+@implementation MartiniGuestQuit
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)sender {
+    [self.window close];
+    return NSTerminateCancel;
+}
+@end
+
 namespace {
 // Give the standalone executable its own system Metal library cache. The
 // route sandbox can then grant writes there, never to the shared CLI cache.
@@ -31,7 +43,7 @@ constexpr auto usage =
     "usage: martini [--frames N] [--window | --verify] [--telemetry off|light|deep --jsonl PATH] "
     "[--gpu-capture PATH.gputrace]\n       martini capabilities | shader-info FILE_OR_DIRECTORY\n  "
     "     martini guest IMAGE TRANSLATED_UNIT [DLL_UNITS] [--title-data DIR] [--seconds N] "
-    "[--window] [--unimplemented trap|zero] "
+    "[--window] [--collect-seconds N] [--unimplemented trap|zero] "
     "[--telemetry off|light|deep "
     "--jsonl "
     "PATH] | link-dlls IMAGE DLL_UNITS"
@@ -306,19 +318,43 @@ uint64_t readManifest(xbox::GameRuntime& runtime, const fs::path& manifest) {
     }
     return uint64_t(size) << 20;
 }
-std::jthread limitRun(xbox::Host& host, unsigned seconds) {
+std::jthread limitRun(xbox::Host& host, unsigned seconds, std::atomic_bool& elapsed) {
     if (!seconds) {
         return {};
     }
-    return std::jthread([&host, seconds](std::stop_token stop) {
+    return std::jthread([&host, seconds, &elapsed](std::stop_token stop) {
         std::mutex mutex;
         std::condition_variable_any cv;
         std::unique_lock lock(mutex);
         cv.wait_for(lock, stop, std::chrono::seconds(seconds), [] { return false; });
         if (!stop.stop_requested()) {
+            elapsed = true;
             host.requestExit(0);
         }
     });
+}
+int runTimed(xbox::Host& host, uint32_t entry, std::span<const uint32_t> callbacks, bool diagnostic,
+             Interval& startup, const std::shared_ptr<PresentPlanes>& display, unsigned seconds) {
+    const bool collecting = display && display->collecting;
+    if (collecting) {
+        display->collectionStarted = now();
+    }
+    std::atomic_bool elapsed = false;
+    auto deadline = limitRun(host, seconds, elapsed);
+    auto result = runEntry(host, entry, callbacks, diagnostic, startup);
+    if (collecting && !result) {
+        // A quit, early guest exit or a pass stuck at the menu cannot certify
+        // this FreeRoam route. Partial plan records remain reusable.
+        if (display->closed() || !elapsed) {
+            std::cerr << "Pipeline collection cancelled before completion\n";
+            return 1;
+        }
+        if (display->meshFrames.load() < 8) {
+            std::cerr << "Pipeline collection incomplete: no sustained world mesh work\n";
+            return 1;
+        }
+    }
+    return result || xbox::pipelinesReady(host) ? result : 75;
 }
 int launchGuest(const fs::path& pe, const fs::path& path, const fs::path& units, bool audit,
                 bool diagnostic = false, std::shared_ptr<Events> events = {}, Tick start = 0,
@@ -371,9 +407,7 @@ int launchGuest(const fs::path& pe, const fs::path& path, const fs::path& units,
     if (!title.empty() || std::getenv("MARTINI_AOT")) {
         xbox::prepareGraphics(host);
     }
-    auto deadline = limitRun(host, seconds);
-    auto result = runEntry(host, entry, callbacks, diagnostic, startup);
-    return result || xbox::pipelinesReady(host) ? result : 75;
+    return runTimed(host, entry, callbacks, diagnostic, startup, display, seconds);
 }
 class WindowInput {
     id monitor_ = nil;
@@ -470,8 +504,21 @@ class WindowInput {
 class PreparationBar {
     NSView* panel_ = nil;
     NSTextField* caption_ = nil;
+    NSTextField* timing_ = nil;
     NSProgressIndicator* bar_ = nil;
     size_t previous_ = 0;
+    uint64_t fpsStart_ = now(), requests_ = 0;
+    void frameRate(NSWindow* window, PresentPlanes& display) {
+        auto stamp = now();
+        if (stamp - fpsStart_ >= 1'000'000'000 && !display.preparing.load()) {
+            auto [requested, worst] = display.frameStats();
+            auto rate = (requested - requests_) * 1.0e9 / double(stamp - fpsStart_);
+            window.title = [NSString
+                stringWithFormat:@"Martini — %.1f guest presents/s · %.1f ms longest", rate, worst];
+            requests_ = requested;
+            fpsStart_ = stamp;
+        }
+    }
     uint64_t started_ = 0, refreshed_ = 0;
     void attach(NSWindow* window) {
         auto bounds = window.contentView.bounds;
@@ -494,7 +541,41 @@ class PreparationBar {
     }
 
   public:
-    void update(NSWindow* window, const PresentPlanes& display) {
+    void collection(NSWindow* window, const PresentPlanes& display, unsigned target) {
+        const auto start = display.collectionStarted.load();
+        const auto stamp = now();
+        if (panel_ && stamp - refreshed_ < NSEC_PER_SEC / 10) {
+            return;
+        }
+        refreshed_ = stamp;
+        if (!panel_) {
+            attach(window);
+            window.title = @"Martini — Collecting pipelines";
+            panel_.frame = NSInsetRect(panel_.frame, 0, -14);
+            caption_.frame = NSMakeRect(20, 70, 380, 22);
+            timing_ = [NSTextField labelWithString:@""];
+            timing_.frame = NSMakeRect(20, 45, 380, 20);
+            timing_.textColor = NSColor.lightGrayColor;
+            timing_.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightRegular];
+            [panel_ addSubview:timing_];
+            bar_.maxValue = target;
+        }
+        const auto elapsed = start ? double(stamp - start) / NSEC_PER_SEC : 0.0;
+        const auto seconds = static_cast<unsigned>(elapsed);
+        bar_.doubleValue = std::min(elapsed, double(target));
+        NSString* status = !start ? @"Starting" : seconds < target ? @"Collecting" : @"Finishing";
+        caption_.stringValue = [NSString stringWithFormat:@"%@  ·  %zu pipelines identified",
+                                                          status, display.collecting->load()];
+        timing_.stringValue =
+            [NSString stringWithFormat:@"Elapsed  %02u:%02u       Target  %02u:%02u", seconds / 60,
+                                       seconds % 60, target / 60, target % 60];
+    }
+    void update(NSWindow* window, PresentPlanes& display, unsigned seconds) {
+        if (display.collecting) {
+            collection(window, display, seconds);
+            return;
+        }
+        frameRate(window, display);
         auto left = display.preparing.load();
         const auto stamp = now();
         if (previous_ == left && (!left || stamp - refreshed_ < NSEC_PER_SEC)) {
@@ -527,6 +608,7 @@ struct GuestLaunch {
     bool diagnostic;
     fs::path title;
     unsigned seconds;
+    bool collect;
     xbox::Host::Unimplemented policy;
     int execute(const std::shared_ptr<Events>& events, Tick start,
                 const std::shared_ptr<PresentPlanes>& display = {}) const {
@@ -534,11 +616,24 @@ struct GuestLaunch {
                            seconds, policy);
     }
     int windowed(id<MTLDevice> device, const std::shared_ptr<Events>& events, Tick start) const {
-        NSWindow* window = create_metal_window(device, CGSizeMake(1920, 1080));
+        const auto size = collect ? CGSizeMake(520, 200) : CGSizeMake(1920, 1080);
+        NSWindow* window = create_metal_window(device, size);
         window.title = @"Martini";
         WindowInput input(window);
+        MartiniGuestQuit* quit = [MartiniGuestQuit new];
+        quit.window = window;
+        auto previous = NSApp.delegate;
+        NSApp.delegate = quit;
         auto display = std::make_shared<PresentPlanes>();
-        display->attach((CAMetalLayer*)window.contentView.layer.sublayers.firstObject);
+        PreparationBar progress;
+        if (collect) {
+            setenv("MARTINI_COLLECTING", "1", 1);
+            // No drawable is ever handed to the title in this process.
+            display->collecting = std::make_shared<std::atomic_size_t>(0);
+            progress.collection(window, *display, seconds);
+        } else {
+            display->attach((CAMetalLayer*)window.contentView.layer.sublayers.firstObject);
+        }
         // The translated title needs the same native stack as its other workers.
         std::packaged_task<int()> run([&] {
             @autoreleasepool {
@@ -560,24 +655,11 @@ struct GuestLaunch {
                                                  return event;
                                              }];
         }
-        auto refreshed = now();
-        uint64_t previous = 0;
-        PreparationBar progress;
         while (game.wait_for(std::chrono::milliseconds(2)) != std::future_status::ready) {
             @autoreleasepool {
-                progress.update(window, *display);
+                progress.update(window, *display, seconds);
                 display->hide(window.miniaturized ||
                               !(window.occlusionState & NSWindowOcclusionStateVisible));
-                auto stamp = now();
-                if (stamp - refreshed >= 1'000'000'000 && !display->preparing.load()) {
-                    auto [requested, worst] = display->frameStats();
-                    auto rate = (requested - previous) * 1.0e9 / double(stamp - refreshed);
-                    window.title = [NSString
-                        stringWithFormat:@"Martini — %.1f guest presents/s · %.1f ms longest", rate,
-                                         worst];
-                    previous = requested;
-                    refreshed = stamp;
-                }
                 if (!pump_window(window)) {
                     display->close();
                 }
@@ -586,12 +668,20 @@ struct GuestLaunch {
         if (passKey) {
             [NSEvent removeMonitor:passKey];
         }
-        [window close];
-        return game.get();
+        NSApp.delegate = previous;
+        [quit.window close];
+        auto result = game.get();
+        if (collect && !result && !display->closed()) {
+            std::cout << "Martini collection complete\n";
+        }
+        return result;
     }
 };
 int playWithDisplay(const GuestLaunch& game, Mode selected, bool windowed,
                     const std::string& report) {
+    if (game.collect && (!windowed || game.title.empty())) {
+        throw std::runtime_error("--collect-seconds requires --window and --title-data");
+    }
     if (selected == Mode::off && !windowed) {
         return game.execute({}, 0);
     }
@@ -627,7 +717,7 @@ int play(Args args) {
         units = take(args);
     }
     Mode selected = Mode::off;
-    bool windowed = false;
+    bool windowed = false, collect = false;
     fs::path title;
     unsigned seconds = 0;
     auto policy = xbox::Host::Unimplemented::trap;
@@ -636,7 +726,8 @@ int play(Args args) {
         auto option = take(args);
         if (option == "--window") {
             windowed = true;
-        } else if (option == "--seconds") {
+        } else if ((option == "--seconds" || option == "--collect-seconds") && !seconds) {
+            collect = option == "--collect-seconds";
             seconds = positive(take(args));
         } else if (option == "--unimplemented") {
             policy = importPolicy(take(args));
@@ -650,7 +741,7 @@ int play(Args args) {
             throw std::runtime_error(usage);
         }
     }
-    GuestLaunch game{pe, unit, units, diagnostic, title, seconds, policy};
+    GuestLaunch game{pe, unit, units, diagnostic, title, seconds, collect, policy};
     return playWithDisplay(game, selected, windowed, report);
 }
 std::optional<int> guestCommand(Args args) {
