@@ -5626,10 +5626,40 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     };
     std::mutex mappingLock_;
     std::shared_ptr<const MappingSnapshot> mappings_;
+    // Keep at most one global table across adjacent commands, never across
+    // a presentation or mapping change. Other snapshots (including those
+    // kept by descriptor pages) retain only a weak reference to the table.
+    std::shared_ptr<const AddressSpace> currentSpace_;
+    static bool reuseSpace() {
+        static const bool enabled = ProbeRound::enabled("MARTINI_FRAME_SPACE");
+        return enabled;
+    }
+    void forgetSpace() {
+        if (reuseSpace()) {
+            std::shared_ptr<const AddressSpace> retired;
+            std::scoped_lock guard(mappingLock_);
+            retired = std::move(currentSpace_);
+        }
+    }
+    void cacheSpace(const MappingSnapshot& maps, const std::shared_ptr<const AddressSpace>& space) {
+        auto budget = backend_.workingSet();
+        if (!budget || backend_.allocatedBytes() >= budget - budget / 6) {
+            return;
+        }
+        uint64_t bytes = 0;
+        for (const auto& allocation : space->allocations) {
+            bytes += allocation->length;
+        }
+        std::scoped_lock guard(mappingLock_);
+        if (&maps == mappings_.get() && !currentSpace_ && bytes <= budget / 2) {
+            currentSpace_ = space;
+        }
+    }
     // Capture the epoch before walking the guest table. A concurrent remap
     // invalidates this snapshot on next use.
     std::shared_ptr<const MappingSnapshot> mappingList() {
         std::shared_ptr<const MappingSnapshot> retired;
+        std::shared_ptr<const AddressSpace> oldSpace;
         std::scoped_lock guard(mappingLock_);
         auto generation = host_.gpuMappingGeneration();
         if (!mappings_ || mappings_->generation != generation) {
@@ -5637,6 +5667,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (mappings_) {
                 updated->inheritRegistrations(*mappings_);
             }
+            oldSpace = std::move(currentSpace_);
             retired = std::exchange(mappings_, std::move(updated));
         }
         return mappings_;
@@ -10130,7 +10161,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             const auto& mappings = poolSnapshot();
             retainTable(globalTable);
             std::shared_ptr<const AddressSpace> space;
-            if (heapTimes.shared) {
+            const bool shared = heapTimes.shared || reuseSpace();
+            if (shared) {
                 std::scoped_lock guard(poolMaps->lock);
                 space = poolMaps->active.lock();
             }
@@ -10144,9 +10176,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             } else {
                 ++heapTimes.spaceBuilds;
                 space = addressSpace(mappings);
-                if (heapTimes.shared) {
+                if (shared) {
                     std::scoped_lock guard(poolMaps->lock);
                     poolMaps->active = space;
+                }
+                if (reuseSpace()) {
+                    device.cacheSpace(*poolMaps, space);
                 }
             }
             if (!device.backend_.makeResident(command.commandQueue, space->allocations)) {
@@ -15000,6 +15035,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         if (heapBytes < high && backend_.allocatedBytes() < high) {
             return true;
         }
+        forgetSpace();
         if (heapBytes < high) {
             paceFlights(0, std::chrono::milliseconds(500));
         }
@@ -15484,6 +15520,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         return obj;
     }
     Encoded preparePresent(Object* queue, const PlaneKeys& keys, uint64_t frame, WaitPoints waits) {
+        forgetSpace();
         drainViews();
         // Presentation names resources, not the texture they contained when the guest called.
         // A preceding draw on the submit worker can create or replace the backing.
