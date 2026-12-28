@@ -3529,6 +3529,21 @@ void testPageRelease(xbox::Host& host, const auto& call, const auto& ptr, uint64
     check(host.gpuMappingGeneration() != generation, "unmapping invalidates GPU views");
     check(call(0, 0, ptr(&count), ptr(&extra)) && extra == ids[0], "release recycles last alias");
 }
+void testPhysicalRunSplit(xbox::Host& host, const auto& call, const auto& ptr, uint64_t base,
+                          uint64_t* ids) {
+    constexpr uint64_t page = 65536;
+    auto mappedSize = [&] {
+        auto view = host.gpuMappingAt(base + 3);
+        return view ? view->size : 0;
+    };
+    auto both = host.gpuBacking(base, page * 2);
+    check(both && call(2, base + page, 1, ptr(ids)) == base + page &&
+              !host.gpuBacking(base + page - 1, 2) && mappedSize() == page - 3,
+          "replacing the second physical page splits the GPU range");
+    check(call(2, base + page, 1, ptr(ids + 1)) == base + page &&
+              host.gpuBacking(base, 2 * page) == both && mappedSize() == 2 * page - 3,
+          "mapping the adjacent physical page again rejoins the GPU range");
+}
 void testPhysicalPages() {
     xbox::Image main;
     main.size = 0x3000;
@@ -3558,6 +3573,7 @@ void testPhysicalPages() {
     }
     auto base = call(6, 0, page * 4, 0x20402000, 3, 4);
     check(base && call(2, base, 2, ptr(ids)) == base, "physical map");
+    testPhysicalRunSplit(host, call, ptr, base, ids);
     auto window = host.pageWindow(ids, page - 1, 2);
     uint64_t reverse[] = {ids[1], ids[0]};
     check(window && !host.pageWindow(reverse, page - 1, 2), "contiguous storage window");

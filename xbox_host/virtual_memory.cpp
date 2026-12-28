@@ -281,11 +281,58 @@ class VirtualMemory {
         Page backing;
     };
     std::map<uint64_t, View> views_;
+    // Keep maximal physical runs alongside the page-number index. A sparse
+    // remap splits at most two runs. Snapshotting the GPU address table no
+    // longer walks every page of the title for each change of generation.
+    std::map<uint64_t, Host::GpuMapping> gpuRuns_;
+    void splitRun(uint64_t at) {
+        auto after = gpuRuns_.upper_bound(at);
+        if (after == gpuRuns_.begin()) {
+            return;
+        }
+        auto& run = std::prev(after)->second;
+        auto offset = at - run.address;
+        if (!offset || offset >= run.size) {
+            return;
+        }
+        Page tail(run.backing, run.backing.get() + offset);
+        gpuRuns_.emplace_hint(after, at, Host::GpuMapping{at, run.size - offset, std::move(tail)});
+        run.size = offset;
+    }
+    void removeRuns(uint64_t start, uint64_t end) {
+        splitRun(start);
+        splitRun(end);
+        gpuRuns_.erase(gpuRuns_.lower_bound(start), gpuRuns_.lower_bound(end));
+    }
+    void showPage(uint64_t at, const Page& page) {
+        auto next = gpuRuns_.lower_bound(at);
+        auto prev = next == gpuRuns_.begin() ? gpuRuns_.end() : std::prev(next);
+        if (prev != gpuRuns_.end() && prev->first + prev->second.size == at &&
+            adjacent(prev->second.backing, page, prev->second.size)) {
+            prev->second.size += granule;
+        } else {
+            prev = gpuRuns_.emplace_hint(next, at, Host::GpuMapping{at, granule, page});
+        }
+        if (next != gpuRuns_.end() && next->first == at + granule &&
+            adjacent(page, next->second.backing, granule)) {
+            prev->second.size += next->second.size;
+            gpuRuns_.erase(next);
+        }
+    }
+    const Host::GpuMapping* runAt(uint64_t at) const {
+        auto after = gpuRuns_.upper_bound(at);
+        if (after == gpuRuns_.begin()) {
+            return nullptr;
+        }
+        auto& run = std::prev(after)->second;
+        return at - run.address < run.size ? &run : nullptr;
+    }
     uint64_t mappingGeneration_ = 1;
     std::unordered_map<uint64_t, std::vector<uint64_t>> shown_;
     void forgetViews(uint64_t at, uint64_t length) {
         auto first = views_.lower_bound(at & ~(granule - 1));
         if (first != views_.end() && first->first < at + length) {
+            removeRuns(first->first, (at + length + granule - 1) & ~(granule - 1));
             ++mappingGeneration_;
         }
         while (first != views_.end() && first->first < at + length) {
@@ -314,6 +361,7 @@ class VirtualMemory {
                 if (!pages_.contains(id)) {
                     recycled_.erase(id);
                 }
+                showPage(at, view.backing);
                 shown_[id].push_back(at);
                 views_.emplace_hint(hint, at, std::move(view));
             }
@@ -1098,41 +1146,21 @@ std::shared_ptr<uint8_t> Host::gpuBacking(uint64_t address, size_t bytes) const 
     }
     auto& memory = *memoryManager_;
     std::scoped_lock guard(memory.lock_);
-    auto base = address & ~(granule - 1);
-    auto first = memory.views_.find(base);
-    if (first == memory.views_.end()) {
+    auto* run = memory.runAt(address);
+    if (!run || bytes > run->size - (address - run->address)) {
         return {};
     }
-    auto& backing = first->second.backing;
-    auto next = first;
-    auto last = (address + (bytes - 1)) & ~(granule - 1);
-    for (auto page = base; page < last;) {
-        page += granule;
-        if (++next == memory.views_.end() || next->first != page ||
-            !VirtualMemory::adjacent(backing, next->second.backing, page - base)) {
-            return {};
-        }
-    }
-    return {backing, backing.get() + (address - base)};
+    return {run->backing, run->backing.get() + (address - run->address)};
 }
 std::optional<Host::GpuMapping> Host::gpuMappingAt(uint64_t address) const {
     auto& memory = *memoryManager_;
     std::scoped_lock guard(memory.lock_);
-    auto base = address & ~(granule - 1);
-    auto view = memory.views_.find(base);
-    if (view == memory.views_.end()) {
+    auto* run = memory.runAt(address);
+    if (!run) {
         return {};
     }
-    auto& backing = view->second.backing;
-    auto length = granule;
-    while (++view != memory.views_.end() && view->first - base == length) {
-        if (!VirtualMemory::adjacent(backing, view->second.backing, length)) {
-            break;
-        }
-        length += granule;
-    }
-    auto offset = address - base;
-    return GpuMapping{address, length - offset, {backing, backing.get() + offset}};
+    auto offset = address - run->address;
+    return GpuMapping{address, run->size - offset, {run->backing, run->backing.get() + offset}};
 }
 uint64_t Host::gpuMappingGeneration() const {
     auto& memory = *memoryManager_;
@@ -1143,18 +1171,9 @@ std::vector<Host::GpuMapping> Host::gpuMappings() const {
     auto& memory = *memoryManager_;
     std::scoped_lock guard(memory.lock_);
     std::vector<GpuMapping> ranges;
-    // views_ is ordered by guest VA. Only join consecutive aliases when one
-    // allocation can keep the entire Metal buffer alive through completion.
-    for (const auto& [address, view] : memory.views_) {
-        if (!ranges.empty()) {
-            auto& tail = ranges.back();
-            if (address == tail.address + tail.size &&
-                VirtualMemory::adjacent(tail.backing, view.backing, tail.size)) {
-                tail.size += granule;
-                continue;
-            }
-        }
-        ranges.push_back({address, granule, view.backing});
+    ranges.reserve(memory.gpuRuns_.size());
+    for (const auto& [address, run] : memory.gpuRuns_) {
+        ranges.push_back(run);
     }
     return ranges;
 }
