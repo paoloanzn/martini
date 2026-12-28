@@ -683,11 +683,28 @@ class DescriptorViews {
         result.imageEntries.reserve(count / 4);
         return false;
     }
-    // Guest memcpy bypasses the store watch. Compare every byte, including
-    // invalid slots, before borrowing a decoded block. Decode the copy on a
-    // miss so that the cached bytes and pointers always describe one read.
+    // Only the 12-byte tag, index and generation can affect entryLocked.
+    // Cache one 16-byte load per slot; inline descriptors are read separately.
+    // Guest memcpy bypasses the store watch, so compare even invalid slots.
+    struct SlotHead {
+        uint64_t low, high;
+        static SlotHead load(uint64_t at) {
+            SlotHead head;
+            std::memcpy(&head, reinterpret_cast<const void*>(at), sizeof(head));
+            return head;
+        }
+    };
     struct DecodedBlock {
-        std::array<uint8_t, blockSlots * 32> bytes;
+        std::array<SlotHead, blockSlots> heads;
+        bool matches(Run run) const {
+            SlotHead diff{};
+            for (uint32_t i = 0; i < run.count; ++i) {
+                auto head = SlotHead::load(run.address + i * 32);
+                diff.low |= heads[i].low ^ head.low;
+                diff.high |= heads[i].high ^ head.high;
+            }
+            return !(diff.low | diff.high);
+        }
         // A token copied before publication may become valid with no change
         // to the heap bytes. Recheck just these generations on a cache hit.
         std::vector<std::pair<uint32_t, uint32_t>> pending;
@@ -716,12 +733,15 @@ class DescriptorViews {
         block.index->slots.clear();
         block.index->imageEntries.clear();
         block.count = 0;
-        std::memcpy(block.bytes.data(), reinterpret_cast<const void*>(run.address), run.count * 32);
+        // Decode the same snapshot that will be compared on the next visit.
+        for (uint32_t i = 0; i < run.count; ++i) {
+            block.heads[i] = SlotHead::load(run.address + i * 32);
+        }
         static_assert((2u << 20) / blockSlots < UINT16_MAX);
         auto page = uint16_t(first / blockSlots);
         block.pending.clear();
         for (uint32_t i = 0; i < run.count; ++i) {
-            auto ptr = block.bytes.data() + i * 32;
+            auto* ptr = &block.heads[i];
             if (auto* entry = entryLocked(reinterpret_cast<uint64_t>(ptr))) {
                 entry->firstPage = std::min(entry->firstPage, page);
                 entry->endPage = std::max(entry->endPage, uint16_t(page + 1));
@@ -752,9 +772,7 @@ class DescriptorViews {
             owner = std::make_unique_for_overwrite<DecodedBlock>();
         }
         auto& block = *owner;
-        if (block.count != run.count || newlyPublished(block) ||
-            std::memcmp(block.bytes.data(), reinterpret_cast<const void*>(run.address),
-                        run.count * 32)) {
+        if (block.count != run.count || newlyPublished(block) || !block.matches(run)) {
             decode(block, run, first);
         } else {
             result.reusedSlots += run.count;
