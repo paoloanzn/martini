@@ -420,7 +420,7 @@ class WaitHandles {
         auto value = std::getenv("MARTINI_TRACE_WAITS");
         return value && std::string_view(value) == "1";
     }();
-    // Only the probe reports long waits. Identify synthetic handles and guest
+    // Report only long waits when tracing. Identify synthetic handles and guest
     // call sites, never the contents of the guest stack or host addresses.
     static bool snapshot(uint64_t at, auto& value) {
         mach_vm_size_t size = 0;
@@ -662,7 +662,9 @@ class WaitHandles {
             }
             if (site == 0x509898d) {
                 objects += jobRings();
-                resumeReady(eventId);
+                if (ThreadEnvironment::currentHost().diagnostic()) {
+                    resumeReady(eventId);
+                }
             }
             std::fprintf(
                 stderr, "guest wait tid=%u caller=+%x pending_ms=%lld timeout=%u all=%d:%s\n",
@@ -688,7 +690,7 @@ class WaitHandles {
             return timedOut;
         }
         Registration registration(multiWaiters_, items.size() > 1);
-        if (traceWaits_ && ms > 3000 && ThreadEnvironment::currentHost().diagnostic()) {
+        if (traceWaits_ && ms > 3000) {
             return tracePending(guard, items, all, ms, ready) ? *index : timedOut;
         }
         if (ms == UINT32_MAX) {
@@ -1039,11 +1041,33 @@ class WaitHandles {
         }
         changed_.notify_all();
     }
+    // Sleep(0) is normally a handoff. A worker polling the same condition
+    // for a whole frame can otherwise occupy a core in swtch_pri. Leave
+    // isolated yields alone and back off only during sustained bursts.
+    struct YieldBurst {
+        steady_clock::time_point last{};
+        unsigned count = 0;
+        void pause() {
+            auto now = steady_clock::now();
+            if (now - last > microseconds(200)) {
+                count = 0;
+            }
+            last = now;
+            if (count < 32) {
+                ++count;
+                std::this_thread::yield();
+            } else {
+                std::this_thread::sleep_for(microseconds(40));
+            }
+        }
+    };
     static void sleepGuest(uint32_t ms) {
+        static thread_local YieldBurst burst;
         if (!ms) {
-            std::this_thread::yield();
+            burst.pause();
             return;
         }
+        burst.count = 0;
         auto& self = current();
         std::unique_lock lock(self.lock_);
         self.changed_.wait_for(lock, milliseconds(ms), [&] { return self.interrupted_; });
