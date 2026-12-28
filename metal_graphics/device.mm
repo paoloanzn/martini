@@ -10495,6 +10495,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                                         slotRunsEnabled();
             return enabled;
         }
+        struct RangeValidation {
+            std::vector<uint8_t> valid;
+            std::array<bool, (2u << 20) / DescriptorViews::blockSlots> invalidPages{};
+        };
         struct PoolBindings {
             struct Slot {
                 uint32_t identity = 0, run = 0, write = 0;
@@ -10507,6 +10511,31 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             // Many unrelated descriptor pages share one residency table. A
             // remapped run invalidates only pages that actually name it.
             std::vector<std::vector<uint16_t>> rangePages;
+            // The mapping ranges and ownership captured by both snapshots are immutable.
+            // Reuse only the comparison, never upload addresses or command retain lists.
+            std::mutex validationLock;
+            std::weak_ptr<const MappingSnapshot> checkedMaps;
+            RangeValidation checkedRanges;
+            RangeValidation validateRanges(const std::shared_ptr<const MappingSnapshot>& current) {
+                std::scoped_lock guard(validationLock);
+                if (checkedMaps.lock() == current) {
+                    return checkedRanges;
+                }
+                RangeValidation result;
+                result.valid.reserve(ranges.size());
+                for (auto [base, length] : ranges) {
+                    bool valid = maps->sameBacking(*current, base, length);
+                    if (!valid) {
+                        for (auto page : rangePages[result.valid.size()]) {
+                            result.invalidPages[page] = true;
+                        }
+                    }
+                    result.valid.push_back(valid);
+                }
+                checkedRanges = std::move(result);
+                checkedMaps = current;
+                return checkedRanges;
+            }
             // Physical registrations are owned by pins, indexed here only for rollover.
             HeapTable::Resources rangeBuffers;
             static bool refresh() {
@@ -10677,8 +10706,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         struct PoolReuse {
             std::shared_ptr<PoolBindings> saved, build;
-            std::vector<uint8_t> valid;
-            std::array<bool, (2u << 20) / DescriptorViews::blockSlots> invalidPages{};
+            RangeValidation checked;
             std::vector<uint64_t> addresses;
             size_t hits = 0, rebased = 0;
             // Seed a replacement with live, validated layouts. Copy neither command-local
@@ -10724,7 +10752,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     run = uploads[i];
                     return true;
                 }
-                if (!valid.empty() && !valid[run]) {
+                if (!checked.valid.empty() && !checked.valid[run]) {
                     return false;
                 }
                 if (pools[run] == UINT32_MAX) {
@@ -10756,7 +10784,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     if (!address) {
                         return false;
                     }
-                } else if (!valid.empty() && !valid[cached.run]) {
+                } else if (!checked.valid.empty() && !checked.valid[cached.run]) {
                     return false;
                 }
                 if (!entries[slot].address) {
@@ -10793,16 +10821,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return;
             }
             if (saved->maps->generation != poolMaps->generation) {
-                reuse.valid.reserve(saved->ranges.size());
-                for (auto [base, length] : saved->ranges) {
-                    bool valid = saved->maps->sameBacking(*poolMaps, base, length);
-                    if (!valid) {
-                        for (auto page : saved->rangePages[reuse.valid.size()]) {
-                            reuse.invalidPages[page] = true;
-                        }
-                    }
-                    reuse.valid.push_back(valid);
-                }
+                reuse.checked = saved->validateRanges(poolMaps);
             }
             reuse.addresses.reserve(saved->uploads.size());
             for (auto [base, size] : saved->uploads) {
@@ -10985,8 +11004,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     source.addresses = reuse.addresses;
                     return;
                 }
-                for (size_t i = 0; i < reuse.valid.size(); ++i) {
-                    if (!reuse.valid[i]) {
+                for (size_t i = 0; i < reuse.checked.valid.size(); ++i) {
+                    if (!reuse.checked.valid[i]) {
                         invalidate(reuse.saved->rangeSlots[i], recent);
                     }
                 }
@@ -11353,9 +11372,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             for (uint32_t i = 0; i < storage.pages.size(); ++i) {
                 const auto& index = *mirror.records.pages[i];
                 auto& page = storage.pages[i];
-                if (validated && !reuse.invalidPages[i] && page.revision &&
+                if (validated && !reuse.checked.invalidPages[i] && page.revision &&
                     page.revision == index.revision &&
-                    (!page.overlayHits || (sameOverlay && !recent.invalidPages[i])) &&
+                    (!page.overlayHits || (sameOverlay && !recent.checked.invalidPages[i])) &&
                     rebaseUploads(page, entries, reuse, sameBases)) {
                     reusePage(page, index, mirror, entries, reuse, recent, batch);
                     continue;
