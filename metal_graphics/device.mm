@@ -8564,6 +8564,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             if (requested && !mappedFormat(requested)) {
                 noteUnmapped(requested);
+                if (heapRead) {
+                    return 0;
+                }
                 throw shader::Error(std::format("unmapped shader view format={}", requested));
             }
             auto format = imageViewFormat(data.resource, requested, ref.comparison, heapRead);
@@ -8577,7 +8580,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 twinView(pixelFormat(targetStorageFormat(data.resource)), v)) {
                 return targetStorageFormat(data.resource);
             }
-            if (!format) {
+            if (!format && !heapRead) {
                 throw shader::Error(
                     std::format("incompatible shader view resource={} requested={} comparison={}",
                                 data.resource.format, requested, ref.comparison));
@@ -8623,6 +8626,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return depth;
         }
+        static bool byteOrView(const DescriptorViews::View& v, const shader::ImageBinding& ref,
+                               uint32_t format) {
+            return ref.byteOr && ref.atomic && !ref.wideAtomic && !ref.origin.heap && v.isUav() &&
+                   format == 62 && ref.dimension == 1;
+        }
         id<MTLTexture> resolveImage(const DescriptorViews::View& v, const shader::ImageBinding& ref,
                                     bool heapRead = false) {
             if (nullImage(v)) {
@@ -8645,8 +8653,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return comparisonView(resolveImage(v, color));
             }
             auto format = imageFormat(data, v, ref, heapRead);
-            if (ref.byteOr && ref.atomic && !ref.wideAtomic && !ref.origin.heap && v.isUav() &&
-                format == 62 && ref.dimension == 1) {
+            // Speculative heap candidates may have a different format. Only
+            // direct bindings need to format diagnostics and unwind the stack.
+            if (!format) {
+                return nil;
+            }
+            if (byteOrView(v, ref, format)) {
                 auto ordinary = ref;
                 ordinary.atomic = ordinary.byteOr = false;
                 return expandByte(resolveImage(v, ordinary));
@@ -9922,27 +9934,42 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return UINT32_MAX;
             }
         }
+        // A scanned parameter is only a candidate, not an instruction to
+        // access this descriptor. Reject non-images before trying each
+        // shader reference. A direct image binding still diagnoses errors.
+        static bool imageCandidate(const DescriptorViews::View& v) {
+            if (v.placed()) {
+                return v.placementAddress() && v.words[0] >= 2 && v.words[0] <= 4;
+            }
+            return v.kind == DescriptorViews::shader || v.kind == DescriptorViews::unordered;
+        }
+        static bool matchesImageAccess(const DescriptorViews::View& v,
+                                       const shader::ImageBinding& ref,
+                                       std::span<const shader::ImageBinding> refs) {
+            if (v.described && heapViewDimension(v) != ref.dimension) {
+                return false;
+            }
+            if (ref.writable || !v.isUav()) {
+                return !ref.writable || v.isUav();
+            }
+            // Resolve a UAV as writable even when the load precedes the store.
+            return std::ranges::none_of(refs, [&](const auto& other) {
+                return other.dimension == ref.dimension && other.writable;
+            });
+        }
         id<MTLTexture> indexedTexture(const DescriptorViews::View& v,
                                       std::span<const shader::ImageBinding> refs) {
-            if (v.kind == DescriptorViews::constant || nullImage(v)) {
+            if (!imageCandidate(v) || nullImage(v) || !v.imageRange()) {
                 return nil;
             }
             for (auto& ref : refs) {
-                if (v.described && heapViewDimension(v) != ref.dimension) {
-                    continue;
-                }
-                if (ref.writable && !v.isUav()) {
-                    continue;
-                }
-                // An indexed load and store may name the same UAV. Resolve
-                // it as writable even when the load appears first in MSL.
-                if (!ref.writable && v.isUav() && std::ranges::any_of(refs, [&](const auto& other) {
-                        return other.dimension == ref.dimension && other.writable;
-                    })) {
+                if (!matchesImageAccess(v, ref, refs)) {
                     continue;
                 }
                 try {
-                    return resolveImage(v, ref, true);
+                    if (auto match = resolveImage(v, ref, true)) {
+                        return match;
+                    }
                 } catch (const shader::Error&) {
                     // Scanned parameter words may name a non-image or an
                     // unrelated view. Leave that slot null until a match.
