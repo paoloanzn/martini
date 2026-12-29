@@ -17,7 +17,8 @@ struct FrameViewer {
                 guard capture.frames[number]?.ids.isEmpty == false else { throw CaptureError("No commands for frame \(number).") }
                 let w = ProfileWindow(capture, frame: number, count: count)
                 guard !w.anchors.isEmpty else { throw CaptureError("No live intervals for this window.") }
-                print("\(w.anchors.count) frames from #\(number) · \(w.lanes.count) lanes · \(w.samples.count) stack samples")
+                let range = w.anchors.count == 1 ? "Frame #\(number)" : "\(w.anchors.count) frames from #\(number)"
+                print("\(range) including overlapping work · \(w.lanes.count.formatted()) lanes · \(w.samples.count.formatted()) stack samples")
                 print("Window \(timing(w.duration)) · encoding CPU \(w.encodingCPU.map(timing) ?? "unavailable") · encoding wall \(timing(w.encoding)) · GPU commands \(timing(w.gpu)) · overlap \(timing(w.overlap)) · waits \(timing(w.wait))")
                 for note in w.findings { print(note) }
             case "--report":
@@ -34,7 +35,8 @@ struct FrameViewer {
                 }
                 try ReportExport.write(capture, frame: number, names: [:], comparison: comparison, referenceSources: referenceSources, to: URL(fileURLWithPath: args[3]))
                 let gpu = frame.busyNS.map(timing) ?? "not measured"
-                print("Frame \(number) · \(frame.ids.count) records · live GPU union: \(gpu)")
+                let duration = capture.frameRanges[number].map { timing($0.count) } ?? "not measured"
+                print("Frame \(number) · duration: \(duration) · \(frame.ids.count.formatted()) records · live GPU union: \(gpu)")
                 for note in capture.notes + (comparison?.notes ?? []) { print(note) }
             case "--help", "-h": print(help)
             default: ViewerApp.main()
@@ -91,9 +93,9 @@ private struct ViewerApp: App {
                 }
                 Divider()
                 Button("Clear Filters") { study.filters = Filters() }.keyboardShortcut("k", modifiers: [.command, .shift])
-                Button("Trace Inputs") { if let id = study.selected { study.trace(id) } }
+                Button("Trace Inputs") { if let id = study.inspectedID { study.trace(id) } }
                     .keyboardShortcut("t", modifiers: [.command, .shift])
-                    .disabled(!study.links.contains { $0.to == study.selected && $0.kind == .data })
+                    .disabled(!study.links.contains { $0.to == study.inspectedID && $0.kind == .data })
             }
         }
     }
@@ -263,7 +265,7 @@ private struct Viewer: View {
 
     private func sidebar(_ capture: Capture) -> some View {
         let numbers = study.frames(orderedBy: frameOrder, matching: frameQuery, imagesOnly: imagesOnly)
-        let maximum = study.peakBusyNS
+        let maximum = study.peakDurationNS
         let location = FrameLocation(number: study.frame, order: frameOrder, imagesOnly: imagesOnly)
         return VStack(spacing: 0) {
             HStack {
@@ -287,7 +289,7 @@ private struct Viewer: View {
                             if let frame = capture.frames[number] {
                                 Button {
                                     if study.frame != number { study.showFrame(number) }
-                                } label: { frameRow(frame, maximum: maximum) }
+                                } label: { frameRow(frame, duration: capture.frameRanges[number]?.count, maximum: maximum) }
                                     .buttonStyle(.plain).accessibilityAddTraits(study.frame == number ? .isSelected : [])
                                     .contextMenu {
                                         Button("Show Images", systemImage: "photo.stack") {
@@ -330,7 +332,7 @@ private struct Viewer: View {
         }
     }
 
-    private func frameRow(_ frame: Frame, maximum: Int) -> some View {
+    private func frameRow(_ frame: Frame, duration: Int?, maximum: Int) -> some View {
         let number = frame.id
         return VStack(alignment: .leading, spacing: 5) {
             if let url = frame.image ?? study.firstOutput(in: frame.id) {
@@ -344,15 +346,19 @@ private struct Viewer: View {
             HStack {
                 Text(number < 0 ? "Unlabeled" : "Frame \(String(number))").fontWeight(.medium)
                 Spacer()
-                if let ns = frame.busyNS { Text(timing(ns)).font(.caption).monospacedDigit() }
+                if let duration {
+                    Text(timing(duration)).font(.caption).monospacedDigit()
+                        .accessibilityLabel("Frame duration: \(timing(duration))")
+                        .help("\(duration) ns from first to last recorded work, including waits")
+                }
             }
-            if let ns = frame.busyNS, maximum > 0 {
+            if let duration, maximum > 0 {
                 Capsule().fill(.quaternary).overlay {
-                    SpanMark(length: Double(ns) / Double(maximum)).fill(.primary.opacity(0.55))
+                    SpanMark(length: Double(duration) / Double(maximum)).fill(.primary.opacity(0.55))
                 }.frame(height: 3).accessibilityHidden(true)
             }
-            if let count = frame.fields["draws"] {
-                Text(count == "1" ? "1 draw" : "\(count) draws").font(.caption).foregroundStyle(.secondary)
+            if let count = frame.fields["draws"].flatMap(Int.init) {
+                Text(count == 1 ? "1 draw" : "\(count.formatted()) draws").font(.caption).foregroundStyle(.secondary)
             }
         }.padding(8).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             .background(study.frame == number ? Color.accentColor.opacity(0.2) : .clear, in: .rect(cornerRadius: 9))
@@ -387,13 +393,21 @@ private struct Viewer: View {
     }
 
     @ViewBuilder private func inspector(_ capture: Capture) -> some View {
-        if let id = study.selected, capture.passes.indices.contains(id) {
+        if let id = study.inspectedID, capture.passes.indices.contains(id) {
             let difference = study.difference
             let old = difference?.referenceID.flatMap { study.reference?.passes[$0] }
             PassInspector(capture: capture, pass: capture.passes[id], links: study.links,
+                          interval: study.inspectingTracks ? study.focusedInterval : nil,
                           reference: old, difference: difference,
                           name: Binding(get: { study.names[id] ?? "" }, set: { study.names[id] = $0.isEmpty ? nil : $0 }),
                           allocation: $study.filters.allocation, select: study.select, trace: study.trace)
+        } else if study.inspectingTracks {
+            if let interval = study.focusedInterval {
+                ScrollView { IntervalDetails(selection: interval).padding(14) }
+            } else {
+                ContentUnavailableView("Select an Interval", systemImage: "chart.bar.xaxis",
+                                       description: Text("Choose a block in Tracks to see its timing and recorded details."))
+            }
         } else {
             ContentUnavailableView("Select Work", systemImage: "sidebar.trailing",
                                    description: Text("Select a pass or command buffer to see its evidence."))
@@ -403,19 +417,21 @@ private struct Viewer: View {
     private func controls(_ capture: Capture) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 10) {
-                Picker("Layer", selection: Binding(get: { study.layer }, set: study.switchLayer)) {
-                    ForEach(study.layers, id: \.self) { layer in Text(layer.rawValue).tag(layer) }
-                }.labelsHidden().fixedSize().help("Choose guest operations, physical Metal commands or runtime buffers")
+                if study.layers.count > 1 {
+                    Picker("Layer", selection: Binding(get: { study.layer }, set: study.switchLayer)) {
+                        ForEach(study.layers, id: \.self) { layer in Text(layer.rawValue).tag(layer) }
+                    }.labelsHidden().fixedSize().help("Choose guest operations, physical Metal commands or runtime buffers")
+                } else {
+                    Text(study.layer.rawValue).foregroundStyle(.secondary)
+                }
                 if study.workspace == .map && study.layer != .runtime {
                     Picker("Detail", selection: $study.filters.detail) {
                         ForEach(Detail.allCases, id: \.self) { level in Text(level.rawValue.capitalized).tag(level) }
                     }.labelsHidden().fixedSize().help("Group work by scene, pass or command")
                 }
                 Spacer()
-                if study.workspace == .images {
-                    Text("\(study.projection.pictures.count) images").foregroundStyle(.secondary).font(.callout).monospacedDigit()
-                } else {
-                    Text("\(study.projection.visible.count) items").foregroundStyle(.secondary).font(.callout).monospacedDigit()
+                if study.workspace != .images {
+                    Text(study.projection.visible.count == 1 ? "1 item" : "\(study.projection.visible.count.formatted()) items").foregroundStyle(.secondary).font(.callout).monospacedDigit()
                 }
                 Menu("Filter", systemImage: "line.3.horizontal.decrease") { filters(capture) }
                     .labelStyle(.iconOnly).fixedSize().help("Filter work and connections")
@@ -495,20 +511,27 @@ private struct Changes: View {
                     Button("Choose…") { study.choose(reference: true) }
                 }.padding([.horizontal, .top])
                 if let comparison = study.comparison {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(comparison.notes, id: \.self) { note in Text(note).font(.callout).foregroundStyle(.secondary) }
-                    }.padding(.horizontal)
-                    List(Array(comparison.differences.enumerated()), id: \.offset) { _, item in
-                        Button {
-                            if let id = item.id { study.select(id); study.workspace = .changes }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(item.label).fontWeight(.medium)
-                                Text(item.changes.joined(separator: "\n")).foregroundStyle(.secondary).font(.callout)
-                            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()).padding(.vertical, 4)
-                        }.buttonStyle(.plain).disabled(item.id == nil)
-                    }.overlay {
-                        if comparison.differences.isEmpty { ContentUnavailableView("No Recorded Differences", systemImage: "equal.circle") }
+                    List {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Reference → Selected frame").font(.subheadline.weight(.medium))
+                            ForEach(comparison.notes, id: \.self) { note in Text(note).font(.callout).foregroundStyle(.secondary) }
+                            if !comparison.overlappingWork.isEmpty {
+                                DisclosureGroup("Including overlapping frames") {
+                                    ForEach(comparison.overlappingWork, id: \.self) { note in Text(note).font(.callout).foregroundStyle(.secondary) }
+                                }
+                            }
+                        }
+                        ForEach(Array(comparison.differences.enumerated()), id: \.offset) { _, item in
+                            Button {
+                                if let id = item.id { study.select(id); study.workspace = .changes }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(item.label).fontWeight(.medium)
+                                    Text(item.changes.joined(separator: "\n")).foregroundStyle(.secondary).font(.callout)
+                                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()).padding(.vertical, 4)
+                            }.buttonStyle(.plain).disabled(item.id == nil)
+                        }
+                        if comparison.differences.isEmpty { ContentUnavailableView("No Pass Differences", systemImage: "equal.circle") }
                     }
                 } else {
                     ContentUnavailableView("Select a Reference Frame", systemImage: "number",
@@ -547,13 +570,13 @@ private struct FrameImages: View {
 
     private func choose(_ picture: CapturedPicture) {
         picked = picture
-        study.select(picture.pass)
+        study.selected = picture.pass
     }
 
     private func title(_ picture: CapturedPicture) -> String {
         let pass = capture.passes[picture.pass]
         if pass.kind == "present" && pass.fields["frame_image"] != nil { return "Composed frame" }
-        let scope = pass.fields["image_run_draws"].map { " · " + $0 + " draws" } ?? ""
+        let scope = pass.fields["image_run_draws"].flatMap(Int.init).map { $0 == 1 ? " · 1 draw" : " · \($0.formatted()) draws" } ?? ""
         return (study.names[picture.pass] ?? pass.label) + scope + " · " + picture.role
     }
 
@@ -564,11 +587,13 @@ private struct FrameImages: View {
                 HStack {
                     Text(title(picture)).font(.headline).lineLimit(1).help(title(picture))
                     Spacer()
-                    Button("Previous Image", systemImage: "chevron.left") { choose(pictures[index - 1]) }
-                        .disabled(index == 0).keyboardShortcut(.leftArrow, modifiers: [.command, .option])
-                    Text("\(index + 1) of \(pictures.count)").monospacedDigit().foregroundStyle(.secondary)
-                    Button("Next Image", systemImage: "chevron.right") { choose(pictures[index + 1]) }
-                        .disabled(index + 1 == pictures.count).keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                    if pictures.count > 1 {
+                        Button("Previous Image", systemImage: "chevron.left") { choose(pictures[index - 1]) }
+                            .disabled(index == 0).keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+                        Text("\(index + 1) of \(pictures.count)").monospacedDigit().foregroundStyle(.secondary)
+                        Button("Next Image", systemImage: "chevron.right") { choose(pictures[index + 1]) }
+                            .disabled(index + 1 == pictures.count).keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                    }
                     Button("Inspect Pixels", systemImage: "arrow.up.left.and.arrow.down.right") { inspection = picture }
                         .help("Inspect the recorded image at full resolution")
                 }.padding().labelStyle(.iconOnly)
@@ -576,24 +601,27 @@ private struct FrameImages: View {
                     CaptureImage(url: picture.url, maxPixels: 3200).id(picture.url)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(.black, in: .rect(cornerRadius: 10)).clipShape(.rect(cornerRadius: 10))
-                }.buttonStyle(.plain).padding(.horizontal).accessibilityLabel("Inspect " + title(picture))
-                ScrollViewReader { reader in
-                    ScrollView(.horizontal) {
-                        LazyHStack(spacing: 12) {
-                            ForEach(pictures) { item in
-                                let active = picture == item
-                                Button { choose(item) } label: {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        CaptureImage(url: item.url, maxPixels: 300).frame(width: 142, height: 80)
-                                            .background(.black).clipShape(.rect(cornerRadius: 7))
-                                            .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(active ? Color.accentColor : Color.clear, lineWidth: 3) }
-                                        Text(title(item)).font(.callout).lineLimit(1).truncationMode(.middle)
-                                    }.frame(width: 142, alignment: .leading)
-                                }.buttonStyle(.plain).help(title(item)).accessibilityAddTraits(active ? .isSelected : [])
-                            }
-                        }.padding(.horizontal)
-                    }.frame(height: 136)
-                    .onChange(of: picture, initial: true) { reader.scrollTo(picture, anchor: .center) }
+                }.buttonStyle(.plain).padding(.horizontal).padding(.bottom, pictures.count == 1 ? 16 : 0)
+                    .accessibilityLabel("Inspect " + title(picture))
+                if pictures.count > 1 {
+                    ScrollViewReader { reader in
+                        ScrollView(.horizontal) {
+                            LazyHStack(spacing: 12) {
+                                ForEach(pictures) { item in
+                                    let active = picture == item
+                                    Button { choose(item) } label: {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            CaptureImage(url: item.url, maxPixels: 300).frame(width: 142, height: 80)
+                                                .background(.black).clipShape(.rect(cornerRadius: 7))
+                                                .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(active ? Color.accentColor : Color.clear, lineWidth: 3) }
+                                            Text(title(item)).font(.callout).lineLimit(1).truncationMode(.middle)
+                                        }.frame(width: 142, alignment: .leading)
+                                    }.buttonStyle(.plain).help(title(item)).accessibilityAddTraits(active ? .isSelected : [])
+                                }
+                            }.padding(.horizontal)
+                        }.frame(height: 136)
+                        .onChange(of: picture, initial: true) { reader.scrollTo(picture, anchor: .center) }
+                    }
                 }
             }
             .onChange(of: pictures, initial: true) {

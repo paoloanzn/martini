@@ -11,6 +11,28 @@ struct Difference: Codable, Sendable {
 struct Comparison: Codable, Sendable {
     var differences: [Difference] = []
     var notes: [String] = []
+    var overlappingWork: [String] = []
+
+    static func change(from before: Int, to after: Int) -> String {
+        let scale = TimeScale(max(before, after))
+        let delta = after - before
+        let resolution = [before, after, abs(delta)].filter { $0 > 0 }.min()
+        let pair = scale.text(before, resolution: resolution) + " → " + scale.text(after, resolution: resolution)
+        guard delta != 0 else { return pair }
+        let signed = (delta > 0 ? "+" : "") + scale.text(delta, resolution: resolution)
+        return pair + " (" + signed + ")"
+    }
+
+    private static func countChange(_ before: String?, _ after: String?, pixels: Bool = false) -> String {
+        let unit = pixels ? " px" : ""
+        func value(_ raw: String?) -> String {
+            guard let raw else { return "unavailable" }
+            return (pixels ? raw : Int(raw)?.formatted() ?? raw) + unit
+        }
+        let pair = value(before) + " → " + value(after)
+        guard let a = before.flatMap(Int.init), let b = after.flatMap(Int.init), a >= 0, b >= 0 else { return pair }
+        return pair + " (" + (b - a).formatted(.number.sign(strategy: .always())) + unit + ")"
+    }
 
     private struct Role: Hashable {
         let layer: Layer
@@ -59,27 +81,31 @@ struct Comparison: Codable, Sendable {
                 }
             }
         }
-        report.notes.append("\(pairs.count) unique matches · \(ids.count - pairs.count) unmatched here · \(unmatched.count) unmatched in reference. Repeated roles may be ambiguous.")
-        if let a = current.busyNS, let b = baseline.busyNS {
-            report.notes.append("Live buffer union: \(timing(b)) → \(timing(a)).")
+        let after = ProfileWindow(candidate, frame: frame, scope: .frame)
+        let before = ProfileWindow(reference, frame: referenceFrame, scope: .frame)
+        if !before.anchors.isEmpty && !after.anchors.isEmpty {
+            report.notes.append("Frame duration: \(change(from: before.duration, to: after.duration)).")
         }
-        for key in ["thread_cpu", "encoding", "wait"] {
-            if let a = current.stages[key], let b = baseline.stages[key] {
-                let names = ["thread_cpu": "Encoding thread CPU", "encoding": "Encoding wall sum", "wait": "Recorded wait sum"]
-                report.notes.append("\(names[key]!): \(timing(b)) → \(timing(a)).")
+        func timingNotes(_ old: [String: Int], _ new: [String: Int]) -> [String] {
+            old.keys.sorted().compactMap { key in
+                guard let a = old[key], let b = new[key] else { return nil }
+                return "\(key): \(change(from: a, to: b))."
             }
         }
-        let after = ProfileWindow(candidate, frame: frame, count: 1)
-        let before = ProfileWindow(reference, frame: referenceFrame, count: 1)
-        if min(after.gpu, before.gpu, after.encoding, before.encoding) > 0 {
-            report.notes.append("Encoding and GPU overlap: \(timing(before.overlap)) → \(timing(after.overlap)).")
+        if let a = after.encodingCPU, let b = before.encodingCPU {
+            report.notes.append("Encoding CPU: \(change(from: b, to: a)).")
         }
-        if let old = before.gaps.first, let new = after.gaps.first {
-            report.notes.append("Longest recorded GPU gap: \(timing(before.spans[old].length)) → \(timing(after.spans[new].length)).")
+        let oldFrame = before.wallTimes, newFrame = after.wallTimes
+        report.notes += timingNotes(oldFrame, newFrame)
+        let oldWindow = ProfileWindow(reference, frame: referenceFrame, scope: .window(1)).wallTimes
+        let newWindow = ProfileWindow(candidate, frame: frame, scope: .window(1)).wallTimes
+        if oldWindow != oldFrame || newWindow != newFrame {
+            report.overlappingWork = timingNotes(oldWindow, newWindow)
         }
+        report.notes.append("\(pairs.count.formatted()) unique matches · \((ids.count - pairs.count).formatted()) unmatched here · \(unmatched.count.formatted()) unmatched in reference. Repeated roles may be ambiguous.")
         if before.incomplete || after.incomplete { report.notes.append("Incomplete timing coverage. Missing events can change the comparison.") }
         if current.fields["draws"] != baseline.fields["draws"] {
-            report.notes.append("Submitted draws: \(baseline.fields["draws"] ?? "unavailable") → \(current.fields["draws"] ?? "unavailable").")
+            report.notes.append("Submitted draws: " + countChange(baseline.fields["draws"], current.fields["draws"]) + ".")
         }
         var firstImage: String?
         for id in ids {
@@ -97,7 +123,8 @@ struct Comparison: Codable, Sendable {
             }
             if signature(old) != signature(pass) { changes.append("Binding layout, formats, ranges or attachment actions changed") }
             for key in ["width", "height", "draws", "dispatches", "pipeline_changes"] where pass.fields[key] != old.fields[key] {
-                changes.append("\(key): \(old.fields[key] ?? "—") → \(pass.fields[key] ?? "—")")
+                let label = key.replacingOccurrences(of: "_", with: " ").capitalized
+                changes.append(label + ": " + countChange(old.fields[key], pass.fields[key], pixels: key == "width" || key == "height"))
             }
             let lhs = pictures(old), rhs = pictures(pass)
             if lhs.keys.sorted() != rhs.keys.sorted() { changes.append("Preview availability changed") }
@@ -109,7 +136,7 @@ struct Comparison: Codable, Sendable {
                 }
             }
             if let a = old.gpuNS, let b = pass.gpuNS, a != b, old.source == pass.source {
-                changes.append("GPU: \(timing(a)) → \(timing(b)) · \(pass.source ?? "unspecified")")
+                changes.append("GPU: \(change(from: a, to: b)) · \(pass.source ?? "unspecified")")
             }
             if !changes.isEmpty { report.differences.append(Difference(id: id, referenceID: match, changes: changes, label: pass.label)) }
         }

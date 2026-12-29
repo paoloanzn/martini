@@ -81,9 +81,14 @@ struct TraceSpan: Sendable {
     var amount: Int?
     var stack: [String] = []
     var length: Int { end - start }
+    var startup: Bool { title == "loading" || title == "startup" || title == "first_frame" }
     var name: String {
         switch title {
         case "guest_cpu": return "Guest CPU"
+        case "metal_bytes": return "Metal memory"
+        case "process_bytes": return "Process memory"
+        case "pending_bytes": return "Pending bytes"
+        case "uploaded_bytes": return "Uploaded bytes"
         case "missing_gpu": return "Missing GPU samples"
         case "cache_hits": return "Reused slots"
         case "cache_misses": return "Rescanned slots"
@@ -98,6 +103,7 @@ struct TraceSpan: Sendable {
 
 struct Capture: Sendable {
     var spans: [TraceSpan] = []
+    var frameRanges: [Int: Range<Int>] = [:]
     var overhead: Fields = [:]
     var missingGPU = 0
     var url: URL
@@ -543,10 +549,10 @@ struct CaptureReader {
         if passIDs.isEmpty {
             result.notes.append("Command buffers only. Open a folder with graph.jsonl or metal.jsonl to investigate individual passes and resources.")
         }
-        if result.missingGPU > 0 { result.notes.append("\(result.missingGPU) GPU measurements unavailable. Command-level timing may still be present.") }
+        if result.missingGPU > 0 { result.notes.append("\(result.missingGPU.formatted()) GPU measurements unavailable. Command-level timing may still be present.") }
         if guestCapture && !guestEnded { result.notes.append("Guest sidecar has no end record. More work may be missing.") }
         if sawRuntime && !runtimeEnded { result.notes.append("Telemetry has no end record. This capture may be incomplete.") }
-        for key in ignored.keys.sorted() { result.notes.append("Skipped \(ignored[key]!) \(key) records.") }
+        for key in ignored.keys.sorted() { result.notes.append("Skipped \(ignored[key]!.formatted()) \(key) records.") }
         result.finalImage = image("final.ppm") ?? image("final.png")
         for number in Array(result.frames.keys) {
             let ids = result.frames[number]!.ids
@@ -578,12 +584,18 @@ struct CaptureReader {
                     start: start, end: end, command: pass.command, pass: pass.id, cpu: pass.fields["cpu_ns"].flatMap(Int.init)))
             }
         }
-        for i in result.spans.indices where result.spans[i].pass == nil {
-            if let key = result.spans[i].command {
-                let frame = result.spans[i].frame
-                result.spans[i].pass = commands[CommandKey(frame: frame, sequence: key)]
+        // The sidebar and timeline share one elapsed range per frame. Background
+        // samples can overlap that range but must not extend it.
+        for i in result.spans.indices {
+            let span = result.spans[i]
+            if span.pass == nil, let key = span.command {
+                result.spans[i].pass = commands[CommandKey(frame: span.frame, sequence: key)]
             }
+            guard span.track != .memory, span.track != .guest, !span.startup else { continue }
+            let bounds = result.frameRanges[span.frame] ?? span.start..<span.end
+            result.frameRanges[span.frame] = min(bounds.lowerBound, span.start)..<max(bounds.upperBound, span.end)
         }
+        result.frameRanges = result.frameRanges.filter { !$0.value.isEmpty }
         result.spans.sort { $0.start == $1.start ? $0.end > $1.end : $0.start < $1.start }
         ResourceFlow.analyze(&result)
         return result
@@ -620,6 +632,17 @@ struct ProfileWindow: Sendable {
     var ranking: [Int] = []
     var samples: [[String]] = []
 
+    // Keep comparisons and human-readable reports on the same clocks as Tracks.
+    var wallTimes: [String: Int] {
+        var times: [String: Int] = [:]
+        if encoding > 0 { times["Encoding wall time"] = encoding }
+        if gpu > 0 { times["GPU commands"] = gpu }
+        if encoding > 0 && gpu > 0 { times["Encoding and GPU overlap"] = overlap }
+        if wait > 0 { times["Waits"] = wait }
+        if let longest = gaps.first { times["Longest recorded GPU gap"] = spans[longest].length }
+        return times
+    }
+
     private static func union(_ spans: [TraceSpan], _ bounds: Range<Int>) -> [Range<Int>] {
         var out: [Range<Int>] = []
         for span in spans {
@@ -632,23 +655,40 @@ struct ProfileWindow: Sendable {
         return out
     }
 
+    enum Scope: Hashable, Sendable {
+        case frame
+        case window(Int)
+    }
+
+    // JSONL window metrics and --profile measure elapsed time, including other
+    // work in flight even when just one frame defines the window.
     init(_ capture: Capture, frame: Int, count: Int) {
+        self.init(capture, frame: frame, scope: .window(count))
+    }
+
+    init(_ capture: Capture, frame: Int, scope: Scope) {
         incomplete = capture.missingGPU > 0 || capture.notes.contains { $0.contains("dropped") || $0.contains("incomplete") }
-        guard count > 0 else { return }
-        let frames = capture.frames.keys.filter { $0 >= frame && capture.frames[$0]?.ids.isEmpty == false }.sorted().prefix(count)
-        let selected = Set(frames)
-        var first: [Int: Int] = [:]
-        for s in capture.spans where selected.contains(s.frame) && s.track != .memory && s.track != .guest && !["loading", "startup", "first_frame"].contains(s.title) {
-            first[s.frame] = min(first[s.frame] ?? s.start, s.start)
-            end = max(end, s.end)
+        let selected: Set<Int>
+        switch scope {
+        case .frame:
+            selected = [frame]
+        case .window(let count):
+            guard count > 0 else { return }
+            selected = Set(capture.frames.keys.filter { $0 >= frame && capture.frames[$0]?.ids.isEmpty == false }.sorted().prefix(count))
         }
-        anchors = first.map { Anchor(frame: $0.key, time: $0.value) }.sorted { $0.time < $1.time }
+        for number in selected {
+            guard let bounds = capture.frameRanges[number] else { continue }
+            anchors.append(Anchor(frame: number, time: bounds.lowerBound))
+            end = max(end, bounds.upperBound)
+        }
+        anchors.sort { $0.time < $1.time }
         guard let origin = anchors.first?.time, end > origin else { return }
         begin = origin
         let bounds = begin..<end
         for span in capture.spans {
             if span.start >= end { break }
-            if (span.end > begin || (span.length == 0 && span.start >= begin)) && !["loading", "startup", "first_frame"].contains(span.title) {
+            if scope == .frame && span.frame != frame { continue }
+            if (span.end > begin || (span.length == 0 && span.start >= begin)) && !span.startup {
                 if span.track == .guest { guestThreads.insert(span.thread) }
                 spans.append(span)
                 if !span.stack.isEmpty { samples.append(span.stack) }
@@ -673,8 +713,7 @@ struct ProfileWindow: Sendable {
             overlap += max(0, min(work[i].upperBound, cpu[j].upperBound) - max(work[i].lowerBound, cpu[j].lowerBound))
             if work[i].upperBound < cpu[j].upperBound { i += 1 } else { j += 1 }
         }
-        // Include neighboring frames and all queues. Only internal gaps are
-        // bounded by evidence at both ends. Never infer why a core was idle.
+        // Gaps are relative to the visible commands, not device idle time.
         for (a, b) in zip(work, work.dropFirst()) {
             let hole = a.upperBound..<b.lowerBound
             let title = queued.contains { $0.overlaps(hole) } ? "Submitted work pending" :
@@ -684,7 +723,8 @@ struct ProfileWindow: Sendable {
         }
         gaps.sort { spans[$0].length > spans[$1].length }
         if let n = gaps.first {
-            findings.append("Largest gap in recorded GPU work: \(timing(spans[n].length)). \(spans[n].title). This does not prove device idleness.")
+            let context = scope == .frame ? "this frame’s GPU work" : "recorded GPU work"
+            findings.append("Largest gap in \(context): \(timing(spans[n].length)). \(spans[n].title). This does not prove device idleness.")
         }
         if let pause = spans.filter(\.waiting).max(by: { $0.length < $1.length }) {
             findings.append("Longest recorded wait: \(pause.name), \(timing(pause.length)). Check its overlap with other threads before changing synchronization.")
@@ -705,7 +745,7 @@ struct ProfileWindow: Sendable {
         if scans.count > 1 {
             let hits = spans.filter { $0.title == "cache_hits" }.reduce(0) { $0 &+ ($1.amount ?? 0) }
             let total = scans.reduce(0) { $0 &+ ($1.amount ?? 0) }
-            findings.append("\(scans.count) descriptor scans · \(hits.formatted()) reused slots of \(total.formatted()). Reuse measures validation work, not permission to skip it.")
+            findings.append("\(scans.count.formatted()) descriptor scans · \(hits.formatted()) reused slots of \(total.formatted()). Reuse measures validation work, not permission to skip it.")
         }
         if encoding > 0 && gpu > 0 && overlap < min(encoding, gpu) / 3 {
             findings.append("Limited encoding and GPU overlap. Check dependencies between adjacent commands for work that could start earlier.")

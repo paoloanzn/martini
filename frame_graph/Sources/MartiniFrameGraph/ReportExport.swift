@@ -32,6 +32,8 @@ enum ReportExport {
         var crossFrameLinks = 0
         var timeline: [String: Int] = [:]
         var observations: [String] = []
+        var frameStartNS: Int?
+        var overlappingWork: [String: Int]?
     }
 
     private struct Provenance: Encodable {
@@ -68,6 +70,11 @@ enum ReportExport {
         case "jsonl": html = false
         default: throw CaptureError("Choose a .html or .jsonl report destination.")
         }
+        let output = try data(capture, frame: frame, names: names, comparison: comparison, html: html)
+        try output.write(to: url, options: .atomic)
+    }
+
+    static func data(_ capture: Capture, frame: Int, names: [Int: String], comparison: Comparison?, html: Bool) throws -> Data {
         guard let selected = capture.frames[frame] else { throw CaptureError("Frame \(frame) is unavailable.") }
         let ids = Set(selected.ids)
         let links = capture.links.filter { ids.contains($0.from) || ids.contains($0.to) }
@@ -78,14 +85,26 @@ enum ReportExport {
                                 finalImage: capture.finalImage, frame: selected)
         var summary = Summary(frame: frame, passes: selected.ids.count, busyNS: selected.busyNS,
                               differences: changes?.differences.count)
-        let window = ProfileWindow(capture, frame: frame, count: 1)
+        // Preserve the analysis schema's wall-clock window for JSONL consumers.
+        let window = ProfileWindow(capture, frame: frame, scope: html ? .frame : .window(1))
         if !window.anchors.isEmpty {
-            summary.timeline["Window (ns)"] = window.duration
             summary.timeline["Encoding CPU (ns)"] = window.encodingCPU
-            if window.encoding > 0 { summary.timeline["Encoding wall union (ns)"] = window.encoding }
-            if window.gpu > 0 { summary.timeline["GPU command union in window (ns)"] = window.gpu }
-            if window.encoding > 0 && window.gpu > 0 { summary.timeline["Overlap (ns)"] = window.overlap }
-            if let longest = window.gaps.first { summary.timeline["Largest GPU gap (ns)"] = window.spans[longest].length }
+            if html {
+                summary.frameStartNS = window.begin
+                summary.timeline["Frame duration (ns)"] = window.duration
+                let selected = window.wallTimes
+                for (key, value) in selected { summary.timeline[key + " (ns)"] = value }
+                let all = ProfileWindow(capture, frame: frame, scope: .window(1)).wallTimes
+                if all != selected {
+                    summary.overlappingWork = Dictionary(uniqueKeysWithValues: all.map { ($0.key + " (ns)", $0.value) })
+                }
+            } else {
+                summary.timeline["Window (ns)"] = window.duration
+                if window.encoding > 0 { summary.timeline["Encoding wall union (ns)"] = window.encoding }
+                if window.gpu > 0 { summary.timeline["GPU command union in window (ns)"] = window.gpu }
+                if window.encoding > 0 && window.gpu > 0 { summary.timeline["Overlap (ns)"] = window.overlap }
+                if let longest = window.gaps.first { summary.timeline["Largest GPU gap (ns)"] = window.spans[longest].length }
+            }
             summary.observations = window.findings.filter { !capture.notes.contains($0) }
         }
         var boundary = Set<Int>()
@@ -155,7 +174,7 @@ enum ReportExport {
             output.append(contentsOf: viewer(nonce).utf8)
         }
         try Task.checkCancellation()
-        try output.write(to: url, options: .atomic)
+        return output
     }
 
     private struct Thumbnail: Encodable {
@@ -299,7 +318,23 @@ enum ReportExport {
         const frameName = id => id < 0 ? 'Unassigned frame' : 'Frame '+id;
         const identity = p => `${p.layer} · #${p.id}`;
         const version = r => r.version == null ? '' : ` · v${r.version}`;
-        const time = ns => ns >= 1e6 ? (ns/1e6).toFixed(2)+' ms' : ns >= 1e3 ? (ns/1e3).toFixed(1)+' µs' : ns+' ns';
+        const number = new Intl.NumberFormat(undefined,{maximumFractionDigits:3});
+        const size = new Intl.NumberFormat(undefined,{maximumFractionDigits:2});
+        function time(ns) {
+          const n = Math.abs(ns);
+          if (n >= 1e9) return number.format(ns/1e9)+' s';
+          if (n >= 1e6) return number.format(ns/1e6)+' ms';
+          if (n >= 1e3) return number.format(ns/1e3)+' µs';
+          return ns+' ns';
+        }
+        function storage(bytes) {
+          let n = Number(bytes);
+          for (const unit of ['B','KiB','MiB','GiB','TiB','PiB','EiB']) {
+            if (n < 1024) return size.format(n)+' '+unit;
+            n /= 1024;
+          }
+          return bytes+' B';
+        }
         function add(parent, tag, text, style) {
           const el = document.createElement(tag);
           if (text != null) el.textContent = text;
@@ -311,7 +346,24 @@ enum ReportExport {
           const entries = Object.entries(fields).filter(([,v]) => v != null);
           if (!entries.length) return;
           const list = add(parent,'dl');
-          for (const [k,v] of entries) { add(list,'dt',k); add(list,'dd',v); }
+          for (const [k,v] of entries) {
+            let key = k, value = v, exact;
+            if (k.endsWith(' (ns)')) {
+              key = k.slice(0,-5); value = time(v); exact = v+' ns';
+            } else if (/^\d+$/.test(v)) {
+              if (k.endsWith('_bytes') || ['length','row_pitch'].includes(k)) {
+                value = storage(v); exact = v+' B';
+              } else if (k === 'offset') value = v+' B';
+              else if (k === 'width' || k === 'height') value = v+' px';
+              else if (['draws','dispatches','pipeline_changes','image_run_draws','Cross-frame links'].includes(k)) value = number.format(v);
+              else if (['duration_ns','cpu_ns','thread_cpu_ns','gpu_ns'].includes(k)) {
+                key = k.slice(0,-3); value = time(v); exact = v+' ns';
+              }
+            }
+            add(list,'dt',key);
+            const item = add(list,'dd',value);
+            if (exact) item.title = exact;
+          }
         }
         function picture(parent, url, label) {
           if (!images.has(url)) return;
@@ -343,9 +395,10 @@ enum ReportExport {
         byID('close').onclick = () => sheet.close();
         document.title = byID('title').textContent = `Martini · ${frameName(summary.frame)}`;
         const totals = summary.findings;
-        const count = (n,word,plural=word+'s') => `${n} ${n === 1 ? word : plural}`;
-        byID('counts').textContent = [count(summary.passes,'pass','passes'),count(totals.error,'error'),count(totals.warning,'warning')].join(' · ') +
-          (summary.busyNS == null ? '' : ' · Live GPU busy '+time(summary.busyNS));
+        const count = (n,word,plural=word+'s') => `${number.format(n)} ${n === 1 ? word : plural}`;
+        const duration = summary.timeline['Frame duration (ns)'];
+        byID('counts').textContent = (duration == null ? '' : 'Frame duration '+time(duration)+' · ') +
+          [count(summary.passes,'pass','passes'),count(totals.error,'error'),count(totals.warning,'warning')].join(' · ');
         byID('info').onclick = () => {
           showSheet('Capture details');
           add(content,'p',capture.url);
@@ -354,14 +407,17 @@ enum ReportExport {
           properties(content,capture.fields);
           const frame = section(content,frameName(summary.frame));
           preview(frame,capture.frame.image,'Composed frame output');
-          properties(frame,{'Live GPU busy (ns)':summary.busyNS,'Cross-frame links':summary.crossFrameLinks});
-          properties(frame,capture.frame.fields);
-          properties(frame,capture.frame.stages);
-          if (Object.keys(summary.timeline).length) {
-            const timeline = section(content,'Live timing · including overlapping commands');
-            properties(timeline,summary.timeline);
+          if (duration != null) {
+            const timeline = section(frame,'Selected frame timing');
+            properties(timeline,{'Frame duration (ns)':duration,...summary.timeline});
             for (const note of summary.observations) add(timeline,'p',note);
+            if (summary.overlappingWork) properties(details(timeline,'Including overlapping frames'),summary.overlappingWork);
           }
+          properties(frame,{'Cross-frame links':summary.crossFrameLinks});
+          properties(details(frame,'Recorded frame fields'),capture.frame.fields);
+          const stages = Object.entries(capture.frame.stages);
+          if (stages.length) properties(details(frame,'Recorded stage sums'),
+            Object.fromEntries(stages.map(([k,v]) => [k.replaceAll('_',' ')+' (ns)',v])));
           properties(section(content,'Pass outcomes'),summary.outcomes);
           properties(section(content,'Links'),summary.links);
           properties(section(content,'Findings'),summary.findings);
@@ -369,10 +425,14 @@ enum ReportExport {
         if (comparison) {
           const button = byID('compare');
           button.hidden = false;
-          button.textContent = `Comparison · ${summary.differences}`;
+          button.textContent = `Comparison · ${number.format(summary.differences)}`;
           button.onclick = () => {
-            showSheet('Comparison');
+            showSheet('Comparison · Reference → Selected frame');
             for (const note of comparison.notes) add(content,'p',note);
+            if (comparison.overlappingWork.length) {
+              const overlap = details(content,'Including overlapping frames');
+              for (const note of comparison.overlappingWork) add(overlap,'p',note);
+            }
             for (const d of comparison.differences) {
               const item = add(content,d.id == null ? 'article' : 'button',null,'edge');
               add(item,'strong',d.label);
@@ -389,7 +449,7 @@ enum ReportExport {
         function neighbors(flow, links, input) {
           const col = add(flow,'div');
           const filtered = (links || []).filter(l => !edges.value || l.kind === edges.value);
-          add(col,'h3',(input ? 'Incoming → ' : '→ Outgoing ')+filtered.length);
+          add(col,'h3',(input ? 'Incoming → ' : '→ Outgoing ')+number.format(filtered.length));
           if (!filtered.length) add(col,'small',edges.value ? 'No matching links' : 'No recorded links');
           for (const l of filtered) {
             const other = nodes.get(input ? l.from : l.to);
@@ -436,15 +496,18 @@ enum ReportExport {
             const box = section(detail,diff.referenceID == null ? 'Unmatched' : 'Against reference #'+diff.referenceID);
             for (const line of diff.changes) add(box,'p',line);
           }
+          const live = p.layer === 'Buffers' && summary.frameStartNS != null && p.gpuStart != null;
           properties(section(detail,'Evidence'),{'Original label':p.label,Command:p.command,Queue:p.queue,
-            'Trace path':p.fields.trace_path,'GPU source':p.source,'GPU start (ns)':p.gpuStart,'GPU duration (ns)':p.gpuNS});
+            'Trace path':p.fields.trace_path,'GPU source':p.source,
+            'GPU start in frame (ns)':live ? p.gpuStart-summary.frameStartNS : null,
+            'GPU source time (ns)':live ? null : p.gpuStart,'GPU duration (ns)':p.gpuNS});
           if (Object.keys(p.pipeline).length) properties(section(detail,'Pipeline'),p.pipeline);
           if (p.operations.length) {
-            const commands = section(detail,'Commands · '+p.operations.length);
+            const commands = section(detail,'Commands · '+number.format(p.operations.length));
             for (const command of p.operations) properties(details(commands,command.trace_path || command.kind),command);
           }
           if (p.accesses.length) {
-            const resources = section(detail,'Resource accesses · '+p.accesses.length);
+            const resources = section(detail,'Resource accesses · '+number.format(p.accesses.length));
             for (const a of p.accesses) {
               const card = add(resources,'article');
               add(card,'strong',`${a.mode} · ${a.resource}${version(a)}`);
@@ -475,7 +538,7 @@ enum ReportExport {
         back.onclick = () => select(trail.pop(),false);
         edges.onchange = () => inspect(nodes.get(current));
         const search = byID('search'), layers = byID('layers'), order = byID('order'), list = byID('list');
-        for (const [layer,count] of Object.entries(summary.layers)) layers.add(new Option(`${layer} · ${count}`,layer));
+        for (const [layer,count] of Object.entries(summary.layers)) layers.add(new Option(`${layer} · ${number.format(count)}`,layer));
         const index = new Map();
         for (const p of passes) {
           const levels = p.findings.map(f => capture.severity[f.severity]);
@@ -499,7 +562,7 @@ enum ReportExport {
             (order.value !== 'issues' || p.findings.some(f => f.severity > 0)) &&
             terms.every(t => index.get(p.id).includes(t)));
           if (order.value === 'cost') matches.sort((a,b) => (b.gpuNS ?? -1) - (a.gpuNS ?? -1));
-          byID('matches').textContent = `${matches.length} of ${count(passes.length,'pass','passes')}`;
+          byID('matches').textContent = `${number.format(matches.length)} of ${count(passes.length,'pass','passes')}`;
           const group = document.createDocumentFragment();
           for (const p of matches) group.append(rows.get(p.id));
           list.replaceChildren(group);

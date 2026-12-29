@@ -4,11 +4,38 @@ import SwiftUI
 // without shipping its companion Xcode plug-in.
 typealias ViewState<Value> = SwiftUI.State<Value>
 
-func timing(_ ns: Int) -> String {
-    if ns < 1_000 { return "\(ns) ns" }
-    let scaled = Double(ns) / (ns < 1_000_000 ? 1_000 : 1_000_000)
-    let value = scaled.formatted(.number.precision(.fractionLength(0...3)))
-    return value + (ns < 1_000_000 ? " µs" : " ms")
+// Choose once for related values (a ruler or comparison), independently for durations.
+struct TimeScale {
+    private let divisor: Double
+    private let unit: String
+
+    init(_ ns: Int) {
+        switch ns.magnitude {
+        case 1_000_000_000...: (divisor, unit) = (1e9, "s")
+        case 1_000_000...: (divisor, unit) = (1e6, "ms")
+        case 1_000...: (divisor, unit) = (1e3, "µs")
+        default: (divisor, unit) = (1, "ns")
+        }
+    }
+
+    func text(_ ns: Int, resolution: Int? = nil) -> String {
+        // Preserve small differences even when comparing two long durations.
+        let digits = resolution.map { max(3, Int(ceil(log10(divisor / Double(max(1, $0)))))) } ?? 3
+        let value = (Double(ns) / divisor).formatted(.number.precision(.fractionLength(0...digits)))
+        return value + " " + unit
+    }
+}
+
+func timing(_ ns: Int) -> String { TimeScale(ns).text(ns) }
+
+func storageSize(_ bytes: Int) -> String {
+    guard bytes >= 1024 else { return "\(bytes) B" }
+    var size = Double(bytes)
+    for unit in ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"] {
+        size /= 1024
+        if size < 1024 { return size.formatted(.number.precision(.fractionLength(0...2))) + " " + unit }
+    }
+    return "\(bytes) B"
 }
 
 enum Coloring: String, CaseIterable, Sendable { case type, cost, severity }
@@ -66,16 +93,16 @@ struct Projection: Sendable {
 }
 
 enum FrameOrder: String, CaseIterable, Sendable {
-    case number = "Frame Number", cost = "GPU Time", draws = "Draw Count"
+    case number = "Frame Number", duration = "Frame Duration", draws = "Draw Count"
 }
 
 struct SearchIndex: Sendable {
     var text: [Int: String] = [:]
     var incident: [Int: [Link]] = [:]
     var frames: [Int]
-    var byCost: [Int]
+    var byDuration: [Int]
     var byDraws: [Int]
-    var peakBusyNS: Int
+    var peakDurationNS: Int
     var layers: [Int: [Layer]] = [:]
     var pictures: [Int: [CapturedPicture]] = [:]
     var firstPicture: [Int: Int] = [:]
@@ -84,8 +111,9 @@ struct SearchIndex: Sendable {
         frames = capture.frames.values.filter { !$0.ids.isEmpty }.map(\.id).sorted()
         let counts = capture.frames.mapValues { Int($0.fields["draws"] ?? "") ?? -1 }
         byDraws = frames.sorted { (counts[$0] ?? -1) > (counts[$1] ?? -1) }
-        byCost = frames.sorted { (capture.frames[$0]?.busyNS ?? -1) > (capture.frames[$1]?.busyNS ?? -1) }
-        peakBusyNS = byCost.first.flatMap { capture.frames[$0]?.busyNS } ?? 0
+        let durations = capture.frameRanges.mapValues(\.count)
+        byDuration = frames.sorted { (durations[$0] ?? 0) > (durations[$1] ?? 0) }
+        peakDurationNS = byDuration.first.flatMap { durations[$0] } ?? 0
         for number in frames {
             let available = Set(capture.frames[number]!.ids.map { capture.passes[$0].layer })
             layers[number] = Layer.allCases.filter { available.contains($0) }
@@ -148,7 +176,7 @@ struct Filters: Equatable, Sendable {
                !expanded.contains(output.nodes[last].id) {
                 output.nodes[last].members.append(id)
                 output.nodes[last].title = group.title
-                output.nodes[last].subtitle = "\(output.nodes[last].members.count) operations · \(group.origin)"
+                output.nodes[last].subtitle = "\(output.nodes[last].members.count.formatted()) operations · \(group.origin)"
                 if output.nodes[last].status != pass.status { output.nodes[last].status = "mixed" }
                 if (pass.severity?.rawValue ?? -1) > (output.nodes[last].severity?.rawValue ?? -1) {
                     output.nodes[last].severity = pass.severity
@@ -208,18 +236,31 @@ final class Investigation {
     var referenceFrame: Int?
     var frame = 0
     var layer = Layer.guest
-    var workspace = Workspace.map
+    var workspace = Workspace.map {
+        didSet {
+            if workspace != .costs {
+                timelinePage = .tracks
+                focusedInterval = nil
+            }
+        }
+    }
+    var timelinePage = ProfilerPage.tracks
+    var focusedInterval: TimelineSelection?
+    var inspectingTracks: Bool { workspace == .costs && timelinePage == .tracks }
+    // Following an interval must not navigate away from a multi-frame window
+    // or change the layer and filters of the graph underneath it.
+    var inspectedID: Int? { inspectingTracks ? focusedInterval?.span.pass : selected }
     var coloring = Coloring.type
     var filters = Filters()
     var names: [Int: String] = [:]
     var selected: Int?
     var projection = Projection()
-    var inspector = true
+    var inspector = false
     var activity: String?
     var errorMessage: String?
     private var operation: Task<Void, Never>?
     private var rendering: Task<Projection, Error>?
-    var peakBusyNS: Int { index?.peakBusyNS ?? 0 }
+    var peakDurationNS: Int { index?.peakDurationNS ?? 0 }
     var picturedFrames: Int { index?.firstPicture.count ?? 0 }
     func firstOutput(in number: Int) -> URL? {
         guard let index, let id = index.firstPicture[number] else { return nil }
@@ -229,16 +270,16 @@ final class Investigation {
         guard let index else { return [] }
         let sorted = switch order {
         case .number: index.frames
-        case .cost: index.byCost
+        case .duration: index.byDuration
         case .draws: index.byDraws
         }
         let visible = imagesOnly ? sorted.filter { index.firstPicture[$0] != nil } : sorted
         return query.isEmpty ? visible : visible.filter { String($0).contains(query) }
     }
     var layers: [Layer] { index?.layers[frame] ?? [] }
-    var links: [Link] { selected.flatMap { index?.incident[$0] } ?? [] }
+    var links: [Link] { inspectedID.flatMap { index?.incident[$0] } ?? [] }
     var current: Frame? { capture?.frames[frame] }
-    var difference: Difference? { comparison?.differences.first { $0.id == selected } }
+    var difference: Difference? { comparison?.differences.first { $0.id == inspectedID } }
 
     func start<T: Sendable>(_ title: String, work: @escaping @Sendable () throws -> T,
                             finish: @escaping @MainActor (T) -> Void) {
@@ -275,6 +316,8 @@ final class Investigation {
             rendering?.cancel()
             projection = Projection()
             selected = nil
+            inspector = false
+            timelinePage = .tracks
             generation += 1
             self.index = index
             self.capture = capture
@@ -296,6 +339,7 @@ final class Investigation {
         guard let available = index?.layers[number], let first = available.first else { return }
         if frame != number { projection = Projection() }
         frame = number
+        focusedInterval = nil
         layer = first
         comparison = nil
         filters = Filters()
@@ -334,6 +378,7 @@ final class Investigation {
         if frame != pass.frame && filters.ancestors?.contains(id) != true { showFrame(pass.frame) }
         if layer != pass.layer { switchLayer(pass.layer) }
         if projection.memberToNode[id] == nil { filters = Filters() }
+        if inspectingTracks { timelinePage = .costs }
         selected = id
         inspector = true
     }
@@ -460,7 +505,7 @@ struct CostTimeline: View {
                         if let source = pass.source, let scale = scales[source], let ns = pass.gpuNS {
                             interval(pass, ns, scale)
                                 .help(source + (pass.gpuStart == nil ? " · Duration only" : " · Shared time axis"))
-                            Text(timing(ns)).monospacedDigit().frame(minWidth: 80, alignment: .trailing)
+                            Text(timing(ns)).monospacedDigit().frame(minWidth: 80, alignment: .trailing).help("\(ns) ns")
                         } else {
                             Spacer()
                             Text("Not measured").foregroundStyle(.secondary)
@@ -511,21 +556,21 @@ struct CostTimeline: View {
     }
 }
 
-private enum ProfilerPage: String, CaseIterable {
+enum ProfilerPage: String, CaseIterable {
     case tracks = "Tracks", findings = "Insights", stacks = "Stacks", costs = "Passes"
 }
 
 /// The toolbar changes the period, never the meaning of the underlying clocks.
 struct ProcessorTimeline<Costs: View>: View {
-    let study: Investigation
+    @Bindable var study: Investigation
     let capture: Capture
     @ViewBuilder let costs: () -> Costs
-    @ViewState private var page: ProfilerPage = .tracks
-    @ViewState private var count = 3
+    @ViewState private var scope = ProfileWindow.Scope.frame
     @ViewState private var window: ProfileWindow?
     @ViewState private var focus: Int?
     @ViewState private var path = false
-    @ViewState private var scope = false
+    @ViewState private var allTracks = false
+    @ViewState private var detailsShown = false
     @ViewState private var scale = 1.0
     @ViewState private var offset = 0.0
     @Environment(\.accessibilityReduceTransparency) private var opaque
@@ -538,50 +583,76 @@ struct ProcessorTimeline<Costs: View>: View {
                     analysisPicker.pickerStyle(.menu).labelsHidden()
                 }
                 Spacer(minLength: 4)
-                if page != .costs {
-                    Menu {
-                        Picker("Frames starting here", selection: $count) {
-                            ForEach([1, 3, 5, 10], id: \.self) { Text($0 == 1 ? "This frame" : "Up to \($0) frames").tag($0) }
+                if study.timelinePage != .costs {
+                    Picker("Frame Range", selection: $scope) {
+                        Text("This Frame").tag(ProfileWindow.Scope.frame)
+                        Text("With Overlap").tag(ProfileWindow.Scope.window(1))
+                        Divider()
+                        ForEach([3, 5, 10], id: \.self) { count in
+                            Text("Up to \(count) Frames").tag(ProfileWindow.Scope.window(count))
                         }
-                    } label: { Label("Frame range: \(count)", systemImage: "rectangle.stack") }
-                    .menuStyle(.borderlessButton).fixedSize().labelStyle(.iconOnly).help("Frames starting at the selection (up to \(count))")
-                    Button("Capture Details", systemImage: window?.incomplete == true ? "exclamationmark.triangle.fill" : "info.circle") { scope.toggle() }
+                    }.pickerStyle(.menu).labelsHidden().fixedSize()
+                        .help("Isolate the selected frame or include overlapping work in a window starting here")
+                    Button("Capture Details", systemImage: window?.incomplete == true ? "exclamationmark.triangle.fill" : "info.circle") { detailsShown.toggle() }
                         .buttonStyle(.borderless).labelStyle(.iconOnly).foregroundStyle(window?.incomplete == true ? Color.orange : Color.accentColor)
                         .help(window?.incomplete == true ? "Timing coverage is incomplete. See details." : "Clock sources, missing data and recording cost")
-                        .popover(isPresented: $scope) { about }
+                        .popover(isPresented: $detailsShown) { about }
                 }
             }.padding(.horizontal, 12).padding(.vertical, 9)
             Divider()
-            if page == .costs { costs() }
+            if study.timelinePage == .costs { costs() }
             else if let window {
                 if window.anchors.isEmpty {
                     ContentUnavailableView {
                         Label("No Live Intervals", systemImage: "waveform.path.ecg")
                     } description: { Text("Open a capture with runtime telemetry, or inspect recorded pass costs.") }
-                    actions: { Button("Show Passes") { page = .costs } }
+                    actions: { Button("Show Passes") { study.timelinePage = .costs } }
                 } else {
-                    summary(window)
-                    Divider()
-                    switch page {
-                    case .tracks: tracks(window)
-                    case .findings: insights(window)
+                    switch study.timelinePage {
+                    case .tracks:
+                        let overview = window.overview
+                        HStack {
+                            summary(window)
+                            if overview.lanes.count < window.lanes.count {
+                                Button(allTracks ? "Show Fewer Tracks" : "Show All \(window.lanes.count) Tracks") {
+                                    allTracks.toggle()
+                                    if !allTracks {
+                                        path = false
+                                        if let focus, !overview.containsTrack(for: focus) { self.focus = nil }
+                                    }
+                                }.buttonStyle(.link).fixedSize().padding(.trailing, 14)
+                            }
+                        }.background(.background)
+                        Divider()
+                        tracks(allTracks ? window : overview)
+                    case .findings:
+                        summary(window)
+                        Divider()
+                        insights(window)
                     case .stacks: FlameChart(samples: window.samples)
                     case .costs: EmptyView()
                     }
                 }
             } else { ProgressView("Aligning tracks…").frame(maxWidth: .infinity, maxHeight: .infinity) }
         }
-        .task(id: [study.generation, study.frame, count]) {
-            focus = nil; scale = 1; offset = 0; window = nil
-            let frame = study.frame, size = count
-            let job = Task.detached(priority: .userInitiated) { [capture] in ProfileWindow(capture, frame: frame, count: size) }
+        .task(id: Request(frame: study.frame, scope: scope)) {
+            study.focusedInterval = nil
+            focus = nil; scale = 1; offset = 0; path = false; window = nil
+            let job = Task.detached(priority: .userInitiated) { [capture, frame = study.frame, scope] in
+                ProfileWindow(capture, frame: frame, scope: scope)
+            }
             let analysis = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
             if !Task.isCancelled { window = analysis }
         }
     }
 
+    private struct Request: Equatable {
+        let frame: Int
+        let scope: ProfileWindow.Scope
+    }
+
     private var analysisPicker: some View {
-        Picker("Analysis", selection: $page) {
+        Picker("Analysis", selection: $study.timelinePage) {
             ForEach(ProfilerPage.allCases, id: \.self) { Text($0.rawValue).tag($0) }
         }.labelsHidden()
     }
@@ -589,7 +660,10 @@ struct ProcessorTimeline<Costs: View>: View {
     private var about: some View {
         VStack(alignment: .leading, spacing: 9) {
             Label("Capture Details", systemImage: "clock").font(.headline)
-            Text("Live CPU intervals and Metal commands share system uptime. Encoding CPU sums the selected frames’ submitter clocks. Wall measures elapsed time across the window, including overlapping frames. GPU commands are elapsed intervals, not hardware utilization. The overlap percentage is the share of encoding covered by recorded GPU commands. Replay times appear only in Passes.")
+            Text(scope == .frame
+                 ? "Only work attributed to this frame is shown. Other frames can run during gaps. Choose With Overlap to see everything recorded during this frame."
+                 : "The timeline includes all work recorded during the selected range, even from neighboring frames. Encoding CPU only sums the selected frames’ submitter clocks.")
+            Text("CPU and Metal share system uptime. Wall time counts overlapping intervals once. GPU time measures command duration, not utilization. Overlap is the share of encoding covered by GPU commands. Replay times appear only in Passes.")
             if !capture.overhead.isEmpty {
                 Divider()
                 ForEach(["records", "samples", "lost", "producer_ns", "writer_cpu_ns"], id: \.self) { key in
@@ -607,12 +681,16 @@ struct ProcessorTimeline<Costs: View>: View {
     private func summary(_ w: ProfileWindow) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 22) {
-                metric("Span", timing(w.duration), .primary)
-                metric("Encoding CPU", w.encodingCPU.map(timing) ?? "—", .blue)
-                metric("Encoding wall", w.encoding > 0 ? timing(w.encoding) : "—", .primary)
-                metric("GPU commands", w.gpu > 0 ? timing(w.gpu) : "—", .teal)
-                metric("Overlap", w.encoding > 0 && w.gpu > 0 ? (Double(w.overlap) / Double(w.encoding)).formatted(.percent.precision(.fractionLength(1))) : "—", .primary)
-                metric("Longest gap", w.gaps.first.map { timing(w.spans[$0].length) } ?? "—", .orange)
+                metric(scope == .frame ? "Frame duration" : "Window duration", timing(w.duration), .primary)
+                if w.encoding > 0 { metric("Encoding wall time", timing(w.encoding), .blue) }
+                if w.gpu > 0 { metric("GPU commands", timing(w.gpu), .teal) }
+                if study.timelinePage == .findings {
+                    if let cpu = w.encodingCPU { metric("Encoding CPU", timing(cpu), .primary) }
+                    if w.encoding > 0 && w.gpu > 0 {
+                        metric("Encoding overlapped", (Double(w.overlap) / Double(w.encoding)).formatted(.percent.precision(.fractionLength(1))), .primary)
+                    }
+                    if let gap = w.gaps.first { metric("Longest gap", timing(w.spans[gap].length), .orange) }
+                }
             }.padding(.horizontal, 14).padding(.vertical, 10)
         }.background(.background)
     }
@@ -634,6 +712,7 @@ struct ProcessorTimeline<Costs: View>: View {
             Divider().frame(height: 15)
             Toggle("Critical Chain", systemImage: "point.topleft.down.to.point.bottomright.curvepath", isOn: $path)
                 .toggleStyle(.button).disabled(w.chain.isEmpty).help("Highlight longest observed dependency chain")
+                .onChange(of: path) { if path { allTracks = true } }
         }.font(.callout).labelStyle(.iconOnly).buttonStyle(.borderless).padding(.horizontal, 13).padding(.vertical, 7)
         if #available(macOS 26, *), !opaque { buttons.glassEffect(.regular, in: Capsule()) }
         else if opaque { buttons.background(Color(nsColor: .controlBackgroundColor), in: Capsule()).overlay(Capsule().stroke(.separator)) }
@@ -647,7 +726,8 @@ struct ProcessorTimeline<Costs: View>: View {
     }
 
     private func reveal(_ id: Int, in w: ProfileWindow) {
-        focus = id; page = .tracks
+        if !allTracks && !w.overview.containsTrack(for: id) { allTracks = true }
+        focus = id; study.timelinePage = .tracks
         let s = w.spans[id]
         if s.length > 0 { scale = min(128, max(1, Double(w.duration) / Double(s.length) / 4)) }
         let t = Double(s.start - w.begin) + Double(s.length) * 0.5
@@ -672,6 +752,7 @@ struct ProcessorTimeline<Costs: View>: View {
                 }
                 .overlay(alignment: .bottomTrailing) { tools(w).padding(10) }
                 .onChange(of: focus, initial: true) { _, value in
+                    study.focusedInterval = value.map { TimelineSelection(span: w.spans[$0], origin: w.begin) }
                     guard let id = value, let row = w.lanes.firstIndex(where: { $0.ids.contains(id) }) else { return }
                     reader.scrollTo(row)
                     let item = w.spans[id]
@@ -705,8 +786,8 @@ struct ProcessorTimeline<Costs: View>: View {
             HStack {
                 Text(s.name).fontWeight(.semibold).lineLimit(1).help(s.title)
                 Spacer()
-                if let p = s.pass {
-                    Button("Inspect", systemImage: "sidebar.trailing") { study.select(p); study.workspace = .costs }
+                if !study.inspector {
+                    Button("Inspect", systemImage: "sidebar.trailing") { study.inspector = true }
                 }
                 Button("Zoom to Selection", systemImage: "scope") { reveal(id, in: w) }.labelStyle(.iconOnly)
                 Button("Clear Selection", systemImage: "xmark.circle.fill") { focus = nil }.labelStyle(.iconOnly).buttonStyle(.plain)
@@ -717,14 +798,8 @@ struct ProcessorTimeline<Costs: View>: View {
                     if let command = s.command { Text("Command \(String(command))") }
                     if s.thread > 0 && [.cpu, .detail, .guest].contains(s.track) { Text("Thread \(String(s.thread))") }
                     if s.length > 0 { Text("Duration \(timing(s.length))") }
-                    if let n = s.cpu { Text("CPU \(timing(n))") }
-                    if let n = s.amount, n > 0 {
-                        if s.title.hasSuffix("bytes") || ["allocation", "release", "transfer", "residency"].contains(s.title) {
-                            Text(ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .memory))
-                        } else if s.track == .stage { Text("Sample \(n.formatted())") }
-                        else if s.title == "descriptor_scan" { Text("\(n.formatted()) slots") }
-                        else { Text("Value \(n.formatted())") }
-                    }
+                    if let n = s.measuredCPU { Text("CPU \(timing(n))") }
+                    if let measurement = s.measurement { Text(measurement) }
                     ForEach(w.links.filter { $0.to == id || $0.from == id }.prefix(8), id: \.self) { edge in
                         Button(edge.reason, systemImage: edge.to == id ? "arrow.left" : "arrow.right") {
                             reveal(edge.to == id ? edge.from : edge.to, in: w)
@@ -774,8 +849,51 @@ struct ProcessorTimeline<Costs: View>: View {
     }
 }
 
-private extension TraceSpan {
-    var tint: Color {
+struct TimelineSelection {
+    let span: TraceSpan
+    let origin: Int
+
+    private var scale: TimeScale { TimeScale(max(abs(span.start - origin), abs(span.end - origin))) }
+    private var resolution: Int? {
+        [abs(span.start - origin), abs(span.end - origin), span.length].filter { $0 > 0 }.min()
+    }
+    var startText: String { scale.text(span.start - origin, resolution: resolution) }
+    var endText: String { scale.text(span.end - origin, resolution: resolution) }
+}
+
+extension TraceSpan {
+    // Descriptor scans record elapsed time and slot count, not a thread CPU clock.
+    var measuredCPU: Int? { title == "descriptor_scan" && cpu == 0 ? nil : cpu }
+
+    var byteCount: Int? {
+        title.hasSuffix("_bytes") || ["allocation", "release", "transfer", "residency"].contains(title) ? amount : nil
+    }
+
+    var measurement: String? {
+        guard let amount else { return nil }
+        if let byteCount { return storageSize(byteCount) }
+        if track == .stage { return amount > 0 ? "Sample #\(amount)" : nil }
+        let count = amount.formatted()
+        switch title {
+        case "descriptor_scan", "cache_hits", "cache_misses": return amount == 1 ? "1 slot" : "\(count) slots"
+        case "guest_record" where amount > 0: return amount == 1 ? "1 command list" : "\(count) command lists"
+        case "queue": return amount == 1 ? "1 segment" : "\(count) segments"
+        case "dispatch": return "Batch size: \(count)"
+        case "barrier": return "Scope: 0x" + String(amount, radix: 16, uppercase: true)
+        case "pacing": return "In-flight limit: \(count)"
+        case "fence": return "Fence value: \(amount)"
+        default: return amount == 0 ? nil : "Count: " + count
+        }
+    }
+
+    var readout: String {
+        var parts = [name]
+        if length > 0 { parts.append(timing(length)) }
+        if let measurement { parts.append(measurement) }
+        return parts.joined(separator: " · ")
+    }
+
+    fileprivate var tint: Color {
         if waiting { return .orange }
         switch track {
         case .cpu: return .blue
@@ -792,6 +910,21 @@ private extension TraceSpan {
 }
 
 extension ProfileWindow {
+    // Keep interval IDs and analysis intact so links can reveal a hidden track.
+    var overview: Self {
+        let primary = lanes.filter { lane in
+            lane.track == .gpu || lane.track == .gap || (lane.track == .cpu && lane.level == 0)
+        }
+        guard !primary.isEmpty else { return self }
+        var result = self
+        result.lanes = primary
+        return result
+    }
+
+    func containsTrack(for id: Int) -> Bool {
+        lanes.contains { $0.ids.contains(id) }
+    }
+
     func move(_ source: Int?, _ direction: MoveCommandDirection) -> Int? {
         guard let source, let lane = lanes.firstIndex(where: { $0.ids.contains(source) }),
               let index = lanes[lane].ids.firstIndex(of: source) else { return lanes.first?.ids.first }
@@ -842,17 +975,19 @@ struct TrackPlot: View {
                 .onContinuousHover { phase in
                     if case .active(let p) = phase { hover = hit(p, proxy.size.width) } else { hover = nil }
                 }
-                .help(hover.flatMap { window.spans.indices.contains($0) ? "\(window.spans[$0].name) · \(timing(window.spans[$0].length))" : nil } ?? "Choose an interval to see details")
+                .help(hover.flatMap { window.spans.indices.contains($0) ? window.spans[$0].readout : nil } ?? "Choose an interval to see details")
                 .focusable()
                 .onMoveCommand { direction in focus = window.move(focus, direction) }
                 .accessibilityLabel("Timeline. Use arrow keys to inspect intervals. Insights lists durations and gaps.")
-                .accessibilityValue(focus.map { "\(window.spans[$0].name), \(timing(window.spans[$0].length))" } ?? "No selection")
+                .accessibilityValue(focus.map { window.spans[$0].readout } ?? "No selection")
         }.background(Color(nsColor: .textBackgroundColor))
     }
 
     private func paint(_ context: inout GraphicsContext, _ size: CGSize) {
         let width = size.width, range = max(1, width - gutter)
         let divisions = max(1, Int(range / 104))
+        let visibleNS = scale <= 1 ? window.duration : Int(Double(window.duration) / scale)
+        let ruler = TimeScale(visibleNS)
         let chain = path ? Set(window.chain) : []
         var rects: [Int: CGRect] = [:]
         for step in 0..<divisions {
@@ -860,7 +995,7 @@ struct TrackPlot: View {
             let point = gutter + fraction * range
             let elapsed = Int(Double(window.duration) * (offset + fraction / scale))
             context.fill(Path(CGRect(x: point, y: 0, width: 1, height: size.height)), with: .color(.secondary.opacity(0.16)))
-            context.draw(Text(timing(elapsed)).font(.caption.monospacedDigit()).foregroundStyle(.secondary),
+            context.draw(Text(ruler.text(elapsed, resolution: visibleNS / divisions)).font(.caption.monospacedDigit()).foregroundStyle(.secondary),
                          at: CGPoint(x: point + 4, y: 9), anchor: .leading)
         }
         var last: CGFloat = -100
@@ -910,7 +1045,7 @@ struct TrackPlot: View {
                     context.stroke(shape, with: .color(focus == id ? .primary : s.tint), style: StrokeStyle(lineWidth: highlighted ? 1.8 : 1, dash: dash))
                 }
                 if box.width >= 42 && box.height >= 18 && lane.track != .queue {
-                    let label = box.width > 150 ? s.name + "  " + timing(s.length) : s.name
+                    let label = box.width > 150 ? s.readout : s.name
                     context.draw(Text(label).font(.caption.weight(.medium)), in: box.insetBy(dx: 4, dy: 3))
                 }
             }
@@ -970,7 +1105,7 @@ private struct FlameChart: View {
                     Button("All Samples", systemImage: "arrow.uturn.backward") { prefix = [] }.disabled(prefix.isEmpty)
                     if let name = prefix.last { Text(name).lineLimit(1).truncationMode(.middle).help(name) }
                     Spacer()
-                    Text("\(active.count) of \(samples.count)").monospacedDigit()
+                    Text("\(active.count) of \(samples.count) samples").monospacedDigit()
                 }
                 Text("Width is sample count at CPU boundaries, not duration. Choose a function to isolate its callers and descendants.")
                     .foregroundStyle(.secondary).font(.callout)

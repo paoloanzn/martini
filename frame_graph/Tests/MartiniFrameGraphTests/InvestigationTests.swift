@@ -5,6 +5,72 @@ import Testing
 
 /// Offline only: exercise the same reader and analyses used by the viewer.
 struct InvestigationTests {
+    @Test func displayedMeasurements() {
+        #expect(timing(85) == "85 ns")
+        #expect(timing(420_000) == "420 µs")
+        #expect(timing(16_670_000) == 16.67.formatted() + " ms")
+        #expect(timing(1_232_489_667) == 1.232.formatted() + " s")
+        #expect(timing(-2_000_000) == (-2).formatted() + " ms")
+        #expect(TimeScale(2_000_000_000).text(0) == "0 s")
+        #expect(Comparison.change(from: 999_000, to: 1_000_000) == "\(0.999.formatted()) ms → 1 ms (+\(0.001.formatted()) ms)")
+        #expect(Comparison.change(from: 2_000, to: 1_000) == "2 µs → 1 µs (\((-1).formatted()) µs)")
+        #expect(!Comparison.change(from: 1_000_000_000, to: 1_000_000_001).contains("+0 s"))
+        #expect(storageSize(0) == "0 B")
+        #expect(storageSize(1024) == "1 KiB")
+        #expect(storageSize(1 << 20) == "1 MiB")
+        #expect(storageSize(1 << 30) == "1 GiB")
+        let event = TraceSpan(track: .detail, title: "heap", frame: 1, start: 5_000, end: 8_000, amount: 0)
+        let selection = TimelineSelection(span: event, origin: 6_000)
+        #expect(selection.startText == (-1).formatted() + " µs")
+        #expect(selection.endText == "2 µs")
+        #expect(event.measurement == nil)
+        let sample = TraceSpan(track: .memory, title: "metal_bytes", frame: 1, start: 1, end: 1, amount: 2048)
+        #expect(sample.readout == "Metal memory · 2 KiB")
+        let misses = TraceSpan(track: .memory, title: "cache_misses", frame: 1, start: 1, end: 1, amount: 0)
+        #expect(misses.measurement == "0 slots")
+        let scan = TraceSpan(track: .detail, title: "descriptor_scan", frame: 1, start: 5, end: 9, cpu: 0, amount: 8)
+        #expect(scan.measuredCPU == nil && scan.measurement == "8 slots")
+    }
+
+    @Test @MainActor func frameDurationAndTrackSelection() throws {
+        let capture = try CaptureReader.decode(Data(#"""
+        {"event":"interval","frame":1,"stage":"startup","duration_ns":200,"ts_ns":200}
+        {"event":"interval","frame":1,"stage":"encoding","duration_ns":10,"ts_ns":20,"command":1}
+        {"event":"command_complete","frame":1,"command":1,"ok":1,"gpu_start_ns":20,"gpu_end_ns":25}
+        {"event":"command_complete","frame":1,"command":2,"ok":1,"gpu_start_ns":55,"gpu_end_ns":60}
+        {"event":"command_complete","frame":2,"command":3,"ok":1,"gpu_start_ns":25,"gpu_end_ns":55}
+        {"event":"pass","frame":3,"pass":1,"type":"render","status":"completed"}
+        """#.utf8), at: URL(fileURLWithPath: "/frames.jsonl"))
+        let index = SearchIndex(capture)
+        #expect(index.byDuration == [1, 2, 3])
+        #expect(index.peakDurationNS == 50)
+        #expect(capture.frames[1]?.busyNS == 10)
+        #expect(capture.frameRanges[3] == nil)
+
+        let study = Investigation()
+        study.capture = capture
+        study.frame = 1
+        study.selected = 0
+        study.workspace = .costs
+        study.inspector = true
+        let single = ProfileWindow(capture, frame: 1, scope: .frame)
+        let commands = single.spans.filter { $0.track == .gpu }
+        #expect(commands.count == 2)
+        for command in commands {
+            study.focusedInterval = TimelineSelection(span: command, origin: single.begin)
+            #expect(study.inspectedID == command.pass)
+        }
+        study.focusedInterval = TimelineSelection(span: single.spans[try #require(single.gaps.first)], origin: single.begin)
+        #expect(study.inspectedID == nil)
+        let multiple = ProfileWindow(capture, frame: 1, scope: .window(2))
+        let neighbor = try #require(multiple.spans.first { $0.frame == 2 })
+        study.focusedInterval = TimelineSelection(span: neighbor, origin: multiple.begin)
+        #expect(study.inspectedID == neighbor.pass)
+        #expect(study.frame == 1 && study.selected == 0)
+        study.workspace = .map
+        #expect(study.focusedInterval == nil && study.inspectedID == 0)
+    }
+
     @Test @MainActor func investigateCaptures() throws {
         let location = URL(fileURLWithPath: "/graph.jsonl")
         func read(_ lines: String) throws -> Capture { try CaptureReader.decode(Data(lines.utf8), at: location) }
@@ -25,6 +91,25 @@ struct InvestigationTests {
         {"event":"memory","ts_ns":68,"metal_bytes":1000}
         {"event":"overhead","records":2,"lost":1}
         """#)
+        let isolated = ProfileWindow(sampled, frame: 4, scope: .frame)
+        try check(isolated.anchors.map(\.frame) == [4] && isolated.spans.allSatisfy { $0.frame == 4 },
+                  "single frame excludes neighboring commands and global samples")
+        try check(isolated.gpu == 35 && isolated.overlap == 15 && isolated.encodingCPU == 26 &&
+                  isolated.gaps.map { isolated.spans[$0].length } == [20], "metrics use only this frame’s work")
+        try check(sampled.frameRanges[4]?.count == isolated.duration && isolated.duration == 70,
+                  "sidebar duration matches the timeline, including gaps and concurrent work")
+        let overview = isolated.overview
+        try check(overview.lanes.count < isolated.lanes.count && overview.gpu == isolated.gpu &&
+                  overview.gaps.allSatisfy(overview.containsTrack) && overview.lanes.allSatisfy { [.cpu, .gpu, .gap].contains($0.track) },
+                  "overview keeps CPU, GPU and gaps without changing timing")
+        let stage = isolated.spans.firstIndex { $0.track == .stage }
+        try check(stage.map { isolated.containsTrack(for: $0) && !overview.containsTrack(for: $0) } == true,
+                  "detail intervals remain available by ID")
+        let next = ProfileWindow(sampled, frame: 5, scope: .frame)
+        try check(next.gpu == 21 && next.encoding == 0 && next.samples.isEmpty && next.chain.isEmpty,
+                  "switching frames excludes overlapping encodes, stacks and dependencies")
+        let wider = ProfileWindow(sampled, frame: 4, scope: .window(3))
+        try check(wider.anchors.map(\.frame) == [4, 5] && wider.gpu == 49, "wider range stops at the last frame")
         let period = ProfileWindow(sampled, frame: 4, count: 1)
         try check(period.duration == 70 && period.encoding == 40 && period.gpu == 39 && period.overlap == 19,
                   "clipped CPU and GPU unions across frames and queues")
@@ -34,8 +119,22 @@ struct InvestigationTests {
                   period.chain.count == 3 && period.spans.contains { $0.amount == 1000 }, "sample, interval and dependency correlation")
         try check(sampled.notes.contains { $0.contains("dropped") } && sampled.frames[4]?.stages["thread_cpu"] == 26, "incomplete profile and CPU accounting")
         let measured = try Comparison.compare(sampled, frame: 4, to: sampled, referenceFrame: 4)
-        try check(measured.notes.contains { $0.contains("overlap: 19 ns") } && measured.notes.contains { $0.contains("gap: 8 ns") },
-                  "comparison uses the same window and clock domains as the chart")
+        try check(measured.notes.contains { $0.contains("overlap: 15 ns") } && measured.notes.contains { $0.contains("gap: 20 ns") },
+                  "comparison uses selected frame timing")
+        try check(measured.overlappingWork.contains { $0.contains("overlap: 19 ns") } && measured.overlappingWork.contains { $0.contains("gap: 8 ns") },
+                  "comparison separates neighboring commands")
+        let html = try ReportExport.data(sampled, frame: 4, names: [:], comparison: measured, html: true)
+        let report = String(decoding: html, as: UTF8.self)
+        #expect(report.contains(#""Frame duration (ns)":70"#))
+        #expect(report.contains(#""Encoding and GPU overlap (ns)":15"#))
+        #expect(report.contains(#""Encoding and GPU overlap (ns)":19"#))
+        #expect(report.contains(#""frameStartNS":10"#))
+        let json = try ReportExport.data(sampled, frame: 4, names: [:], comparison: nil, html: false)
+        let line = try #require(json.split(separator: 10).first)
+        let summary = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+        let metrics = try #require(summary["timeline"] as? [String: Int])
+        #expect(metrics["Window (ns)"] == 70 && metrics["Overlap (ns)"] == 19)
+        #expect(summary["frameStartNS"] == nil && summary["overlappingWork"] == nil)
         let first = period.move(nil, .right)
         try check(first != nil && period.move(first, .right) != first && period.move(first, .down) != first,
                   "keyboard navigation across time and between lanes")
@@ -123,7 +222,7 @@ struct InvestigationTests {
         try check(fixture.passes[4].findings.contains { $0.kind == "missing_sync" }, "unordered read")
         try check(fixture.passes[8].findings.contains { $0.kind == "read_after_discard" }, "discarded attachment")
         let index = SearchIndex(fixture)
-        try check(index.frames == [4, 5] && index.byCost.first == 4 && index.peakBusyNS == 50, "frame cost order")
+        try check(index.frames == [4, 5] && index.byDuration.first == 4 && index.peakDurationNS == 51, "duration includes queue time")
         let history = try Filters(allocation: "heap", ancestors: [0, 3, 5, 6], detail: .command)
             .apply(to: fixture, index: index, names: [0: "A < B & C"], frame: 5, layer: .guest)
         try check(history.nodes.map(\.id) == [0, 3, 5, 6] && history.nodes[0].highlighted, "cross-frame allocation history")

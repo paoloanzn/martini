@@ -2,10 +2,56 @@ import AppKit
 import ImageIO
 import SwiftUI
 
+struct IntervalDetails: View {
+    let selection: TimelineSelection
+    private var interval: TraceSpan { selection.span }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(interval.name).font(.headline)
+            if interval.frame > 0 && interval.track != .gap {
+                LabeledContent("Frame", value: String(interval.frame))
+            }
+            if let command = interval.command { LabeledContent("Command", value: String(command)) }
+            if interval.thread > 0 && [.cpu, .detail, .guest].contains(interval.track) {
+                LabeledContent("Thread", value: String(interval.thread))
+            }
+            if interval.length > 0 { LabeledContent("Duration", value: timing(interval.length)) }
+            if let cpu = interval.measuredCPU { LabeledContent("CPU time", value: timing(cpu)) }
+            if let measurement = interval.measurement {
+                if interval.byteCount != nil { LabeledContent("Size", value: measurement) }
+                else { Text(measurement) }
+            }
+            if interval.track == .gap {
+                Text("No GPU commands in this selection cover the gap. Other work may still be running.")
+                    .foregroundStyle(.secondary)
+            }
+            LabeledContent(interval.length == 0 ? "Time" : "Start", value: selection.startText)
+            if interval.length > 0 { LabeledContent("End", value: selection.endText) }
+            Text("Relative to timeline start").font(.caption).foregroundStyle(.secondary)
+            DisclosureGroup("Recorded values") {
+                LabeledContent("Start", value: "\(interval.start) ns")
+                if interval.length > 0 {
+                    LabeledContent("End", value: "\(interval.end) ns")
+                    LabeledContent("Duration", value: "\(interval.length) ns")
+                }
+                if let cpu = interval.measuredCPU { LabeledContent("CPU time", value: "\(cpu) ns") }
+                if let bytes = interval.byteCount { LabeledContent("Size", value: "\(bytes) B") }
+            }
+            if !interval.stack.isEmpty {
+                DisclosureGroup("Call Stack") {
+                    Text(interval.stack.joined(separator: "\n")).font(.system(.caption, design: .monospaced))
+                }
+            }
+        }.monospacedDigit().textSelection(.enabled)
+    }
+}
+
 struct PassInspector: View {
     let capture: Capture
     let pass: Pass
     let links: [Link]
+    let interval: TimelineSelection?
     let reference: Pass?
     let difference: Difference?
     @Binding var name: String
@@ -31,7 +77,7 @@ struct PassInspector: View {
                         .textSelection(.enabled).help(pass.label)
                     Spacer(minLength: 0)
                     if let ns = pass.gpuNS {
-                        Text(timing(ns)).monospacedDigit().help(pass.source ?? "GPU duration")
+                        Text(timing(ns)).monospacedDigit().help("\(pass.source ?? "GPU duration") · \(ns) ns")
                     }
                 }
                 HStack {
@@ -64,7 +110,7 @@ struct PassInspector: View {
                 }
                 .padding(14)
             }
-            .id(page).id(pass.id)
+            .id(page).id(pass.id).id(interval?.span.start)
         }
         .controlSize(.small)
         .sheet(item: $inspection) { pair in
@@ -80,6 +126,7 @@ struct PassInspector: View {
     }
 
     @ViewBuilder private var details: some View {
+        if let interval { IntervalDetails(selection: interval) }
         if let url = pass.preview {
             preview(reference?.preview == nil ? "Preview" : "Compare with Reference",
                     url, against: reference?.preview)
@@ -121,28 +168,37 @@ struct PassInspector: View {
             if let command = pass.command { metadata("Command", String(command)) }
             if let queue = pass.queue { metadata("Queue", queue) }
             if let path = pass.fields["trace_path"] { metadata("Trace path", path) }
-            if let draws = pass.fields["draws"] { metadata("Draws", draws) }
+            if let draws = pass.fields["draws"].flatMap(Int.init) { metadata("Draws", draws.formatted()) }
+            if let dispatches = pass.fields["dispatches"].flatMap(Int.init) { metadata("Dispatches", dispatches.formatted()) }
+            if let bytes = pass.fields["upload_bytes"].flatMap(Int.init) { metadata("Uploaded", storageSize(bytes)).help("\(bytes) B") }
             if let cpu = pass.fields["cpu_ns"].flatMap(Int.init), cpu >= 0 { metadata("CPU", timing(cpu)) }
             metadata("GPU", pass.gpuNS.map { timing($0) } ?? "Not recorded")
             if let source = pass.source { metadata("Source", source) }
-            if let start = pass.gpuStart { metadata("GPU start", "\(start) ns") }
+            if let start = pass.gpuStart {
+                if pass.layer == .runtime, let origin = interval?.origin ?? capture.frameRanges[pass.frame]?.lowerBound {
+                    metadata(interval == nil ? "GPU start in frame" : "GPU start in timeline", timing(start - origin)).help("\(start) ns")
+                } else {
+                    // A replay's clock cannot be aligned to the live frame.
+                    metadata("GPU source time", timing(start)).help("\(start) ns")
+                }
+            }
         }
         if !pass.pipeline.isEmpty {
-            heading("Pipeline")
-            fields(pass.pipeline)
+            DisclosureGroup("Pipeline") { fields(pass.pipeline).padding(.top, 6) }
         }
         if !pass.operations.isEmpty {
-            heading("Commands · \(pass.operations.count)")
-            ForEach(pass.operations.indices, id: \.self) { i in
-                let command = pass.operations[i]
-                let kind = command["kind"]?.capitalized ?? "Command"
-                DisclosureGroup {
-                    fields(command).font(.system(.caption, design: .monospaced)).padding(.top, 8)
-                } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("\(kind) \(i + 1)").fontWeight(.medium)
-                        if let shader = command["cs"] ?? command["ps"] ?? command["vs"] {
-                            Text(shader).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+            DisclosureGroup("Commands · \(pass.operations.count)") {
+                ForEach(pass.operations.indices, id: \.self) { i in
+                    let command = pass.operations[i]
+                    let kind = command["kind"]?.capitalized ?? "Command"
+                    DisclosureGroup {
+                        fields(command).font(.system(.caption, design: .monospaced)).padding(.top, 8)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("\(kind) \(i + 1)").fontWeight(.medium)
+                            if let shader = command["cs"] ?? command["ps"] ?? command["vs"] {
+                                Text(shader).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
@@ -190,8 +246,11 @@ struct PassInspector: View {
             metadata("Resource", access.resource)
             if access.allocation != access.resource { metadata("Allocation", access.allocation) }
             if let width = fields["width"], let height = fields["height"] {
-                metadata("Size", "\(width) × \(height)")
+                metadata("Size", "\(width) × \(height) px")
             }
+            if let bytes = fields["row_pitch"].flatMap(Int.init) { metadata("Row pitch", storageSize(bytes)).help("\(bytes) B") }
+            if let bytes = fields["length"].flatMap(Int.init) { metadata("Length", storageSize(bytes)).help("\(bytes) B") }
+            if let offset = fields["offset"] { metadata("Offset", "\(offset) B") }
             if let format { metadata("Format", format) }
             if let load = fields["load"] { metadata("Load", load) }
             if let store = fields["store"] { metadata("Store", store) }
