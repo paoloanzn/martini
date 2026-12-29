@@ -48,7 +48,8 @@ Use the same output, scale and upscaler settings when translating and launching 
 | Environment variable | Effect |
 | --- | --- |
 | `MARTINI_AOT=1` | Request pipeline preparation before guest entry. `run_game.sh` already requests it through `--title-data`. |
-| `MARTINI_CACHE` | Use an existing cache directory instead of the macOS user cache directory. Takes precedence over `MARTINI_CACHE_DIR`. |
+| `MARTINI_CACHE` | Use an existing cache directory. Takes precedence over `MARTINI_CACHE_DIR`. With neither set, `run_game.sh` reuses the saved `replay_route.sh` plan under `$(getconf DARWIN_USER_CACHE_DIR)org.martini/martini-aot` if present, otherwise Martini uses the macOS user cache directory. |
+| `MARTINI_CONSOLE_PIPELINES=0` | Request pipeline streams with explicit shader stages. This is the default in `run_game.sh` and matches the FreeRoam collection. |
 | `MARTINI_PREWARM_WORKERS` | Set the number of shader prewarming workers, capped at the CPU count. Omit for automatic sizing. |
 | `MARTINI_NO_SHADER_PREWARM=1` | Disable shader prewarming. |
 | `MARTINI_NO_SHADER_CACHE=1` | Disable the disk shader cache. |

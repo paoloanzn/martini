@@ -1841,6 +1841,12 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
         if (!plan) {
             return;
         }
+        // Console pipeline placeholders have no stages to retain or replay.
+        if (job.program->shaders.empty()) {
+            ++refused;
+            job.failure = "cannot record a pipeline without shaders";
+            throw Error(job.failure);
+        }
         ++missed;
         job.variants.try_emplace(key);
         auto files = archive.files();
@@ -1905,9 +1911,13 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
             description(reader, *pipeline);
             RenderVariant variant;
             variantFields(reader, variant);
-            if (!reader.bytes.empty() || pipeline->shaders.empty() ||
-                pipeline->settings.colorCount > 8) {
+            if (!reader.bytes.empty() || pipeline->settings.colorCount > 8) {
                 throw Error("invalid AOT pipeline description");
+            }
+            // Older recorders could append an empty placeholder before crashing.
+            if (pipeline->shaders.empty()) {
+                std::fprintf(stderr, "Metal AOT: ignored shaderless pipeline record\n");
+                continue;
             }
             auto job = planned(pipeline);
             auto& group = groups[job.get()];
