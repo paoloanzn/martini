@@ -891,6 +891,54 @@ struct ImageViews {
         return view;
     }
 };
+// A linked shader can be used by thousands of draws. Compile the addresses
+// it names as (root, offset) operations, not guest or host pointers. Retain
+// the immutable program, never its heap or any previous draw's values.
+struct ImageOperands {
+    MetalShader stage;
+    struct Operand {
+        unsigned slot, offset;
+    };
+    std::vector<Operand> direct;
+    std::vector<unsigned> indexed;
+    bool usesHeap;
+    explicit ImageOperands(const MetalShader& program) : stage(program) {
+        for (unsigned i = 0; i < stage->images.size(); ++i) {
+            const auto& origin = stage->images[i].origin;
+            if (origin.heap) {
+                indexed.push_back(i);
+            } else if (!origin.direct && origin.index.user >= 128) {
+                direct.push_back({origin.slot, origin.offset});
+            }
+        }
+        usesHeap = !indexed.empty() || !stage->loopBindings.empty() || stage->textureReach ||
+                   stage->textureList;
+    }
+};
+// A pipeline owns its shader list for its lifetime. Only the serial submitter
+// fills these plans, and only after the translation has actually been published.
+// A variant missing from the first draw may still be available at a later draw.
+struct ImageWiring {
+    struct Part {
+        const PipelineShader& shader;
+        std::unique_ptr<ImageOperands> native, rect, threads;
+    };
+    std::vector<Part> parts;
+    const PipelineShader *raster = nullptr, *pixel = nullptr;
+    std::optional<std::vector<ImageOperands>> linked;
+    explicit ImageWiring(const Pipeline& pipeline) {
+        parts.reserve(pipeline.shaders.size());
+        for (const auto& part : pipeline.shaders) {
+            parts.push_back({*part, {}, {}, {}});
+            if (part->stage == ShaderStage::mesh || part->stage == ShaderStage::vertex) {
+                raster = part.get();
+            }
+            if (part->stage == ShaderStage::pixel) {
+                pixel = part.get();
+            }
+        }
+    }
+};
 struct Payload {
     struct TextureOrigin {
         uint64_t address;
@@ -921,6 +969,7 @@ struct Payload {
     std::vector<IndirectArgument> arguments;
     QueryDesc queryDesc{};
     std::shared_ptr<Pipeline> program;
+    std::unique_ptr<ImageWiring> imageWiring;
     std::shared_ptr<PipelineJob> compilation;
     std::atomic_flag reportedRefusal{};
     std::vector<uint8_t> blob;
@@ -5967,45 +6016,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         return result;
     }
-    // A linked shader can be used by thousands of draws. Compile the addresses
-    // it names as (root, offset) operations, not guest or host pointers. Retain
-    // the immutable program, never its heap or any previous draw's values.
-    struct ImageOperands {
-        MetalShader stage;
-        struct Operand {
-            unsigned slot, offset;
-        };
-        std::vector<Operand> direct;
-        std::vector<unsigned> indexed;
-        bool usesHeap;
-        explicit ImageOperands(const MetalShader& program) : stage(program) {
-            for (unsigned i = 0; i < stage->images.size(); ++i) {
-                const auto& origin = stage->images[i].origin;
-                if (origin.heap) {
-                    indexed.push_back(i);
-                } else if (!origin.direct && origin.index.user >= 128) {
-                    direct.push_back({origin.slot, origin.offset});
-                }
-            }
-            usesHeap = !indexed.empty() || !stage->loopBindings.empty() || stage->textureReach ||
-                       stage->textureList;
-        }
-    };
-    // Resolve pipeline wiring once per guest submission. Only the topology
-    // is fixed: a translation may become resident between two uses of a pipeline.
-    struct ImageWiring {
-        struct Part {
-            const PipelineShader& shader;
-            const ImageOperands *native = nullptr, *rect = nullptr, *threads = nullptr;
-        };
-        struct Link {
-            const PipelineShader& raster;
-            const PipelineShader* pixel;
-            std::optional<std::vector<const ImageOperands*>> stages{};
-        };
-        std::vector<Part*> parts;
-        Link* link = nullptr;
-    };
     // Layouts depend on the resource description, not the view or its
     // current mapping. Keep full extents for alias and mip checks; a
     // shorter resident prefix must never change another job's layout.
@@ -6047,45 +6057,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return plans[Shape{desc}];
         }
     };
-    // Node addresses survive insertion. The submitter fills publication slots
-    // only on success; neither guest addresses nor observed bytes live here.
     struct SubmissionResources {
         NamedPlans textures;
-        std::unordered_map<std::shared_ptr<Pipeline>, ImageWiring> pipelines;
-        std::unordered_map<ShaderRef, ImageWiring::Part> parts;
-        std::map<std::pair<ShaderRef, ShaderRef>, ImageWiring::Link> links;
-        std::unordered_map<const shader::MetalProgram*, ImageOperands> operands;
-        const ImageWiring* wire(const ShaderWork& work) {
-            if (!work.pipeline || !work.pipeline->data().program) {
-                return nullptr;
-            }
-            const auto& program = work.pipeline->data().program;
-            auto [it, inserted] = pipelines.try_emplace(program);
-            auto& wiring = it->second;
-            if (inserted) {
-                ShaderRef raster, pixel;
-                wiring.parts.reserve(program->shaders.size());
-                for (const auto& part : program->shaders) {
-                    if (part->stage == ShaderStage::mesh || part->stage == ShaderStage::vertex) {
-                        raster = part;
-                    }
-                    if (part->stage == ShaderStage::pixel) {
-                        pixel = part;
-                    }
-                    auto slot = parts.try_emplace(part, ImageWiring::Part{*part});
-                    wiring.parts.push_back(&slot.first->second);
-                }
-                if (raster) {
-                    auto slot = links.try_emplace(std::pair{raster, pixel},
-                                                  ImageWiring::Link{*raster, pixel.get()});
-                    wiring.link = &slot.first->second;
-                }
-            }
-            return &wiring;
-        }
-        const ImageOperands& plan(const MetalShader& stage) {
-            return operands.try_emplace(stage.get(), stage).first->second;
-        }
         uint64_t serial = 0;
     };
     struct Encoder {
@@ -13742,8 +13715,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     };
     struct NamedImages {
         LateSlots* verify = nullptr;
-        SubmissionResources& resources;
-        explicit NamedImages(SubmissionResources& scope) : resources(scope) {}
         // Sources live until the end of preflight. Native heaps are held by
         // the list; guest runs are held by the encoder's mapping snapshot.
         // For everything else retain only a private copy of the live header.
@@ -13831,9 +13802,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // A missing form can become resident between draws. Cache successful
         // translations only and preserve stage order even on partial failures.
         void resident(Encoder& encoder, const ShaderWork& work, ImageWiring::Part& part) {
-            auto visit = [&](const ImageOperands*& plan, auto ready, auto load) {
+            auto visit = [&](auto& plan, auto ready, auto load) {
                 if (!plan && (part.shader.*ready)()) {
-                    plan = &resources.plan((part.shader.*load)());
+                    plan = std::make_unique<ImageOperands>((part.shader.*load)());
                 }
                 if (plan) {
                     collect(encoder, work, *plan);
@@ -13844,34 +13815,39 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             visit(part.threads, &PipelineShader::threadsReady, &PipelineShader::nativeThreads);
         }
         void scan(Encoder& encoder, const ShaderWork& work) {
-            auto* wiring = resources.wire(work);
+            if (!work.pipeline || !work.pipeline->data().program) {
+                return;
+            }
+            auto& data = work.pipeline->data();
+            // Held-list inspection can run on a different thread from submission.
+            std::unique_ptr<ImageWiring> audit;
+            auto& wiring = verify ? audit : data.imageWiring;
             if (!wiring) {
+                wiring = std::make_unique<ImageWiring>(*data.program);
+            }
+            for (auto& part : wiring->parts) {
+                resident(encoder, work, part);
+            }
+            if (!wiring->raster) {
                 return;
             }
-            for (auto* part : wiring->parts) {
-                resident(encoder, work, *part);
-            }
-            auto* link = wiring->link;
-            if (!link) {
-                return;
-            }
-            if (!link->stages) {
-                if (!link->raster.linkedReady(link->pixel, true)) {
+            if (!wiring->linked) {
+                if (!wiring->raster->linkedReady(wiring->pixel, true)) {
                     return;
                 }
-                auto linked = link->raster.nativeLinked(link->pixel);
-                std::vector<const ImageOperands*> stages;
+                auto linked = wiring->raster->nativeLinked(wiring->pixel);
+                std::vector<ImageOperands> stages;
                 stages.reserve(linked.passes.size() + bool(linked.pixel));
                 for (const auto& pass : linked.passes) {
-                    stages.push_back(&resources.plan(pass));
+                    stages.emplace_back(pass);
                 }
                 if (linked.pixel) {
-                    stages.push_back(&resources.plan(linked.pixel));
+                    stages.emplace_back(linked.pixel);
                 }
-                link->stages.emplace(std::move(stages));
+                wiring->linked.emplace(std::move(stages));
             }
-            for (const auto* plan : *link->stages) {
-                collect(encoder, work, *plan);
+            for (const auto& plan : *wiring->linked) {
+                collect(encoder, work, plan);
             }
         }
         void prepare(Encoder& encoder, std::span<const ListSlice> lists) {
@@ -14157,8 +14133,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
     }
     void passViews(std::string& note, Encoder& encoder, const ShaderWork& work) {
-        SubmissionResources local;
-        NamedImages named(encoder.submitResources ? *encoder.submitResources : local);
+        NamedImages named;
         try {
             listPassTables(note, encoder, work);
             named.scan(encoder, work);
@@ -14464,8 +14439,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     using Snapshots = std::vector<std::shared_ptr<Object>>;
     Snapshots computeViews(Encoder& encoder, const ShaderWork& work) {
         Snapshots targets;
-        SubmissionResources local;
-        NamedImages named(encoder.submitResources ? *encoder.submitResources : local);
+        NamedImages named;
         try {
             named.scan(encoder, work);
         } catch (const shader::Error&) {
@@ -14919,9 +14893,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             LateSlots slots;
             Encoder scratch{
                 .device = *this, .command = nil, .order = EncoderOrder(nil), .serial = 0};
-            SubmissionResources local;
             scratch.poolMaps = mappingList();
-            NamedImages audit(local);
+            NamedImages audit;
             audit.verify = &slots;
             audit.prepare(scratch, lists);
             return slots;
@@ -15005,7 +14978,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             // No operation after the next predicate can enter this scan.
             encoder.poolMaps = mappingList();
             encoder.profile.begin(timing.cpu);
-            NamedImages(*piece->submission).prepare(encoder, piece->lists);
+            NamedImages{}.prepare(encoder, piece->lists);
             encoder.profile.enter(CpuProfile::other);
             timing.ready = SubmissionTimes::stamp();
             for (auto& list : piece->lists) {
