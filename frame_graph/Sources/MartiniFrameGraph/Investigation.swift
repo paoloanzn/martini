@@ -40,6 +40,9 @@ func storageSize(_ bytes: Int) -> String {
 
 enum Coloring: String, CaseIterable, Sendable { case type, cost, severity }
 enum Detail: String, CaseIterable, Sendable { case scene, pass, command }
+enum GridFilter: String, CaseIterable, Sendable {
+    case all = "All Passes", onlyEmpty = "Only Empty Grids", hideEmpty = "Hide Empty Grids"
+}
 enum Workspace: String, CaseIterable { case map = "Graph", costs = "Timeline", images = "Images", changes = "Changes" }
 
 struct MapNode: Identifiable, Sendable {
@@ -53,6 +56,24 @@ struct MapNode: Identifiable, Sendable {
     var severity: Finding.Severity?
     var preview: URL?
     var highlighted: Bool
+    var queue: String?
+    var passNumber: String?
+    var frame: Int = -1
+    var composed = false
+    var emptyGrids: [IndirectGrid] = []
+
+    var gridLabel: String? {
+        guard !emptyGrids.isEmpty else { return nil }
+        return members.count == 1 ? "Empty grid" : "\(emptyGrids.count.formatted()) empty"
+    }
+
+    var gridDescription: String? {
+        guard let grid = emptyGrids.first else { return nil }
+        if members.count == 1 {
+            return "Empty Metal grid \(grid.x) × \(grid.y) × \(grid.z). Zero threadgroups launched."
+        }
+        return "\(emptyGrids.count.formatted()) of \(members.count.formatted()) operations have measured empty Metal grids. Expand for dimensions."
+    }
 }
 
 /// One stop per recorded output, not one per draw. Several attachments can
@@ -90,6 +111,16 @@ struct Projection: Sendable {
     var memberToNode: [Int: Int] = [:]
     var visible: [Int] = []
     var ranked: [Int] = []
+    // Positions are independent of pass IDs, which also index hidden layers.
+    var position: [Int: Int] = [:]
+    var presentation: Int?
+    var presentationPinned = false
+    var tracing = false
+
+    func neighbor(of id: Int?, offset: Int) -> Int? {
+        let next = id.flatMap { position[$0] }.map { $0 + offset } ?? (offset > 0 ? 0 : nodes.count - 1)
+        return nodes.indices.contains(next) ? nodes[next].id : nil
+    }
 }
 
 enum FrameOrder: String, CaseIterable, Sendable {
@@ -146,6 +177,7 @@ struct Filters: Equatable, Sendable {
     var query = ""
     var kind: String?
     var status: String?
+    var grids = GridFilter.all
     var issues = false
     var showData = true
     var showSync = true
@@ -157,23 +189,35 @@ struct Filters: Equatable, Sendable {
     func apply(to capture: Capture, index: SearchIndex, names: [Int: String], frame: Int, layer: Layer) throws -> Projection {
         let terms = query.lowercased().split(whereSeparator: \.isWhitespace)
         var output = Projection()
+        output.tracing = ancestors != nil
+        if !output.tracing && frame >= 0 {
+            output.presentation = capture.frames[frame]?.ids.last {
+                let pass = capture.passes[$0]
+                return pass.layer == layer && pass.kind == "present"
+            }
+        }
         var previous: String?
         let scope = ancestors?.sorted() ?? capture.frames[frame]?.ids ?? []
         for id in scope {
             if id.isMultiple(of: 512) { try Task.checkCancellation() }
             let pass = capture.passes[id]
             guard pass.layer == layer, kind == nil || kind == pass.kind, status == nil || status == pass.status,
-                  !issues || (pass.severity?.rawValue ?? 0) > 0 else { continue }
+                  !issues || (pass.severity?.rawValue ?? 0) > 0 else { previous = nil; continue }
             if !terms.isEmpty {
                 let value = (index.text[id] ?? "") + " " + (names[id]?.lowercased() ?? "")
-                if !terms.allSatisfy({ value.contains($0) }) { continue }
+                if !terms.allSatisfy({ value.contains($0) }) { previous = nil; continue }
+            }
+            let empty = pass.indirectGrid.flatMap { $0.isEmpty ? $0 : nil }
+            if (grids == .onlyEmpty && empty == nil) || (grids == .hideEmpty && empty != nil) {
+                previous = nil
+                continue
             }
             output.visible.append(id)
             if let pictures = index.pictures[id] { output.pictures += pictures }
             let allocationMatch = allocation.map { key in pass.accesses.contains { $0.allocation == key } } ?? false
             let group = grouping(pass)
             if let group, previous == group.key, let last = output.nodes.indices.last,
-               !expanded.contains(output.nodes[last].id) {
+               output.nodes[last].queue == pass.queue, !expanded.contains(output.nodes[last].id) {
                 output.nodes[last].members.append(id)
                 output.nodes[last].title = group.title
                 output.nodes[last].subtitle = "\(output.nodes[last].members.count.formatted()) operations · \(group.origin)"
@@ -193,10 +237,22 @@ struct Filters: Equatable, Sendable {
                 let subtitle = info.isEmpty ? (pass.fields["trace_path"] ?? pass.kind.capitalized) : info.joined(separator: " · ")
                 output.nodes.append(MapNode(id: id, members: [id], title: title, subtitle: subtitle,
                                             kind: pass.kind, status: pass.status, gpuNS: pass.gpuNS,
-                                            severity: pass.severity, preview: pass.preview, highlighted: allocationMatch))
+                                            severity: pass.severity, preview: pass.preview, highlighted: allocationMatch,
+                                            queue: pass.queue, passNumber: pass.fields["pass"], frame: pass.frame,
+                                            composed: capture.frames[pass.frame]?.imagePass == id))
                 output.memberToNode[id] = id
             }
+            if let empty { output.nodes[output.nodes.count - 1].emptyGrids.append(empty) }
         }
+        // A sidecar can retire unrelated work after presentation. Pin only
+        // the actual presentation, leaving recorded order and links intact.
+        if let terminal = output.presentation, let i = output.nodes.firstIndex(where: { $0.id == terminal }),
+           i + 1 < output.nodes.count {
+            let node = output.nodes.remove(at: i)
+            output.nodes.append(node)
+            output.presentationPinned = true
+        }
+        for (i, node) in output.nodes.enumerated() { output.position[node.id] = i }
         var unique = Set<Link>()
         for id in output.visible {
             for edge in index.incident[id] ?? [] where edge.from == id {
@@ -212,7 +268,7 @@ struct Filters: Equatable, Sendable {
     }
 
     private func grouping(_ pass: Pass) -> (key: String, title: String, origin: String)? {
-        guard detail != .command, !expanded.contains(pass.id), pass.layer != .runtime else { return nil }
+        guard detail != .command, !expanded.contains(pass.id), pass.layer != .runtime, pass.kind != "present" else { return nil }
         if detail == .scene {
             if let scene = pass.fields["scene"] { return ("\(pass.frame):\(scene)", scene, "scene") }
             let shader = pass.pipeline["ps"] ?? pass.pipeline["cs"] ?? pass.pipeline["vs"] ?? ""
@@ -602,7 +658,9 @@ struct ProcessorTimeline<Costs: View>: View {
             Divider()
             if study.timelinePage == .costs { costs() }
             else if let window {
-                if window.anchors.isEmpty {
+                if window.anchors.isEmpty && study.timelinePage == .findings && !window.indirectGrids.isEmpty {
+                    insights(window)
+                } else if window.anchors.isEmpty {
                     ContentUnavailableView {
                         Label("No Live Intervals", systemImage: "waveform.path.ecg")
                     } description: { Text("Open a capture with runtime telemetry, or inspect recorded pass costs.") }
@@ -728,9 +786,9 @@ struct ProcessorTimeline<Costs: View>: View {
     private func reveal(_ id: Int, in w: ProfileWindow) {
         if !allTracks && !w.overview.containsTrack(for: id) { allTracks = true }
         focus = id; study.timelinePage = .tracks
-        let s = w.spans[id]
-        if s.length > 0 { scale = min(128, max(1, Double(w.duration) / Double(s.length) / 4)) }
-        let t = Double(s.start - w.begin) + Double(s.length) * 0.5
+        let visible = w.visibleRange(w.spans[id])
+        if !visible.isEmpty { scale = min(128, max(1, Double(w.duration) / Double(visible.count) / 4)) }
+        let t = Double(visible.lowerBound - w.begin) + Double(visible.count) * 0.5
         offset = min(1 - 1 / scale, max(0, t / Double(w.duration) - 0.5 / scale))
     }
 
@@ -752,7 +810,10 @@ struct ProcessorTimeline<Costs: View>: View {
                 }
                 .overlay(alignment: .bottomTrailing) { tools(w).padding(10) }
                 .onChange(of: focus, initial: true) { _, value in
-                    study.focusedInterval = value.map { TimelineSelection(span: w.spans[$0], origin: w.begin) }
+                    study.focusedInterval = value.map {
+                        TimelineSelection(span: w.spans[$0], origin: w.begin, gap: w.gapDetails[$0], frameOnly: scope == .frame,
+                                          visibleLength: w.visibleRange(w.spans[$0]).count)
+                    }
                     guard let id = value, let row = w.lanes.firstIndex(where: { $0.ids.contains(id) }) else { return }
                     reader.scrollTo(row)
                     let item = w.spans[id]
@@ -786,6 +847,10 @@ struct ProcessorTimeline<Costs: View>: View {
             HStack {
                 Text(s.name).fontWeight(.semibold).lineLimit(1).help(s.title)
                 Spacer()
+                if let gap = w.gapDetails[id] {
+                    boundaryButton(gap.before, in: w, before: true)
+                    boundaryButton(gap.after, in: w, before: false)
+                }
                 if !study.inspector {
                     Button("Inspect", systemImage: "sidebar.trailing") { study.inspector = true }
                 }
@@ -797,7 +862,22 @@ struct ProcessorTimeline<Costs: View>: View {
                     if s.frame > 0 && s.track != .gap { Text("Frame \(String(s.frame))") }
                     if let command = s.command { Text("Command \(String(command))") }
                     if s.thread > 0 && [.cpu, .detail, .guest].contains(s.track) { Text("Thread \(String(s.thread))") }
-                    if s.length > 0 { Text("Duration \(timing(s.length))") }
+                    let visible = w.visibleRange(s).count
+                    if visible < s.length {
+                        Text("In window \(timing(visible))")
+                        Text("Total \(timing(s.length))")
+                    } else if s.length > 0 { Text("Duration \(timing(s.length))") }
+                    if let gap = w.gapDetails[id] {
+                        ForEach(CommandGap.Activity.allCases, id: \.self) { activity in
+                            if let duration = gap.durations[activity] {
+                                Label {
+                                    Text("\(activity.rawValue) \(timing(duration))")
+                                } icon: {
+                                    Image(systemName: activity.symbol).foregroundStyle(activity.tint)
+                                }
+                            }
+                        }
+                    }
                     if let n = s.measuredCPU { Text("CPU \(timing(n))") }
                     if let measurement = s.measurement { Text(measurement) }
                     ForEach(w.links.filter { $0.to == id || $0.from == id }.prefix(8), id: \.self) { edge in
@@ -810,13 +890,39 @@ struct ProcessorTimeline<Costs: View>: View {
         }.padding(12).controlSize(.small)
     }
 
+    private func boundaryButton(_ id: Int, in w: ProfileWindow, before: Bool) -> some View {
+        let s = w.spans[id]
+        let name = s.command.map { "Command \(String($0))" } ?? s.name
+        let title = before ? "Command before gap" : "Command after gap"
+        return Button(title, systemImage: before ? "arrow.left.to.line" : "arrow.right.to.line") {
+            reveal(id, in: w)
+        }.labelStyle(.iconOnly).help("\(title) · \(name) · Frame \(String(s.frame))")
+    }
+
     private func insights(_ w: ProfileWindow) -> some View {
         List {
-            Section("Observations") {
-                ForEach(w.findings.indices, id: \.self) { i in
-                    Label(w.findings[i], systemImage: "waveform.path.ecg").font(.callout).padding(.vertical, 4)
+            if !w.indirectGrids.isEmpty {
+                Section("Empty indirect grids · Frame \(String(study.frame))") {
+                    ForEach(IndirectGrid.Operation.allCases, id: \.self) { operation in
+                        if let count = w.indirectGrids[operation] {
+                            LabeledContent(operation.rawValue) {
+                                Text("\(count.empty) of \(count.measured)").monospacedDigit()
+                                Text(Double(count.empty) / Double(count.measured), format: .percent.precision(.fractionLength(1)))
+                                    .monospacedDigit().foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    Text("Completed guest passes with a measured single-record grid. An empty grid launched zero Metal threadgroups.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                if w.findings.isEmpty { Text("No gaps or waits identified in this range.").foregroundStyle(.secondary) }
+            }
+            if !w.anchors.isEmpty {
+                Section("Observations") {
+                    ForEach(w.findings.indices, id: \.self) { i in
+                        Label(w.findings[i], systemImage: "waveform.path.ecg").font(.callout).padding(.vertical, 4)
+                    }
+                    if w.findings.isEmpty { Text("No gaps or waits identified in this range.").foregroundStyle(.secondary) }
+                }
             }
             if !w.gaps.isEmpty {
                 Section("Gaps between recorded GPU commands") { rows(w, Array(w.gaps.prefix(20))) }
@@ -827,7 +933,9 @@ struct ProcessorTimeline<Costs: View>: View {
                     rows(w, w.chain)
                 }
             }
-            Section("Intervals by duration") { rows(w, w.ranking) }
+            if !w.ranking.isEmpty {
+                Section("Intervals by duration in window") { rows(w, w.ranking) }
+            }
         }.listStyle(.inset(alternatesRowBackgrounds: true))
     }
 
@@ -839,10 +947,15 @@ struct ProcessorTimeline<Costs: View>: View {
             } label: {
                 HStack {
                     Image(systemName: s.track == .gap ? "pause.circle" : "scope").foregroundStyle(s.tint)
-                    Text(s.name).lineLimit(1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(s.name).lineLimit(1)
+                        if let gap = w.gapDetails[id], gap.durations.count > 1 {
+                            Text(gap.summary).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                        }
+                    }
                     Spacer()
                     if s.frame > 0 && s.track != .gap { Text("#\(String(s.frame))").foregroundStyle(.secondary) }
-                    Text(timing(s.length)).monospacedDigit()
+                    Text(timing(w.visibleRange(s).count)).monospacedDigit()
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).help("Show on timeline")
         }
@@ -852,6 +965,9 @@ struct ProcessorTimeline<Costs: View>: View {
 struct TimelineSelection {
     let span: TraceSpan
     let origin: Int
+    var gap: CommandGap?
+    var frameOnly = false
+    var visibleLength: Int?
 
     private var scale: TimeScale { TimeScale(max(abs(span.start - origin), abs(span.end - origin))) }
     private var resolution: Int? {
@@ -859,6 +975,24 @@ struct TimelineSelection {
     }
     var startText: String { scale.text(span.start - origin, resolution: resolution) }
     var endText: String { scale.text(span.end - origin, resolution: resolution) }
+}
+
+extension CommandGap.Activity {
+    var tint: Color {
+        switch self {
+        case .encoding: return .blue
+        case .pending: return .orange
+        case .neither: return .secondary
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .encoding: return "cpu"
+        case .pending: return "clock"
+        case .neither: return "minus.circle"
+        }
+    }
 }
 
 extension TraceSpan {
@@ -925,6 +1059,15 @@ extension ProfileWindow {
         lanes.contains { $0.ids.contains(id) }
     }
 
+    func readout(_ id: Int) -> String {
+        let span = spans[id]
+        let visible = visibleRange(span).count
+        let title = span.readout
+        if visible < span.length { return title + "\nIn window " + timing(visible) }
+        guard let gap = gapDetails[id], gap.durations.count > 1 else { return title }
+        return title + "\n" + gap.summary
+    }
+
     func move(_ source: Int?, _ direction: MoveCommandDirection) -> Int? {
         guard let source, let lane = lanes.firstIndex(where: { $0.ids.contains(source) }),
               let index = lanes[lane].ids.firstIndex(of: source) else { return lanes.first?.ids.first }
@@ -975,11 +1118,11 @@ struct TrackPlot: View {
                 .onContinuousHover { phase in
                     if case .active(let p) = phase { hover = hit(p, proxy.size.width) } else { hover = nil }
                 }
-                .help(hover.flatMap { window.spans.indices.contains($0) ? window.spans[$0].readout : nil } ?? "Choose an interval to see details")
+                .help(hover.flatMap { window.spans.indices.contains($0) ? window.readout($0) : nil } ?? "Choose an interval to see details")
                 .focusable()
                 .onMoveCommand { direction in focus = window.move(focus, direction) }
                 .accessibilityLabel("Timeline. Use arrow keys to inspect intervals. Insights lists durations and gaps.")
-                .accessibilityValue(focus.map { window.spans[$0].readout } ?? "No selection")
+                .accessibilityValue(focus.map { window.readout($0) } ?? "No selection")
         }.background(Color(nsColor: .textBackgroundColor))
     }
 
@@ -1039,13 +1182,28 @@ struct TrackPlot: View {
                 if highlighted || !window.links.isEmpty { rects[id] = box }
                 let shape = Path(roundedRect: box, cornerRadius: min(4, box.width / 3))
                 let strength = highlighted ? 0.58 : (path ? 0.11 : contrast == .increased ? 0.44 : 0.28)
-                context.fill(shape, with: .color(s.tint.opacity(strength)))
+                if let gap = window.gapDetails[id] {
+                    var clipped = context
+                    clipped.clip(to: shape)
+                    for segment in gap.segments {
+                        let start = max(low, x(segment.time.lowerBound, width))
+                        let end = min(high, x(segment.time.upperBound, width))
+                        guard end > start else { continue }
+                        let area = CGRect(x: start, y: box.minY, width: max(1, end - start), height: box.height)
+                        clipped.fill(Path(area), with: .color(segment.activity.tint.opacity(strength)))
+                    }
+                } else {
+                    context.fill(shape, with: .color(s.tint.opacity(strength)))
+                }
                 if highlighted || (distinct && box.width > 4) {
                     let dash: [CGFloat] = (s.waiting || s.track == .gap) ? [3, 2] : []
                     context.stroke(shape, with: .color(focus == id ? .primary : s.tint), style: StrokeStyle(lineWidth: highlighted ? 1.8 : 1, dash: dash))
                 }
                 if box.width >= 42 && box.height >= 18 && lane.track != .queue {
-                    let label = box.width > 150 ? s.readout : s.name
+                    let visible = window.visibleRange(s).count
+                    let label: String
+                    if box.width > 150 { label = visible < s.length ? s.name + " · " + timing(visible) : s.readout }
+                    else { label = s.track == .gap ? timing(s.length) : s.name }
                     context.draw(Text(label).font(.caption.weight(.medium)), in: box.insetBy(dx: 4, dy: 3))
                 }
             }

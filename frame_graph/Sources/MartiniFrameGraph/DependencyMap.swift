@@ -10,18 +10,237 @@ struct DependencyMap: View {
     let expand: (Int) -> Void
 
     @ViewState private var geometry = GeometryCache()
+    @ViewState private var sequence = true
+    @ViewState fileprivate var jump = 0
 
     var body: some View {
         if graph.nodes.isEmpty {
             ContentUnavailableView("No Visible Passes", systemImage: "point.3.connected.trianglepath.dotted",
                                    description: Text("Check the selected frame and filters."))
         } else {
-            let layout = geometry.layout(for: graph)
             let peak = graph.nodes.lazy.compactMap(\.gpuNS).max() ?? 0
-            GeometryReader { proxy in
-                MapSurface(map: self, layout: layout, size: proxy.size, peak: peak)
+            VStack(spacing: 0) {
+                HStack {
+                    ViewThatFits(in: .horizontal) {
+                        layoutPicker.pickerStyle(.segmented).fixedSize()
+                        layoutPicker.pickerStyle(.menu)
+                    }
+                    Spacer(minLength: 4)
+                    if sequence { navigation }
+                }.padding(.horizontal, 12).padding(.vertical, 8)
+                Divider()
+                if sequence {
+                    PassSequence(map: self, peak: peak)
+                } else {
+                    let layout = geometry.layout(for: graph)
+                    GeometryReader { proxy in
+                        MapSurface(map: self, layout: layout, size: proxy.size, peak: peak)
+                    }
+                }
             }
         }
+    }
+
+    private var layoutPicker: some View {
+        Picker("Graph layout", selection: $sequence) {
+            Text("Sequence").tag(true)
+            Text("Dependencies").tag(false)
+        }.labelsHidden()
+    }
+
+    private var navigation: some View {
+        let current = selected.flatMap { graph.position[$0] }
+        return HStack(spacing: 6) {
+            Button("First Node", systemImage: "backward.end") { reveal(graph.nodes.first?.id) }
+                .help("First visible node (Home)")
+            Button("Previous Node", systemImage: "chevron.left") { step(-1) }
+                .disabled(current == 0).help("Previous visible node (↑)")
+            Text("\((current ?? -1) + 1) of \(graph.nodes.count)")
+                .font(.callout).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+            Button("Next Node", systemImage: "chevron.right") { step(1) }
+                .disabled(current == graph.nodes.count - 1).help("Next visible node (↓)")
+            Button("Last Node", systemImage: "forward.end") { reveal(graph.nodes.last?.id) }
+                .help("Last visible node (End)")
+        }.labelStyle(.iconOnly).buttonStyle(.borderless)
+    }
+
+    fileprivate func step(_ delta: Int) {
+        if let id = graph.neighbor(of: selected, offset: delta) { select(id) }
+    }
+
+    fileprivate func reveal(_ id: Int?) {
+        guard let id else { return }
+        if selected == id { jump += 1 }
+        else { select(id) }
+    }
+}
+
+/// Recording order is a reading aid. Only the selected node's actual data
+/// and sync links draw arrows. The dependency layout keeps every edge.
+private struct PassSequence: View {
+    let map: DependencyMap
+    let peak: Int
+    @FocusState private var focused: Bool
+    private let pitch: CGFloat = 78
+
+    var body: some View {
+        let graph = map.graph
+        let position = map.selected.flatMap { graph.position[$0] }
+        let links = Set(graph.links.compactMap { link -> Arc? in
+            guard link.from == map.selected || link.to == map.selected,
+                  let from = graph.position[link.from], let to = graph.position[link.to] else { return nil }
+            return Arc(from: from, to: to, sync: link.kind == .sync)
+        })
+        VStack(spacing: 0) {
+            ScrollViewReader { reader in
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(graph.nodes) { node in
+                            let index = graph.position[node.id] ?? 0
+                            HStack(spacing: 0) {
+                                Text((index + 1).formatted()).font(.caption.monospacedDigit())
+                                    .foregroundStyle(index == position ? Color.accentColor : .secondary)
+                                    .frame(width: 48, alignment: .trailing).accessibilityHidden(true)
+                                rail(index, links: links)
+                                row(node, index: index)
+                            }
+                            .frame(height: pitch).id(node.id)
+                        }
+                    }.padding(.vertical, 5).padding(.trailing, 12)
+                }
+                .background(Color(nsColor: .windowBackgroundColor))
+                .focusable().focused($focused)
+                .onKeyPress(action: key)
+                .onChange(of: position, initial: true) {
+                    if let id = map.selected { reader.scrollTo(id) }
+                }
+                .onChange(of: map.jump) {
+                    if let id = map.selected { reader.scrollTo(id) }
+                }
+            }
+            Divider()
+            HStack {
+                Text(graph.tracing ? "Traced inputs" : graph.presentationPinned ? "Presentation pinned last" : "Recorded order")
+                    .foregroundStyle(.secondary)
+                    .help("Queues can overlap. Arrows show recorded links to the selection. Solid lines show data flow and dashed lines show synchronization.")
+                Spacer()
+                if !graph.tracing {
+                    if let id = graph.presentation {
+                        if let index = graph.position[id] {
+                            let node = graph.nodes[index]
+                            Button(node.composed ? "Final Frame" : "Presentation", systemImage: "display") {
+                                map.reveal(id)
+                            }.buttonStyle(.link)
+                        } else {
+                            Button("Show Hidden Presentation", systemImage: "line.3.horizontal.decrease") {
+                                map.select(id)
+                            }.buttonStyle(.link).help("Clear filters and select the presentation")
+                        }
+                    } else {
+                        Text("No presentation in this layer").foregroundStyle(.secondary)
+                    }
+                }
+            }.font(.callout).padding(.horizontal, 14).padding(.vertical, 8)
+        }
+    }
+
+    private func row(_ node: MapNode, index: Int) -> some View {
+        let selected = node.id == map.selected
+        let color = node.ink(map.coloring, peak: peak).color
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return HStack(spacing: 4) {
+            Button {
+                focused = true
+                map.select(node.id)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: node.symbol).font(.title3).foregroundStyle(color).frame(width: 24)
+                    if let preview = node.preview {
+                        CaptureImage(url: preview, maxPixels: 240)
+                            .frame(width: 78, height: 48).background(.black.opacity(0.08))
+                            .clipShape(.rect(cornerRadius: 5))
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(node.composed ? "Final Frame" : node.kind == "present" ? "Presentation" : node.kind.capitalized)
+                                .font(.headline)
+                            if let number = node.passNumber, node.members.count == 1 {
+                                Text("#" + number).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            }
+                            if let label = node.gridLabel {
+                                Label(label, systemImage: "square.dashed")
+                                    .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                            }
+                            if node.highlighted { Image(systemName: "link").foregroundStyle(Color.accentColor) }
+                            if let severity = node.severity {
+                                Image(systemName: severity == .note ? "info.circle" : "exclamationmark.triangle.fill")
+                                    .foregroundStyle(severity == .error ? Color.red : severity == .warning ? .orange : .secondary)
+                            }
+                        }
+                        Text(node.title).truncationMode(.middle)
+                        Text(node.subtitle).font(.caption).foregroundStyle(.secondary).truncationMode(.middle)
+                    }
+                    Spacer(minLength: 0)
+                    VStack(alignment: .trailing, spacing: 3) {
+                        if map.graph.tracing { Text("Frame \(String(node.frame))") }
+                        if let queue = node.queue { Text("Queue " + queue) }
+                        if let ns = node.gpuNS { Text(timing(ns)).foregroundStyle(.primary) }
+                        Text(node.status.capitalized)
+                    }.font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                }
+                .lineLimit(1).padding(.horizontal, 12).frame(height: pitch - 8)
+                .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+                .accessibilityLabel("Node \(index + 1), \(node.summary)")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            if node.members.count > 1 {
+                Button("Expand Group", systemImage: "chevron.forward") { map.expand(node.id) }
+                    .buttonStyle(.borderless).labelStyle(.iconOnly).padding(.trailing, 12)
+            }
+        }
+        .background(selected ? Color.accentColor.opacity(0.12) : color.opacity(0.035), in: shape)
+        .background(Color(nsColor: .controlBackgroundColor), in: shape)
+        .overlay { shape.strokeBorder(selected ? .accentColor : color.opacity(node.highlighted ? 1 : 0.4), lineWidth: selected ? 2 : 1) }
+        .help(node.summary)
+    }
+
+    private func rail(_ index: Int, links: Set<Arc>) -> some View {
+        Canvas { context, size in
+            let mid = size.height / 2
+            let dot = CGRect(x: 12, y: mid - 3, width: 6, height: 6)
+            context.fill(Path(ellipseIn: dot), with: .color(.secondary.opacity(0.45)))
+            for link in links where min(link.from, link.to) <= index && max(link.from, link.to) >= index {
+                let x: CGFloat = link.sync ? 8 : 21
+                let y: CGFloat = mid + (link.sync ? 4 : -4)
+                let start = link.from == index ? y : link.from < index ? 0 : size.height
+                let end = link.to == index ? y : link.to < index ? 0 : size.height
+                var line = Path()
+                line.move(to: CGPoint(x: link.from == index ? size.width : x, y: start))
+                line.addLine(to: CGPoint(x: x, y: start))
+                line.addLine(to: CGPoint(x: x, y: end))
+                if link.to == index {
+                    line.addLine(to: CGPoint(x: size.width, y: y))
+                    var tip = Path()
+                    tip.addLines([CGPoint(x: size.width - 6, y: y - 4), CGPoint(x: size.width, y: y),
+                                  CGPoint(x: size.width - 6, y: y + 4)])
+                    context.fill(tip, with: .color(.accentColor))
+                }
+                context.stroke(line, with: .color(.accentColor), style: StrokeStyle(lineWidth: 1.5, dash: link.sync ? [4, 2] : []))
+            }
+        }.frame(width: 37, height: pitch).accessibilityHidden(true)
+    }
+
+    private func key(_ event: KeyPress) -> KeyPress.Result {
+        guard event.modifiers.intersection([.command, .control, .option]).isEmpty else { return .ignored }
+        switch event.key {
+        case .leftArrow, .upArrow: map.step(-1)
+        case .rightArrow, .downArrow: map.step(1)
+        case .home: map.reveal(map.graph.nodes.first?.id)
+        case .end: map.reveal(map.graph.nodes.last?.id)
+        case .return: if let id = map.selected { map.expand(id) }
+        default: return .ignored
+        }
+        return .handled
     }
 }
 
@@ -197,6 +416,9 @@ private extension MapNode {
 
     var summary: String {
         var values = [title, subtitle, kind, status]
+        if composed { values.insert("Final frame", at: 0) }
+        if let queue { values.append("Queue " + queue) }
+        if let grid = gridDescription { values.append(grid) }
         if let gpuNS { values.append("GPU: \(timing(gpuNS))") }
         if let severity { values.append(String(describing: severity).capitalized) }
         if highlighted { values.append("Matches resource") }

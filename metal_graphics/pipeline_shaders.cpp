@@ -1155,6 +1155,14 @@ class ProgramRecord {
         field(flag);
         value = flag != 0;
     }
+    void field(shader::MetalProgram::RayPath& path) {
+        uint8_t value = uint8_t(path);
+        field(value);
+        if (value > uint8_t(shader::MetalProgram::RayPath::software)) {
+            throw shader::Error("invalid cached ray path");
+        }
+        path = shader::MetalProgram::RayPath(value);
+    }
     void field(std::string& value) {
         uint32_t length = value.size();
         field(length);
@@ -1238,7 +1246,8 @@ class ProgramRecord {
                p->bufferTable, p->heapBuffers, p->heapBufferWrites, p->globalMemory,
                p->globalWrites, p->heapSamplers, p->imageWords, p->samplerWords, p->heapTextures,
                p->heapImageWords, p->textureReach, p->textureList, p->memoryInputs, p->querySources,
-               p->atomicLocks, p->fixedReads, p->typedUnchecked, p->frameSeconds, p->bufferGuards);
+               p->atomicLocks, p->fixedReads, p->typedUnchecked, p->frameSeconds, p->bufferGuards,
+               p->rayPath);
         if (p->querySources.size() > (p->atomicLocks ? 3u : 4u)) {
             throw shader::Error("invalid cached ray structure count");
         }
@@ -1275,7 +1284,7 @@ fs::path cacheFile(const RetainedShaders& files, const PipelineShader& stage, st
         return {};
     }
     auto settings = std::format(
-        "martini-msl-12:{}:{}:{}:{}:{}:{}:{}", stage.name(), form, shader::nativeOptionKey(),
+        "martini-msl-13:{}:{}:{}:{}:{}:{}:{}", stage.name(), form, shader::nativeOptionKey(),
         shader::earlyDepthEnabled(), shader::quadMaskEnabled(),
         shader::MetalProgram::packedBufferFormats, shader::MetalProgram::heightOneTextures);
     std::format_to(std::back_inserter(settings), ":{}:{}:{}",
@@ -1419,10 +1428,11 @@ void PipelineShader::noteSoftware(const TranslationSlot& slot) const {
     const auto& program = *slot.result.passes.front();
     const auto& rays = rayPrograms();
     auto branch = (shader::nativeOptionKey() >> 9) & 3;
+    using RayPath = shader::MetalProgram::RayPath;
+    if (program.rayPath == RayPath::software) {
+        software_.store(true, relaxed);
+    }
     if (!rays.queries && !branch) {
-        if (program.source.contains("bvhIntersect(memoryMap")) {
-            software_.store(true, relaxed);
-        }
         return;
     }
     auto tests = nodeTests(*this);
@@ -1430,8 +1440,11 @@ void PipelineShader::noteSoftware(const TranslationSlot& slot) const {
         return;
     }
     bool queries = !program.querySources.empty();
-    if (!queries) {
-        software_.store(true, relaxed);
+    if (!queries && program.rayPath != RayPath::software) {
+        const char* mode = program.rayPathName();
+        std::fprintf(stderr, "ray program %.8s: %zu node tests, %s\n", hash.c_str(), tests,
+                     mode ? mode : "no emitted intersection");
+        return;
     }
     static std::atomic_uint64_t counts[2];
     counts[queries].fetch_add(1, relaxed);

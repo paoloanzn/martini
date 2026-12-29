@@ -71,6 +71,180 @@ struct InvestigationTests {
         #expect(study.focusedInterval == nil && study.inspectedID == 0)
     }
 
+    @Test func measuredIndirectGrids() throws {
+        let capture = try CaptureReader.decode(Data(#"""
+        {"event":"pass","pass":1,"frame":9,"type":"render","label":"mesh","status":"completed","metal_groups_x":0,"metal_groups_y":1,"metal_groups_z":1}
+        {"event":"pipeline","pass":1,"indirect":1,"limit":1}
+        {"event":"pass","pass":2,"frame":9,"type":"render","label":"mesh","status":"completed","metal_groups_x":"8","metal_groups_y":"2","metal_groups_z":"1"}
+        {"event":"pipeline","pass":2,"indirect":1,"limit":1}
+        {"event":"pass","pass":3,"frame":9,"type":"compute","label":"dispatch","status":"completed","metal_groups_x":1,"metal_groups_y":0,"metal_groups_z":1,"ray_path":"empty_node"}
+        {"event":"pipeline","pass":3,"indirect":1,"limit":1}
+        {"event":"pass","pass":4,"frame":9,"type":"compute","label":"dispatch","status":"completed","metal_groups_x":1,"metal_groups_y":1,"metal_groups_z":0,"ray_path":"software"}
+        {"event":"pipeline","pass":4,"indirect":1,"limit":1}
+        {"event":"pass","pass":5,"frame":9,"type":"compute","label":"dispatch","status":"completed","ray_path":"metal"}
+        {"event":"pipeline","pass":5,"indirect":0}
+        {"event":"pass","pass":6,"frame":9,"type":"compute","label":"dispatch","status":"completed","metal_groups_x":false,"metal_groups_y":1,"metal_groups_z":1}
+        {"event":"pipeline","pass":6,"indirect":1,"limit":1}
+        {"event":"pass","pass":7,"frame":10,"type":"render","label":"mesh","status":"completed","metal_groups_x":1,"metal_groups_y":1,"metal_groups_z":1}
+        {"event":"pipeline","pass":7,"indirect":1,"limit":1}
+        {"event":"pass","pass":8,"frame":11,"type":"render","label":"mesh","status":"completed"}
+        """#.utf8), at: URL(fileURLWithPath: "/graph.jsonl"))
+        let window = ProfileWindow(capture, frame: 9, scope: .window(2))
+        #expect(window.indirectGrids == [.mesh: .init(empty: 1, measured: 2), .compute: .init(empty: 2, measured: 2)])
+        #expect(ProfileWindow(capture, frame: 11, scope: .frame).indirectGrids.isEmpty)
+        #expect(capture.passes[1].indirectGrid?.x == 8)
+        #expect(capture.passes[2].rayPath == "Empty node (miss only)")
+        #expect(capture.passes[3].rayPath == "Software")
+        #expect(capture.passes[4].rayPath == "Metal" && capture.passes[4].indirectGrid == nil)
+        var pass = capture.passes[2]
+        pass.fields["ray_path"] = "synthetic"
+        #expect(pass.rayPath == "Synthetic")
+        pass.fields["ray_path"] = "unknown"
+        #expect(pass.rayPath == nil)
+        for invalid in [nil, "-1", "+0", "1.5", "4294967296", ""] {
+            pass.fields["metal_groups_z"] = invalid
+            #expect(pass.indirectGrid == nil)
+        }
+        pass.fields["metal_groups_z"] = "1"
+        pass.pipeline["limit"] = "2"
+        #expect(pass.indirectGrid == nil)
+        pass.pipeline["limit"] = "1"
+        pass.status = "failed"
+        #expect(pass.indirectGrid == nil)
+    }
+
+    @Test @MainActor func filterMeasuredGrids() throws {
+        let capture = try CaptureReader.decode(Data(#"""
+        {"event":"pass","pass":1,"frame":9,"type":"render","label":"mesh","status":"completed","metal_groups_x":0,"metal_groups_y":2,"metal_groups_z":3}
+        {"event":"pipeline","pass":1,"indirect":1,"limit":1}
+        {"event":"pass","pass":2,"frame":9,"type":"render","label":"mesh","status":"completed","metal_groups_x":8,"metal_groups_y":2,"metal_groups_z":1}
+        {"event":"pipeline","pass":2,"indirect":1,"limit":1}
+        {"event":"pass","pass":3,"frame":9,"type":"compute","label":"dispatch","status":"completed","metal_groups_x":1,"metal_groups_y":0,"metal_groups_z":1}
+        {"event":"pipeline","pass":3,"indirect":1,"limit":1}
+        {"event":"pass","pass":4,"frame":9,"type":"compute","label":"dispatch","status":"completed","metal_groups_x":0}
+        {"event":"pipeline","pass":4,"indirect":1,"limit":1}
+        {"event":"pass","pass":5,"frame":9,"type":"present","status":"completed"}
+        {"event":"pass","pass":6,"frame":10,"type":"compute","label":"dispatch","status":"completed"}
+        """#.utf8), at: URL(fileURLWithPath: "/graph.jsonl"))
+        let index = SearchIndex(capture)
+        func project(_ filters: Filters, frame: Int = 9) throws -> Projection {
+            try filters.apply(to: capture, index: index, names: [2: "Bloom"], frame: frame, layer: .guest)
+        }
+        let only = try project(Filters(grids: .onlyEmpty))
+        #expect(only.visible == [0, 2] && only.presentation == 4 && only.position[4] == nil)
+        #expect(only.nodes[0].gridLabel == "Empty grid")
+        #expect(only.nodes[0].gridDescription?.contains("0 × 2 × 3") == true)
+        let hidden = try project(Filters(grids: .hideEmpty))
+        #expect(hidden.visible == [1, 3, 4] && hidden.nodes.allSatisfy { $0.gridLabel == nil })
+        let grouped = try project(Filters(detail: .scene))
+        #expect(grouped.nodes[0].members == [0, 1] && grouped.nodes[0].gridDescription?.contains("1 of 2") == true)
+        let match = try project(Filters(query: "bLOOm Dispatch", grids: .onlyEmpty))
+        #expect(match.visible == [2])
+        let filters = Filters(query: "No matches", grids: .onlyEmpty)
+        let none = try project(filters)
+        #expect(none.nodes.isEmpty && none.presentation == 4)
+        #expect(try project(filters, frame: 10).presentation == nil)
+        let study = Investigation()
+        study.capture = capture
+        study.frame = 9
+        study.filters = filters
+        study.projection = none
+        study.select(try #require(none.presentation))
+        #expect(study.selected == 4 && study.filters == Filters())
+    }
+
+    @Test @MainActor func graphSequence() throws {
+        let capture = try CaptureReader.decode(Data(#"""
+        {"event":"pass","pass":8,"frame":4,"type":"render","queue":"A","scene":"Lighting","status":"completed"}
+        {"event":"pass","pass":9,"frame":4,"type":"compute","queue":"B","scene":"Lighting","status":"completed"}
+        {"event":"pass","pass":10,"frame":4,"type":"present","queue":"B","scene":"Lighting","status":"completed","frame_image":"image:1"}
+        {"event":"image","pass":10,"id":1,"png":"iVBORw0KGgo="}
+        {"event":"pass","pass":11,"frame":4,"type":"copy","queue":"A","status":"completed"}
+        {"event":"sync","from":8,"to":10,"evidence":"fence"}
+        {"event":"pass","pass":12,"frame":5,"type":"render","status":"completed"}
+        {"event":"pass","pass":13,"frame":6,"type":"present","status":"failed","frame_image":"image:1"}
+        {"event":"pass","pass":14,"frame":7,"type":"present","status":"completed"}
+        """#.utf8), at: URL(fileURLWithPath: "/graph.jsonl"))
+        let index = SearchIndex(capture)
+        func project(_ number: Int, _ filters: Filters = Filters()) throws -> Projection {
+            try filters.apply(to: capture, index: index, names: [:], frame: number, layer: .guest)
+        }
+        let graph = try project(4, Filters(detail: .scene))
+        #expect(graph.visible == [0, 1, 2, 3])
+        #expect(graph.nodes.map(\.id) == [0, 1, 3, 2])
+        #expect(graph.nodes.map(\.queue) == ["A", "B", "A", "B"])
+        #expect(graph.presentationPinned && graph.presentation == 2 && graph.nodes.last?.composed == true)
+        #expect(graph.links.count == 1 && graph.links.first?.evidence == "fence")
+        #expect(graph.neighbor(of: 0, offset: -1) == nil)
+        #expect(graph.neighbor(of: 1, offset: 1) == 3)
+        #expect(graph.neighbor(of: 2, offset: -1) == 3)
+        #expect(graph.neighbor(of: 2, offset: 1) == nil)
+        let filtered = try project(4, Filters(kind: "render"))
+        #expect(filtered.nodes.map(\.id) == [0] && filtered.links.isEmpty)
+        #expect(filtered.presentation == 2 && filtered.position[2] == nil)
+        let traced = try project(4, Filters(ancestors: [0, 2, 3]))
+        #expect(traced.tracing && traced.nodes.map(\.id) == [0, 2, 3])
+        let missing = try project(5), failed = try project(6), noImage = try project(7)
+        #expect(missing.presentation == nil && missing.nodes.last?.composed == false)
+        #expect(failed.presentation == 5 && failed.nodes.last?.composed == false)
+        #expect(noImage.presentation == 6 && noImage.nodes.last?.composed == false)
+        if ProcessInfo.processInfo.environment["MARTINI_RENDER_TESTS"] == "1" {
+            let map = DependencyMap(graph: graph, coloring: .type, selected: 0, select: { _ in }, expand: { _ in })
+            #expect(ImageRenderer(content: map.frame(width: 460, height: 440)).cgImage?.width == 460)
+        }
+    }
+
+    @Test func waitsCrossingWindowEdges() throws {
+        let capture = try CaptureReader.decode(Data(#"""
+        {"event":"command_complete","frame":1,"command":1,"ok":1,"gpu_start_ns":100,"gpu_end_ns":150}
+        {"event":"profile","frame":2,"stage":"lock","start_ns":0,"ts_ns":103}
+        {"event":"profile","frame":1,"stage":"guest_wait","start_ns":111,"ts_ns":115}
+        {"event":"profile","frame":2,"stage":"semaphore","start_ns":145,"ts_ns":220}
+        """#.utf8), at: URL(fileURLWithPath: "/frames.jsonl"))
+        let isolated = ProfileWindow(capture, frame: 1, scope: .frame)
+        #expect(isolated.wait == 4)
+        let window = ProfileWindow(capture, frame: 1, scope: .window(1))
+        #expect(window.duration == 50 && window.wait == 12)
+        let waits = window.ranking.filter { window.spans[$0].waiting }
+        #expect(waits.map { window.visibleRange(window.spans[$0]).count } == [5, 4, 3])
+        let longest = try #require(waits.first)
+        #expect(window.spans[longest].length == 75)
+        #expect(window.readout(longest).contains("In window 5 ns"))
+        #expect(window.findings.contains { $0.contains("Semaphore at 5 ns (75 ns in total)") })
+    }
+
+    @Test @MainActor func gpuGapCoverage() throws {
+        let capture = try CaptureReader.decode(Data(#"""
+        {"event":"command_complete","frame":1,"command":1,"ok":1,"gpu_start_ns":5,"gpu_end_ns":20}
+        {"event":"command_complete","frame":1,"command":4,"ok":1,"gpu_start_ns":13,"gpu_end_ns":15}
+        {"event":"interval","frame":1,"stage":"encoding","thread":2,"duration_ns":9,"ts_ns":32}
+        {"event":"interval","frame":1,"stage":"encoding","thread":3,"duration_ns":22,"ts_ns":49}
+        {"event":"command_submit","frame":1,"command":2,"queue":1,"ts_ns":43}
+        {"event":"command_submit","frame":1,"command":3,"queue":2,"ts_ns":45}
+        {"event":"command_complete","frame":1,"command":2,"ok":1,"gpu_start_ns":50,"gpu_end_ns":60}
+        {"event":"command_complete","frame":1,"command":3,"ok":1,"gpu_start_ns":80,"gpu_end_ns":90}
+        {"event":"command_complete","frame":1,"command":5,"ok":1,"gpu_start_ns":100,"gpu_end_ns":110}
+        """#.utf8), at: URL(fileURLWithPath: "/frames.jsonl"))
+        let window = ProfileWindow(capture, frame: 1, scope: .window(1))
+        #expect(window.gaps.map { window.spans[$0].length } == [30, 20, 10])
+        let id = try #require(window.gaps.first)
+        let gap = try #require(window.overview.gapDetails[id])
+        #expect(window.spans[gap.before].command == 1)
+        #expect(window.spans[gap.after].command == 2)
+        #expect(gap.segments.map(\.time) == [20..<23, 23..<43, 43..<50])
+        #expect(gap.segments.map(\.activity) == [.neither, .encoding, .pending])
+        #expect(gap.durations == [.encoding: 20, .pending: 7, .neither: 3])
+        #expect(window.readout(id).contains(gap.summary))
+        #expect(window.findings.first?.contains(gap.summary) == true)
+        #expect(window.gapDetails[window.gaps[1]]?.durations == [.pending: 20])
+        #expect(window.gapDetails[window.gaps[2]]?.durations == [.neither: 10])
+        if ProcessInfo.processInfo.environment["MARTINI_RENDER_TESTS"] == "1" {
+            let selected = TimelineSelection(span: window.spans[id], origin: window.begin, gap: gap)
+            let inspector = IntervalDetails(selection: selected).padding(14).frame(width: 300)
+            #expect(ImageRenderer(content: inspector).cgImage?.width == 300)
+        }
+    }
+
     @Test @MainActor func investigateCaptures() throws {
         let location = URL(fileURLWithPath: "/graph.jsonl")
         func read(_ lines: String) throws -> Capture { try CaptureReader.decode(Data(lines.utf8), at: location) }
@@ -114,7 +288,10 @@ struct InvestigationTests {
         try check(period.duration == 70 && period.encoding == 40 && period.gpu == 39 && period.overlap == 19,
                   "clipped CPU and GPU unions across frames and queues")
         try check(period.gaps.map { period.spans[$0].length } == [8, 8] &&
-                  Set(period.gaps.map { period.spans[$0].title }) == ["Encoding in progress", "Submitted work pending"], "pending vs uncovered gaps")
+                  Set(period.gaps.map { period.spans[$0].title }) == ["Encoding in progress", "GPU command gap"], "pending vs uncovered gaps")
+        let mixed = try #require(period.gaps.first { period.spans[$0].start == 52 })
+        #expect(period.gapDetails[mixed]?.durations == [.encoding: 3, .neither: 1, .pending: 4])
+        #expect(isolated.gapDetails[isolated.gaps[0]]?.durations == [.encoding: 15, .neither: 1, .pending: 4])
         try check(period.samples == [["guest", "encode"]] && period.spans.contains { $0.track == .stage && $0.pass == 1 } &&
                   period.chain.count == 3 && period.spans.contains { $0.amount == 1000 }, "sample, interval and dependency correlation")
         try check(sampled.notes.contains { $0.contains("dropped") } && sampled.frames[4]?.stages["thread_cpu"] == 26, "incomplete profile and CPU accounting")

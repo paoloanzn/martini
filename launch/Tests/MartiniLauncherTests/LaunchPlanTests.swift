@@ -38,7 +38,7 @@ struct LaunchPlanTests {
     @Test func flagSemantics() throws {
         let flags = FlagGroup.flags
         #expect(Set(flags.map(\.id)).count == flags.count)
-        for flag in flags where [.off, .on, .inverted].contains(flag.kind) {
+        for flag in flags where [.off, .on, .inverted, .upload].contains(flag.kind) {
             let initial = flag.isOn(nil)
             #expect(flag.setting(initial) == nil)
             #expect(flag.isOn(flag.setting(!initial)) == !initial)
@@ -47,6 +47,15 @@ struct LaunchPlanTests {
         #expect(cache.setting(false) == "1")
         let mouse = try #require(flags.first { $0.id == "MOUSE_LOOK" })
         #expect(mouse.setting(false) == "0")
+        for id in ["CACHE_UPLOADS", "UPLOAD_CHUNKS"] {
+            let upload = try #require(flags.first { $0.id == id })
+            #expect(!upload.isOn(nil))
+            #expect(upload.isOn(nil, builder: true))
+            #expect(upload.setting(true, builder: true) == nil)
+            #expect(upload.setting(false, builder: true) == "0")
+            #expect(!upload.isOn("0", builder: true))
+            #expect(!upload.isOn("0"))
+        }
     }
 
     @Test func isolatedSchemes() throws {

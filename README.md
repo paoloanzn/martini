@@ -97,10 +97,12 @@ These switches change shader translation or command scheduling. They are not a r
 | `MARTINI_REDUCE_PC_GUARDS=1` | Apply guard reduction to eligible non-pixel shaders. |
 | `MARTINI_FRAME_OVERLAP=1` | Allow eligible lists of 16 or more passes to split into smaller command buffers. |
 | `MARTINI_PASSES_PER_BUFFER` | Set an explicit pass limit instead of automatic overlap splitting. The 384-pass ceiling still applies. |
+| `MARTINI_BVH_BUILDER=1` | Enable the guest's structure builders and software intersection routines. Run pipeline discovery with this setting before relying on a saved plan. Upload caching and chunk reuse default to on in this mode. |
+| `MARTINI_CACHE_UPLOADS`, `MARTINI_UPLOAD_CHUNKS` | Reuse pinned uploads and allow direct views to share a registration. Chunks require caching. Both default to off without the builder. Setting either to `0` with the builder can exceed the Metal working set. |
 | `MARTINI_METAL_RT=1` | Enable experimental Metal ray query selection. Requires `MARTINI_RAY_QUERIES`. |
 | `MARTINI_RAY_QUERIES=1` | Select all eligible shaders for ray queries, or supply comma-separated shader hash prefixes instead of `1`. |
 
-The current game dispatch path does not supply ready Metal acceleration structures. Even with both ray query flags set, it uses the game's software traversal when available. These flags do **not** force hardware ray tracing.
+With the builder off (the default), translated BVH intersection instructions return misses without reading geometry. The game dispatch path has no ready Metal acceleration structures. Selecting Metal ray queries alone cannot enable hardware traversal. The frame graph's `compute_walks` field counts compute layouts recorded for a pass, not rays or hits.
 
 To find additional internal switches, including diagnostics and test controls, run: `git grep -hoE 'MARTINI_[A-Z0-9_]+' -- '*.cpp' '*.h' '*.hpp' '*.mm' | sort -u`.
 
@@ -118,5 +120,13 @@ swift run --package-path frame_graph MartiniFrameGraph "$capture" 384
 ```
 
 Select a frame. Use **Timeline** for command timings, **Graph** to trace passes and resources, and **Images** to inspect pixels. Open the whole folder so the viewer joins timing and graph data from the same run.
+
+**Graph → Sequence** lists passes in recorded order, labels each queue and puts the presentation last. Use **First Node** and the up and down arrows to step through the frame. **Final Frame** jumps to the composed image when captured. **Presentation** marks the same event without an image. If filters hide it, choose **Show Hidden Presentation**. Queues can overlap. Only the arrows show recorded links to the selection, with solid lines for data and dashed lines for synchronization. Switch to **Dependencies** to see all links.
+
+In **Timeline → Tracks**, choose **With Overlap** and click **Largest Gap**. The inspector separates time with a submitted command pending from time spent encoding with nothing queued and time with neither visible. The arrows beside the selection jump to the commands on either side. **This Frame** hides neighboring frames, so gaps in that view can include other GPU work. A frame's full span can also overlap other frames. Use consecutive presents to measure cadence.
+
+Use **Timeline → Insights** to count empty indirect mesh and compute grids in the selected frame. On recent captures, the inspector shows the Metal grid for completed single-record indirect passes. Its three dimensions come from the GPU after argument filtering and translation. A zero dimension means no threadgroups launched. The host still prepared and encoded the pass. In **Graph**, open the filter menu and choose **Metal Grid → Only Empty Grids** to isolate these passes. **Hide Empty Grids** keeps passes without measurements visible.
+
+For a compute shader with BVH operations, **Ray path** identifies the translated intersection code. A dispatch with a nonempty grid can still branch around that code. To test software traversal in a windowed benchmark, set `MARTINI_BVH_BUILDER=1` on `benchmarking/replay_route.sh`. The first run collects the additional pipelines when the saved plan lacks a builder-enabled discovery receipt. Check the log for zero playback misses and refusals before comparing results.
 
 `MARTINI_FRAME_GRAPH_FRAMES` takes `FIRST[,COUNT]` (up to 120 frames). For a scripted drive, use `route,5` to record five frames starting with the next frame after the first timed input. This avoids guessing how many frames loading will take. Use `frames` for final images only or omit `MARTINI_FRAME_GRAPH_IMAGES` to skip readbacks. For timing runs, omit all three graph flags and use `--telemetry light --jsonl PATH`.

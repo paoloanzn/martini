@@ -256,13 +256,16 @@ def digest_file(path):
         while block:=src.read(1024*1024): digest.update(block)
     return digest.hexdigest()
 
-def collection_ready(plan,receipt,identity):
+def collection_ready(plan,receipt,identity,needs_builders):
     # Normal play can append new variants. Only the collected prefix must
     # still be intact, and a partial menu capture has no completion receipt.
     try:
         info=json.loads(receipt.read_bytes())
         length=info['length']
         if info['identity']!=identity or not 0<length<=plan.stat().st_size: return False
+        # A regular collection skips one-shot BVH builds. A strict playback
+        # miss disables subsequent builds, so it cannot discover them all.
+        if needs_builders and info.get('bvh_builders') is not True: return False
         with plan.open('rb') as src:
             return hashlib.sha256(src.read(length)).hexdigest()==info['digest']
     except (FileNotFoundError,KeyError,TypeError,ValueError):
@@ -274,7 +277,10 @@ def ensure_collection(build,unit,units,cache,env):
     if plan.is_symlink() or receipt.is_symlink(): raise SystemExit('Linked AOT plan or receipt')
     identity=[digest_file(exe),digest_file(settings),*(env.get('MARTINI_'+key) for key in
               ('OUTPUT','RENDER_SCALE','UPSCALER','CONSOLE_PIPELINES'))]
-    if env.get('MARTINI_RECOLLECT')!='1' and collection_ready(plan,receipt,identity):
+    # Match the translator's numeric switch, including signed and padded values.
+    switch=env.get('MARTINI_BVH_BUILDER','').strip(' \t\n\v\r\f')
+    builders=re.fullmatch(r'[+-]?[0-9]*[1-9][0-9]*',switch) is not None
+    if env.get('MARTINI_RECOLLECT')!='1' and collection_ready(plan,receipt,identity,builders):
         print('Martini: using saved FreeRoam pipeline plan',flush=True)
         return
     target=int(env.get('MARTINI_COLLECTION_SECONDS','240'))
@@ -294,7 +300,7 @@ def ensure_collection(build,unit,units,cache,env):
             raise SystemExit(f'Collection interrupted (status {result.returncode}); partial plan retained, not launching')
     size=plan.stat().st_size
     if not size: raise SystemExit('Pipeline collection did not produce a plan')
-    info=dict(identity=identity,length=size,digest=digest_file(plan))
+    info=dict(identity=identity,length=size,digest=digest_file(plan),bvh_builders=builders)
     with TemporaryDirectory(dir=cache,prefix='collection-') as tmp:
         pending=Path(tmp)/receipt.name
         with pending.open('x') as dst:

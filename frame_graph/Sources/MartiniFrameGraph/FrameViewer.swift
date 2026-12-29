@@ -319,16 +319,15 @@ private struct Viewer: View {
                     if !Task.isCancelled { reader.scrollTo(location.number) }
                 }
             }
-            .safeAreaInset(edge: .bottom) {
-                VStack(alignment: .leading, spacing: 10) {
-                    if capture.finalImage != nil {
-                        Button("Run Output", systemImage: "photo") { outputShown = true }
-                            .buttonStyle(.borderless).help("Inspect the run’s final image, independent of the selected frame")
-                    }
-                    TextField("Find frame", text: $frameQuery).textFieldStyle(.roundedBorder)
-                        .onSubmit { if let id = Int(frameQuery), numbers.contains(id) { study.showFrame(id) } }
-                }.padding(10)
-            }
+            Divider()
+            VStack(alignment: .leading, spacing: 10) {
+                if capture.finalImage != nil {
+                    Button("Run Output", systemImage: "photo") { outputShown = true }
+                        .buttonStyle(.borderless).help("Inspect the run’s final image, independent of the selected frame")
+                }
+                TextField("Find frame", text: $frameQuery).textFieldStyle(.roundedBorder)
+                    .onSubmit { if let id = Int(frameQuery), numbers.contains(id) { study.showFrame(id) } }
+            }.padding(10)
         }
     }
 
@@ -382,7 +381,13 @@ private struct Viewer: View {
                 } else if study.projection.nodes.isEmpty {
                     ContentUnavailableView {
                         Label("No Matching Work", systemImage: "magnifyingglass")
-                    } actions: { Button("Clear Filters") { study.filters = Filters() } }
+                    } actions: {
+                        Button("Clear Filters") { study.filters = Filters() }
+                        if let id = study.projection.presentation {
+                            Button("Show Hidden Presentation", systemImage: "display") { study.select(id) }
+                                .help("Clear filters and select the presentation")
+                        }
+                    }
                 } else if study.workspace == .map {
                     DependencyMap(graph: study.projection, coloring: study.coloring,
                                   selected: study.selected.flatMap { study.projection.memberToNode[$0] },
@@ -446,12 +451,15 @@ private struct Viewer: View {
                     .buttonStyle(.borderless).help("Capture details and limits")
                     .popover(isPresented: $notesShown) { evidence(capture) }
             }
-            if study.filters.ancestors != nil || study.filters.allocation != nil || study.filters.issues || study.filters.status != nil || study.filters.kind != nil || !study.filters.expanded.isEmpty {
+            if study.filters.ancestors != nil || study.filters.allocation != nil || study.filters.issues || study.filters.status != nil || study.filters.kind != nil || study.filters.grids != .all || !study.filters.expanded.isEmpty {
                 HStack {
                     if let key = study.filters.allocation {
                         Text("Allocation \(key)").lineLimit(1).truncationMode(.middle)
                     } else if study.filters.ancestors != nil { Text("Tracing recorded inputs") }
-                    else { Text("Custom view") }
+                    else if study.filters.grids == .all { Text("Custom view") }
+                    if study.filters.grids != .all {
+                        Label(study.filters.grids.rawValue, systemImage: "square.dashed")
+                    }
                     Spacer()
                     Button("Reset View") { study.filters = Filters() }.buttonStyle(.link)
                 }.font(.callout)
@@ -469,6 +477,13 @@ private struct Viewer: View {
         Picker("Outcome", selection: $study.filters.status) {
             Text("All Outcomes").tag(String?.none)
             ForEach(Set(records.map(\.status)).sorted(), id: \.self) { item in Text(item.capitalized).tag(Optional(item)) }
+        }
+        if study.filters.grids != .all || records.contains(where: { $0.indirectGrid != nil }) {
+            Section("Metal Grid") {
+                Picker("Metal Grid", selection: $study.filters.grids) {
+                    ForEach(GridFilter.allCases, id: \.self) { option in Text(option.rawValue).tag(option) }
+                }.pickerStyle(.inline)
+            }
         }
         if study.workspace == .map {
             Divider()

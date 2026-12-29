@@ -10769,8 +10769,9 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
     return bvhBoxes(w,kind,extent,origin,inv);
 }
 )";
-    bool usesBvh = false;
     void emptyNode(const ImageAccess& f, bool wide) {
+        result.rayPath = nativeOptions().shadow ? MetalProgram::RayPath::synthetic
+                                                : MetalProgram::RayPath::emptyNode;
         // With the structure builder off, never address an unbuilt node. The
         // destination can overlap both the node type and the extent inputs.
         lines += format("if(active){{uint kind={}&7u;uint4 "
@@ -10797,7 +10798,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         if (!nativeOptions().builder) {
             return emptyNode(f, wide);
         }
-        usesBvh = true;
+        result.rayPath = MetalProgram::RayPath::software;
         result.globalMemory = true;
         unsigned start = wide ? 2 : 1;
         auto vector = [&](unsigned i) {
@@ -11510,7 +11511,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
 using namespace metal;
 )";
         appendResources(result);
-        if (usesBvh) {
+        if (result.rayPath == MetalProgram::RayPath::software) {
             result.source += bvhNodes;
         }
         result.source += codeTable(stage.code);

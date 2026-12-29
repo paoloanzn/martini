@@ -16,15 +16,17 @@ struct IntervalDetails: View {
             if interval.thread > 0 && [.cpu, .detail, .guest].contains(interval.track) {
                 LabeledContent("Thread", value: String(interval.thread))
             }
-            if interval.length > 0 { LabeledContent("Duration", value: timing(interval.length)) }
+            if let visible = selection.visibleLength, visible < interval.length {
+                LabeledContent("In window", value: timing(visible))
+                LabeledContent("Full duration", value: timing(interval.length))
+            } else if interval.length > 0 { LabeledContent("Duration", value: timing(interval.length)) }
             if let cpu = interval.measuredCPU { LabeledContent("CPU time", value: timing(cpu)) }
             if let measurement = interval.measurement {
                 if interval.byteCount != nil { LabeledContent("Size", value: measurement) }
                 else { Text(measurement) }
             }
-            if interval.track == .gap {
-                Text("No GPU commands in this selection cover the gap. Other work may still be running.")
-                    .foregroundStyle(.secondary)
+            if let gap = selection.gap {
+                coverage(gap)
             }
             LabeledContent(interval.length == 0 ? "Time" : "Start", value: selection.startText)
             if interval.length > 0 { LabeledContent("End", value: selection.endText) }
@@ -34,6 +36,14 @@ struct IntervalDetails: View {
                 if interval.length > 0 {
                     LabeledContent("End", value: "\(interval.end) ns")
                     LabeledContent("Duration", value: "\(interval.length) ns")
+                    if let visible = selection.visibleLength, visible < interval.length {
+                        LabeledContent("In window", value: "\(visible) ns")
+                    }
+                }
+                if let gap = selection.gap {
+                    ForEach(CommandGap.Activity.allCases, id: \.self) { activity in
+                        LabeledContent(activity.rawValue, value: "\(gap.durations[activity] ?? 0) ns")
+                    }
                 }
                 if let cpu = interval.measuredCPU { LabeledContent("CPU time", value: "\(cpu) ns") }
                 if let bytes = interval.byteCount { LabeledContent("Size", value: "\(bytes) B") }
@@ -44,6 +54,37 @@ struct IntervalDetails: View {
                 }
             }
         }.monospacedDigit().textSelection(.enabled)
+    }
+
+    @ViewBuilder private func coverage(_ gap: CommandGap) -> some View {
+        Canvas { context, size in
+            let scale = size.width / CGFloat(interval.length)
+            for segment in gap.segments {
+                let area = CGRect(x: CGFloat(segment.time.lowerBound - interval.start) * scale, y: 0,
+                                  width: CGFloat(segment.time.count) * scale, height: size.height)
+                context.fill(Path(area), with: .color(segment.activity.tint))
+            }
+        }
+        .frame(height: 8).clipShape(Capsule()).accessibilityHidden(true)
+        ForEach(CommandGap.Activity.allCases, id: \.self) { activity in
+            let duration = gap.durations[activity] ?? 0
+            LabeledContent {
+                Text(timing(duration)).foregroundStyle(duration > 0 ? .primary : .tertiary)
+            } label: {
+                Label {
+                    Text(activity.rawValue)
+                } icon: {
+                    Image(systemName: activity.symbol).foregroundStyle(activity.tint)
+                }
+            }
+        }
+        Text("Encoding counts only while no submitted command is pending.")
+            .font(.caption).foregroundStyle(.secondary)
+        Text(selection.frameOnly
+             ? "This view excludes other frames. Choose With Overlap to see their commands during the gap."
+             : "The capture shows no GPU commands in this gap. The device may still have been running other work.")
+            .font(.callout).foregroundStyle(.secondary)
+        Divider().padding(.vertical, 3)
     }
 }
 
@@ -170,6 +211,19 @@ struct PassInspector: View {
             if let path = pass.fields["trace_path"] { metadata("Trace path", path) }
             if let draws = pass.fields["draws"].flatMap(Int.init) { metadata("Draws", draws.formatted()) }
             if let dispatches = pass.fields["dispatches"].flatMap(Int.init) { metadata("Dispatches", dispatches.formatted()) }
+            if let grid = pass.indirectGrid {
+                metadata("Metal grid", "\(grid.x) × \(grid.y) × \(grid.z)")
+                    .help("Indirect threadgroup counts after validation and translation, in X, Y, Z order.")
+                if grid.isEmpty {
+                    metadata("Threadgroups", "0 launched")
+                        .help("At least one grid dimension was zero. The measurement does not identify the cause.")
+                }
+            }
+            if let path = pass.rayPath {
+                metadata("Ray path", path)
+                Text("The translated shader selects this path. Actual ray activity is unknown.")
+                    .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+            }
             if let bytes = pass.fields["upload_bytes"].flatMap(Int.init) { metadata("Uploaded", storageSize(bytes)).help("\(bytes) B") }
             if let cpu = pass.fields["cpu_ns"].flatMap(Int.init), cpu >= 0 { metadata("CPU", timing(cpu)) }
             metadata("GPU", pass.gpuNS.map { timing($0) } ?? "Not recorded")

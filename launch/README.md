@@ -166,8 +166,8 @@ Use the reset arrow beside an override, or Control-click a row and choose **Rese
 | Page | When to use it |
 | --- | --- |
 | Scheduling | Compare submission, batching, compute, barriers, and synchronization. An explicit **Passes per command buffer** value (1–384) takes precedence over automatic overlap. |
-| Shaders | Test optimizer, shader translation, specialization, or lighting changes. For Metal ray queries, select shader hash prefixes or use `1` for all eligible shaders. Software traversal may still be used. |
-| Memory | Adjust the texture budget, residency policy, texture scanning, uploads, resource views, and mirroring. Watch both process and Metal memory in the capture. |
+| Shaders | Test optimization, shader translation, specialization, or lighting. **BVH builder** enables experimental software traversal. Run discovery with it enabled first. By default, BVH intersections report misses. **Metal ray query selection** alone cannot enable hardware traversal in the current game path. |
+| Memory | Adjust the texture budget, residency policy, texture scanning, uploads, resource views, and mirroring. **Cache uploads** and **Upload chunks** default to on with **BVH builder**. Keep both enabled for software traversal to avoid duplicate buffer registrations. |
 | Guest | Control asynchronous work, publishing, page allocation, audio, and streaming. **Stream pool** accepts MB or a range such as `1600-2000`. |
 | Tracing | Limit logs to a host subsystem, allocation, pipeline, draw, pass, or resource flow. Enable **Progress** here for **Telemetry → Import timings**. |
 | Debug Options | Isolate draws, collect failed shaders, dump images or audio, and inspect rendering changes. Use separate output paths to avoid reusing files. |

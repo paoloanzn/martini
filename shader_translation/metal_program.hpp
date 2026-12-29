@@ -164,9 +164,27 @@ struct MetalProgram {
     // Undeclared live-in SGPR pairs: seed words n,n+1 in buffer(28) from
     // this command's inline root snapshot before applying declared roots.
     std::vector<uint8_t> memoryInputs;
+    // The translated node operation says nothing about how many lanes reach it.
+    enum class RayPath : uint8_t { none, emptyNode, synthetic, software };
+    RayPath rayPath = RayPath::none;
     // Only for emitted hardware queries: slots 14+i and 18+i carry the
     // places buffer and the TLAS registered to the same guest SRV.
     std::vector<BufferBinding> querySources;
+    const char* rayPathName() const noexcept {
+        if (!querySources.empty()) {
+            return "metal";
+        }
+        switch (rayPath) {
+        case RayPath::emptyNode:
+            return "empty_node";
+        case RayPath::synthetic:
+            return "synthetic";
+        case RayPath::software:
+            return "software";
+        case RayPath::none:
+            return nullptr;
+        }
+    }
     // Buffer 21 is the lock table, so only three TLAS slots coexist with it.
     bool atomicLocks = false;
     std::optional<std::vector<FixedRead>> fixedReads;

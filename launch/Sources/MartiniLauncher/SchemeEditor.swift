@@ -274,7 +274,9 @@ struct SchemeEditor: View {
         case (.input, "Scripted input"):
             Text("Separate keys with commas. For example, 5:Enter,10:W:2 presses Return after 5 seconds and holds W for 2 seconds at 10 seconds. Discovery defaults to 42:Enter:0.25.")
         case (.shaders, "Ray queries"):
-            Text("Use 1 for all eligible shaders or comma-separated hash prefixes. The guest can still use software traversal.")
+            Text("BVH builder enables experimental software traversal. Run pipeline discovery with it enabled first. Metal query selection alone cannot enable hardware traversal.")
+        case (.memory, "Resources"):
+            Text("Cache uploads and Upload chunks default to on with BVH builder. Turning either off can exceed the Metal working set.")
         case (.graphics, "Command buffers"):
             Text("An explicit pass limit takes precedence over automatic frame overlap.")
         case (.pipelines, "Pipeline preparation"):
@@ -295,6 +297,7 @@ private struct FlagRow: View {
     @Binding var values: [String: String]
 
     private var raw: String? { values[flag.id] }
+    private var builder: Bool { values["BVH_BUILDER"] == "1" }
     private var field: Binding<String> {
         Binding(get: { raw ?? "" }, set: { values[flag.id] = $0.isEmpty ? nil : $0 })
     }
@@ -328,7 +331,8 @@ private struct FlagRow: View {
                         .font(.system(.body, design: .monospaced)).frame(minWidth: 90, idealWidth: 190, maxWidth: 250)
                         .accessibilityLabel(flag.label)
                 default:
-                    Toggle(flag.label, isOn: Binding(get: { flag.isOn(raw) }, set: { values[flag.id] = flag.setting($0) }))
+                    Toggle(flag.label, isOn: Binding(get: { flag.isOn(raw, builder: builder) },
+                                                     set: { values[flag.id] = flag.setting($0, builder: builder) }))
                         .toggleStyle(.switch).controlSize(.small).labelsHidden()
                 }
             }

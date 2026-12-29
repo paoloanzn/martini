@@ -45,6 +45,46 @@ struct Pass: Identifiable, Codable, Sendable {
     var related: [Int] = []    // direct correlations to other layers
 
     var severity: Finding.Severity? { findings.max { $0.severity.rawValue < $1.severity.rawValue }?.severity }
+
+    // The translated shader path is independent of whether the dispatch ran.
+    var rayPath: String? {
+        guard layer == .guest else { return nil }
+        switch fields["ray_path"] {
+        case "empty_node": return "Empty node (miss only)"
+        case "software": return "Software"
+        case "metal": return "Metal"
+        case "synthetic": return "Synthetic"
+        default: return nil
+        }
+    }
+
+    var indirectGrid: IndirectGrid? {
+        guard layer == .guest, status == "completed", fields["metal_groups_x"] != nil,
+              pipeline["indirect"] == "1", pipeline["limit"] == "1" else { return nil }
+        let operation: IndirectGrid.Operation
+        switch (kind, label) {
+        case ("render", "mesh"): operation = .mesh
+        case ("compute", "dispatch"): operation = .compute
+        default: return nil
+        }
+        func axis(_ key: String) -> UInt32? {
+            guard let value = fields[key], value.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+            return UInt32(value)
+        }
+        guard let x = axis("metal_groups_x"), let y = axis("metal_groups_y"), let z = axis("metal_groups_z") else { return nil }
+        return IndirectGrid(operation: operation, x: x, y: y, z: z)
+    }
+}
+
+struct IndirectGrid: Sendable {
+    enum Operation: String, CaseIterable, Sendable { case mesh = "Mesh", compute = "Compute" }
+    struct Count: Sendable, Equatable {
+        var empty = 0
+        var measured = 0
+    }
+    let operation: Operation
+    let x, y, z: UInt32
+    var isEmpty: Bool { x == 0 || y == 0 || z == 0 }
 }
 
 struct Link: Codable, Hashable, Sendable {
@@ -266,12 +306,21 @@ struct CaptureReader {
                         if let cpu = row["thread_cpu_ns"] as? Int { try stageTime(frame, "thread_cpu", cpu) }
                         return
                     }
-                    let fields = row.compactMapValues { value -> String? in
+                    var fields = row.compactMapValues { value -> String? in
                         if let text = value as? String { return text }
                         if let number = value as? NSNumber { return number.stringValue }
                         guard JSONSerialization.isValidJSONObject(value),
                               let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) else { return nil }
                         return String(decoding: data, as: UTF8.self)
+                    }
+                    // JSON booleans also bridge to NSNumber, where false looks
+                    // like a measured zero. Keep them out of dispatch counts.
+                    if event == "pass" {
+                        for key in ["metal_groups_x", "metal_groups_y", "metal_groups_z"] {
+                            if let value = row[key] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() {
+                                fields[key] = value.boolValue ? "true" : "false"
+                            }
+                        }
                     }
                     if fields["layer"] == "metal" { layer = .metal }
                     if fields["layer"] == "guest" { layer = .guest }
@@ -602,6 +651,68 @@ struct CaptureReader {
     }
 }
 
+/// One continuous gap between recorded GPU commands. Keep the breakdown on
+/// the window so captures with millions of ordinary spans pay no storage cost.
+struct CommandGap: Sendable {
+    enum Activity: String, CaseIterable, Sendable {
+        case encoding = "Encoding only"
+        case pending = "Work pending"
+        case neither = "Neither visible"
+    }
+
+    let before: Int
+    let after: Int
+    private(set) var segments: [(time: Range<Int>, activity: Activity)] = []
+    private(set) var durations: [Activity: Int] = [:]
+
+    // Both unions and the gaps are chronological. Consume each range once.
+    // If submission and encoding overlap, charge the time to pending work.
+    init(before: Int, after: Int, range: Range<Int>, queued: inout ArraySlice<Range<Int>>,
+         cpu: inout ArraySlice<Range<Int>>) {
+        self.before = before
+        self.after = after
+        var start = range.lowerBound
+        while start < range.upperBound {
+            while let next = queued.first, next.upperBound <= start { queued.removeFirst() }
+            while let next = cpu.first, next.upperBound <= start { cpu.removeFirst() }
+            let activity: Activity
+            var end = range.upperBound
+            if let pending = queued.first, pending.contains(start) {
+                activity = .pending
+                end = min(end, pending.upperBound)
+            } else {
+                if let pending = queued.first { end = min(end, pending.lowerBound) }
+                if let encoding = cpu.first, encoding.contains(start) {
+                    activity = .encoding
+                    end = min(end, encoding.upperBound)
+                } else {
+                    activity = .neither
+                    if let encoding = cpu.first { end = min(end, encoding.lowerBound) }
+                }
+            }
+            segments.append((start..<end, activity))
+            durations[activity, default: 0] += end - start
+            start = end
+        }
+    }
+
+    var title: String {
+        guard durations.count == 1 else { return "GPU command gap" }
+        switch segments[0].activity {
+        case .encoding: return "Encoding in progress"
+        case .pending: return "Submitted work pending"
+        case .neither: return "No encoding or pending work visible"
+        }
+    }
+
+    var summary: String {
+        Activity.allCases.compactMap { activity in
+            let label = activity == .neither ? "No encoding or pending work" : activity.rawValue
+            return durations[activity].map { "\(label) \(timing($0))" }
+        }.joined(separator: " · ")
+    }
+}
+
 /// Time is in live host uptime. A replay duration can be compared in the cost
 /// list, but must never fill a hole in a live command stream.
 struct ProfileWindow: Sendable {
@@ -621,6 +732,8 @@ struct ProfileWindow: Sendable {
     var spans: [TraceSpan] = []
     var lanes: [Lane] = []
     var gaps: [Int] = []
+    var gapDetails: [Int: CommandGap] = [:]
+    var indirectGrids: [IndirectGrid.Operation: IndirectGrid.Count] = [:]
     var links: [Edge] = []
     var chain: [Int] = []
     var findings: [String] = []
@@ -631,6 +744,10 @@ struct ProfileWindow: Sendable {
     var guestThreads: Set<Int> = []
     var ranking: [Int] = []
     var samples: [[String]] = []
+
+    func visibleRange(_ span: TraceSpan) -> Range<Int> {
+        (span.start..<span.end).clamped(to: begin..<end)
+    }
 
     // Keep comparisons and human-readable reports on the same clocks as Tracks.
     var wallTimes: [String: Int] {
@@ -676,6 +793,13 @@ struct ProfileWindow: Sendable {
             guard count > 0 else { return }
             selected = Set(capture.frames.keys.filter { $0 >= frame && capture.frames[$0]?.ids.isEmpty == false }.sorted().prefix(count))
         }
+        // A grid belongs to one guest pass. Keep the denominator on the
+        // selected frame even when its timeline includes neighboring work.
+        for id in capture.frames[frame]?.ids ?? [] {
+            guard let grid = capture.passes[id].indirectGrid else { continue }
+            indirectGrids[grid.operation, default: .init()].measured += 1
+            if grid.isEmpty { indirectGrids[grid.operation]?.empty += 1 }
+        }
         for number in selected {
             guard let bounds = capture.frameRanges[number] else { continue }
             anchors.append(Anchor(frame: number, time: bounds.lowerBound))
@@ -707,27 +831,38 @@ struct ProfileWindow: Sendable {
         let cpu = Self.union(encoders, bounds)
         gpu = work.reduce(0) { $0 + $1.count }
         encoding = cpu.reduce(0) { $0 + $1.count }
-        wait = Self.union(spans.filter(\.waiting), bounds).reduce(0) { $0 + $1.count }
+        let waits = spans.filter(\.waiting)
+        wait = Self.union(waits, bounds).reduce(0) { $0 + $1.count }
         var i = 0, j = 0
         while i < work.count && j < cpu.count {
             overlap += max(0, min(work[i].upperBound, cpu[j].upperBound) - max(work[i].lowerBound, cpu[j].lowerBound))
             if work[i].upperBound < cpu[j].upperBound { i += 1 } else { j += 1 }
         }
-        // Gaps are relative to the visible commands, not device idle time.
+        // Link to the commands at the edges of the union, even if a shorter
+        // command on another queue started later but finished earlier.
+        var starts: [Int: Int] = [:], ends: [Int: Int] = [:]
+        for id in spans.indices where spans[id].track == .gpu {
+            starts[spans[id].start] = id
+            ends[spans[id].end] = id
+        }
+        var pending = queued[...], encodingRanges = cpu[...]
         for (a, b) in zip(work, work.dropFirst()) {
             let hole = a.upperBound..<b.lowerBound
-            let title = queued.contains { $0.overlaps(hole) } ? "Submitted work pending" :
-                cpu.contains { $0.overlaps(hole) } ? "Encoding in progress" : "No submitted work visible"
+            guard let before = ends[hole.lowerBound], let after = starts[hole.upperBound] else { continue }
+            let gap = CommandGap(before: before, after: after, range: hole, queued: &pending, cpu: &encodingRanges)
+            gapDetails[spans.count] = gap
             gaps.append(spans.count)
-            spans.append(TraceSpan(track: .gap, title: title, frame: frame, start: hole.lowerBound, end: hole.upperBound))
+            spans.append(TraceSpan(track: .gap, title: gap.title, frame: frame, start: hole.lowerBound, end: hole.upperBound))
         }
         gaps.sort { spans[$0].length > spans[$1].length }
-        if let n = gaps.first {
+        if let n = gaps.first, let gap = gapDetails[n] {
             let context = scope == .frame ? "this frame’s GPU work" : "recorded GPU work"
-            findings.append("Largest gap in \(context): \(timing(spans[n].length)). \(spans[n].title). This does not prove device idleness.")
+            findings.append("The largest gap in \(context) lasted \(timing(spans[n].length)). \(gap.summary). Other GPU work may have been running.")
         }
-        if let pause = spans.filter(\.waiting).max(by: { $0.length < $1.length }) {
-            findings.append("Longest recorded wait: \(pause.name), \(timing(pause.length)). Check its overlap with other threads before changing synchronization.")
+        if let pause = waits.max(by: { visibleRange($0).count < visibleRange($1).count }), pause.length > 0 {
+            let visible = visibleRange(pause).count
+            let total = visible < pause.length ? " (\(timing(pause.length)) in total)" : ""
+            findings.append("The longest wait in this window was \(pause.name) at \(timing(visible))\(total). Other threads may have been running.")
         }
         let workers = spans.filter { $0.title.hasSuffix("_worker") && $0.cpu != nil && $0.start >= begin && $0.end <= end }
         if !workers.isEmpty {
@@ -802,7 +937,8 @@ struct ProfileWindow: Sendable {
                 lanes.append(Lane(name: key.label, track: key.track, ids: ids, level: depth))
             }
         }
-        ranking = spans.indices.filter { spans[$0].length > 0 && ![.memory, .queue, .guest].contains(spans[$0].track) }.sorted { spans[$0].length > spans[$1].length }
+        ranking = spans.indices.filter { spans[$0].length > 0 && ![.memory, .queue, .guest].contains(spans[$0].track) }
+            .sorted { visibleRange(spans[$0]).count > visibleRange(spans[$1]).count }
         // A lower bound, not a speculative hardware schedule. Serialize only
         // known CPU threads, connect encodes by command, and use explicit sync
         // or resource dependencies between temporally disjoint observations.

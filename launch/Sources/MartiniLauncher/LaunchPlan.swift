@@ -66,7 +66,7 @@ enum Page: String, CaseIterable {
 struct Flag: Identifiable {
     // Presence switches must be removed, not exported with an arbitrary false value.
     enum Kind: Equatable {
-        case off, on, inverted, text(String), choice([String])
+        case off, on, inverted, upload, text(String), choice([String])
     }
     let id: String
     let label: String
@@ -79,16 +79,18 @@ struct Flag: Identifiable {
         self.kind = kind
     }
 
-    func isOn(_ value: String?) -> Bool {
+    func isOn(_ value: String?, builder: Bool = false) -> Bool {
         switch kind {
+        case .upload: value.map { $0 == "1" } ?? builder
         case .on: value != "0"
         case .inverted: value == nil
         default: value != nil
         }
     }
 
-    func setting(_ enabled: Bool) -> String? {
+    func setting(_ enabled: Bool, builder: Bool = false) -> String? {
         switch kind {
+        case .upload: enabled == builder ? nil : (enabled ? "1" : "0")
         case .on: enabled ? nil : "0"
         case .inverted: enabled ? nil : "1"
         default: enabled ? "1" : nil
@@ -265,8 +267,8 @@ struct FlagGroup: Identifiable {
             Flag("IMAGE_FORMATS", "Image formats", .on),
         ]),
         FlagGroup(.memory, "Resources", [
-            Flag("CACHE_UPLOADS", "Cache uploads"),
-            Flag("UPLOAD_CHUNKS", "Upload chunks"),
+            Flag("CACHE_UPLOADS", "Cache uploads", .upload),
+            Flag("UPLOAD_CHUNKS", "Upload chunks", .upload),
             Flag("PLACED_SHARE", "Share placed resources"),
             Flag("COVERED_CLEAR", "Covered clear", .on),
             Flag("COVERED_LEVELS", "Covered levels"),

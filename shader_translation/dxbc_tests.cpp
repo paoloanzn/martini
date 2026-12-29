@@ -208,6 +208,7 @@ void testDescriptorPaths() {
     p.code.resize(sizeof(words));
     std::memcpy(p.code.data(), words, sizeof(words));
     auto result = computeProgram(p, buildValues(p.code, false, 8));
+    check(result.rayPath == MetalProgram::RayPath::none);
     check(result.images.size() == 1 && result.buffers.size() == 1 && result.buffers[0].direct &&
           result.buffers[0].slot == 1);
     auto& ix = result.images[0].origin.index;
@@ -218,6 +219,27 @@ void testDescriptorPaths() {
     };
     check(ix.evaluate(28, read) == 37 * 32);
     check(ix.evaluate(0xfffffffcu, read) == 5 * 32);
+}
+void testRayPath() {
+    // One image_bvh_intersect_ray with overlapping input and result registers.
+    uint32_t words[] = {0xf1980f01, 0, 0xbf810000};
+    Program p{};
+    p.stage = Program::cs;
+    p.waveSize = 32;
+    p.vectorRegisters = 16;
+    p.threads = {8, 1, 1};
+    p.code.resize(sizeof(words));
+    std::memcpy(p.code.data(), words, sizeof(words));
+    auto result = computeProgram(p, buildValues(p.code, false, 16));
+    using RayPath = MetalProgram::RayPath;
+    check(result.querySources.empty());
+    check((result.rayPath == RayPath::software) == builderRuns());
+    check(result.source.contains("bvhIntersect(memoryMap") == builderRuns());
+    if (!builderRuns()) {
+        check(result.source.contains("uint4 hit=kind<4u"));
+        check(result.rayPath ==
+              (result.source.contains("extent*0.996f") ? RayPath::synthetic : RayPath::emptyNode));
+    }
 }
 MetalProgram translated(std::initializer_list<uint32_t> words,
                         const std::vector<RootParameter>& roots) {
@@ -1351,6 +1373,7 @@ int main() {
         testGraphicsLayout();
         testDecoder();
         testDescriptorPaths();
+        testRayPath();
         testBufferGuards();
         testDescriptorData();
         testImageWordAliases();

@@ -350,6 +350,9 @@ class GuestRecording {
         uint64_t ts = 0, cpu = 0, drawsBefore = 0;
         bool shaderWork = false, raster = false, mesh = false, truncated = false;
         unsigned missingImages = 0, walks = 0;
+        id<MTLBuffer> grid = nil;
+        size_t gridOffset = 0;
+        const char* rayPath = nullptr;
         Fields pipeline;
         std::vector<std::pair<const char*, std::string>> hashes;
         std::vector<Access> uses;
@@ -937,6 +940,12 @@ class GuestRecording {
         void buffer(size_t index, const auto& slice, uint64_t length) noexcept {
             observe([&](Pass& pass) { pass.uses.at(index).bytes(owner, slice, length); });
         }
+        void grid(id<MTLBuffer> buffer, size_t offset) noexcept {
+            observe([&](Pass& pass) {
+                pass.grid = buffer;
+                pass.gridOffset = offset;
+            });
+        }
         void transfer(const auto& slice, uint64_t length) noexcept {
             observe([&](Pass& pass) {
                 auto& a = pass.uses.at(pass.uses.front().buffer ? 0 : 1);
@@ -948,6 +957,7 @@ class GuestRecording {
             observe([&](Pass& pass) {
                 if (!pass.raster) {
                     ++pass.walks;
+                    pass.rayPath = program.rayPathName();
                 }
                 // Dynamic heaps and VA lists are not a list of resources touched by a shader.
                 if (!program.heapTextures.empty()) {
@@ -1361,6 +1371,21 @@ class GuestRecording {
             ++serial;
             auto row = passRow(batch, receipt, pass, index);
             bool complete = !pass.outcome && std::string_view(receipt.status) == "completed";
+            // The writer reads GPU-produced arguments only after real retirement.
+            // A paired dispatch can have different grids and paths for each walk.
+            if (complete && pass.walks <= 1) {
+                if (pass.rayPath) {
+                    row[@"ray_path"] = @(pass.rayPath);
+                }
+                if (pass.grid) {
+                    auto bytes = static_cast<const uint8_t*>(pass.grid.contents);
+                    uint32_t groups[3];
+                    std::memcpy(groups, bytes + pass.gridOffset, sizeof(groups));
+                    row[@"metal_groups_x"] = @(groups[0]);
+                    row[@"metal_groups_y"] = @(groups[1]);
+                    row[@"metal_groups_z"] = @(groups[2]);
+                }
+            }
             PassImages images;
             if (images.append(row, pass, complete, imageCount)) {
                 ++imageIssues;

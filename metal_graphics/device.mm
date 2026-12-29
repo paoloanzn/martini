@@ -5801,6 +5801,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             uint64_t start;
             MetalBackend::Buffer buffer;
         };
+        // Builder roots often start a few pages apart and each name nearly
+        // a GiB. Keep one shared registration only for this mapping epoch.
+        // Unlike the smaller LRU entries it never transfers to a new snapshot.
+        mutable Region builderWindow{};
         mutable std::list<Region> recency;
         mutable std::map<uint64_t, std::list<Region>::iterator> joined;
         mutable uint64_t joinedBytes = 0, joinedHits = 0, joinedMisses = 0;
@@ -6018,7 +6022,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
     } uploadCache_;
     static bool cacheUploads(bool grouped) {
-        static const bool enabled = ProbeRound::enabled("MARTINI_CACHE_UPLOADS");
+        // Builders also bind many suffixes of the same host upload. Their
+        // validity tokens allow sharing without borrowing a remapped guest VA.
+        static const bool enabled =
+            ProbeRound::enabled("MARTINI_CACHE_UPLOADS", shader::builderRuns());
         return grouped || enabled;
     }
     std::optional<RegisteredUpload> registeredUpload(UploadKey key, bool grouped = false) {
@@ -7226,8 +7233,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 it != pinnedUploads.end() && !it->second.current.expired()) {
                 return {it->second.buffer, extra};
             }
-            static const bool chunks = ProbeRound::enabled("MARTINI_UPLOAD_CHUNKS") &&
-                                       ProbeRound::enabled("MARTINI_CACHE_UPLOADS");
+            static const bool chunks =
+                cacheUploads(false) &&
+                ProbeRound::enabled("MARTINI_UPLOAD_CHUNKS", shader::builderRuns());
             auto pinned = chunks && !singleRegion ? directUpload(key)
                                                   : device.registeredUpload(key, singleRegion);
             if (pinned) {
@@ -7378,7 +7386,52 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             view.size = mappedPrefix(view);
             return mapped(view);
         }
-        BufferSlice shaderSlice(ResolvedBuffer& view) {
+        BufferSlice builderSlice(const BufferView& view) {
+            const auto* mapping = poolMaps->find(view.address);
+            if (!mapping || view.size <= mapping->size - (view.address - mapping->address)) {
+                return {};
+            }
+            // All adjacent mappings have the same precomputed end. Clip the
+            // registration to that run. Never share private pages across holes.
+            auto limit = poolMaps->coveredUntil(*mapping);
+            auto index =
+                std::ranges::lower_bound(poolMaps->limits, limit) - poolMaps->limits.begin();
+            constexpr uint64_t block = spanLimit / 8;
+            auto base = view.address & ~(block - 1);
+            auto start = std::max(base, poolMaps->ranges[index].address);
+            auto end = base + std::min(limit - base, spanLimit + block);
+            auto bytes = end - start;
+            if (view.address >= end || view.size > end - view.address ||
+                bytes > device.metal_.maxBufferLength || bytes > UINT32_MAX) {
+                return {};
+            }
+            std::scoped_lock guard(poolMaps->lock);
+            auto& window = poolMaps->builderWindow;
+            if (!window.buffer || window.start != start || window.buffer->length != bytes) {
+                auto pieces = spanPieces(start, end);
+                if (std::ranges::fold_left(pieces, size_t{}, [](size_t sum, const auto& piece) {
+                        return sum + piece.bytes;
+                    }) != bytes) {
+                    return {};
+                }
+                auto buffer = device.backend_.stitch(bytes, pieces);
+                if (!buffer) {
+                    return {};
+                }
+                window = {start, std::move(buffer)};
+            }
+            return {window.buffer->buffer, view.address - start};
+        }
+        BufferSlice shaderSlice(ResolvedBuffer& view, const ShaderWork* direct = nullptr) {
+            // Only the backing changes. The guest address and range still
+            // bound every load, store and atomic in the translated shader.
+            static const bool reuse = !std::getenv("MARTINI_NO_STITCH_CACHE");
+            if (reuse && direct && view.size > spanLimit / 2 &&
+                direct->pipeline->data().program->isBuilder()) {
+                if (auto window = builderSlice(view); window.buffer) {
+                    return window;
+                }
+            }
             auto slice = resolveView(view);
             if (slice.buffer) {
                 return slice;
@@ -7640,7 +7693,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (raster && (ref.vertex || ref.attribute)) {
                 view.size = mappedPrefix(view);
             }
-            auto src = shaderSlice(view);
+            auto src = shaderSlice(view, ref.direct ? &work : nullptr);
             range = shaderRange(program, i, view, src);
             if (raster && device.flow_ && device.flow_->remaining &&
                 namedStage(work, device.flow_->dump)) {
@@ -7778,7 +7831,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 (void)pending;
             }];
         }
-        BufferSlice gatePage{};
+        BufferSlice gatePage{}, capturePage{};
         static constexpr unsigned gateStride = 40;
         BufferSlice gateBuffer(uint32_t count) {
             auto bytes = (size_t(count) * gateStride + 255) & ~size_t(255);
@@ -7807,6 +7860,25 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             gatePage.offset += bytes;
             return slice;
         }
+        // A captured single dispatch has a fixed three-word Metal grid. Give its
+        // regular GPU filter a unique shared slot, with no extra commands or waits.
+        // Pooled private pages could be reused before graph output.
+        BufferSlice captureGrid() {
+            constexpr size_t stride = 256;
+            if (capturePage.offset == capturePage.buffer.length) {
+                capturePage = {[device.metal_ newBufferWithLength:65536
+                                                          options:MTLResourceStorageModeShared],
+                               0};
+                if (!capturePage.buffer) {
+                    return gateBuffer(1);
+                }
+                countScratch(capturePage.buffer);
+            }
+            auto output = capturePage;
+            capturePage.offset += stride;
+            graph->grid(output.buffer, output.offset);
+            return output;
+        }
         Filter prepareFilter(const ShaderWork& work, unsigned multiplier) {
             const auto& r = work.records;
             auto input = resourceSlice(r.args->data(), r.offset,
@@ -7824,7 +7896,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     graph->buffer(1, count, 4);
                 }
             }
-            auto output = gateBuffer(r.limit);
+            auto output =
+                graph && r.limit == 1 && r.words == 3 ? captureGrid() : gateBuffer(r.limit);
             if (!filterPipeline) {
                 filterPipeline = device.recordFilter();
             }
