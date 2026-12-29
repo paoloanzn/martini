@@ -14,6 +14,12 @@
 #endif
 namespace martini::xbox {
 struct GraphicsObject;
+bool defaultDeviceSupportsMesh();
+#ifdef __OBJC__
+inline bool supportsMeshShaders(id<MTLDevice> device) {
+    return [device supportsFamily:MTLGPUFamilyMetal3];
+}
+#endif
 // Neutral sampler values use D3D addressing (3 = clamp) and the console
 // filter fields (0 = point, 1 = linear, mip 1 = point, mip 2 = linear).
 struct SamplerDesc {

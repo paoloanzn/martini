@@ -2138,6 +2138,17 @@ struct LoopSamples {
         check(!indexed(2), "release indexed CBV pipeline");
         check(!sampler(2) && !views(2) && !pipeline(2), "release recorded loop resources");
     }
+    void verify(const uint32_t* out, bool masked, bool mesh) {
+        verifyRectangle(out + 512, 0xff7f007f, masked);
+        for (size_t i = 1; i < table.size(); ++i) {
+            verifyRectangle(out + 512 * (i + 1), 0, masked, 0xffff0000);
+        }
+        if (mesh) {
+            verifyRectangle(out + 3072, 0xff0000ff, masked);
+        }
+        verifyRectangle(out + 3584, 0xff00ff00, masked);
+        verifyByteOr(reinterpret_cast<const uint8_t*>(out + 4096));
+    }
 };
 void testPresentQueue(GuestObject root, GuestObject queue, unsigned offset, uint64_t texture) {
     struct Plane {
@@ -2214,9 +2225,12 @@ void testRectangle(GuestObject root, GuestObject queue, GuestObject fence, unsig
     Location source{texture, 0, {0}}, dest{dst.object, 1, {0, 28, 8, 8, 1, 256}};
     l(16, {pointer(&dest), 0, 0, 0, pointer(&source), 0});
     LoopSamples loops;
+    const bool mesh = sampled == 7 && xbox::defaultDeviceSupportsMesh();
     if (sampled == 7) {
         loops.record(root, l, handle, source, dest);
         loops.recordByteOr(root, l, source, dest);
+    }
+    if (mesh) {
         l(52, {handle, pointer(black), 0, 0});
         meshRectangle(root, l, vertices, n);
         dest.footprint.offset = 12288;
@@ -2241,13 +2255,7 @@ void testRectangle(GuestObject root, GuestObject queue, GuestObject fence, unsig
     bool masked = n && mask && std::string_view(mask) == "1";
     verifyRectangle(out, expected, masked);
     if (sampled == 7) {
-        verifyRectangle(out + 512, 0xff7f007f, masked);
-        for (size_t i = 1; i < loops.table.size(); ++i) {
-            verifyRectangle(out + 512 * (i + 1), 0, masked, 0xffff0000);
-        }
-        verifyRectangle(out + 3072, 0xff0000ff, masked);
-        verifyRectangle(out + 3584, 0xff00ff00, masked);
-        loops.verifyByteOr(reinterpret_cast<const uint8_t*>(out + 4096));
+        loops.verify(out, masked, mesh);
         check(!GuestObject{root.host, loops.atomicTarget}(2), "release byte mask");
     }
     if (!sampled) {

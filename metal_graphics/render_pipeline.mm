@@ -1323,6 +1323,9 @@ struct RasterStage {
         return library;
     }
 };
+bool defaultDeviceSupportsMesh() {
+    return supportsMeshShaders(MTLCreateSystemDefaultDevice());
+}
 unsigned RenderPipeline::meshThreads() const {
     return stages_[0]->meshThreads;
 }
@@ -1348,6 +1351,10 @@ static bool linkMesh(id<MTLDevice> device, const Pipeline& pipeline,
     }
     if (!mesh) {
         return false;
+    }
+    // Unsupported devices may crash in Metal's mesh compiler instead of returning an error.
+    if (!supportsMeshShaders(device)) {
+        throw Error("mesh shaders require Metal 3");
     }
     if (pipeline.shaders.size() != 1 + size_t(pixel != nullptr)) {
         throw Error("unsupported mesh stage combination");

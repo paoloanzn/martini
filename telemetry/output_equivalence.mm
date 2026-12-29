@@ -1,4 +1,5 @@
 #import "metal_graphics/queue_dependencies.hpp"
+#import "metal_graphics/render_targets.hpp"
 #import "presentation/present_planes.hpp"
 #include "shader_translation/metal_program.hpp"
 #import "telemetry/frame_events.hpp"
@@ -1238,7 +1239,8 @@ void testRender() {
 } // namespace
 int main(int argc, char** argv) {
     @autoreleasepool {
-        if (!MTLCreateSystemDefaultDevice()) {
+        auto device = MTLCreateSystemDefaultDevice();
+        if (!device) {
             return 77;
         }
         try {
@@ -1264,10 +1266,14 @@ int main(int argc, char** argv) {
             testPixelProgram(true);
             testPixelProgram(false, true);
             testPixelProgram(false, false, true);
-            testMeshTriangle(true);
-            testMeshTriangle(false);
-            testMeshTriangle(true, true);
-            testMeshTriangle(false, true);
+            if (xbox::supportsMeshShaders(device)) {
+                testMeshTriangle(true);
+                testMeshTriangle(false);
+                testMeshTriangle(true, true);
+                testMeshTriangle(false, true);
+            } else {
+                std::fprintf(stderr, "Mesh shaders unsupported on %s\n", device.name.UTF8String);
+            }
             testPixelProgram(false, false, false, 1);
             testPixelProgram(false, false, false, 2);
             testPixelProgram(false, false, false, 3);

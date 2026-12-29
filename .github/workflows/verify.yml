@@ -56,7 +56,7 @@ jobs:
               telemetry) binary=output-equivalence ;;
               *) continue ;;
             esac
-            xcrun lldb --batch -o 'settings set target.disable-aslr false' -o run -k 'thread backtrace all' -- "./$binary" || true
+            xcrun lldb --batch -o 'settings set target.disable-aslr false' -o run -k 'thread backtrace all' -- "./$binary" </dev/null || true
           done < Testing/Temporary/LastTestsFailed.log
   reference:
     runs-on: macos-26
