@@ -636,6 +636,7 @@ void testLaneLoads() {
         0xd8340000u, 0x00000c00u, 0xbf810000u};
     for (auto& sample : {waterfall(wave32, 32), waterfall(wave64, 64)}) {
         check(!sample.globalMemory && sample.heapSamplers && sample.heapTextures.size() == 1);
+        check(sample.heapImageWords && sample.source.contains("textureHeap->header.y"));
         check(sample.constants.size() == 2 && sample.source.contains("descriptorAt") &&
               sample.source.contains("==~0u?~0u:"));
     }
@@ -676,6 +677,7 @@ void testInferredHeaps() {
                    {{0, 0, 1, 0, 9, 0}});
     check(!sample.globalMemory && sample.heapTextures.size() == 1 &&
           sample.samplerIndices.size() == 1);
+    check(!sample.heapImageWords && !sample.source.contains("textureHeap->header.y"));
 }
 void testDescriptorCarry() {
     // Table base + 32, high dword from a carry, masked to the 40-bit address.
@@ -929,6 +931,15 @@ void testGuardFallback() {
     auto text = computeProgram(p, graph).source;
     check(text.contains("uint pc=0;if(pc==0u){"));
     check(text.contains("do{\nif(pc==33u){"));
+
+    // A medium kernel without a verified guard plan must keep the switch.
+    words.resize(128);
+    words.back() = 0xbf810000u;
+    p.code.resize(words.size() * 4);
+    std::memcpy(p.code.data(), words.data(), p.code.size());
+    auto fallback = computeProgram(p, buildValues(p.code, false, 8)).source;
+    check(fallback.contains("uint pc=0;while(true){switch(pc)"));
+    check(fallback.contains("case 33u:{"));
     check(text.contains("}while(pc==1u);\nif(pc==67u)"));
     check(text.contains("if(pc==511u){\nreturn;"));
 }

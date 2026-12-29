@@ -506,15 +506,15 @@ id<MTLFunction> translateStage(id<MTLDevice> device, shader::Program::Stage kind
     return [library
         newFunctionWithName:kind == shader::Program::vs ? @"guest_vertex" : @"guest_fragment"];
 }
-template <unsigned Width = 64, size_t N>
+template <unsigned Width = 64, unsigned Wave = 64, size_t N>
 std::array<float, Width> wavePixels(const uint32_t (&words)[N], unsigned localGranules = 0) {
     auto* bytes = reinterpret_cast<const uint8_t*>(words);
-    shader::Program stage{shader::Program::cs, 64, 8, 16, {bytes, bytes + sizeof(words)}};
+    shader::Program stage{shader::Program::cs, Wave, 8, 16, {bytes, bytes + sizeof(words)}};
     stage.threads = {Width, 1, 1};
     stage.configuration = (2 << 1) | (1 << 11) | (localGranules << 15);
     stage.roots.push_back({3, 0, 1, 0, 0, 0});
-    auto source =
-        shader::computeProgram(stage, shader::buildValues(stage.code, true, stage.vectorRegisters));
+    auto source = shader::computeProgram(
+        stage, shader::buildValues(stage.code, Wave == 64, stage.vectorRegisters));
     expect(source.images.size() == 1 && source.images[0].writable, "compute destination");
     auto device = MTLCreateSystemDefaultDevice();
     NSError* error = nil;
@@ -925,6 +925,26 @@ void testBufferFetch() {
         expect(values[i] == (i < 60 ? 2 * float(i + 2) : 0), "typed and indexed reads");
     }
 }
+void testFirstActiveLane() {
+    // All lanes execute the shuffle, including lanes masked out by guest EXEC.
+    // The first active lane IDs are 13 and 45. Count to four in a loop,
+    // add the counter only in the first wave, then restore EXEC and store.
+    uint32_t words[55] = {0xf40c0200, 0xfa000000, 0xbefe03ff, 0xffffe000, 0x7e0c0500};
+    std::fill_n(words + 5, 38, 0xbf820000u);
+    constexpr uint32_t output[] = {0xbe870380, 0x80078107, 0xbf078407, 0xbf85fffd,
+                                   0xbf068d06, 0xbf840001, 0x80060706, 0xbefe03c1,
+                                   0x7e040c06, 0xf0201108, 0x00020200, 0xbf810000};
+    std::ranges::copy(output, words + 43);
+    auto check = [](const auto& values) {
+        for (size_t i = 0; i < values.size(); ++i) {
+            expect(values[i] == (i < 32 ? 17.f : 45.f), "wave32 first active lane");
+        }
+    };
+    check(wavePixels<32, 32>(words));
+    check(wavePixels<64, 32>(words));
+    words[6] = 0xbf8a0000; // A guest barrier requires the scheduler.
+    check(wavePixels<64, 32>(words));
+}
 void testMaskedWave() {
     // First write all lanes. Save exec, select lanes 49..63, expand the
     // selected quads to 48..63, then restore and narrow to lanes 0..29.
@@ -1304,6 +1324,7 @@ int main(int argc, char** argv) {
             testEarlyDepth();
             testCubeAddresses();
             testPairedSharedWaves();
+            testFirstActiveLane();
             testMaskedWave();
             testBufferFetch();
             testRender();

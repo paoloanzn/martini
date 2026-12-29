@@ -2027,7 +2027,24 @@ void meshRectangle(GuestObject root, GuestObject l, GuestObject args, unsigned o
         auto base = args(11);
         guest_store(base, 64, 1);
         guest_store(base + 8, 32, 0); // Console (X,0,0) form.
-        l(59 + offset, {signature, 1, args.object, 0, 0, 0});
+        guest_store(base + 96, 64, 0);
+        guest_store(base + 104, 32, 0);
+        guest_store(base + 160, 64, 0x100000001ull);
+        guest_store(base + 168, 32, 1);
+        // Only the two live records may paint. Empty records target the
+        // background and push the last draw past both batch and page limits.
+        auto draw = [&](unsigned at, int left, int right) {
+            int32_t scissor[] = {left, 2, right, 5};
+            l(22, {1, pointer(scissor)});
+            l(59 + offset, {signature, 1, args.object, at, 0, 0});
+        };
+        draw(160, 1, 3);
+        draw(96, 0, 1);
+        draw(0, 3, 5);
+        for (unsigned i = 0; i < 253; ++i) {
+            draw(96, 0, 1);
+        }
+        draw(160, 5, 7);
         check(!GuestObject{root.host, signature}(2), "release mesh signature");
     }
     check(!GuestObject{root.host, pipeline}(2), "release recorded mesh pipeline");

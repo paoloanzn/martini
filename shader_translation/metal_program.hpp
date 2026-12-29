@@ -157,6 +157,8 @@ struct MetalProgram {
     bool imageWords = false, samplerWords = false;
     // Runtime texture lookups share a GPUResourceID array in buffer(27).
     std::vector<ImageBinding> heapTextures;
+    // A raw descriptor load can observe words even without a bound Metal texture.
+    bool heapImageWords = false;
     std::optional<TextureReach> textureReach{};
     std::optional<TextureList> textureList{};
     // Undeclared live-in SGPR pairs: seed words n,n+1 in buffer(28) from

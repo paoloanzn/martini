@@ -1237,8 +1237,8 @@ class ProgramRecord {
                p->attributes, p->parameters, p->targets, p->formatted, p->writableBuffers,
                p->bufferTable, p->heapBuffers, p->heapBufferWrites, p->globalMemory,
                p->globalWrites, p->heapSamplers, p->imageWords, p->samplerWords, p->heapTextures,
-               p->textureReach, p->textureList, p->memoryInputs, p->querySources, p->atomicLocks,
-               p->fixedReads, p->typedUnchecked, p->frameSeconds, p->bufferGuards);
+               p->heapImageWords, p->textureReach, p->textureList, p->memoryInputs, p->querySources,
+               p->atomicLocks, p->fixedReads, p->typedUnchecked, p->frameSeconds, p->bufferGuards);
         if (p->querySources.size() > (p->atomicLocks ? 3u : 4u)) {
             throw shader::Error("invalid cached ray structure count");
         }

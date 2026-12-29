@@ -4392,9 +4392,12 @@ struct BlockLoops {
     };
     void plan(const ControlFlow& flow, Program::Stage stage) {
         bool pixel = stage == Program::ps;
-        bool useSwitch = pixel && flow.blocks.size() < 512;
+        // A medium single-wave compute kernel can spend most of its time
+        // returning to a register-heavy switch. Only replace that switch if
+        // GuardPlan verifies every successor, including loop back edges.
+        bool useSwitch = flow.blocks.size() < 512;
         bool reduce = pixel ? nativeOptions().reducePixelGuards && flow.blocks.size() >= 128
-                            : nativeOptions().reduceGuards;
+                            : useSwitch || nativeOptions().reduceGuards;
         if (useSwitch && !reduce) {
             return;
         }
@@ -6114,6 +6117,7 @@ struct Emitter : DescriptorIndices {
                 result.heapTextures.push_back(binding);
             }
             auto at = format("(({}+{}u)>>5u)", ix->second, base);
+            result.heapImageWords = true;
             expr = heapWords("textureHeap", at);
         } else {
             result.imageWords = true;
@@ -8117,6 +8121,15 @@ struct Compute : DescriptorIndices {
         return borrowShared ? "waveWord" : "broadcasts[wave]";
     }
     void broadcastWord(const string& dst, const string& src) {
+        // Keep the large-kernel lowering separate. Changing its exchanges
+        // also forces Metal to re-optimize very large register arrays.
+        if (stage.stage == Program::cs && stage.waveSize == 32 && !scheduled &&
+            values.bodies.size() < 512) {
+            // The guest EXEC mask is independent of Metal's active lanes.
+            // Shuffle before predication so the selected lane participates.
+            lines += format("{}=simd_shuffle({},ushort(ctz(s[126])&31u));\n", dst, src);
+            return;
+        }
         lines += "{uint first=s[126]?ctz(s[126]):(32u+ctz(s[127]));";
         lines += format("if((tid%{}u)==first){{{}{};}}}}\n", stage.waveSize, publishWord(), src);
         exchangePoint();
@@ -9903,6 +9916,7 @@ struct Compute : DescriptorIndices {
             result.heapSamplers = result.samplerWords = true;
             return heapWords("samplerHeap", "(descriptorAt>>4u)");
         }
+        result.heapImageWords = true;
         return heapWords("textureHeap", "(descriptorAt>>5u)");
     }
     // resource.rs::fetched: keep the table-relative byte address associated
@@ -10196,6 +10210,7 @@ struct Compute : DescriptorIndices {
         if (indexed(source)) {
             image.origin.index = {};
             binding(result.heapTextures, image);
+            result.heapImageWords = true;
             record = heapWords("textureHeap", heapSlot(source));
         } else {
             result.imageWords = true;
@@ -11203,7 +11218,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         }
         if (loops) {
             lines = loops.arrange(values.flow, lines);
-            if (nativeOptions().groupActive) {
+            if (n < 512 || nativeOptions().groupActive) {
                 lines = groupAssignments(lines);
             }
         }
@@ -11383,22 +11398,46 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         }
         beginWaves();
     }
+    bool independentWaves() const {
+        // A 32-lane wave fits one SIMD group. Without a guest barrier or
+        // cross-wave communication there is no need to rendezvous after
+        // every basic block. Keep shared loads, counters, atomics and lane
+        // exchanges that use threadgroup scratch on the scheduler.
+        if (stage.stage != Program::cs || stage.waveSize != 32 || lanes % 32 ||
+            values.bodies.size() < 32 || values.bodies.size() >= 512) {
+            return false;
+        }
+        for (const auto& block : values.bodies) {
+            for (const auto& op : block.operations) {
+                auto name = op.machine.name();
+                if (name == "s_barrier" || name == "v_readlane_b32" || name.contains("atomic")) {
+                    return false;
+                }
+                if (std::holds_alternative<DataShare>(op.fields) && name != "ds_write_b32" &&
+                    name != "ds_swizzle_b32" && name != "ds_bpermute_b32") {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
     void beginWaves() {
         resume = values.bodies.size();
-        scheduled = result.groupsPerDispatch == 1 && lanes > stage.waveSize;
-        waves = scheduled ? (lanes + stage.waveSize - 1) / stage.waveSize : 1;
+        waves = result.groupsPerDispatch == 1 ? (lanes + stage.waveSize - 1) / stage.waveSize : 1;
+        scheduled = waves > 1 && !independentWaves();
         allocateShared();
         lines += format("const uint waveSize={}u,waveCount={}u,wave=(tid/waveSize)%waveCount;",
                         stage.waveSize, waves);
         if (scheduled) {
             lines += "bool done=false,waiting=false;uint "
                      "pc=0;while(true){if(!waiting&&!done){switch(pc){\n";
-        } else if (stage.stage == Program::cs && stage.waveSize == 32 &&
-                   values.bodies.size() >= 512 && values.bodies.size() < 4096) {
-            loops.plan(values.flow, stage.stage);
-            lines += "uint pc=0;";
         } else {
-            lines += "uint pc=0;while(true){";
+            auto blocks = values.bodies.size();
+            if (stage.stage == Program::cs && stage.waveSize == 32 && blocks >= 32 &&
+                blocks < 4096) {
+                loops.plan(values.flow, stage.stage);
+            }
+            lines += loops ? "uint pc=0;" : "uint pc=0;while(true){";
         }
     }
     void allocateShared() {

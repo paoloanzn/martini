@@ -5428,12 +5428,20 @@ using namespace metal;
 kernel void selectRecords(device const uint* source [[buffer(0)]],
                           device const uint* count [[buffer(1)]],
                           device uint* result [[buffer(2)]],
-                          constant uint4& spec [[buffer(3)]],
+                          constant uint4* params [[buffer(3)]],
 #if TRACE_GATE
                           device atomic_uint* stats [[buffer(4)]],
                           constant uint& tag [[buffer(5)]],
 #endif
                           uint i [[thread_position_in_grid]]) {
+    uint4 spec = params[0];
+    if (spec.w & 16u) {
+        // Independent, uncounted mesh draws. Each has its own record zero.
+        uint4 offsets = params[i + 1];
+        source += offsets.x;
+        result += offsets.y;
+        i = 0;
+    }
     bool active = !(spec.w & 1u) || i < *count;
     uint r[5] = {};
     for (uint w = 0; w < spec.y; ++w) {
@@ -5909,14 +5917,24 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     };
     std::mutex mappingLock_;
     std::shared_ptr<const MappingSnapshot> mappings_;
-    // Keep at most one global table across adjacent commands, never across
-    // a presentation or mapping change. Other snapshots (including those
-    // kept by descriptor pages) retain only a weak reference to the table.
+    // Keep one working set warm for the next frame. Only the matching
+    // MappingSnapshot::active can supply a VA table. After a remap this
+    // reference merely keeps physical registrations available for exact lookup.
     std::shared_ptr<const AddressSpace> currentSpace_;
-    void forgetSpace() {
+    uint64_t cachedPoolBytes_ = 0;
+    bool usedSpace_ = false;
+    void forgetSpace(bool present = false) {
         std::shared_ptr<const AddressSpace> retired;
         std::scoped_lock guard(mappingLock_);
+        if (present && std::exchange(usedSpace_, false)) {
+            auto budget = backend_.workingSet();
+            if (budget && backend_.allocatedBytes() < budget - budget / 6) {
+                return;
+            }
+        }
         retired = std::move(currentSpace_);
+        cachedPoolBytes_ = 0;
+        usedSpace_ = false;
     }
     void cacheSpace(const MappingSnapshot& maps, const std::shared_ptr<const AddressSpace>& space) {
         auto budget = backend_.workingSet();
@@ -5930,13 +5948,14 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         std::scoped_lock guard(mappingLock_);
         if (&maps == mappings_.get() && !currentSpace_ && bytes <= budget / 2) {
             currentSpace_ = space;
+            cachedPoolBytes_ = bytes;
+            usedSpace_ = true;
         }
     }
     // Capture the epoch before walking the guest table. A concurrent remap
     // invalidates this snapshot on next use.
     std::shared_ptr<const MappingSnapshot> mappingList() {
         std::shared_ptr<const MappingSnapshot> retired;
-        std::shared_ptr<const AddressSpace> oldSpace;
         std::scoped_lock guard(mappingLock_);
         auto generation = host_.gpuMappingGeneration();
         if (!mappings_ || mappings_->generation != generation) {
@@ -5945,7 +5964,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (mappings_) {
                 updated->takeRegistrations(*mappings_);
             }
-            oldSpace = std::move(currentSpace_);
             retired = std::exchange(mappings_, std::move(updated));
         }
         return mappings_;
@@ -7693,16 +7711,55 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             uint32_t tag;
         };
         id<MTLComputePipelineState> filterPipeline = nil;
+        size_t gateDispatches = 0;
+        // A mesh pass already validates all its arguments before the first draw.
+        // Gather arbitrary offsets in the same pair of buffers without reading
+        // GPU-produced counts or moving a check across a pass boundary.
+        static size_t meshGates(id<MTLComputeCommandEncoder> enc, std::span<const Filter> filters) {
+            const auto& first = filters.front();
+            if (filters.size() < 2 || first.records != 1 || first.info[3] != 2u) {
+                return 0;
+            }
+            // One header plus up to 255 pairs of word offsets fits in setBytes.
+            std::array<uint32_t, 4> params[256];
+            params[0] = first.info;
+            params[0][3] |= 16u;
+            size_t count = 0;
+            for (const auto& f : filters) {
+                if (count == std::size(params) - 1 || f.records != 1 || f.info != first.info ||
+                    f.input.buffer != first.input.buffer ||
+                    f.output.buffer != first.output.buffer ||
+                    (f.input.offset | f.output.offset) % 4 || f.input.offset / 4 > UINT32_MAX ||
+                    f.output.offset / 4 > UINT32_MAX) {
+                    break;
+                }
+                params[++count] = {uint32_t(f.input.offset / 4), uint32_t(f.output.offset / 4)};
+            }
+            if (count < 2) {
+                return 0;
+            }
+            [enc setBuffer:first.input.buffer offset:0 atIndex:0];
+            [enc setBuffer:first.input.buffer offset:0 atIndex:1];
+            [enc setBuffer:first.output.buffer offset:0 atIndex:2];
+            [enc setBytes:params length:(count + 1) * sizeof(params[0]) atIndex:3];
+            return count;
+        }
         void encodeFilters(id<MTLComputeCommandEncoder> enc, std::span<const Filter> filters) {
             [enc setComputePipelineState:filterPipeline];
-            for (auto& f : filters) {
-                [enc setBuffer:f.input.buffer offset:f.input.offset atIndex:0];
-                [enc setBuffer:f.count.buffer offset:f.count.offset atIndex:1];
-                [enc setBuffer:f.output.buffer offset:f.output.offset atIndex:2];
-                [enc setBytes:f.info.data() length:sizeof(f.info) atIndex:3];
+            while (!filters.empty()) {
+                const auto& f = filters.front();
+                auto batch = meshGates(enc, filters);
+                if (!batch) {
+                    [enc setBuffer:f.input.buffer offset:f.input.offset atIndex:0];
+                    [enc setBuffer:f.count.buffer offset:f.count.offset atIndex:1];
+                    [enc setBuffer:f.output.buffer offset:f.output.offset atIndex:2];
+                    [enc setBytes:f.info.data() length:sizeof(f.info) atIndex:3];
+                }
                 device.backend_.encodeGate(enc, f.tag);
-                [enc dispatchThreads:MTLSizeMake(f.records, 1, 1)
+                ++gateDispatches;
+                [enc dispatchThreads:MTLSizeMake(batch ? batch : f.records, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                filters = filters.subspan(batch ? batch : 1);
             }
         }
         struct Batch {
@@ -10497,6 +10554,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // not to the CPU object that originally created the descriptor.
         // A retired table has no live texture bindings. Keep the written IDs
         // to clear, and sorted metadata keys to patch against the next snapshot.
+        using ImageWords = std::array<uint32_t, 4>;
         struct ImageStorage {
             id<MTLBuffer> data = nil;
             uint32_t count = 0;
@@ -10506,6 +10564,30 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 std::vector<uint64_t> keys;
             };
             std::vector<Page> pages;
+            // Sampling reads only the LOD clamp of a bound ID. Undo temporary
+            // clamps before reusing the immutable metadata page revisions.
+            std::vector<std::pair<uint32_t, uint32_t>> clamps;
+            ImageWords* words() const {
+                auto header = static_cast<uint32_t*>(data.contents);
+                return reinterpret_cast<ImageWords*>(header + header[1] / 4);
+            }
+            ImageWords* controls() const {
+                return words() + size_t(count) + 1;
+            }
+            void setClamp(uint32_t slot, uint32_t clamp) {
+                auto& value = controls()[slot][0];
+                if (value != clamp) {
+                    clamps.emplace_back(slot, value);
+                    value = clamp;
+                }
+            }
+            void restoreClamps() {
+                auto* base = controls();
+                for (auto [slot, value] : std::views::reverse(clamps)) {
+                    base[slot][0] = value;
+                }
+                clamps.clear();
+            }
         };
         struct BoundPages {
             id<MTLBuffer> data = nil;
@@ -10663,6 +10745,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     start += length;
                 }
             }
+            // Exact hits are now held by buffers. Release the old map and
+            // any unmatched allocations before admitting the missing ranges.
+            device.forgetSpace();
             if (!missing.empty() &&
                 !device.admitMemory(device.frame_.load(), 0, heapTimes.spaceBytes)) {
                 throw shader::Error("Metal guest pool working set");
@@ -10734,6 +10819,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             if (space) {
                 ++heapTimes.spaceHits;
+                std::scoped_lock guard(device.mappingLock_);
+                if (device.currentSpace_ == space) {
+                    device.usedSpace_ = true;
+                }
             } else {
                 ++heapTimes.spaceBuilds;
                 space = addressSpace(*poolMaps);
@@ -10784,7 +10873,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 heldCompute.declare(enc, globalTable.resources, usage);
             }
         }
-        using ImageWords = std::array<uint32_t, 4>;
         static void samplerBounds(SamplerDesc& d, const uint32_t* lod, const uint32_t* border) {
             constexpr float maxLod = std::numeric_limits<float>::max();
             d.lodMin = std::min(maxLod, std::max(0.f, std::bit_cast<float>(lod[0])));
@@ -10885,7 +10973,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::vector<BufferView> writes;
             // A later heap revision can replace the page before this command writes.
             std::vector<std::shared_ptr<const std::vector<BufferView>>> borrowedWrites;
-            bool published = false, allBuffers = false;
+            bool captured = false, published = false, allBuffers = false;
             __unsafe_unretained id<MTLBuffer> lastBuffer = nil;
             uint64_t lastAddress = 0;
             uint64_t addBuffer(id<MTLBuffer> buffer) {
@@ -10900,6 +10988,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         };
         SubmissionResources* submitResources = nullptr;
         std::map<const Object*, HeapMirror> mirrors{};
+        bool needsHeapSnapshot = false;
         HeapTimes heapTimes{};
         CpuProfile profile{};
         std::shared_ptr<StageSamples> samples{};
@@ -11608,6 +11697,15 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             auto start = uint32_t(delta / 32);
             entries = std::min(entries, slots.count - start);
+            if (!mirror.captured) {
+                for (unsigned i = 0; i < entries; ++i) {
+                    auto* view = entryView(address + 32ull * i);
+                    if (view && view->kind == DescriptorViews::constant) {
+                        slots.scan(device, heapBuffer(*view));
+                    }
+                }
+                return;
+            }
             while (entries) {
                 auto size = std::min(entries, DescriptorViews::blockSlots -
                                                   start % DescriptorViews::blockSlots);
@@ -11950,19 +12048,30 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             uint32_t identity = 0;
             ImageWords words{}, control{};
         };
-        void bindTexture(HeapTable& table, uint32_t slot, id<MTLTexture> tex) {
+        void bindTexture(HeapMirror& mirror, uint32_t slot, const SlotView& view,
+                         id<MTLTexture> tex) {
+            auto& table = mirror.textures;
+            if (!mirror.captured) {
+                table.images->setClamp(slot, imageControl(view)[0]);
+            }
             if (table.images) {
                 table.images->bound.push_back(slot);
             }
             auto base = static_cast<uint8_t*>(table.data.contents) + 16;
             reinterpret_cast<MTLResourceID*>(base)[slot] = tex.gpuResourceID;
             table.addTexture(tex);
+            // A UAV or depth slot may transition between consecutive
+            // uses. Do not treat publication as a permanent read.
+            if (!view.isUav() && !depthFormat(tex.pixelFormat)) {
+                mirror.visited.insert(slot);
+            }
         }
         ImageWords* beginImageTable(HeapTable& table, uint32_t count, bool cache) {
             if (!cache) {
                 return makeWordTable(table, count, true);
             }
             auto storage = table.images = takeReplica<ImageStorage>(count);
+            returnReplica(storage);
             if (!storage->data) {
                 auto words = makeWordTable(table, count, true);
                 storage->data = table.data;
@@ -11977,6 +12086,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 entries[slot] = {};
             }
             storage->bound.clear();
+            storage->restoreClamps();
             ++heapTimes.sharedImages;
             return reinterpret_cast<ImageWords*>(header + header[1] / 4);
         }
@@ -12073,13 +12183,20 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             size_t page = 0;
             records.eachIndex(
                 [&](const auto& index) { updateImagePage(index, pages[page++], patch); });
-            returnReplica(std::move(storage));
         }
         void makeTextureTable(HeapMirror& mirror, uint32_t count) {
             auto started = SubmissionTimes::stamp();
             auto images = mirror.records.images();
-            bool cache = images >= 4096 && count <= (2u << 20) && !keepPlacedSrv();
-            auto words = beginImageTable(mirror.textures, count, cache);
+            auto& table = mirror.textures;
+            bool cache =
+                table.images || (images >= 4096 && count <= (2u << 20) && !keepPlacedSrv());
+            if (table.images) {
+                // A later shader needs arbitrary metadata. Upgrade in place
+                // so earlier encoders see the same union of texture IDs.
+                table.images->restoreClamps();
+            }
+            auto words =
+                table.images ? table.images->words() : beginImageTable(table, count, cache);
             auto controls = words + size_t(count) + 1;
             if (cache) {
                 DetailSpan waiting(profile.sink, Activity::lock, profile.frame, profile.sequence);
@@ -12096,27 +12213,33 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             heapTimes.images += SubmissionTimes::stamp() - started;
             heapTimes.imageViews += images;
         }
-        void textureTable(HeapMirror& mirror, const TextureSlots& slots,
+        const SlotView* textureSlot(const HeapMirror& mirror, uint64_t address, uint32_t slot) {
+            if (!mirror.captured) {
+                return entryView(address + 32ull * slot);
+            }
+            auto* entry = mirror.records.find(slot);
+            return entry ? entry->second : nullptr;
+        }
+        void textureTable(HeapMirror& mirror, const TextureSlots& slots, uint64_t address,
                           std::span<const shader::ImageBinding> refs) {
             auto& table = mirror.textures;
             if (!table.data) {
-                makeTextureTable(mirror, slots.count);
+                if (mirror.captured) {
+                    makeTextureTable(mirror, slots.count);
+                } else {
+                    beginImageTable(table, slots.count, true);
+                }
             }
             for (auto slot : slots.indices) {
                 if (mirror.visited.contains(slot)) {
                     continue;
                 }
-                auto* it = mirror.records.find(slot);
-                if (!it) {
+                auto* view = textureSlot(mirror, address, slot);
+                if (!view) {
                     continue;
                 }
-                if (auto tex = indexedTexture(*it->second, refs)) {
-                    bindTexture(table, slot, tex);
-                    // A UAV or depth slot may transition between consecutive
-                    // uses. Do not treat publication as a permanent read.
-                    if (!it->second->isUav() && !depthFormat(tex.pixelFormat)) {
-                        mirror.visited.insert(slot);
-                    }
+                if (auto tex = indexedTexture(*view, refs)) {
+                    bindTexture(mirror, slot, *view, tex);
                 }
             }
         }
@@ -12195,14 +12318,28 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             heapTimes.unchangedSlots += records.reusedSlots;
             ++heapTimes.snapshots;
         }
-        HeapMirror& currentMirror(Object* heap) {
-            auto [it, first] = mirrors.try_emplace(heap);
-            if (first) {
+        static bool samplesOnly(const shader::MetalProgram& program) {
+            // Metadata loads can name slots that never acquire a texture ID.
+            // Only sampling is closed over the set of IDs we actually bind.
+            return !program.heapBuffers && !program.heapImageWords &&
+                   std::ranges::all_of(program.heapTextures, [](const auto& image) {
+                       return image.sampled && !image.writable && !image.metadataOnly;
+                   });
+        }
+        HeapMirror& currentMirror(Object* heap, const shader::MetalProgram& program) {
+            auto& mirror = mirrors[heap];
+            auto count = heap->data().descriptors.count;
+            if (!mirror.captured && (needsHeapSnapshot || count < 65536 || count > (2u << 20) ||
+                                     keepPlacedSrv() || !samplesOnly(program))) {
                 auto started = SubmissionTimes::stamp();
-                captureHeap(heap, it->second.records);
+                captureHeap(heap, mirror.records);
                 heapTimes.scan += SubmissionTimes::stamp() - started;
+                mirror.captured = true;
+                if (mirror.textures.data) {
+                    makeTextureTable(mirror, count);
+                }
             }
-            return it->second;
+            return mirror;
         }
         HeapMirror* prepareHeap(const Bindings& bindings, const shader::MetalProgram& program,
                                 bool fragment = false, unsigned groups = UINT32_MAX) {
@@ -12214,7 +12351,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!heap) {
                 return nullHeap(program);
             }
-            auto& mirror = currentMirror(heap);
+            auto& mirror = currentMirror(heap, program);
             auto count = heap->data().descriptors.count;
             TextureSlots slots{count, groups};
             if (!program.heapTextures.empty()) {
@@ -12222,7 +12359,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     CpuProfile::Scope scan(profile, CpuProfile::discovery);
                     referencedTextures(slots, mirror, bindings, program, fragment);
                 }
-                textureTable(mirror, slots, program.heapTextures);
+                textureTable(mirror, slots, heap->data().address, program.heapTextures);
                 endBlit();
             }
             if (program.heapBuffers) {
@@ -13852,6 +13989,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             const auto& bindings = work.bindings;
             auto* heap = bindings.heaps[0] ? &bindings.heaps[0]->data() : nullptr;
+            // Mixed commands need a single snapshot from their first bind.
+            // A shader can become resident after this pass, so currentMirror
+            // also checks the actual program before each bind.
+            if (heap && !encoder.needsHeapSnapshot && !Encoder::samplesOnly(*plan.stage)) {
+                encoder.needsHeapSnapshot = true;
+            }
             if (heap && plan.usesHeap) {
                 Encoder::TextureSlots slots{heap->descriptors.count, work.args[0]};
                 encoder.indexedSlots(slots, work, plan);
@@ -13927,7 +14070,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     }
                     try {
                         scan(encoder, *work);
-                    } catch (const shader::Error&) { /* final bind reports a refusal */
+                    } catch (const shader::Error&) {
+                        encoder.needsHeapSnapshot = true; // Retry during the final bind.
                     }
                 }
             }
@@ -14899,13 +15043,14 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                          "%s cpu_ms=%.3f encoded=%zu deferred=%zu refused=%zu sets=%d "
                          "heap_tables=%zu heap_bytes=%llu batched_meshes=%zu mesh_runs=%zu "
                          "parallel_mesh_runs=%zu parallel_meshes=%zu mesh_workers_ms=%.3f "
-                         "batched_raster=%zu raster_runs=%zu %s\n",
+                         "batched_raster=%zu raster_runs=%zu gate_dispatches=%zu %s\n",
                          line.c_str(), double(threadNs) / 1e6, encoder.encodedPasses,
                          encoder.deferredPasses, encoder.refusedPasses, encoder.heaps.set != nil,
                          encoder.heaps.tables, encoder.heaps.bytes, encoder.batchedMeshes,
                          encoder.meshRuns, encoder.parallelMeshRuns, encoder.parallelMeshes,
                          double(encoder.meshWorkerNs) / 1e6, encoder.batchedRaster,
-                         encoder.rasterRuns, encoder.command.label.UTF8String ?: "-");
+                         encoder.rasterRuns, encoder.gateDispatches,
+                         encoder.command.label.UTF8String ?: "-");
         }
     };
     void recoverFill(const BufferFill& fill) {
@@ -15017,8 +15162,18 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // Leave room before creating its buffers, not just before commit.
         if (piece.passes && flights_ > 1) {
             auto budget = backend_.workingSet();
-            if (budget && backend_.allocatedBytes() > budget * 3 / 5) {
-                paceFlights(1, std::chrono::milliseconds(125));
+            auto limit = budget * 3 / 5;
+            if (budget && backend_.allocatedBytes() > limit) {
+                // Waiting for prior commands cannot free the cached pool.
+                // Keep the cache admission ceiling and the full preflight
+                // checks for new registrations and completed resource lists.
+                {
+                    std::scoped_lock guard(mappingLock_);
+                    limit = std::min(limit + cachedPoolBytes_, budget - budget / 6);
+                }
+                if (backend_.allocatedBytes() > limit) {
+                    paceFlights(1, std::chrono::milliseconds(125));
+                }
             }
         }
     }
@@ -15552,7 +15707,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     }
     Encoded preparePresent(Object* queue, const PlaneKeys& keys, uint64_t frame, uint64_t number,
                            WaitPoints waits) {
-        forgetSpace();
+        forgetSpace(true);
         drainViews();
         std::shared_ptr<Object> first;
         auto planes = backedPlanes(keys, first);
