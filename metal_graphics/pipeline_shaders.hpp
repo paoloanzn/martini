@@ -198,6 +198,7 @@ struct PipelineShader {
         return software_.load(std::memory_order_relaxed);
     }
     bool nativeReady() const;
+    bool reducedPixelFlow() const;
     bool nativeInMemory() const;
     bool rectReady() const;
     bool threadsReady() const;
@@ -289,6 +290,7 @@ struct Pipeline {
     std::vector<uint8_t> root;
     std::vector<ShaderRef> shaders;
     bool compute = false, hasGraphics = false, guessed = false;
+    void applyDepthOverride();
     void checkGraphicsBindings() const;
     ShaderRef computeShader() const;
     ShaderRef hitShading() const;

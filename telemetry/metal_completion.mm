@@ -1,10 +1,129 @@
 #import "telemetry/frame_events.hpp"
 
+#include <algorithm>
 #include <cstdio>
+#include <format>
 #include <mach/mach_time.h>
 #include <objc/runtime.h>
+#include <vector>
 
 namespace martini {
+namespace {
+// Both clears are exactly representable. Treat a collision as insufficient
+// evidence, never as proof that an unwritten attachment matched.
+constexpr uint16_t untouchedHalf = 0xfbff; // -65504
+constexpr uint32_t untouchedId = 0xbada55;
+void countStores(FragmentCheck::Result& result, size_t side, uint64_t hdr, uint32_t idBits) {
+    unsigned missing = idBits == untouchedId;
+    bool nonfinite = false;
+    for (unsigned shift = 0; shift < 64; shift += 16) {
+        auto half = uint16_t(hdr >> shift);
+        missing += half == untouchedHalf;
+        nonfinite |= (half & 0x7c00) == 0x7c00;
+    }
+    result.nonfinite[side] += nonfinite;
+    result.covered[side] += !missing;
+    result.incomplete[side] += missing && missing < 5;
+}
+} // namespace
+bool FragmentCheck::prepare(id<MTLDevice> device, NSUInteger width, NSUInteger height) {
+    if (!width || !height) {
+        return false;
+    }
+    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                   width:width
+                                                                  height:height
+                                                               mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget;
+    desc.storageMode = MTLStorageModeShared;
+    for (auto& target : targets_) {
+        desc.pixelFormat = MTLPixelFormatRGBA16Float;
+        target.hdr = [device newTextureWithDescriptor:desc];
+        desc.pixelFormat = MTLPixelFormatR32Uint;
+        target.ids = [device newTextureWithDescriptor:desc];
+        if (!target.hdr || !target.ids) {
+            return false;
+        }
+    }
+    return true;
+}
+void FragmentCheck::attach(MTLRenderPassDescriptor* pass, bool candidate) const {
+    const auto& target = targets_[candidate];
+    auto set = [](MTLRenderPassColorAttachmentDescriptor* slot, id<MTLTexture> texture,
+                  MTLClearColor poison) {
+        slot.texture = texture;
+        slot.loadAction = MTLLoadActionClear;
+        slot.clearColor = poison;
+        slot.storeAction = MTLStoreActionStore;
+    };
+    set(pass.colorAttachments[0], target.hdr, MTLClearColorMake(-65504, -65504, -65504, -65504));
+    set(pass.colorAttachments[1], target.ids, MTLClearColorMake(untouchedId, 0, 0, 0));
+}
+const char* FragmentCheck::Result::status() const {
+    if (hdrDiff || idDiff) {
+        return "mismatch";
+    }
+    if (incomplete[0] || incomplete[1]) {
+        return "incomplete";
+    }
+    if (nonfinite[0] || nonfinite[1]) {
+        return "nonfinite";
+    }
+    return covered[0] && covered[1] ? "equal" : "empty";
+}
+FragmentCheck::Result FragmentCheck::compare() const {
+    Result result;
+    const auto width = targets_.front().hdr.width, height = targets_.front().hdr.height;
+    // Read strips to keep the callback's scratch space independent of height.
+    constexpr NSUInteger rows = 32;
+    std::array<std::vector<uint64_t>, 2> hdr;
+    std::array<std::vector<uint32_t>, 2> ids;
+    for (NSUInteger y = 0; y < height; y += rows) {
+        auto strip = MTLRegionMake2D(0, y, width, std::min(rows, height - y));
+        auto count = strip.size.height * width;
+        auto read = [&](auto& pixels, id<MTLTexture> texture) {
+            pixels.resize(count);
+            [texture getBytes:pixels.data()
+                  bytesPerRow:width * sizeof(pixels[0])
+                   fromRegion:strip
+                  mipmapLevel:0];
+        };
+        for (size_t side = 0; side < 2; ++side) {
+            read(hdr[side], targets_[side].hdr);
+            read(ids[side], targets_[side].ids);
+        }
+        for (size_t i = 0; i < count; ++i) {
+            bool color = hdr[0][i] != hdr[1][i], integer = ids[0][i] != ids[1][i];
+            if ((color || integer) && !result.hdrDiff && !result.idDiff) {
+                result.x = i % width;
+                result.y = y + i / width;
+                result.hdr = {hdr[0][i], hdr[1][i]};
+                result.ids = {ids[0][i], ids[1][i]};
+            }
+            result.hdrDiff += color;
+            result.idDiff += integer;
+            countStores(result, 0, hdr[0][i], ids[0][i]);
+            countStores(result, 1, hdr[1][i], ids[1][i]);
+        }
+    }
+    return result;
+}
+void FragmentCheck::report(id<MTLCommandBuffer> done, const std::string& name) const {
+    if (done.status != MTLCommandBufferStatusCompleted) {
+        std::fprintf(stderr, "%s status=gpu_error\n", name.c_str());
+        return;
+    }
+    auto r = compare();
+    auto line = std::format("{} status={} covered={}/{} incomplete={}/{} nonfinite={}/{} "
+                            "hdr_diff={} id_diff={}",
+                            name, r.status(), r.covered[0], r.covered[1], r.incomplete[0],
+                            r.incomplete[1], r.nonfinite[0], r.nonfinite[1], r.hdrDiff, r.idDiff);
+    if (r.hdrDiff || r.idDiff) {
+        line += std::format(" first={},{} hdr={:016x}/{:016x} id={:08x}/{:08x}", r.x, r.y, r.hdr[0],
+                            r.hdr[1], r.ids[0], r.ids[1]);
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
+}
 DeviceInfo describe(id<MTLDevice> device) {
     DeviceInfo info;
     info.memory = [device] {

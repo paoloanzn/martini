@@ -63,13 +63,26 @@ struct ComputePipeline {
                  const PipelineArchive* archive, const MetalShader& program);
 };
 class RenderPipeline {
+  public:
+    struct Comparison {
+        id<MTLRenderPipelineState> candidate;
+        std::string hash;
+    };
+
+  private:
     using Passes = std::vector<id<MTLRenderPipelineState>>;
+    struct States {
+        Passes passes;
+        std::unique_ptr<Comparison> comparison;
+    };
     mutable std::shared_mutex statesLock_;
-    std::map<RenderVariant, Passes> states_;
+    std::map<RenderVariant, States> states_;
     std::array<std::shared_ptr<const RasterStage>, 2> stages_;
     std::vector<std::shared_ptr<const RasterStage>> meshPasses_;
     ShaderRef vertex_, pixel_;
     MetalShader linkedPixel_;
+    void compileRaster(States& states, id<MTLDevice> device, MTLRenderPipelineDescriptor* d,
+                       const RasterStage* pixel, const PipelineArchive* archive) const;
     std::shared_ptr<const RasterStage> fragment(id<MTLDevice> device,
                                                 const GraphicsSettings& settings,
                                                 const RenderVariant& variant) const;
@@ -89,6 +102,7 @@ class RenderPipeline {
         return states_.contains(key);
     }
     std::span<const id<MTLRenderPipelineState>> remainingPasses(const RenderVariant& key) const;
+    const Comparison* comparison(const RenderVariant& key) const;
     void bind(id<MTLRenderCommandEncoder> enc, const GraphicsSettings& settings) const;
 };
 struct PipelineJob;

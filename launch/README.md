@@ -177,6 +177,16 @@ In **Scheduling → Compute**, set **Skip empty dispatches** to `verify` and cap
 
 Environment names accept uppercase letters, digits, and underscores after the prefix. Duplicate and reserved names block launch. Values are literal, saved with the scheme, and visible in commands. Keep secrets out of these fields. Runtime overrides do not change the CMake build. Translation receives its own display, job, and seed settings.
 
+### Compare material shaders and resource bindings
+
+In **Shaders → Optimization**, leave **Reduce pixel shader guards** blank to use **Verified materials**, the renderer’s default set. Enter `0` to disable the reduction, `1` to try every eligible shader, or a comma-separated list such as `1cd9bc634417a981,01999631eaafe981` to select specific shaders. Each ID must contain exactly 16 hexadecimal digits. Existing schemes keep their explicit values.
+
+Enter shader IDs in **Verify fragment shaders** to compare the original and reduced shaders on separate scratch targets. The original handles the live draw for those IDs. **Comparisons per shader** accepts a positive whole number when a list is present and defaults to one. In the console, look for `MRTVERIFY` with `status=equal` and nonzero coverage. This confirms agreement on the sampled inputs. Reset both fields before measuring performance.
+
+In **Memory → Resources**, **Descriptor reuse** defaults to `1`. Select **Verify** to compare repeated buffer lookups with fresh bindings, or `0` to disable reuse.
+
+In **Shaders → Ray queries**, **Probe native ray intersections** checks one sample of guest geometry against a CPU reference. Look for `Metal RT probe` in the console. This opt-in diagnostic leaves game lighting and traversal unchanged and runs independently of **Metal ray query selection**.
+
 ## Telemetry and frame graphs
 
 ![Telemetry set to Deep, with five frames at the first timed input, pass images, and submission timing enabled](screenshots/telemetry.png)

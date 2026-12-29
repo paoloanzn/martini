@@ -248,6 +248,29 @@ RenderResult render(const RenderOptions& options);
 #ifdef __OBJC__
 #import <Metal/Metal.h>
 namespace martini {
+// A pair of isolated, unblended MRT draws. Keep both pairs alive until the
+// command completes. Comparing raw stores preserves integer IDs and every
+// half bit, including alpha, subnormals and the sign of zero.
+class FragmentCheck {
+    struct Outputs {
+        id<MTLTexture> hdr = nil, ids = nil;
+    };
+    std::array<Outputs, 2> targets_{};
+
+  public:
+    struct Result {
+        size_t hdrDiff = 0, idDiff = 0;
+        std::array<size_t, 2> covered{}, incomplete{}, nonfinite{};
+        size_t x = 0, y = 0;
+        std::array<uint64_t, 2> hdr{};
+        std::array<uint32_t, 2> ids{};
+        const char* status() const;
+    };
+    bool prepare(id<MTLDevice> device, NSUInteger width, NSUInteger height);
+    void attach(MTLRenderPassDescriptor* pass, bool candidate) const;
+    Result compare() const;
+    void report(id<MTLCommandBuffer> done, const std::string& name) const;
+};
 // Timestamp attachments don't split encoders or add barriers. A command owns
 // its sample buffer until the completion callback resolves it.
 class StageSamples {

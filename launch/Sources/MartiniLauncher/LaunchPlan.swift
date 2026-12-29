@@ -110,6 +110,7 @@ struct FlagGroup: Identifiable {
         self.flags = flags
     }
 
+    static let descriptorModes = ["1", "0", "verify"]
     static let all = [
         FlagGroup(.pipelines, "Pipeline preparation", [
             Flag("AOT", "Explicit ahead-of-time preparation"),
@@ -191,7 +192,9 @@ struct FlagGroup: Identifiable {
             Flag("SCAN_TARGETS", "Scan targets"),
         ]),
         FlagGroup(.shaders, "Optimization", [
-            Flag("REDUCE_PS_GUARDS", "Reduce pixel shader guards"),
+            Flag("REDUCE_PS_GUARDS", "Reduce pixel shader guards", .text("Verified materials")),
+            Flag("VERIFY_FRAGMENT", "Verify fragment shaders", .text("Shader IDs")),
+            Flag("VERIFY_FRAGMENT_COUNT", "Comparisons per shader", .text("1")),
             Flag("REDUCE_PC_GUARDS", "Reduce non-pixel shader guards"),
             Flag("SHADER_OPT", "Optimization mask", .text("1024")),
             Flag("SHADER_OPT_B", "Alternate mask", .text("Mask")),
@@ -199,6 +202,7 @@ struct FlagGroup: Identifiable {
             Flag("AB_SCHEDULE", "A/B schedule", .text("Schedule")),
         ]),
         FlagGroup(.shaders, "Ray queries", [
+            Flag("RT_PROBE", "Probe native ray intersections"),
             Flag("METAL_RT", "Metal ray query selection"),
             Flag("RAY_QUERIES", "Eligible shaders", .text("1 or hash prefixes")),
             Flag("RAY_COUNT", "Count rays for shaders", .text("Prefixes")),
@@ -277,6 +281,7 @@ struct FlagGroup: Identifiable {
             Flag("DEPTH_TWIN_VIEWS", "Depth twin views", .on),
             Flag("RTV_VIEWS", "RTV views", .on),
             Flag("GUEST_DESCRIPTORS", "Guest descriptors", .on),
+            Flag("DESCRIPTOR_REUSE", "Descriptor reuse", .choice(descriptorModes)),
             Flag("MIRROR_DEFER", "Defer mirrors", .on),
             Flag("MIRROR_BATCH", "Batch mirrors", .on),
         ]),
@@ -676,6 +681,39 @@ struct LaunchPlan {
         }
     }
 
+    private static func validShaderIDs(_ text: String) -> Bool {
+        // Match the native option list's ASCII whitespace and case handling.
+        let spaces = CharacterSet(charactersIn: " \t\n\r\u{B}\u{C}")
+        return text.split(separator: ",", omittingEmptySubsequences: false).allSatisfy { part in
+            let id = part.trimmingCharacters(in: spaces)
+            return id.utf8.count == 16 && id.allSatisfy { $0.isASCII && $0.isHexDigit }
+        }
+    }
+
+    private mutating func validateGraphicsOptions() {
+        if let value = scheme.flags["REDUCE_PS_GUARDS"], !value.isEmpty,
+           value != "0", value != "1", !Self.validShaderIDs(value) {
+            issue(.shaders, "For pixel shader guards, enter 0, 1 or comma-separated 16-digit hexadecimal shader IDs.")
+        }
+        let verify = scheme.flags["VERIFY_FRAGMENT"] ?? ""
+        if !verify.isEmpty && !Self.validShaderIDs(verify) {
+            issue(.shaders, "To verify fragment shaders, enter comma-separated 16-digit hexadecimal shader IDs.")
+        }
+        if let count = scheme.flags["VERIFY_FRAGMENT_COUNT"], !count.isEmpty {
+            if verify.isEmpty {
+                issue(.shaders, "Select fragment shaders before setting a comparison count.")
+            } else if !positive(count) {
+                issue(.shaders, "Use a positive comparison count per shader.")
+            }
+        }
+        if let mode = scheme.flags["DESCRIPTOR_REUSE"], !FlagGroup.descriptorModes.contains(mode) {
+            issue(.memory, "Set descriptor reuse to 1, 0 or verify.")
+        }
+        if scheme.flags["METAL_RT"] == "1" && scheme.flags["RAY_QUERIES"] == nil {
+            issue(.shaders, "Select ray query shaders or enter 1 for all eligible shaders.")
+        }
+    }
+
     private mutating func prepareRuntime(_ env: inout [String: String]) {
         if scheme.needsGuest { require(\.unit, "Translated executable") }
         if scheme.needsImages { require(\.dlls, "Translated DLL folder", folder: true) }
@@ -705,9 +743,7 @@ struct LaunchPlan {
             if let n = scheme.flags["PREWARM_WORKERS"], !positive(n) { issue(.pipelines, "Use a positive prewarm worker count.") }
             if let n = scheme.flags["PASSES_PER_BUFFER"], !(1...384).contains(Int(n) ?? 0) { issue(.graphics, "Use 1–384 passes per buffer.") }
             if scheme.needsGuest, let n = scheme.flags["FRAME_PACE_TARGET"], !(0...42).contains(Int(n) ?? -1) { issue(.display, "Use 0–42 frames in flight.") }
-            if scheme.flags["METAL_RT"] == "1" && scheme.flags["RAY_QUERIES"] == nil {
-                issue(.shaders, "Select ray query shaders or enter 1 for all eligible shaders.")
-            }
+            validateGraphicsOptions()
         }
         if action == .game || pipeline {
             env["MARTINI_BUILD"] = build

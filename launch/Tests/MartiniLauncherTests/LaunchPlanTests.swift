@@ -58,6 +58,60 @@ struct LaunchPlanTests {
         }
     }
 
+    @Test func graphicsDefaultsAndOverrides() throws {
+        let f = try Fixture()
+        var s = f.scheme
+        let kinds = Dictionary(uniqueKeysWithValues: FlagGroup.flags.map { ($0.id, $0.kind) })
+        #expect(kinds["REDUCE_PS_GUARDS"] == .text("Verified materials"))
+        #expect(kinds["DESCRIPTOR_REUSE"] == .choice(["1", "0", "verify"]))
+        #expect(kinds["RT_PROBE"] == .off)
+        let base = try #require(LaunchPlan(s).steps.last)
+        for key in ["REDUCE_PS_GUARDS", "VERIFY_FRAGMENT", "VERIFY_FRAGMENT_COUNT", "RT_PROBE", "DESCRIPTOR_REUSE"] {
+            #expect(base.environment["MARTINI_" + key] == nil)
+        }
+        let ids = "1cd9bc634417a981, 01999631EAAFE981"
+        s.flags = ["VERIFY_FRAGMENT": ids, "VERIFY_FRAGMENT_COUNT": "5", "RT_PROBE": "1"]
+        for (guards, reuse) in [("0", "0"), ("1", "1"), (ids, "verify")] {
+            s.flags["REDUCE_PS_GUARDS"] = guards
+            s.flags["DESCRIPTOR_REUSE"] = reuse
+            let plan = LaunchPlan(s)
+            #expect(plan.issues.isEmpty)
+            let step = try #require(plan.steps.last)
+            for (key, value) in s.flags {
+                #expect(step.environment["MARTINI_" + key] == value)
+            }
+        }
+    }
+
+    @Test func invalidGraphicsOverrides() throws {
+        let f = try Fixture()
+        var s = f.scheme
+        let id = "1cd9bc634417a981"
+        for key in ["REDUCE_PS_GUARDS", "VERIFY_FRAGMENT"] {
+            for invalid in ["2", "1cd9", "0x" + id, id + "0", id + ",", "," + id,
+                            id + ",," + id, id + ",0", "1cd9bc634417a98g", "１cd9bc634417a981"] {
+                s.flags = [key: invalid]
+                #expect(LaunchPlan(s).issues.map(\.page) == [.shaders])
+            }
+        }
+        for invalid in ["0", "1"] {
+            s.flags = ["VERIFY_FRAGMENT": invalid]
+            #expect(LaunchPlan(s).issues.map(\.page) == [.shaders])
+        }
+        s.flags = ["VERIFY_FRAGMENT_COUNT": "2"]
+        #expect(LaunchPlan(s).issues.map(\.page) == [.shaders])
+        s.flags = ["VERIFY_FRAGMENT": id]
+        #expect(LaunchPlan(s).issues.isEmpty)
+        for invalid in ["0", "-1", "1.5", "two"] {
+            s.flags["VERIFY_FRAGMENT_COUNT"] = invalid
+            #expect(LaunchPlan(s).issues.map(\.page) == [.shaders])
+        }
+        s.flags = ["DESCRIPTOR_REUSE": "other"]
+        #expect(LaunchPlan(s).issues.map(\.page) == [.memory])
+        s.action = .render
+        #expect(LaunchPlan(s).issues.isEmpty)
+    }
+
     @Test func isolatedSchemes() throws {
         var scheme = Scheme()
         scheme.importPaths(["MARTINI_BUILD": "/tmp/build", "MARTINI_CACHE_DIR": "/fallback", "MARTINI_CACHE": "/cache"])

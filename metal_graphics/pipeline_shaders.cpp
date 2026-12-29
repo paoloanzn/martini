@@ -1278,9 +1278,33 @@ class ProgramRecord {
         result.fit = LinkedShaders::Fit(fit);
     }
 };
+// Select complete capture IDs. A short or malformed prefix must never opt
+// unrelated programs into an expensive second render.
+enum class FragmentMode { configured, reduced, verify };
+FragmentMode fragmentMode(const PipelineShader& stage) {
+    if (stage.stage != ShaderStage::pixel) {
+        return FragmentMode::configured;
+    }
+    static const auto verify = optionList(option("MARTINI_VERIFY_FRAGMENT"));
+    // FreeRoam material rectangles with verified RGBA16F and R32Uint outputs.
+    // Other shaders retain their normal layout, including future title builds.
+    constexpr std::string_view materials =
+        "1cd9bc634417a981,78a7a69c077ecfdc,01999631eaafe981,0d95a0ceb34fc6f1,"
+        "a9a0b814cd938ec0,1b14318ca02eeada,e3bcc5316b65b7b0,21e71a8255a23fba,"
+        "6118bc6caf96212f,05a8a301c0003780";
+    static const auto reduced = optionList(option("MARTINI_REDUCE_PS_GUARDS", materials));
+    if (std::ranges::contains(verify, stage.hash)) {
+        return FragmentMode::verify;
+    }
+    return std::ranges::contains(reduced, stage.hash) ? FragmentMode::reduced
+                                                      : FragmentMode::configured;
+}
 fs::path cacheFile(const RetainedShaders& files, const PipelineShader& stage, std::string_view form,
                    const PipelineShader* pixel = nullptr) {
-    if (files.directory.empty()) {
+    auto mode = fragmentMode(pixel ? *pixel : stage);
+    // Reference sources are deliberately transient. A normal cache record
+    // contains only one program and cannot satisfy a comparison.
+    if (files.directory.empty() || mode == FragmentMode::verify) {
         return {};
     }
     auto settings = std::format(
@@ -1290,6 +1314,9 @@ fs::path cacheFile(const RetainedShaders& files, const PipelineShader& stage, st
     std::format_to(std::back_inserter(settings), ":{}:{}:{}",
                    stage.rayCounterBase().value_or(UINT32_MAX), option("MARTINI_SHADER_OPT"),
                    option("MARTINI_SHADER_OPT_B"));
+    if (mode == FragmentMode::reduced) {
+        settings += ":reduced-ps";
+    }
     if (frameSecondsAt(pixel ? *pixel : stage)) {
         settings += ":frame-seconds";
     }
@@ -1380,6 +1407,21 @@ const LinkedShaders& TranslationSlot::get() const {
     return result;
 }
 namespace {
+// Serialize exactly the arguments in the retained-program record, without
+// source. Neither code generation nor the A/B selector may change the layout.
+std::vector<uint8_t> bindingRecord(const shader::MetalProgram& program) {
+    auto descriptor = std::make_shared<shader::MetalProgram>(program);
+    descriptor->source.clear();
+    // These are pre-dispatch checks, not entries in the Metal argument layout.
+    descriptor->fixedReads.reset();
+    descriptor->typedUnchecked = false;
+    LinkedShaders stages;
+    stages.passes.push_back(std::move(descriptor));
+    std::vector<uint8_t> data;
+    std::string refusal;
+    ProgramRecord(data).transfer(stages, refusal);
+    return data;
+}
 shader::MetalProgram emitStage(const PipelineShader& owner, shader::RasterWidths* link = nullptr,
                                shader::ComputeOptions options = {}) {
     const auto& stage = owner.program();
@@ -1390,12 +1432,41 @@ shader::MetalProgram emitStage(const PipelineShader& owner, shader::RasterWidths
     if (stage.stage != shader::Program::vs && stage.stage != shader::Program::ps) {
         throw shader::Error("unsupported raster stage");
     }
-    return shader::metalProgram(stage.stage, values, stage.roots, stage.pixelAddress,
-                                stage.attributes, stage.pixelInputs, stage.depthControl,
-                                shader::earlyDepthEnabled(), shader::quadMaskEnabled(),
-                                stage.outputs, link, stage.code, frameSecondsAt(owner));
+    auto raster = [&](shader::PixelFlow flow) {
+        return shader::metalProgram(stage.stage, values, stage.roots, stage.pixelAddress,
+                                    stage.attributes, stage.pixelInputs, stage.depthControl,
+                                    shader::earlyDepthEnabled(), shader::quadMaskEnabled(),
+                                    stage.outputs, link, stage.code, frameSecondsAt(owner), flow);
+    };
+    auto mode = fragmentMode(owner);
+    if (mode == FragmentMode::configured) {
+        return raster(shader::PixelFlow::configured);
+    }
+    if (mode == FragmentMode::reduced) {
+        return raster(shader::PixelFlow::reduced);
+    }
+    auto original = raster(shader::PixelFlow::original);
+    try {
+        auto result = raster(shader::PixelFlow::reduced);
+        if (result.source != original.source && bindingRecord(result) == bindingRecord(original)) {
+            result.referenceSource = std::move(original.source);
+            return result;
+        }
+        const char* status = result.source == original.source ? "unchanged" : "binding_mismatch";
+        std::fprintf(stderr, "MRTVERIFY ps=%s status=%s\n", owner.hash.c_str(), status);
+    } catch (const shader::Error& error) {
+        std::fprintf(stderr, "MRTVERIFY ps=%s status=translation_error reason=%s\n",
+                     owner.hash.c_str(), error.what());
+    }
+    return original;
 }
 } // namespace
+bool PipelineShader::reducedPixelFlow() const {
+    auto mode = fragmentMode(*this);
+    return mode == FragmentMode::reduced ||
+           (mode == FragmentMode::configured && stage == ShaderStage::pixel &&
+            option("MARTINI_REDUCE_PS_GUARDS") == "1");
+}
 bool PipelineShader::nativeReady() const {
     return nativeInMemory() || ahead_.load(std::memory_order_acquire);
 }
@@ -1520,10 +1591,9 @@ void PipelineShader::warm() const {
 namespace {
 // Apply the form to the MSL emitted from the same immutable container. Only
 // the output declaration changes for integer RTVs: preserve exported bits.
-void integerTargets(shader::MetalProgram& result, uint8_t mask) {
-    auto& text = result.source;
+void integerTargets(std::string& text, uint32_t mask) {
     for (unsigned i = 0; i < 8; ++i) {
-        if (!(result.targets & mask & (1u << i))) {
+        if (!(mask & (1u << i))) {
             continue;
         }
         auto at = text.find(std::format("float4 c{} [[color(", i));
@@ -1542,6 +1612,12 @@ void integerTargets(shader::MetalProgram& result, uint8_t mask) {
             text.insert(begin + 1, "as_type<uint>(");
             at = end + 1;
         }
+    }
+}
+void integerTargets(shader::MetalProgram& result, uint8_t mask) {
+    integerTargets(result.source, result.targets & mask);
+    if (!result.referenceSource.empty()) {
+        integerTargets(result.referenceSource, result.targets & mask);
     }
 }
 std::string fourthCorner(std::string_view name) {
@@ -1734,21 +1810,6 @@ MetalShader PipelineShader::nativeRect() const {
 MetalShader PipelineShader::nativeThreads() const {
     return variant(threads_, {.threadCounts = true});
 }
-// Serialize exactly the arguments in the retained-program record, without
-// source. Neither code generation nor the A/B selector may change the layout.
-static std::vector<uint8_t> bindingRecord(const MetalShader& program) {
-    auto descriptor = std::make_shared<shader::MetalProgram>(*program);
-    descriptor->source.clear();
-    // These are pre-dispatch checks, not entries in the Metal argument layout.
-    descriptor->fixedReads.reset();
-    descriptor->typedUnchecked = false;
-    LinkedShaders stages;
-    stages.passes.push_back(std::move(descriptor));
-    std::vector<uint8_t> data;
-    std::string refusal;
-    ProgramRecord(data).transfer(stages, refusal);
-    return data;
-}
 // Host bindings for programs that make their own range checks. The converter
 // can omit its checks on typed stores: the texture unit bounds them. Direct
 // MSL keeps the equivalent element limit when it binds the same view as bytes.
@@ -1798,7 +1859,7 @@ MetalShader PipelineShader::nativeSecond(const MetalShader& first, bool threadCo
         requiresBounds(hash, *other) == requiresBounds(hash, *first)) {
         return {};
     }
-    if (bindingRecord(other) != bindingRecord(first)) {
+    if (bindingRecord(*other) != bindingRecord(*first)) {
         throw shader::Error("alternate compute form binds other arguments");
     }
     return other;
@@ -2464,6 +2525,41 @@ bool Pipeline::bound(const void* object, uint64_t frame) const {
         }
     }
     return true;
+}
+static auto depthSuffixes() {
+    std::vector<std::pair<std::string, bool>> suffixes;
+    auto input = std::getenv("MARTINI_DEBUG_DEPTH_ALWAYS");
+    std::string_view text = input ? input : "";
+    while (!text.empty()) {
+        auto split = text.find(',');
+        auto h = text.substr(0, split);
+        text.remove_prefix(split == text.npos ? text.size() : split + 1);
+        bool write = h.ends_with("+w");
+        if (write) {
+            h.remove_suffix(2);
+        }
+        if (!h.empty()) {
+            suffixes.emplace_back(h, write);
+        }
+    }
+    return suffixes;
+}
+void Pipeline::applyDepthOverride() {
+    static const auto list = depthSuffixes();
+    if (list.empty() || compute) {
+        return;
+    }
+    for (auto& stage : shaders) {
+        auto it = std::ranges::find_if(
+            list, [&](auto& entry) { return stage->hash.ends_with(entry.first); });
+        if (it != list.end()) {
+            auto& depth = settings.depth;
+            depth[0] = 1;
+            depth[1] = it->second;
+            depth[2] = 8;
+            return;
+        }
+    }
 }
 bool Pipeline::hasShader(std::span<const std::string> hashes) const {
     return std::ranges::any_of(

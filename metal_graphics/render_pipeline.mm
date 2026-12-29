@@ -1308,18 +1308,23 @@ struct RasterStage {
             library = loadLibrary(device, program.source);
         }
         std::string{}.swap(program.source);
+        std::string{}.swap(program.referenceSource);
         samplers = staticSamplers(device, program);
     }
     // Select the actual export types first. The ordinary float library is
     // never consumed by a pipeline whose output needs an integer variant.
     id<MTLLibrary> fragmentLibrary(id<MTLDevice> device) const {
         std::call_once(fragmentOnce, [&] {
+            // Verification never substitutes the experimental program for
+            // the guest draw, even when the comparison cannot be encoded.
+            const auto& live =
+                pixel->referenceSource.empty() ? pixel->source : pixel->referenceSource;
             if (dual) {
-                auto source = pixel->source;
+                auto source = live;
                 dualSourceOutputs(source);
                 library = loadLibrary(device, source);
             } else {
-                library = loadLibrary(device, pixel->source);
+                library = loadLibrary(device, live);
             }
         });
         return library;
@@ -1406,6 +1411,11 @@ RenderPipeline::RenderPipeline(id<MTLDevice> device, const Pipeline& pipeline, E
             pixel_ = part;
         }
     }
+    // A compiler crash in a reduced PSO must not blacklist the original
+    // shader on this device. Verification uses the original for live draws.
+    if (pixel_ && pixel_->reducedPixelFlow()) {
+        stageKey_ += "-reduced-ps";
+    }
     if (!linkMesh(device, pipeline, stages_, meshPasses_, linkedPixel_)) {
         translateRaster(device, pipeline, stages_);
     }
@@ -1465,7 +1475,11 @@ RenderPipeline::remainingPasses(const RenderVariant& key) const {
     // Published variants are never modified or erased. The job owns the
     // pipeline while the encoder uses this view, even as new keys arrive.
     std::shared_lock lock(statesLock_);
-    return std::span(states_.at(key)).subspan(1);
+    return std::span(states_.at(key).passes).subspan(1);
+}
+const RenderPipeline::Comparison* RenderPipeline::comparison(const RenderVariant& key) const {
+    std::shared_lock lock(statesLock_);
+    return states_.at(key).comparison.get();
 }
 static unsigned boundColors(const RenderVariant& variant) {
     auto count = unsigned(variant.colors.size());
@@ -1509,6 +1523,36 @@ static void tracePipeline(std::string_view name, const GraphicsSettings& setting
     text += std::format("] rect_strip={} page_table={}\n", variant.rectangle, pageTable);
     std::fputs(text.c_str(), stderr);
 }
+void RenderPipeline::compileRaster(States& states, id<MTLDevice> device,
+                                   MTLRenderPipelineDescriptor* d, const RasterStage* pixel,
+                                   const PipelineArchive* archive) const {
+    auto compile = [device, d](MTLPipelineOption options, NSError* __autoreleasing* error) {
+        return [device newRenderPipelineStateWithDescriptor:d
+                                                    options:options
+                                                 reflection:nil
+                                                      error:error];
+    };
+    bool paired = pixel && pixel->pixel && !pixel->pixel->referenceSource.empty();
+    states.passes.push_back(cachedPipeline(d, paired ? nullptr : archive, compile));
+    if (!paired || pixel->dual) {
+        return;
+    }
+    // Same integer exports, vertex function and fixed state. Keep
+    // diagnostic PSOs out of the game's persistent binary archives.
+    try {
+        auto alternate = loadLibrary(device, pixel->pixel->source);
+        d.fragmentFunction = [alternate newFunctionWithName:@"guest_fragment"];
+        if (!d.fragmentFunction) {
+            throw Error("missing candidate fragment function");
+        }
+        d.label = [d.label stringByAppendingString:@"-candidate"];
+        states.comparison =
+            std::make_unique<Comparison>(cachedPipeline(d, nullptr, compile), pixel_->hash);
+    } catch (const Error& e) {
+        std::fprintf(stderr, "MRTVERIFY ps=%s status=compile_error reason=%s\n",
+                     pixel_->hash.c_str(), e.what());
+    }
+}
 id<MTLRenderPipelineState> RenderPipeline::variant(id<MTLDevice> device,
                                                    const GraphicsSettings& settings,
                                                    const RenderVariant& variant, Events* events,
@@ -1516,14 +1560,15 @@ id<MTLRenderPipelineState> RenderPipeline::variant(id<MTLDevice> device,
     {
         std::shared_lock lock(statesLock_);
         if (auto it = states_.find(variant); it != states_.end()) {
-            return it->second.front();
+            return it->second.passes.front();
         }
     }
     Interval timer(events, Stage::pipeline, frame);
     checkRasterTargets(settings, variant);
     tracePipeline(stageKey_, settings, variant,
                   stage(false).globalMemory || stage(true).globalMemory);
-    Passes passes;
+    States states;
+    auto& passes = states.passes;
     auto pixel = fragment(device, settings, variant);
     auto library = pixel ? pixel->fragmentLibrary(device) : nil;
     for (auto& pass : meshPasses_) {
@@ -1554,16 +1599,10 @@ id<MTLRenderPipelineState> RenderPipeline::variant(id<MTLDevice> device,
             newFunctionWithName:variant.rectangle ? @"guest_rectangle" : @"guest_vertex"];
         configureRaster(d, library, settings, variant);
         d.label = pipelineKey(stageKey_, variant, settings);
-        passes.push_back(cachedPipeline(
-            d, archive, [device, d](MTLPipelineOption options, NSError* __autoreleasing* error) {
-                return [device newRenderPipelineStateWithDescriptor:d
-                                                            options:options
-                                                         reflection:nil
-                                                              error:error];
-            }));
+        compileRaster(states, device, d, pixel.get(), archive);
     }
     std::unique_lock lock(statesLock_);
-    return states_.emplace(variant, std::move(passes)).first->second.front();
+    return states_.emplace(variant, std::move(states)).first->second.passes.front();
 }
 void RenderPipeline::bind(id<MTLRenderCommandEncoder> enc, const GraphicsSettings& settings) const {
     auto& p = settings.raster;
@@ -1911,6 +1950,9 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
                 std::fprintf(stderr, "Metal AOT: ignored shaderless pipeline record\n");
                 continue;
             }
+            // Debug depth is part of the key on live pipeline creation. Apply
+            // the same override to the saved plan before matching those keys.
+            pipeline->applyDepthOverride();
             auto job = planned(pipeline);
             auto& group = groups[job.get()];
             group.first = std::move(job);
@@ -2147,6 +2189,21 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
         return ready;
     }
     void compile(const Request& request, const PipelineArchive* builder = nullptr);
+    void buildGroup(const Group& group, const PipelineArchive& builder,
+                    std::atomic_size_t& remaining) {
+        const auto& [job, keys] = group;
+        for (const auto& key : keys) {
+            {
+                std::scoped_lock check(lock);
+                if (stopped) {
+                    return;
+                }
+            }
+            @autoreleasepool {
+                buildVariant(job, key, builder, remaining);
+            }
+        }
+    }
     void buildVariant(const std::shared_ptr<PipelineJob>& job, const RenderVariant& key,
                       const PipelineArchive& builder, std::atomic_size_t& remaining) {
         static const bool trace = archiveFlag("MARTINI_TRACE_ARCHIVE");
@@ -2198,19 +2255,9 @@ void PipelineCompiler::Pool::prepare(ShaderCache& shaders, std::atomic_size_t& r
                 if (stopped || nextGroup == groups.end()) {
                     return;
                 }
-                auto& [job, keys] = (nextGroup++)->second;
+                const auto& group = (nextGroup++)->second;
                 guard.unlock();
-                for (auto& key : keys) {
-                    {
-                        std::scoped_lock check(lock);
-                        if (stopped) {
-                            return;
-                        }
-                    }
-                    @autoreleasepool {
-                        buildVariant(job, key, builder, remaining);
-                    }
-                }
+                buildGroup(group, builder, remaining);
             }
         });
     }

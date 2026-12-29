@@ -15,6 +15,9 @@
 #include <unordered_map>
 #include <vector>
 namespace martini::xbox {
+class Host;
+struct Image;
+void installRayProbe(Host& host, const Image& image);
 // Submissions and queue fences share one ordered producer/consumer boundary. A guest reset
 // drops its reference to a closed recording, never the copy retained by pending submissions.
 class SubmitJobs {
@@ -160,16 +163,56 @@ class MetalBackend {
     bool residencySets() const {
         return mode_.heaps;
     }
-    // gfx.rs accepts opaque, already-prepared structure operations. A
-    // software BVH address alone never constitutes a Metal acceleration structure.
+    // Opaque triangle lists, one BLAS shared by the instances. The transform
+    // is the guest's row-major 3x4, not Metal's three rows of packed columns.
+    using Position = std::array<float, 3>;
+    using Triangle = std::array<Position, 3>;
+    using Geometry = std::span<const Triangle>;
+    // XboxBvhBuilder's 56-byte triangle description. A host read must never
+    // retain pointers into a guest mapping that can be remapped.
+    struct GeometryInput {
+        uint32_t type, flags;
+        uint64_t transform;
+        uint32_t indexFormat, vertexFormat, indexCount, vertexCount;
+        uint64_t indices, vertices, stride;
+        using Read = std::function<bool(uint64_t, std::span<uint8_t>)>;
+        bool triangle(const Read& read, uint32_t primitive, Triangle& result) const;
+    };
+    struct Instance {
+        std::array<float, 12> transform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+        uint32_t id = 0, mask = 255, contribution = 0;
+    };
+    struct Ray {
+        Position origin;
+        float minimum;
+        Position direction;
+        float maximum;
+        uint32_t mask = 255;
+    };
+    struct Hit {
+        float distance, u, v;
+        uint32_t primitive, geometry, instance, user, contribution;
+    };
     struct TopLevel {
         uint64_t title = 0, header = 0;
         id<MTLAccelerationStructure> structure = nil;
         id<MTLBuffer> places = nil;
         size_t offset = 0;
         std::vector<id<MTLResource>> children;
+        size_t instanceCount = 0;
+        __weak id<MTLCommandBuffer> recording = nil;
+        std::atomic_bool ready = false;
+        bool valid(id<MTLDevice> device) const;
+        void bind(id<MTLComputeCommandEncoder> encoder, unsigned slot) const;
     };
     using Prepared = std::shared_ptr<const TopLevel>;
+    // The returned structure is usable after the build on this queue. Only
+    // publish a completed build for other queues through prepareStructures.
+    Prepared buildTriangles(id<MTLCommandBuffer> command, uint64_t title,
+                            std::span<const Geometry> geometries,
+                            std::span<const Instance> instances) const;
+    id<MTLBuffer> traceRays(id<MTLCommandBuffer> command, const Prepared& top,
+                            std::span<const Ray> rays) const;
     bool prepareStructures(std::span<const Prepared> ops);
     Prepared topLevel(uint64_t title) const;
     std::optional<uint64_t> structureHeader(std::optional<uint64_t> title) const;

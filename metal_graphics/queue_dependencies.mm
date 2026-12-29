@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -432,6 +433,8 @@ struct MetalResidency {
     uint64_t gateStamp = 0;
     std::atomic_uint64_t gateDispatches = 0;
     std::unordered_map<uint64_t, MetalBackend::Prepared> structures;
+    std::once_flag createRayPipeline;
+    id<MTLComputePipelineState> rayPipeline = nil;
     uint64_t lastTitle = 0;
     uint32_t topRefits = 0;
 };
@@ -826,13 +829,396 @@ void MetalBackend::withResidencySets(bool on, bool includePool) {
 void MetalBackend::withRequestedResidency(bool on) {
     sets_->request = on;
 }
+namespace {
+bool finitePosition(const MetalBackend::Position& p) {
+    return std::ranges::all_of(p, [](float x) { return std::isfinite(x); });
+}
+bool validRay(const MetalBackend::Ray& ray) {
+    return finitePosition(ray.origin) && finitePosition(ray.direction) &&
+           std::isfinite(ray.minimum) && std::isfinite(ray.maximum) && ray.minimum >= 0 &&
+           ray.maximum >= ray.minimum && ray.mask <= 255 &&
+           std::ranges::any_of(ray.direction, [](float x) { return std::isnormal(x); });
+}
+bool validInstance(const MetalBackend::Instance& instance) {
+    const auto& m = instance.transform;
+    if (instance.id > 0xffffff || instance.mask > 255 || instance.contribution > 0xffffff ||
+        !std::ranges::all_of(m, [](float x) { return std::isfinite(x); })) {
+        return false;
+    }
+    const float det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) +
+                      m[2] * (m[4] * m[9] - m[5] * m[8]);
+    return std::isfinite(det) && std::abs(det) > 1e-12f;
+}
+using Corners = std::array<uint32_t, 3>;
+using Position = MetalBackend::Position;
+using GeometryInput = MetalBackend::GeometryInput;
+struct TriangleReader {
+    const GeometryInput& input;
+    const GeometryInput::Read& read;
+    template <class T> bool fetch(uint64_t at, uint64_t delta, T& value) const {
+        return at && delta <= UINT64_MAX - at && sizeof(value) <= UINT64_MAX - (at + delta) &&
+               read(at + delta, {reinterpret_cast<uint8_t*>(&value), sizeof(value)});
+    }
+    bool packed(uint32_t primitive, Corners& corners) const {
+        // Packed indices have a block table, one word per triangle and a
+        // 16-bit index stream. Three seven-bit offsets select its corners.
+        auto ib = input.indices;
+        uint32_t header[3], word, record[4];
+        if (!fetch(ib, 0, header) || primitive >= header[1]) {
+            return false;
+        }
+        auto blocks = header[0] & 0x1ffff;
+        uint64_t base = 12 + 16 * blocks;
+        if (!fetch(ib, base + 4ull * primitive, word) || (word >> 21) >= blocks ||
+            !fetch(ib, 12 + 16 * (word >> 21), record)) {
+            return false;
+        }
+        base += 4ull * header[1];
+        auto first = ((record[0] & 0x4000) << 2) | (record[1] & 0xffff);
+        for (auto& index : corners) {
+            uint16_t value;
+            if (!fetch(ib, base + 2 * (first + (word & 127)), value)) {
+                return false;
+            }
+            index = value;
+            word >>= 7;
+        }
+        return true;
+    }
+    bool indices(uint32_t primitive, Corners& result) const {
+        const auto count = input.indexFormat ? input.indexCount : input.vertexCount;
+        if (primitive >= count / 3) {
+            return false;
+        }
+        switch (input.indexFormat) {
+        case 0:
+            result = {3 * primitive, 3 * primitive + 1, 3 * primitive + 2};
+            return true;
+        case 42:
+            return fetch(input.indices, 12ull * primitive, result);
+        case 53:
+            return packed(primitive, result);
+        case 57: {
+            uint16_t shortIndices[3];
+            if (!fetch(input.indices, 6ull * primitive, shortIndices)) {
+                return false;
+            }
+            std::ranges::copy(shortIndices, result.begin());
+            return true;
+        }
+        default:
+            return false;
+        }
+    }
+    struct Quantization {
+        Position offset;
+        uint32_t mode;
+        Position scale;
+        uint32_t spare;
+        Position decode(const uint32_t* words) const {
+            uint32_t q[]{words[0] >> 8, (words[0] & 255) | ((words[1] & 65535) << 8),
+                         words[1] >> 16};
+            Position p;
+            for (unsigned j = 0; j < 3; ++j) {
+                p[j] = offset[j] + scale[j] * q[j];
+            }
+            if (mode == 0) {
+                return {p[2], p[1], p[0]};
+            }
+            return mode == 1 ? Position{p[1], p[2], p[0]} : p;
+        }
+    } quant{};
+    std::array<float, 12> matrix{};
+    bool layout() {
+        auto step = input.stride & 0x7fff;
+        if (input.transform && !fetch(input.transform, 0, matrix)) {
+            return false;
+        }
+        if (input.vertexFormat == 6) {
+            return step >= sizeof(Position);
+        }
+        return input.vertexFormat == 16 && step >= 8 && input.vertices >= sizeof(quant) &&
+               fetch(input.vertices - sizeof(quant), 0, quant);
+    }
+    bool vertex(uint32_t index, Position& p) const {
+        auto delta = (input.stride & 0x7fff) * index;
+        if (index >= input.vertexCount) {
+            return false;
+        }
+        if (input.vertexFormat == 16) {
+            uint32_t words[2];
+            if (!fetch(input.vertices, delta, words)) {
+                return false;
+            }
+            p = quant.decode(words);
+        } else if (!fetch(input.vertices, delta, p)) {
+            return false;
+        }
+        if (input.transform) {
+            auto [x, y, z] = p;
+            for (unsigned j = 0; j < 3; ++j) {
+                const auto* row = matrix.data() + j * 4;
+                p[j] = x * row[0] + y * row[1] + z * row[2] + row[3];
+            }
+        }
+        return finitePosition(p);
+    }
+};
+size_t validatedCount(std::span<const MetalBackend::Geometry> geometries) {
+    size_t triangles = 0;
+    for (auto geometry : geometries) {
+        if (geometry.empty() || geometry.size() > (1u << 20) - triangles) {
+            return 0;
+        }
+        for (const auto& triangle : geometry) {
+            if (!std::ranges::all_of(triangle, finitePosition)) {
+                return 0;
+            }
+        }
+        triangles += geometry.size();
+    }
+    return triangles;
+}
+} // namespace
+bool MetalBackend::GeometryInput::triangle(const Read& read, uint32_t primitive,
+                                           Triangle& result) const {
+    static_assert(sizeof(GeometryInput) == 56);
+    TriangleReader reader{*this, read};
+    Corners corners;
+    if (type != 0 || !vertices || vertexCount < 3 || !reader.indices(primitive, corners) ||
+        !reader.layout()) {
+        return false;
+    }
+    if (stride & 0x8000) {
+        std::swap(corners[0], corners[2]);
+    }
+    Triangle points;
+    for (unsigned i = 0; i < 3; ++i) {
+        if (!reader.vertex(corners[i], points[i])) {
+            return false;
+        }
+    }
+    result = points;
+    return true;
+}
+MetalBackend::Prepared MetalBackend::buildTriangles(id<MTLCommandBuffer> command, uint64_t title,
+                                                    std::span<const Geometry> geometries,
+                                                    std::span<const Instance> instances) const {
+    // Limit this path to a bounded, independently verifiable opaque scene.
+    if (!device_.supportsRaytracing || command.device != device_ || !title || geometries.empty() ||
+        geometries.size() > 4096 || instances.empty() || instances.size() > 65536 ||
+        !std::ranges::all_of(instances, validInstance)) {
+        return {};
+    }
+    auto triangles = validatedCount(geometries);
+    if (!triangles) {
+        return {};
+    }
+
+    auto bottom = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    auto parts = [NSMutableArray<MTLAccelerationStructureGeometryDescriptor*> array];
+    auto vertices = [device_ newBufferWithLength:triangles * sizeof(Triangle)
+                                         options:MTLResourceStorageModeShared];
+    if (!vertices) {
+        return {};
+    }
+    size_t offset = 0;
+    for (auto geometry : geometries) {
+        std::memcpy(static_cast<uint8_t*>(vertices.contents) + offset, geometry.data(),
+                    geometry.size_bytes());
+        auto part = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+        part.vertexBuffer = vertices;
+        part.vertexBufferOffset = offset;
+        part.vertexFormat = MTLAttributeFormatFloat3;
+        part.vertexStride = sizeof(Position);
+        part.triangleCount = geometry.size();
+        part.opaque = YES;
+        [parts addObject:part];
+        offset += geometry.size_bytes();
+    }
+    bottom.geometryDescriptors = parts;
+    auto sizes = [device_ accelerationStructureSizesWithDescriptor:bottom];
+    auto leaf = [device_ newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+    if (!leaf) {
+        return {};
+    }
+    using Record = MTLAccelerationStructureUserIDInstanceDescriptor;
+    std::vector<Record> records(instances.size());
+    struct Header {
+        MTLResourceID structure;
+        uint64_t contributions;
+    };
+    auto side = [device_ newBufferWithLength:sizeof(Header) + instances.size() * sizeof(uint32_t)
+                                     options:MTLResourceStorageModeShared];
+    if (!side) {
+        return {};
+    }
+    auto* header = static_cast<Header*>(side.contents);
+    auto* contributions = reinterpret_cast<uint32_t*>(header + 1);
+    for (size_t i = 0; i < instances.size(); ++i) {
+        auto& record = records[i];
+        const auto& m = instances[i].transform;
+        for (unsigned c = 0; c < 4; ++c) {
+            record.transformationMatrix.columns[c] = MTLPackedFloat3Make(m[c], m[c + 4], m[c + 8]);
+        }
+        record.mask = instances[i].mask;
+        record.userID = instances[i].id;
+        record.options = MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
+        record.intersectionFunctionTableOffset = 0;
+        record.accelerationStructureIndex = 0;
+        contributions[i] = instances[i].contribution;
+    }
+
+    auto top = [MTLInstanceAccelerationStructureDescriptor descriptor];
+    top.instancedAccelerationStructures = @[ leaf ];
+    top.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
+    top.instanceDescriptorStride = sizeof(Record);
+    top.instanceCount = records.size();
+    top.instanceDescriptorBuffer = [device_ newBufferWithBytes:records.data()
+                                                        length:records.size() * sizeof(Record)
+                                                       options:MTLResourceStorageModeShared];
+    if (!top.instanceDescriptorBuffer) {
+        return {};
+    }
+    auto upper = [device_ accelerationStructureSizesWithDescriptor:top];
+    auto root = [device_ newAccelerationStructureWithSize:upper.accelerationStructureSize];
+    auto scratch = [device_
+        newBufferWithLength:std::max(sizes.buildScratchBufferSize, upper.buildScratchBufferSize)
+                    options:MTLResourceStorageModePrivate];
+    if (!root || !scratch) {
+        return {};
+    }
+    // Tracked resources and distinct encoders order the dependency and
+    // scratch reuse. The command retains build inputs through completion.
+    auto build = [command accelerationStructureCommandEncoder];
+    if (!build) {
+        return {};
+    }
+    [build buildAccelerationStructure:leaf
+                           descriptor:bottom
+                        scratchBuffer:scratch
+                  scratchBufferOffset:0];
+    [build endEncoding];
+    build = [command accelerationStructureCommandEncoder];
+    if (!build) {
+        return {};
+    }
+    [build buildAccelerationStructure:root
+                           descriptor:top
+                        scratchBuffer:scratch
+                  scratchBufferOffset:0];
+    [build endEncoding];
+    *header = {root.gpuResourceID, side.gpuAddress + sizeof(Header)};
+    auto result = std::make_shared<TopLevel>();
+    result->title = title;
+    result->header = side.gpuAddress;
+    result->structure = root;
+    result->places = side;
+    result->offset = sizeof(Header);
+    result->children.push_back(leaf);
+    result->instanceCount = instances.size();
+    result->recording = command;
+    [command addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        result->ready.store(done.status == MTLCommandBufferStatusCompleted);
+    }];
+    return result;
+}
+bool MetalBackend::TopLevel::valid(id<MTLDevice> device) const {
+    return title && header && structure.device == device && places.device == device &&
+           offset % sizeof(uint32_t) == 0 && offset < places.length && instanceCount &&
+           instanceCount <= (places.length - offset) / sizeof(uint32_t) &&
+           instanceCount <= UINT32_MAX && !children.empty() &&
+           std::ranges::all_of(children, [&](auto child) { return child.device == device; });
+}
+void MetalBackend::TopLevel::bind(id<MTLComputeCommandEncoder> encoder, unsigned slot) const {
+    [encoder setAccelerationStructure:structure atBufferIndex:18 + slot];
+    [encoder setBuffer:places offset:offset atIndex:14 + slot];
+    for (auto child : children) {
+        [encoder useResource:child usage:MTLResourceUsageRead];
+    }
+}
+id<MTLBuffer> MetalBackend::traceRays(id<MTLCommandBuffer> command, const Prepared& top,
+                                      std::span<const Ray> rays) const {
+    if (!device_.supportsRaytracing || command.device != device_ || !top || !top->valid(device_) ||
+        (!top->ready.load() && command != top->recording) || rays.empty() ||
+        rays.size() > (1u << 20)) {
+        return nil;
+    }
+    if (!std::ranges::all_of(rays, validRay)) {
+        return nil;
+    }
+    static_assert(sizeof(Ray) == 36 && sizeof(Hit) == 32);
+    static NSString* const source = @R"(
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace raytracing;
+struct Input { packed_float3 origin; float tmin; packed_float3 direction; float tmax; uint mask; };
+struct Hit { float t, u, v; uint primitive, geometry, instance, user, contribution; };
+kernel void closest(device const Input* rays [[buffer(0)]], device Hit* hits [[buffer(1)]],
+                    constant uint& instanceCount [[buffer(2)]],
+                    device const uint* contributions [[buffer(14)]],
+                    instance_acceleration_structure scene [[buffer(18)]],
+                    uint i [[thread_position_in_grid]]) {
+    Input r = rays[i];
+    intersector<triangle_data, instancing> search;
+    search.assume_geometry_type(geometry_type::triangle);
+    auto hit = search.intersect(ray(r.origin, r.direction, r.tmin, r.tmax), scene, r.mask);
+    if (hit.type == intersection_type::none || hit.instance_id >= instanceCount) {
+        hits[i] = Hit{-1, 0, 0, ~0u, ~0u, ~0u, ~0u, ~0u};
+        return;
+    }
+    auto uv = hit.triangle_barycentric_coord;
+    hits[i] = Hit{hit.distance, uv.x, uv.y, hit.primitive_id, hit.geometry_id, hit.instance_id,
+                  hit.user_instance_id, contributions[hit.instance_id]};
+}
+)";
+    std::call_once(sets_->createRayPipeline, [&] {
+        NSError* error = nil;
+        auto library = [device_ newLibraryWithSource:source options:nil error:&error];
+        auto function = [library newFunctionWithName:@"closest"];
+        if (function) {
+            sets_->rayPipeline = [device_ newComputePipelineStateWithFunction:function
+                                                                        error:&error];
+        }
+        if (!sets_->rayPipeline) {
+            std::fprintf(stderr, "Metal ray query compile failed: %s\n",
+                         error.localizedDescription.UTF8String);
+        }
+    });
+    auto pipeline = sets_->rayPipeline;
+    if (!pipeline) {
+        return nil;
+    }
+    auto inputs = [device_ newBufferWithBytes:rays.data()
+                                       length:rays.size_bytes()
+                                      options:MTLResourceStorageModeShared];
+    auto hits = [device_ newBufferWithLength:rays.size() * sizeof(Hit)
+                                     options:MTLResourceStorageModeShared];
+    if (!inputs || !hits) {
+        return nil;
+    }
+    auto encoder = [command computeCommandEncoder];
+    if (!encoder) {
+        return nil;
+    }
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:inputs offset:0 atIndex:0];
+    [encoder setBuffer:hits offset:0 atIndex:1];
+    uint32_t count = uint32_t(top->instanceCount);
+    [encoder setBytes:&count length:sizeof(count) atIndex:2];
+    top->bind(encoder, 0);
+    [encoder dispatchThreads:MTLSizeMake(rays.size(), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth, 1, 1)];
+    [encoder endEncoding];
+    return hits;
+}
 bool MetalBackend::prepareStructures(std::span<const Prepared> ops) {
     if (!device_.supportsRaytracing || ops.empty()) {
         return false;
     }
     for (const auto& op : ops) {
-        if (!op || !op->title || !op->header || op->structure.device != device_ ||
-            op->places.device != device_ || op->offset >= op->places.length) {
+        if (!op || !op->ready.load() || !op->valid(device_)) {
             return false;
         }
     }

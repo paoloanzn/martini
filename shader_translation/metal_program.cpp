@@ -4390,13 +4390,16 @@ struct BlockLoops {
             return true;
         }
     };
-    void plan(const ControlFlow& flow, Program::Stage stage) {
+    void plan(const ControlFlow& flow, Program::Stage stage,
+              PixelFlow mode = PixelFlow::configured) {
         bool pixel = stage == Program::ps;
         // A medium single-wave compute kernel can spend most of its time
         // returning to a register-heavy switch. Only replace that switch if
         // GuardPlan verifies every successor, including loop back edges.
         bool useSwitch = flow.blocks.size() < 512;
-        bool reduce = pixel ? nativeOptions().reducePixelGuards && flow.blocks.size() >= 128
+        bool selected = mode == PixelFlow::configured ? nativeOptions().reducePixelGuards
+                                                      : mode == PixelFlow::reduced;
+        bool reduce = pixel ? selected && flow.blocks.size() >= 128
                             : useSwitch || nativeOptions().reduceGuards;
         if (useSwitch && !reduce) {
             return;
@@ -4460,6 +4463,7 @@ void halfExports(const Export& f, const ParameterOutput& out, auto&& write) {
 }
 struct Emitter : DescriptorIndices {
     BlockLoops loops;
+    PixelFlow pixelFlow = PixelFlow::configured;
     Program::Stage stage;
     const RegisterValues& values;
     MetalProgram result{};
@@ -7436,7 +7440,7 @@ struct Emitter : DescriptorIndices {
             }
         } else {
             if (stage == Program::ps) {
-                loops.plan(values.flow, stage);
+                loops.plan(values.flow, stage, pixelFlow);
             }
             lines = loops ? "uint pc=0;" : "uint pc=0;while(true){switch(pc){\n";
             for (auto i : values.flow.order) {
@@ -7689,6 +7693,7 @@ struct BlockRegisters {
 // wave64 program must not take two different edges on the two Apple SIMD groups.
 struct Compute : DescriptorIndices {
     ComputeOptions options{};
+    bool separateProducts = false;
     const Program& stage;
     const RegisterValues& values;
     MetalProgram result{};
@@ -8342,6 +8347,9 @@ struct Compute : DescriptorIndices {
     }
     void vectorMath(Name op, const VectorAlu& f) {
         bool fp = op.ends_with("_f32");
+        if (op == "v_mac_f32" || op == "v_mad_f32" || op == "v_madak_f32" || op == "v_madmk_f32") {
+            separateProducts = true;
+        }
         std::array<string, 3> args;
         for (unsigned n = 0; n < 3; n++) {
             if (f.src[n]) {
@@ -11501,18 +11509,16 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         }
         result.bufferTable = result.buffers.size() > directBufferLimit();
     }
-    MetalProgram run() {
-        trackWords(values);
-        result.atomicLocks = lockWideImages;
-        prepare();
-        fencesUav = writesUav();
-        auto dispatchTable = emitBlocks();
-        recognizeTexturePlan();
-        validateBindings();
-        finishGuards();
+    void emitPreamble() {
         result.source = R"(#include <metal_stdlib>
 using namespace metal;
 )";
+        // A depth prepass can encode the same position as MAD/MAC while
+        // the color pass uses separate MUL and ADD instructions. Contracting
+        // only the former shifts depth by a few ULPs. Explicit fma stays fused.
+        if (stage.stage == Program::ms && separateProducts) {
+            result.source += "#pragma clang fp contract(off)\n";
+        }
         appendResources(result);
         if (result.rayPath == MetalProgram::RayPath::software) {
             result.source += bvhNodes;
@@ -11539,6 +11545,17 @@ uint fixed32(device const uchar* p,uint4 r,ulong a){
         if (gatherLevels) {
             result.source += levelReads;
         }
+    }
+    MetalProgram run() {
+        trackWords(values);
+        result.atomicLocks = lockWideImages;
+        prepare();
+        fencesUav = writesUav();
+        auto dispatchTable = emitBlocks();
+        recognizeTexturePlan();
+        validateBindings();
+        finishGuards();
+        emitPreamble();
         result.source += dispatchTable + parameters() + bufferAliases(result) + heapLocals + lines;
         if (scheduled) {
             result.source += scheduler();
@@ -11600,7 +11617,7 @@ MetalProgram metalProgram(Program::Stage stage, const RegisterValues& values,
                           std::span<const PixelInput> pixels, uint32_t depthControl,
                           bool enableEarlyDepth, bool quadMask,
                           std::span<const ParameterOutput> outputs, RasterWidths* link, Bytes code,
-                          std::optional<uint32_t> frameSecondsAt) {
+                          std::optional<uint32_t> frameSecondsAt, PixelFlow pixelFlow) {
     if (stage != Program::vs && stage != Program::ps) {
         throw Error("unsupported Metal stage");
     }
@@ -11612,6 +11629,7 @@ MetalProgram metalProgram(Program::Stage stage, const RegisterValues& values,
     emit.outputLayout = outputs;
     if (stage == Program::ps) {
         emit.frameSecondsAt = frameSecondsAt;
+        emit.pixelFlow = pixelFlow;
         emit.pixelInputs(pixelAddress);
         // DB_SHADER_CONTROL: early tests can change coverage or conflict
         // with MRTZ exports and pixel-ordering operations (POPS).

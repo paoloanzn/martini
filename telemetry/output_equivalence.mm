@@ -287,6 +287,154 @@ void testOrderedValueWait(bool ordered) {
     expect(!early && cleared && released,
            "a wait must not consume a stale value before its writer");
 }
+void testTriangleInput() {
+    using Backend = xbox::MetalBackend;
+    std::array<uint8_t, 512> bytes{};
+    auto put = [&](size_t offset, const auto& data) {
+        std::memcpy(bytes.data() + offset, &data, sizeof(data));
+    };
+    Backend::GeometryInput::Read read = [&](uint64_t at, std::span<uint8_t> dest) {
+        if (at >= bytes.size() || dest.size() > bytes.size() - at) {
+            return false;
+        }
+        std::memcpy(dest.data(), bytes.data() + at, dest.size());
+        return true;
+    };
+    constexpr Backend::Triangle plane{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+    put(160, plane);
+    Backend::GeometryInput input{0, 1, 0, 0, 6, 0, 3, 0, 160, 12};
+    Backend::Triangle result{};
+    expect(input.triangle(read, 0, result) && result == plane, "unindexed float3 geometry");
+    input.indexCount = 3;
+    input.indices = 64;
+    input.indexFormat = 57;
+    put(64, std::array<uint16_t, 3>{2, 1, 0});
+    input.stride |= 0x8000;
+    expect(input.triangle(read, 0, result) && result == plane, "swapped short indices");
+    input.indexFormat = 42;
+    input.stride = 12;
+    put(64, std::array<uint32_t, 3>{0, 1, 3});
+    expect(!input.triangle(read, 0, result), "outside vertex range");
+    put(64, std::array<uint32_t, 3>{0, 1, 2});
+    expect(input.triangle(read, 0, result) && result == plane, "32-bit triangle indices");
+    // One block, one triangle, three relative indices. Mode zero reverses xyz.
+    input.indexFormat = 53;
+    input.vertexFormat = 16;
+    input.stride = 8;
+    put(64, std::array<uint32_t, 8>{1, 1, 0, 0, 0, 0, 0, (1 << 7) | (2 << 14)});
+    put(96, std::array<uint16_t, 3>{0, 1, 2});
+    put(144, Backend::Position{0.25f, 0.5f, 1});
+    put(160, std::array<uint32_t, 6>{0, 1 << 16, 2, 0, 4 << 8, 0});
+    expect(input.triangle(read, 0, result) && result == plane, "packed and quantized triangle");
+    input.transform = 320;
+    put(320, std::array<float, 12>{1, 0, 0, 3, 0, 1, 0, 2, 0, 0, 1, 1});
+    expect(input.triangle(read, 0, result) && result[2] == Backend::Position{3, 2, 2},
+           "guest triangle transform");
+    put(92, uint32_t(1 << 21));
+    expect(!input.triangle(read, 0, result), "nonexistent block");
+    input.type = 1;
+    expect(!input.triangle(read, 0, result), "procedural geometry");
+    input.type = 0;
+    input.indices = UINT64_MAX;
+    expect(!input.triangle(read, 0, result), "outside mapped memory");
+}
+void testNativeRays(id<MTLDevice> device) {
+    testTriangleInput();
+    using Backend = xbox::MetalBackend;
+    Backend backend;
+    expect(backend.open(device), "open ray query backend");
+    auto queue = [device newCommandQueue];
+    auto command = [queue commandBuffer];
+    constexpr uint64_t title = 0x10000;
+    Backend::Triangle pair[]{
+        {{{0, 0, 0}, {2, 0, 0}, {0, 2, 0}}},
+        {{{4, 0, 0}, {6, 0, 0}, {4, 2, 0}}},
+    };
+    Backend::Triangle other[]{{{{8, 0, 0}, {10, 0, 0}, {8, 2, 0}}}};
+    Backend::Geometry geometries[]{pair, other};
+    Backend::Instance instances[2];
+    instances[0].transform[11] = 5;
+    instances[0].mask = 1;
+    instances[0].id = 0xabc123;
+    instances[0].contribution = 7;
+    instances[1].transform[11] = 2;
+    instances[1].mask = 2;
+    instances[1].id = 42;
+    instances[1].contribution = 21;
+    expect(!backend.topLevel(title) && !backend.structureHeader(title), "no implicit structure");
+    expect(!backend.buildTriangles(command, title, {}, instances) &&
+               !backend.buildTriangles(command, title, geometries, {}) &&
+               !backend.buildTriangles(command, 0, geometries, instances),
+           "empty or unnamed geometry rejected");
+    Backend::Instance invalid;
+    invalid.transform[0] = 0;
+    expect(!backend.buildTriangles(command, title, geometries, {&invalid, 1}),
+           "singular instance rejected");
+    pair[0][0][0] = NAN;
+    expect(!backend.buildTriangles(command, title, geometries, instances), "nonfinite vertex");
+    pair[0][0][0] = 0;
+    auto top = backend.buildTriangles(command, title, geometries, instances);
+    if (!device.supportsRaytracing) {
+        expect(!top, "unsupported device refused");
+        return;
+    }
+    expect(top && !backend.topLevel(title), "record BLAS and TLAS privately");
+    expect(!backend.prepareStructures({&top, 1}), "pending builds cannot be published");
+    Backend::Ray rays[]{
+        {{0.5f, 0.25f, 0}, 0, {0, 0, 1}, 10, 3}, {{4.5f, 0.25f, 0}, 0, {0, 0, 1}, 10, 1},
+        {{8.5f, 0.25f, 0}, 0, {0, 0, 1}, 10, 2}, {{0.5f, 0.25f, 0}, 3, {0, 0, 1}, 10, 3},
+        {{0.5f, 0.25f, 0}, 0, {0, 0, 1}, 1, 3},  {{0.5f, 0.25f, 0}, 0, {0, 0, 1}, 10, 4},
+        {{9.9f, 0.25f, 0}, 0, {0, 0, 1}, 10, 3},
+    };
+    auto bad = rays[0];
+    expect(!backend.traceRays([queue commandBuffer], top, rays), "no unready cross-command access");
+    bad.direction = {};
+    expect(!backend.traceRays(command, {}, rays) && !backend.traceRays(command, top, {}) &&
+               !backend.traceRays(command, top, {&bad, 1}),
+           "missing top level or invalid ray");
+    bad = rays[0];
+    bad.minimum = bad.maximum + 1;
+    expect(!backend.traceRays(command, top, {&bad, 1}), "inverted ray interval");
+    auto output = backend.traceRays(command, top, rays);
+    expect(output != nil, "encode opaque intersections");
+    [command commit];
+    [command waitUntilCompleted];
+    expect(command.status == MTLCommandBufferStatusCompleted, "execute ray queries");
+    Backend::Prepared missing[]{top, {}};
+    expect(!backend.prepareStructures(missing) && !backend.topLevel(title),
+           "no partial structure publication");
+    expect(backend.prepareStructures({&top, 1}) && backend.topLevel(title) == top &&
+               backend.structureHeader(title) == top->header,
+           "publish completed TLAS");
+    auto invalidTable = std::make_shared<Backend::TopLevel>();
+    invalidTable->title = title;
+    invalidTable->header = top->header;
+    invalidTable->structure = top->structure;
+    invalidTable->places = top->places;
+    invalidTable->offset = top->offset;
+    invalidTable->children = top->children;
+    invalidTable->instanceCount = top->instanceCount + 1;
+    invalidTable->ready = true;
+    Backend::Prepared badTable = invalidTable;
+    expect(!backend.prepareStructures({&badTable, 1}) && backend.topLevel(title) == top &&
+               !backend.traceRays([queue commandBuffer], badTable, rays),
+           "undersized contribution table leaves published scene intact");
+    auto hits = static_cast<const Backend::Hit*>(output.contents);
+    for (unsigned i = 0; i < std::size(rays); ++i) {
+        auto& hit = hits[i];
+        if (i >= 4) {
+            expect(hit.distance == -1 && hit.instance == UINT32_MAX, "range, mask or edge miss");
+            continue;
+        }
+        unsigned k = i == 0 || i == 2;
+        expect(hit.distance == instances[k].transform[11] && hit.u == 0.25f && hit.v == 0.125f,
+               "translated hit and barycentrics");
+        expect(hit.instance == k && hit.user == instances[k].id &&
+                   hit.contribution == instances[k].contribution &&
+                   hit.geometry == unsigned(i == 2) && hit.primitive == unsigned(i == 1),
+               "hit IDs and instance contribution");
+    }
+}
 void testDispatchPrefix() {
     auto device = MTLCreateSystemDefaultDevice();
     auto pipeline = xbox::MetalBackend::dispatchScanner(device);
@@ -1200,6 +1348,74 @@ id<MTLFunction> gatherStage(id<MTLDevice> device, unsigned gather) {
          0x7e0202ff, 0x3f01, 0x7e0402f0, 0x7e0602f0, gather == 1 ? 0xf11c0208u : 0xf15c0208u,
          gather == 1 ? 0x00460402u : 0x00460401u, 0xf800080f, 0x07060504, 0xbf810000});
 }
+void testFragmentCheck(id<MTLDevice> device) {
+    // Cover one pixel in the last, partial readback strip. Leave the other
+    // pixels at the clear values, just like a sparsely populated material pass.
+    constexpr auto source = R"(
+        #include <metal_stdlib>
+        using namespace metal;
+        vertex float4 fullscreen(uint i [[vertex_id]]) {
+            return float4(i == 1 ? 3.f : -1.f, i == 2 ? 3.f : -1.f, 0, 1);
+        }
+        struct Pair { float4 hdr [[color(0)]]; uint id [[color(1)]]; };
+        fragment Pair material(constant uint2& value [[buffer(0)]]) {
+            return {float4(0, -2, 4, as_type<float>(value.x)), value.y};
+        }
+    )";
+    NSError* error = nil;
+    auto library = [device newLibraryWithSource:@(source) options:nil error:&error];
+    expect(library != nil, "MRT comparison shader");
+    auto desc = [MTLRenderPipelineDescriptor new];
+    desc.vertexFunction = [library newFunctionWithName:@"fullscreen"];
+    desc.fragmentFunction = [library newFunctionWithName:@"material"];
+    desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    desc.colorAttachments[1].pixelFormat = MTLPixelFormatR32Uint;
+    auto state = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+    desc.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
+    auto partial = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+    expect(state && partial, "MRT comparison pipelines");
+    auto queue = [device newCommandQueue];
+    using Values = std::array<uint32_t, 2>;
+    auto pair = [&](id<MTLRenderPipelineState> pipeline, Values original, Values changed) {
+        FragmentCheck check;
+        expect(check.prepare(device, 7, 35), "MRT comparison targets");
+        auto command = [queue commandBuffer];
+        std::array<Values, 2> inputs{original, changed};
+        for (bool candidate : {false, true}) {
+            auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            check.attach(pass, candidate);
+            auto draw = [command renderCommandEncoderWithDescriptor:pass];
+            if (pipeline) {
+                [draw setRenderPipelineState:pipeline];
+                [draw setScissorRect:MTLScissorRect{5, 33, 1, 1}];
+                [draw setFragmentBytes:inputs[candidate].data() length:sizeof(Values) atIndex:0];
+                [draw drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            }
+            [draw endEncoding];
+        }
+        [command commit];
+        [command waitUntilCompleted];
+        expect(command.status == MTLCommandBufferStatusCompleted, "MRT comparison submission");
+        return check.compare();
+    };
+    constexpr Values input{0x3f800000, 0x80000000}, infinity{0x7f800000, 0};
+    auto same = pair(state, input, input);
+    auto hdr = pair(state, input, {0x3f802000, input[1]});
+    auto integer = pair(state, input, {input[0], 0x80000001});
+    expect(std::string_view(same.status()) == "equal" && same.covered[0] == 1,
+           "MRT comparison coverage");
+    expect(hdr.hdrDiff == 1 && !hdr.idDiff && hdr.x == 5 && hdr.y == 33 &&
+               (hdr.hdr[0] ^ hdr.hdr[1]) == (uint64_t(1) << 48),
+           "missed one-bit FP16 alpha change");
+    expect(!integer.hdrDiff && integer.idDiff == 1 && integer.ids[1] == 0x80000001u,
+           "missed one-bit R32Uint change");
+    expect(std::string_view(pair(nil, input, input).status()) == "empty",
+           "empty MRT draw reported equal");
+    expect(std::string_view(pair(partial, input, input).status()) == "incomplete",
+           "missing MRT output reported equal");
+    expect(std::string_view(pair(state, infinity, infinity).status()) == "nonfinite",
+           "infinite MRT output reported equal");
+}
 void testPixelProgram(bool position, bool attributed = false, bool array = false,
                       unsigned gather = 0, unsigned samples = 15) {
     // Set RGB to 1, 0.5, 0; alpha to 1. The readback checks every channel.
@@ -1341,11 +1557,16 @@ int main(int argc, char** argv) {
                 testPresentPair();
                 return 0;
             }
+            if (argc == 2 && std::string_view(argv[1]) == "--metal-ray-query") {
+                testNativeRays(device);
+                return device.supportsRaytracing ? 0 : 77;
+            }
             testSubmitJobs();
             testFrameLookahead();
             testRemovalDuringEncoding();
             testDeferredSegment();
             testDispatchPrefix();
+            testNativeRays(device);
             testOrderedPacing();
             testPoolRegistrations();
             testNaturalDrain();
@@ -1357,6 +1578,7 @@ int main(int argc, char** argv) {
             if (argc == 2 && std::string_view(argv[1]) == "--presentation") {
                 return 0;
             }
+            testFragmentCheck(device);
             testPixelProgram(false);
             testPixelProgram(true);
             testPixelProgram(false, true);

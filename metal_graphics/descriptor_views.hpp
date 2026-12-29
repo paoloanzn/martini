@@ -523,6 +523,29 @@ class DescriptorViews {
     uint64_t objectEpoch() const {
         return decodeEpoch_.load(std::memory_order_acquire);
     }
+    // Guest ranges only. The identity belongs to an immutable descriptor, while
+    // the epoch covers the lifetime of the resource used to decode its range.
+    // Neither proves that the range still has the same physical backing.
+    template <class Range> class BufferDecodes {
+        struct Entry {
+            uint64_t epoch = 0;
+            uint32_t identity = 0;
+            std::optional<Range> range;
+        };
+        std::array<Entry, 256> entries;
+
+      public:
+        const Range* find(uint32_t identity, uint64_t epoch) const {
+            const auto& entry = entries[identity % entries.size()];
+            if (!identity || entry.identity != identity || entry.epoch != epoch) {
+                return nullptr;
+            }
+            return &*entry.range;
+        }
+        void remember(uint32_t identity, uint64_t epoch, const Range& range) {
+            entries[identity % entries.size()] = {epoch, identity, range};
+        }
+    };
     struct Mirror : Index {
         std::deque<View> copies;
         std::shared_ptr<Retired> retired;

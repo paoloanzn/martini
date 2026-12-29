@@ -32,6 +32,7 @@
 #include <map>
 #include <ranges>
 #include <set>
+#include <simd/simd.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -1279,6 +1280,9 @@ class GraphicsDevice {
         return shaderWords(rayCounters_, @"Martini query counters");
     }
     MetalBackend backend_;
+    struct RayProbe;
+    std::shared_ptr<RayProbe> rayProbe_;
+    friend void installRayProbe(Host&, const Image&);
     std::atomic_bool newer_ = false, removed_ = false;
     std::atomic_bool builderHeld_ = false;
     std::shared_ptr<Events> events_;
@@ -1362,6 +1366,8 @@ class GraphicsDevice {
         }
     }
     std::atomic_uint64_t command_{0}, frame_{0}, draws_{0}, presents_{0}, composed_{0};
+    std::mutex fragmentChecksLock_;
+    std::unordered_map<std::string, uint64_t> fragmentChecks_;
     static GraphicsDevice& current() {
         return *ThreadEnvironment::currentHost().graphics_;
     }
@@ -2604,41 +2610,6 @@ class GraphicsDevice {
             return false;
         }
         return pipeline.hasShader(hashes);
-    }
-    static auto depthSuffixes() {
-        std::vector<std::pair<std::string, bool>> suffixes;
-        auto input = std::getenv("MARTINI_DEBUG_DEPTH_ALWAYS");
-        std::string_view text = input ? input : "";
-        while (!text.empty()) {
-            auto split = text.find(',');
-            auto h = text.substr(0, split);
-            text.remove_prefix(split == text.npos ? text.size() : split + 1);
-            bool write = h.ends_with("+w");
-            if (write) {
-                h.remove_suffix(2);
-            }
-            if (!h.empty()) {
-                suffixes.emplace_back(h, write);
-            }
-        }
-        return suffixes;
-    }
-    static void depthOverride(Pipeline& program) {
-        static const auto list = depthSuffixes();
-        if (list.empty() || program.compute) {
-            return;
-        }
-        for (auto& stage : program.shaders) {
-            auto it = std::ranges::find_if(
-                list, [&](auto& entry) { return stage->hash.ends_with(entry.first); });
-            if (it != list.end()) {
-                auto& depth = program.settings.depth;
-                depth[0] = 1;
-                depth[1] = it->second;
-                depth[2] = 8;
-                return;
-            }
-        }
     }
     struct MeshCounts {
         std::atomic_uint64_t recorded{}, empty{}, past{}, unread{}, total{};
@@ -4859,7 +4830,7 @@ fragment Result copy_red(float4 position [[position]],
             }
         }
         if (!program.shaders.empty()) {
-            depthOverride(program);
+            program.applyDepthOverride();
             startKnownPipeline(obj);
         }
         return expose(std::move(obj), pipelines_.data(), out);
@@ -4940,7 +4911,7 @@ fragment Result copy_red(float4 position [[position]],
                 std::fprintf(stderr, "unknown graphics variant tag=%u\n", tag);
             }
         }
-        depthOverride(*obj->program);
+        obj->program->applyDepthOverride();
         return self.expose(std::move(obj), self.pipelines_.data(), out);
     }
     static void setPipeline(Object* list, Object* pipeline) {
@@ -5604,6 +5575,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         size_t snapshots = 0, tables = 0, candidates = 0, grouped = 0, runs = 0;
         size_t spaceHits = 0, spaceBuilds = 0, spaceBytes = 0, reads = 0, live = 0;
         size_t reused = 0, cached = 0, hostViews = 0, rebased = 0;
+        size_t decodedHits = 0, spanHits = 0, checkedBindings = 0;
+        size_t splitHits = 0, checkedSplits = 0;
     };
     static std::string submitTimingLine(size_t lists, size_t commands, uint64_t prepNs,
                                         uint64_t submitNs, const HeapTimes& heap) {
@@ -5615,7 +5588,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             "retained_images={} "
             "scanned_slots={} unchanged_slots={} slot_pages={} copied_pages={} "
             "recycled_buffers={} static_slots={} validate={:.3f}ms map={:.3f}ms bind={:.3f}ms "
-            "publish={:.3f}ms space_hits={} space_builds={} space_bytes={} fast_reads={} reads={}",
+            "publish={:.3f}ms space_hits={} space_builds={} space_bytes={} fast_reads={} reads={}"
+            " decoded_hits={} span_hits={} checked_bindings={} split_hits={} checked_splits={}",
             lists, commands, prepNs / 1e6, submitNs / 1e6, (prepNs + submitNs) / 1e6,
             heap.scan.count() / 1e6, heap.snapshots, heap.buffers.count() / 1e6, heap.tables,
             heap.grouped, heap.candidates, heap.runs, heap.reused, heap.cached, heap.hostViews,
@@ -5624,7 +5598,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             heap.slotPages, heap.copiedPages, heap.recycledBuffers, heap.staticSlots,
             heap.validate.count() / 1e6, heap.map.count() / 1e6, heap.bind.count() / 1e6,
             heap.publish.count() / 1e6, heap.spaceHits, heap.spaceBuilds, heap.spaceBytes,
-            heap.live, heap.reads);
+            heap.live, heap.reads, heap.decodedHits, heap.spanHits, heap.checkedBindings,
+            heap.splitHits, heap.checkedSplits);
     }
     struct PoolSpan {
         MetalBackend::Buffer allocation;
@@ -6035,7 +6010,70 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         static const bool enabled = ProbeRound::enabled("MARTINI_CACHE_UPLOADS", true);
         return grouped || enabled;
     }
-    std::optional<RegisteredUpload> registeredUpload(UploadKey key, bool grouped = false) {
+    // A readable guest interval can remap to multiple Mach regions. Keep one
+    // such independent view for the duration of a heap build. Always recheck
+    // its reservation lease and VM boundary, after the positive cache lookup.
+    struct SplitUpload {
+        UploadKey key{};
+        UploadPin pin{};
+        HeapTimes* timing;
+        bool verify;
+        bool mismatch = false;
+        static bool multiple(GuestRegion region, uint64_t at, size_t bytes) {
+            return region.readable && region.base <= at && region.end < at + bytes;
+        }
+        bool matches(UploadKey request) const {
+            if (request != key || pin.current.expired()) {
+                return false;
+            }
+            auto at = reinterpret_cast<uint64_t>(pin.backing.get());
+            auto region = nextRegion(at);
+            return multiple(region, at, key.second) && !pin.current.expired();
+        }
+        void check(const std::optional<UploadPin>& fresh, bool stillSplit) {
+            // nullopt would have selected a host alias instead of a null view.
+            if (!fresh || !stillSplit || !fresh->independentView ||
+                pin.current.owner_before(fresh->current) ||
+                fresh->current.owner_before(pin.current) || pin.current.expired()) {
+                mismatch = true;
+                return;
+            }
+            ++timing->checkedSplits;
+        }
+    };
+    std::optional<UploadPin> pinUpload(UploadKey key, SplitUpload* split) {
+        auto [base, bytes] = key;
+        bool repeated = split && split->matches(key);
+        if (repeated) {
+            ++split->timing->splitHits;
+            if (!split->verify) {
+                return UploadPin{};
+            }
+        }
+        auto pin = UploadPin::acquire(host_, base, bytes);
+        auto at = pin ? reinterpret_cast<uint64_t>(pin->backing.get()) : 0;
+        auto region = at ? nextRegion(at) : GuestRegion{};
+        bool multiple = SplitUpload::multiple(region, at, bytes);
+        if (repeated) {
+            split->check(pin, multiple);
+        }
+        if (!pin || !pin->backing) {
+            return pin;
+        }
+        if (!region.readable || region.base > at) {
+            return UploadPin{};
+        }
+        if (multiple) {
+            if (split && pin->independentView) {
+                split->key = key;
+                split->pin = std::move(*pin);
+            }
+            return UploadPin{};
+        }
+        return pin;
+    }
+    std::optional<RegisteredUpload> registeredUpload(UploadKey key, bool grouped = false,
+                                                     SplitUpload* split = nullptr) {
         if (!cacheUploads(grouped)) {
             return std::nullopt;
         }
@@ -6049,17 +6087,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             cache.drop(it);
         }
-        auto [base, bytes] = key;
-        auto pin = UploadPin::acquire(host_, base, bytes);
+        auto bytes = key.second;
+        auto pin = pinUpload(key, split);
         if (!pin) {
             return std::nullopt;
         }
         if (!pin->backing) {
-            return RegisteredUpload{};
-        }
-        auto at = reinterpret_cast<uint64_t>(pin->backing.get());
-        auto region = nextRegion(at);
-        if (!region.readable || region.base > at || region.end < at + bytes) {
             return RegisteredUpload{};
         }
         auto buffer = backend_.alias(pin->backing.get(), bytes, {}, pin->backing);
@@ -7180,7 +7213,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         // Only direct slices can take an interior offset. Keep grouped heap
         // runs exact: their cached layouts are relative to the original base.
-        std::optional<RegisteredUpload> directUpload(UploadKey& key) {
+        std::optional<RegisteredUpload> directUpload(UploadKey& key, SplitUpload* split) {
             auto [base, bytes] = key;
             auto covers = [&](UploadKey range, const RegisteredUpload& pin) {
                 auto [first, size] = range;
@@ -7221,9 +7254,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     return pin;
                 }
             }
-            return device.registeredUpload(key);
+            return device.registeredUpload(key, false, split);
         }
-        BufferSlice hostAlias(uint64_t address, uint64_t length, bool singleRegion = false) {
+        BufferSlice hostAlias(uint64_t address, uint64_t length, bool singleRegion = false,
+                              SplitUpload* split = nullptr) {
             constexpr uint64_t page = hostPage;
             if (!address || !length || length > UINT64_MAX - address ||
                 address + length > UINT64_MAX - (page - 1)) {
@@ -7243,8 +7277,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             static const bool chunks =
                 cacheUploads(false) &&
                 ProbeRound::enabled("MARTINI_UPLOAD_CHUNKS", shader::builderRuns());
-            auto pinned = chunks && !singleRegion ? directUpload(key)
-                                                  : device.registeredUpload(key, singleRegion);
+            auto pinned = chunks && !singleRegion
+                              ? directUpload(key, split)
+                              : device.registeredUpload(key, singleRegion, split);
             if (pinned) {
                 if (!pinned->buffer) {
                     return {};
@@ -7341,7 +7376,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return span.slice(address - base);
         }
-        BufferSlice resolveBytes(uint64_t address, uint64_t length) {
+        BufferSlice resolveBytes(uint64_t address, uint64_t length, SplitUpload* split = nullptr) {
             if (!address || !length || length > device.metal_.maxBufferLength ||
                 address > UINT64_MAX - length) {
                 return {};
@@ -7355,7 +7390,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (poolMaps->find(address)) {
                 return stitchedPool(address, length);
             }
-            return hostAlias(address, length);
+            return hostAlias(address, length, false, split);
         }
         BufferSlice resolveView(BufferView view) {
             return resolveBytes(view.address, view.size);
@@ -7429,7 +7464,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return {window.buffer->buffer, view.address - start};
         }
-        BufferSlice shaderSlice(ResolvedBuffer& view, const ShaderWork* direct = nullptr) {
+        BufferSlice shaderSlice(ResolvedBuffer& view, const ShaderWork* direct = nullptr,
+                                SplitUpload* split = nullptr) {
             // Only the backing changes. The guest address and range still
             // bound every load, store and atomic in the translated shader.
             static const bool reuse = !std::getenv("MARTINI_NO_STITCH_CACHE");
@@ -7439,7 +7475,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     return window;
                 }
             }
-            auto slice = resolveView(view);
+            auto slice = resolveBytes(view.address, view.size, split);
             if (slice.buffer) {
                 return slice;
             }
@@ -8534,25 +8570,16 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             };
             return std::ranges::all_of(pass.colors, safe) && safe(pass.depth);
         }
-        void queueMesh(const ShaderWork& work, const Pass& pass, CompiledWork pipeline,
-                       std::vector<id<MTLTexture>> textures, std::vector<id<MTLTexture>> geometry,
-                       HeapMirror* heap, HeapMirror* pixel) {
+        void captureDraw(MeshDraw& item, MeshBindings& list, HeapMirror* heap, HeapMirror* pixel) {
+            const auto& work = *item.work;
             auto& b = work.bindings;
-            auto state = rasterState(b, pass);
-            if (!state) {
-                return;
-            }
             const bool mesh = work.kind == ShaderWork::mesh;
-            auto filter = mesh ? prepareFilter(work, 1) : Filter{};
-            auto& render = *pipeline.render;
-            MeshDraw item{&work, std::move(pipeline), *state, std::move(textures),
-                          std::move(geometry)};
+            auto& render = *item.pipeline.render;
             samplerHeap(b, render.stage(true),
                         [&](id<MTLSamplerState> s, unsigned) { item.pixelSamplers.push_back(s); });
             samplerHeap(b, render.stage(false), [&](id<MTLSamplerState> s, unsigned) {
                 item.geometrySamplers.push_back(s);
             });
-            auto& list = meshes.bindings;
             auto entries = list.entries.size(), bytes = list.data.size(), uses = list.uses.size();
             try {
                 auto slot = mesh ? StageSlot::mesh : StageSlot::vertex;
@@ -8572,6 +8599,20 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             item.bound = list.entries.size();
             item.used = list.uses.size();
+        }
+        void queueMesh(const ShaderWork& work, const Pass& pass, CompiledWork pipeline,
+                       std::vector<id<MTLTexture>> textures, std::vector<id<MTLTexture>> geometry,
+                       HeapMirror* heap, HeapMirror* pixel) {
+            auto& b = work.bindings;
+            auto state = rasterState(b, pass);
+            if (!state) {
+                return;
+            }
+            const bool mesh = work.kind == ShaderWork::mesh;
+            auto filter = mesh ? prepareFilter(work, 1) : Filter{};
+            MeshDraw item{&work, std::move(pipeline), *state, std::move(textures),
+                          std::move(geometry)};
+            captureDraw(item, meshes.bindings, heap, pixel);
             if (!meshes.pass) {
                 meshes.pass = pass;
             }
@@ -8794,6 +8835,137 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return safe;
         }
+        struct FragmentReplay {
+            const RenderPipeline::Comparison& pair;
+            RasterState state;
+        };
+        std::optional<FragmentReplay> nextComparison(const RenderPipeline& render,
+                                                     const ShaderWork& work, const Pass& p) {
+            static const auto* enabled = std::getenv("MARTINI_VERIFY_FRAGMENT");
+            if (!enabled) {
+                return {};
+            }
+            auto paired = render.comparison(p.key);
+            if (!paired || !comparable(work, p, render)) {
+                return {};
+            }
+            auto state = rasterState(work.bindings, p);
+            if (!state) {
+                return {};
+            }
+            static const auto limit = [] {
+                const auto* count = std::getenv("MARTINI_VERIFY_FRAGMENT_COUNT");
+                return PassWindow::number(count ? count : "").value_or(1);
+            }();
+            std::scoped_lock lock(device.fragmentChecksLock_);
+            auto& checked = device.fragmentChecks_[paired->hash];
+            if (checked >= limit) {
+                return {};
+            }
+            ++checked;
+            return FragmentReplay{*paired, *state};
+        }
+        struct CheckedDraw {
+            MeshDraw item;
+            MeshBindings bindings;
+        };
+        void replayCheck(id<MTLRenderCommandEncoder> draw, const CheckedDraw& captured,
+                         const Batch& batch, const Pass& pass) {
+            for (const auto& use : captured.bindings.uses) {
+                rasterUse(draw, use.resources, use.access, use.stages);
+            }
+            replayMesh(draw, captured.item, batch, captured.bindings, 0, pass.key);
+        }
+        static bool comparable(const ShaderWork& work, const Pass& p,
+                               const RenderPipeline& render) {
+            const auto& settings = work.pipeline->data().program->settings;
+            // A second record could overwrite a mismatch from the first.
+            if (work.kind != ShaderWork::draw || !work.records.args || work.records.limit != 1 ||
+                !p.key.rectangle || p.layers != 1 || p.key.samples != 1 || settings.depth[1] ||
+                settings.depth[3] || p.key.colors[0] != MTLPixelFormatRGBA16Float ||
+                p.key.colors[1] != MTLPixelFormatR32Uint || render.stage(true).targets != 3 ||
+                !readOnly(render.stage(false)) || !readOnly(render.stage(true))) {
+                return false;
+            }
+            if (std::ranges::any_of(std::span(p.colors).subspan(2),
+                                    [](id<MTLTexture> tex) { return tex != nil; })) {
+                return false;
+            }
+            for (unsigned i : {0u, 1u}) {
+                auto blend = settings.blend.data() + 2 + (settings.blend[1] ? i * 10 : 0);
+                if (blend[0] || blend[1] || (blend[9] & 15) != 15 || p.colors[i].width != p.width ||
+                    p.colors[i].height != p.height) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        // The two replays cannot alter live colors, depth, indirect counts or
+        // shader resources. Resolve bindings once, including inline root words,
+        // and use the exact same gated draw for both checks and the guest.
+        std::unique_ptr<CheckedDraw> checkFragment(const FragmentReplay& replay,
+                                                   const ShaderWork& work, const Pass& p,
+                                                   const CompiledWork& prepared, const Batch& batch,
+                                                   const auto& textures, const auto& geometry,
+                                                   HeapMirror* heap, HeapMirror* pixel) {
+            const auto& paired = replay.pair;
+            auto name = std::format("MRTVERIFY ps={} frame={} command={} size={}x{}", paired.hash,
+                                    device.frame_.load(), profile.sequence, p.width, p.height);
+            auto check = std::make_shared<FragmentCheck>();
+            if (!check->prepare(command.device, p.width, p.height)) {
+                std::fprintf(stderr, "%s status=allocation_error\n", name.c_str());
+                return {};
+            }
+            auto held = std::make_unique<CheckedDraw>(
+                MeshDraw{&work, prepared, replay.state, textures, geometry}, MeshBindings{});
+            captureDraw(held->item, held->bindings, heap, pixel);
+            for (bool candidate : {false, true}) {
+                auto scratch = p.descriptor();
+                check->attach(scratch, candidate);
+                auto draw = [command renderCommandEncoderWithDescriptor:scratch];
+                if (!draw) {
+                    std::fprintf(stderr, "%s status=encoder_error\n", name.c_str());
+                    break;
+                }
+                draw.label = candidate ? @"Martini MRT candidate" : @"Martini MRT reference";
+                order.wait(draw);
+                held->item.pipeline.variant = candidate ? paired.candidate : prepared.variant;
+                replayCheck(draw, *held, batch, p);
+                order.finish(draw);
+                order.barrier();
+                if (candidate) {
+                    [command addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                        check->report(done, name);
+                    }];
+                }
+            }
+            held->item.pipeline.variant = prepared.variant;
+            return held;
+        }
+        void issueImmediate(id<MTLRenderCommandEncoder> draw, const ShaderWork& work,
+                            const CompiledWork& prepared, const Pass& p, const Batch& batch,
+                            const auto& textures, const auto& geometry, HeapMirror* heap,
+                            HeapMirror* fragmentHeap, const auto& tables) {
+            const auto& b = work.bindings;
+            auto& render = *prepared.render;
+            const bool mesh = work.kind == ShaderWork::mesh;
+            auto slot = mesh ? StageSlot::mesh : StageSlot::vertex;
+            [draw setRenderPipelineState:prepared.variant];
+            render.bind(draw, work.pipeline->data().program->settings);
+            rasterResources(draw, b, render, mesh);
+            for (size_t i = 0; i < textures.size(); i++) {
+                [draw setFragmentTexture:textures[i] atIndex:i];
+            }
+            geometryTextures(draw, geometry, mesh);
+            bindRasterHeap(draw, heap, render.stage(false), slot);
+            bindRasterHeap(draw, fragmentHeap, render.stage(true), StageSlot::fragment);
+            buffers(draw, work, render.stage(false), slot);
+            buffers(draw, work, render.stage(true), StageSlot::fragment);
+            for (auto& table : tables) {
+                table.bind(draw);
+            }
+            issueDraw(draw, work, batch, render, p.key);
+        }
         void raster(const ShaderWork& work) {
             CpuProfile::Scope timed(profile, CpuProfile::raster);
             auto& data = work.pipeline->data();
@@ -8816,7 +8988,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (mesh != (render.meshThreads() != 0)) {
                 throw shader::Error("mesh pipeline mismatch");
             }
-            auto state = prepared.variant;
             if (graph) {
                 graph->outputs(render.stage(true).targets);
             }
@@ -8831,7 +9002,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto heap = prepareHeap(b, render.stage(false));
             auto fragmentHeap = prepareHeap(b, render.stage(true), true);
             auto tables = fragmentTables(b, render.stage(true));
-            if (compatible && canBatch(work) &&
+            auto paired = nextComparison(render, work, p);
+            if (!paired && compatible && canBatch(work) &&
                 noFeedback(p, textures, geometry, heap, fragmentHeap)) {
                 return queueMesh(work, p, std::move(prepared), std::move(textures),
                                  std::move(geometry), heap, fragmentHeap);
@@ -8839,6 +9011,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             finishMeshes();
             auto batch = records(work);
             order.barrier();
+            std::unique_ptr<CheckedDraw> checked;
+            if (paired) {
+                checked = checkFragment(*paired, work, p, prepared, batch, textures, geometry, heap,
+                                        fragmentHeap);
+            }
             auto* descriptor = p.descriptor();
             descriptor = renderPass(descriptor);
             auto draw = [command renderCommandEncoderWithDescriptor:descriptor];
@@ -8855,28 +9032,15 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     }
                 } finish{draw, order};
                 device.labelWork(draw, *data.program, pipelineLabels);
-                auto viewport = rasterState(b, p);
-                if (!viewport) {
+                if (checked) {
+                    replayCheck(draw, *checked, batch, p);
+                } else if (auto viewport = rasterState(b, p)) {
+                    viewport->bind(draw, !b.raster->scissors.empty());
+                    issueImmediate(draw, work, prepared, p, batch, textures, geometry, heap,
+                                   fragmentHeap, tables);
+                } else {
                     return;
                 }
-                viewport->bind(draw, !b.raster->scissors.empty());
-                [draw setRenderPipelineState:state];
-                render.bind(draw, settings);
-                rasterResources(draw, b, render, mesh);
-                for (size_t i = 0; i < textures.size(); i++) {
-                    [draw setFragmentTexture:textures[i] atIndex:i];
-                }
-                geometryTextures(draw, geometry, mesh);
-                bindRasterHeap(draw, heap, render.stage(false),
-                               mesh ? StageSlot::mesh : StageSlot::vertex);
-                bindRasterHeap(draw, fragmentHeap, render.stage(true), StageSlot::fragment);
-                buffers(draw, work, render.stage(false),
-                        mesh ? StageSlot::mesh : StageSlot::vertex);
-                buffers(draw, work, render.stage(true), StageSlot::fragment);
-                for (auto& table : tables) {
-                    table.bind(draw);
-                }
-                issueDraw(draw, work, batch, render, p.key);
             }
             if (graph) {
                 graph->rendered(command, order, descriptor);
@@ -11164,11 +11328,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         void bindEntry(HeapMirror& mirror, BufferEntry* entries, unsigned index,
                        const DescriptorViews::View& v, ResolvedBuffer view, BufferSlice slice,
-                       uint64_t pinned = 0) {
+                       uint64_t pinned = 0, SplitUpload* split = nullptr) {
             auto& entry = entries[index];
             try {
                 if (!slice.buffer) {
-                    slice = shaderSlice(view);
+                    slice = shaderSlice(view, nullptr, split);
                 }
                 auto words = bufferRange(view, slice);
                 words[3] = fetchFormat(view);
@@ -11195,6 +11359,27 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return (view.address + view.size + page - 1) & ~(page - 1);
             }
         };
+        enum class DescriptorReuse { off, on, verify };
+        static DescriptorReuse descriptorReuse() {
+            static const auto mode = [] {
+                auto* raw = std::getenv("MARTINI_DESCRIPTOR_REUSE");
+                std::string_view value = raw ? raw : "1";
+                if (value == "verify") {
+                    return DescriptorReuse::verify;
+                }
+                return value == "1" ? DescriptorReuse::on : DescriptorReuse::off;
+            }();
+            return mode;
+        }
+        void verifyDecode(uint32_t slot, const DescriptorViews::View& descriptor,
+                          const ResolvedBuffer& cached) {
+            auto fresh = heapBuffer(descriptor);
+            if (fresh.address != cached.address || fresh.size != cached.size ||
+                fresh.layout != cached.layout || fresh.descriptor != cached.descriptor ||
+                fresh.type != cached.type || fresh.format != cached.format) {
+                throw shader::Error(std::format("heap decode mismatch at slot {}", slot));
+            }
+        }
         // Return false only for slots that stay empty until the descriptor changes.
         // Missing mappings and object-backed views must be retried on reuse.
         bool mapEntry(HeapMirror& mirror, BufferEntry* entries, unsigned index,
@@ -11224,6 +11409,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             BufferSlice slice{};
             uint64_t bytes = 0;
         };
+        static constexpr uint64_t heapRunLimit = 16u << 20;
         // Coalesce only contiguous page unions. Do not bridge a guest hole,
         // cross into an upload, or wrap the unused suffix of a host region.
         HeapRun heapRun(const PoolRange* mapping, uint64_t covered,
@@ -11231,7 +11417,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto page = mapping ? guestPage : hostPage;
             auto base = batch.front().first(page);
             auto end = batch.front().end(page);
-            const auto limit = std::min<uint64_t>(covered - base, 16u << 20);
+            const auto limit = std::min(covered - base, heapRunLimit);
             if (end - base > limit) {
                 return {base};
             }
@@ -11311,6 +11497,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::vector<uint32_t> available;
             std::vector<uint64_t> bases;
             std::shared_ptr<HeapTable::StablePins> pins;
+            DescriptorViews::BufferDecodes<ResolvedBuffer> decodes;
             uint64_t generation = 0;
             explicit BindingDirectory(uint32_t size)
                 : count(size), pages((size + width - 1) / width) {}
@@ -11465,12 +11652,62 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return true;
             });
         }
+        void verifySpan(const HeapBinding& item, const BufferEntry& entry, const HeapMirror& mirror,
+                        size_t priorWrites) {
+            auto view = heapBuffer(*item.descriptor);
+            auto slice = shaderSlice(view);
+            auto words = bufferRange(view, slice);
+            words[3] = fetchFormat(view);
+            bool write = item.descriptor->isUav();
+            if (entry.address != slice.buffer.gpuAddress || entry.padding || entry.words != words ||
+                ![mirror.buffers.retained containsObject:slice.buffer] ||
+                mirror.writes.size() != priorWrites + write ||
+                (write && (mirror.writes.back().address != view.address ||
+                           mirror.writes.back().size != view.size ||
+                           mirror.writes.back().layout != view.layout))) {
+                throw shader::Error(std::format("heap binding mismatch at slot {}", item.index));
+            }
+            ++heapTimes.checkedBindings;
+        }
+        // A span too large to publish can still occur thousands of times in
+        // this table. The first regular binding pins it in this command's
+        // poolSpans. Share only that exact page interval, preserving individual
+        // byte bounds, formats and UAV writes. Never share a hole or upload.
+        size_t sharePoolSpan(HeapMirror& mirror, BufferEntry* entries,
+                             std::span<const HeapBinding> batch, uint64_t base) {
+            auto end = batch.front().end(guestPage);
+            auto hit = poolSpans.find({base, end - base});
+            if (hit == poolSpans.end() || !hit->second) {
+                return 1;
+            }
+            const auto& span = hit->second;
+            auto address = mirror.addBuffer(span.allocation->buffer);
+            size_t count = 1;
+            while (count < batch.size()) {
+                const auto& item = batch[count];
+                if (item.first(guestPage) != base || item.end(guestPage) != end) {
+                    break;
+                }
+                auto before = mirror.writes.size();
+                auto slice = span.slice(item.view.address - base);
+                bindEntry(mirror, entries, item.index, *item.descriptor, item.view, slice, address);
+                if (descriptorReuse() == DescriptorReuse::verify) {
+                    verifySpan(item, entries[item.index], mirror, before);
+                }
+                ++count;
+            }
+            heapTimes.spanHits += count - 1;
+            return count;
+        }
         // A heap can name the same pages thousands of times. Share only fully
         // mapped runs: holes require independent zero storage, and uploads have
         // their own backing. The shader still sees the original view bounds.
         void bindRuns(HeapMirror& mirror, BufferEntry* entries, std::span<HeapBinding> batch,
                       BindingDirectory* directory) {
             const auto& maps = poolMaps->ranges;
+            const auto mode = descriptorReuse();
+            SplitUpload split{.timing = &heapTimes, .verify = mode == DescriptorReuse::verify};
+            auto* retry = directory && mode != DescriptorReuse::off ? &split : nullptr;
             auto mapping = maps.begin();
             while (!batch.empty()) {
                 auto base = batch.front().first(guestPage);
@@ -11484,18 +11721,27 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     stop = poolMaps->coveredUntil(*pool);
                 }
                 auto run = heapRun(pool, stop, batch);
-                if (run.slice.buffer) {
-                    ++heapTimes.runs;
-                    heapTimes.grouped += run.count;
-                    heapTimes.hostViews += size_t(!pool) * run.count;
+                bindRunEntries(mirror, entries, batch.first(run.count), run, directory, pool,
+                               retry);
+                if (retry && pool && batch.size() > 1 && batch.front().end(guestPage) <= stop &&
+                    batch.front().end(guestPage) - base > heapRunLimit) {
+                    run.count = sharePoolSpan(mirror, entries, batch, base);
                 }
-                bindRunEntries(mirror, entries, batch.first(run.count), run, directory, pool);
                 batch = batch.subspan(run.count);
+            }
+            if (split.mismatch) {
+                throw shader::Error("heap upload region mismatch");
             }
         }
         void bindRunEntries(HeapMirror& mirror, BufferEntry* entries,
                             std::span<const HeapBinding> items, const HeapRun& run,
-                            BindingDirectory* directory, const PoolRange* mapping) {
+                            BindingDirectory* directory, const PoolRange* mapping,
+                            SplitUpload* split) {
+            if (run.slice.buffer) {
+                ++heapTimes.runs;
+                heapTimes.grouped += run.count;
+                heapTimes.hostViews += size_t(!mapping) * run.count;
+            }
             std::optional<uint32_t> group;
             auto address = run.slice.buffer.gpuAddress;
             if (address && !mapping) {
@@ -11509,7 +11755,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 auto cache = address && directory && item.identity &&
                              !directory->pages[item.index / BindingDirectory::width].stamp;
                 bindEntry(mirror, entries, item.index, *item.descriptor, item.view, slice,
-                          cache ? address : 0);
+                          cache ? address : 0, split);
                 if (!cache || !entries[item.index].address) {
                     continue;
                 }
@@ -11665,15 +11911,41 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
             }
         }
+        void retryPatch(BindingDirectory& plan, HeapMirror& mirror, BufferEntry* entries,
+                        const DescriptorViews::Index::Entry& patch,
+                        std::vector<HeapBinding>& batch) {
+            auto [slot, identity, view] = patch;
+            entries[slot] = {};
+            const auto reuse = descriptorReuse();
+            const auto epoch = mirror.records.objectEpoch;
+            if (reuse == DescriptorReuse::off || !identity ||
+                device.views_.objectEpoch() != epoch) {
+                mapEntry(mirror, entries, slot, *view, &batch, identity);
+                return;
+            }
+            if (auto* hit = plan.decodes.find(identity, epoch)) {
+                if (reuse == DescriptorReuse::verify) {
+                    verifyDecode(slot, *view, *hit);
+                }
+                batch.push_back({slot, identity, view, *hit});
+                ++heapTimes.decodedHits;
+                return;
+            }
+            auto before = batch.size();
+            mapEntry(mirror, entries, slot, *view, &batch, identity);
+            if (batch.size() != before) {
+                plan.decodes.remember(identity, epoch, batch.back().view);
+            }
+        }
         void resolvePages(BindingDirectory& plan, BoundPages& replica, HeapMirror& mirror,
                           BufferEntry* entries, const BufferEntry* published,
-                          std::vector<HeapBinding>* batch) {
+                          std::vector<HeapBinding>& batch) {
             const bool sameBases = replica.bases == plan.bases;
             for (uint32_t i = 0; i < plan.pages.size(); ++i) {
                 const auto& index = *mirror.records.pages[i];
                 auto& page = plan.pages[i];
                 if (!page.stamp || !page.revision || page.revision != index.revision) {
-                    rebuildPage(plan, i, index, mirror, entries, published, batch);
+                    rebuildPage(plan, i, index, mirror, entries, published, &batch);
                     continue;
                 }
                 materialize(plan, replica, i, entries, published, sameBases);
@@ -11682,9 +11954,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     mirror.borrowedWrites.push_back(page.writes);
                 }
                 for (auto position : page.patches) {
-                    auto [slot, identity, view] = index.slots[position];
-                    entries[slot] = {};
-                    mapEntry(mirror, entries, slot, *view, batch, identity);
+                    retryPatch(plan, mirror, entries, index.slots[position], batch);
                 }
             }
         }
@@ -11750,7 +12020,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::vector<HeapBinding> batch;
             if (directory) {
                 auto* published = previous ? bufferEntries(previous->data) : entries;
-                resolvePages(*directory, *reusable, mirror, entries, published, &batch);
+                resolvePages(*directory, *reusable, mirror, entries, published, batch);
             } else {
                 mapUncached(mirror, count, entries, reusable.get(), coalesce ? &batch : nullptr);
             }
@@ -12730,11 +13000,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 if (!top) {
                     throw shader::Error("missing top-level acceleration structure");
                 }
-                [enc setAccelerationStructure:top->structure atBufferIndex:18 + slot];
-                [enc setBuffer:top->places offset:top->offset atIndex:14 + slot];
-                for (auto child : top->children) {
-                    [enc useResource:child usage:MTLResourceUsageRead];
-                }
+                top->bind(enc, slot);
                 ++slot;
             }
         }
@@ -16359,6 +16625,382 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
     }
 };
+// Observe one opaque geometry and one instance of its BLAS at the builder
+// imports. This is a recording-time snapshot, not a reconstruction of list
+// execution order. It never publishes an incomplete scene to a game shader.
+struct GraphicsDevice::RayProbe {
+    struct Hook {
+        uint64_t address = 0, target = 0;
+    } build, rehydrate, copy;
+    struct Description {
+        uint64_t dest;
+        uint32_t type, flags, count, layout;
+        uint64_t data;
+    };
+    struct Placement {
+        std::array<float, 12> transform;
+        uint32_t idMask, contributionFlags;
+        uint64_t leaf;
+    };
+    struct Sample {
+        MetalBackend::Triangle triangle;
+        uint32_t geometry, primitive;
+        MetalBackend::GeometryInput input;
+        uint32_t triangleCount() const {
+            return (input.indexFormat ? input.indexCount : input.vertexCount) / 3;
+        }
+    };
+    std::mutex lock;
+    std::unordered_map<uint64_t, Sample> samples;
+    unsigned batches = 0, tops = 0, bottoms = 0;
+    bool stopped = false;
+
+    void stop() {
+        for (auto hook : {build, rehydrate, copy}) {
+            if (hook.address) {
+                guest_release(hook.address, 64, hook.target);
+            }
+        }
+        stopped = true;
+        std::fprintf(stderr, "Metal RT probe: batches=%u BLAS=%u TLAS=%u samples=%zu\n", batches,
+                     bottoms, tops, samples.size());
+        samples.clear();
+    }
+    using Point = simd_float3;
+    using Face = std::array<Point, 3>;
+    struct Case {
+        MetalBackend::Ray ray;
+        Point origin, direction;
+        float distance = 2;
+        uint32_t primitive = UINT32_MAX;
+        bool aim(const Face& face) {
+            auto [a, b, c] = face;
+            auto normal = simd_cross(b - a, c - a);
+            auto length = simd_length(normal);
+            if (!std::isfinite(length) || length < 0.001f) {
+                return false;
+            }
+            direction = normal / length;
+            origin = (a + b + c) / 3.0f - direction;
+            return true;
+        }
+        // Independent, two-sided Möller–Trumbore reference. Other triangles
+        // in the geometry may lie between the origin and the aimed-at one.
+        void consider(const Face& face, uint32_t index) {
+            auto [a, b, c] = face;
+            auto e = b - a, f = c - a;
+            auto p = simd_cross(direction, f);
+            auto det = simd_dot(e, p);
+            if (std::abs(det) < 1e-10f) {
+                return;
+            }
+            auto q = simd_cross(origin - a, e);
+            auto u = simd_dot(origin - a, p) / det;
+            auto v = simd_dot(direction, q) / det;
+            auto t = simd_dot(f, q) / det;
+            if (u >= 0 && v >= 0 && u + v <= 1 && t >= 0 && t < distance) {
+                distance = t;
+                primitive = index;
+            }
+        }
+        bool matches(const MetalBackend::Hit& hit, const MetalBackend::Instance& instance) const {
+            return std::abs(hit.distance - distance) <= 0.01f && hit.instance == 0 &&
+                   hit.geometry == 0 && hit.primitive == primitive && hit.user == instance.id &&
+                   hit.contribution == instance.contribution;
+        }
+    };
+    static Face transformed(const MetalBackend::Triangle& tri, const Placement& instance) {
+        Face result;
+        for (unsigned i = 0; i < 3; ++i) {
+            auto [x, y, z] = tri[i];
+            for (unsigned j = 0; j < 3; ++j) {
+                auto* row = instance.transform.data() + j * 4;
+                result[i][j] = row[0] * x + row[1] * y + row[2] * z + row[3];
+            }
+        }
+        return result;
+    }
+    static std::vector<MetalBackend::Triangle> range(GraphicsDevice& device, const Sample& sample) {
+        // The title can reuse a mapping between the two recorded calls.
+        // Never mix the earlier sampled triangle with a changed buffer.
+        auto& input = sample.input;
+        auto count = sample.triangleCount();
+        if (count > 8192) {
+            return {};
+        }
+        auto read = [&](uint64_t at, std::span<uint8_t> bytes) {
+            return device.readViewBytes(at, bytes);
+        };
+        std::vector<MetalBackend::Triangle> triangles(count);
+        for (unsigned i = 0; i < count; ++i) {
+            if (!input.triangle(read, i, triangles[i])) {
+                return {};
+            }
+        }
+        if (sample.primitive >= count || triangles[sample.primitive] != sample.triangle) {
+            return {};
+        }
+        return triangles;
+    }
+    static std::vector<Case> reference(MetalBackend::Geometry geometry,
+                                       const Placement& placement) {
+        std::vector<Case> cases;
+        for (size_t i = 0; i < geometry.size() && cases.size() < 8;
+             i += std::max<size_t>(1, geometry.size() / 8)) {
+            Case check{};
+            if (!check.aim(transformed(geometry[i], placement))) {
+                continue;
+            }
+            for (unsigned j = 0; j < geometry.size(); ++j) {
+                check.consider(transformed(geometry[j], placement), j);
+            }
+            if (check.primitive != UINT32_MAX) {
+                auto o = check.origin, d = check.direction;
+                check.ray = {{o.x, o.y, o.z}, 0, {d.x, d.y, d.z}, 2, placement.idMask >> 24};
+                cases.push_back(check);
+            }
+        }
+        return cases;
+    }
+    static void run(GraphicsDevice& device, uint64_t address, const Sample& sample,
+                    const Placement& placement) {
+        @autoreleasepool {
+            MetalBackend::Instance instance{placement.transform, placement.idMask & 0xffffff,
+                                            placement.idMask >> 24,
+                                            placement.contributionFlags & 0xffffff};
+            auto triangles = range(device, sample);
+            std::fprintf(stderr, "Metal RT probe: %s triangles=%zu\n",
+                         triangles.empty() ? "single-triangle fallback" : "full geometry",
+                         std::max<size_t>(1, triangles.size()));
+            if (triangles.empty()) {
+                triangles.push_back(sample.triangle);
+            }
+            auto checks = reference(triangles, placement);
+            if (checks.empty()) {
+                std::fprintf(stderr, "Metal RT probe: no CPU reference hits\n");
+                return;
+            }
+            std::vector<MetalBackend::Ray> rays;
+            for (const auto& test : checks) {
+                rays.push_back(test.ray);
+            }
+            rays.push_back(checks.front().ray);
+            rays.back().mask = 0;
+            auto& backend = device.backend_;
+            auto queue = [device.metal_ newCommandQueue];
+            auto command = [queue commandBuffer];
+            MetalBackend::Geometry geometry{triangles};
+            auto top = backend.buildTriangles(command, address, {&geometry, 1}, {&instance, 1});
+            auto output = backend.traceRays(command, top, rays);
+            if (!output) {
+                std::fprintf(stderr, "Metal RT probe: could not encode guest sample\n");
+                return;
+            }
+            [command addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                if (done.status != MTLCommandBufferStatusCompleted) {
+                    std::fprintf(stderr, "Metal RT probe: command failed\n");
+                    return;
+                }
+                const auto* hits = static_cast<const MetalBackend::Hit*>(output.contents);
+                auto& hit = hits[0];
+                unsigned matched = 0;
+                for (unsigned i = 0; i < checks.size(); ++i) {
+                    matched += checks[i].matches(hits[i], instance);
+                }
+                auto masked = hits[checks.size()].distance;
+                bool ok = matched == checks.size() && masked == -1;
+                std::fprintf(stderr,
+                             "Metal RT probe: %s guest CPU reference=%u/%zu t=%.6f cpu_t=%.6f "
+                             "user=%u expected=%u contribution=%u masked_t=%.1f\n",
+                             ok ? "matched" : "mismatch", matched, checks.size(), hit.distance,
+                             checks.front().distance, hit.user, instance.id, hit.contribution,
+                             masked);
+            }];
+            [command commit];
+        }
+    }
+    void bottom(GraphicsDevice& device, const Description& desc) {
+        ++bottoms;
+        if (samples.size() >= 512) {
+            return;
+        }
+        auto read = [&](uint64_t at, std::span<uint8_t> bytes) {
+            return device.readViewBytes(at, bytes);
+        };
+        for (unsigned i = 0; i < std::min(desc.count, 8u); ++i) {
+            MetalBackend::GeometryInput input{};
+            if (!device.readDescriptor(desc.data + sizeof(input) * i, input) ||
+                !(input.flags & 1)) {
+                continue;
+            }
+            MetalBackend::Triangle triangle;
+            for (unsigned j = 0; j < 4; ++j) {
+                if (input.triangle(read, j, triangle)) {
+                    samples.emplace(desc.dest, Sample{triangle, i, j, input});
+                    return;
+                }
+            }
+        }
+    }
+    const Placement* selectInstance(std::span<const Placement> list) const {
+        const Placement* fallback = nullptr;
+        for (const auto& instance : list) {
+            if (!(instance.idMask >> 24) || (instance.contributionFlags & 0x08000000)) {
+                continue;
+            }
+            auto entry = samples.find(instance.leaf);
+            Case test{};
+            if (entry == samples.end() ||
+                !test.aim(transformed(entry->second.triangle, instance))) {
+                continue;
+            }
+            auto count = entry->second.triangleCount();
+            if (count >= 64 && count <= 8192) {
+                return &instance;
+            }
+            if (!fallback) {
+                fallback = &instance;
+            }
+        }
+        return fallback;
+    }
+    void top(GraphicsDevice& device, const Description& desc) {
+        ++tops;
+        if (samples.empty() || !desc.count || desc.count > (1u << 20)) {
+            return;
+        }
+        std::vector<Placement> list(std::min(desc.count, 65536u));
+        auto bytes =
+            std::span(reinterpret_cast<uint8_t*>(list.data()), list.size() * sizeof(Placement));
+        if (desc.data > UINT64_MAX - bytes.size() || !device.readViewBytes(desc.data, bytes)) {
+            return;
+        }
+        if (const auto* instance = selectInstance(list)) {
+            auto sample = samples.at(instance->leaf);
+            stop();
+            std::fprintf(stderr,
+                         "Metal RT probe: source geometry=%u primitive=%u formats=%u/%u mask=%u\n",
+                         sample.geometry, sample.primitive, sample.input.indexFormat,
+                         sample.input.vertexFormat, instance->idMask >> 24);
+            run(device, desc.dest, sample, *instance);
+        }
+    }
+    void replacement(GraphicsDevice& device, const Description& desc) {
+        // A TLAS or an unsupported geometry can reuse a previous BLAS address.
+        // Never compare a ray against the old geometry after a rebuild.
+        samples.erase(desc.dest);
+        if (desc.layout || !desc.data || desc.data > UINT64_MAX - 8 * 56) {
+            return;
+        }
+        if (desc.type == 0) {
+            top(device, desc);
+        } else if (desc.type == 1) {
+            bottom(device, desc);
+        }
+    }
+    void observe(uint32_t count, uint64_t descriptions, unsigned stride) {
+        static_assert(sizeof(Description) == 32 && sizeof(Placement) == 64);
+        std::scoped_lock guard(lock);
+        if (stopped || !descriptions || count > 4096 ||
+            descriptions > UINT64_MAX - count * stride) {
+            return;
+        }
+        auto& device = current();
+        for (unsigned i = 0; !stopped && i < count; ++i) {
+            Description desc{};
+            if (device.readDescriptor(descriptions + i * stride, desc) && desc.dest) {
+                replacement(device, desc);
+            }
+        }
+        if (!stopped && (++batches >= 2048 || tops >= 32)) {
+            std::fprintf(stderr, "Metal RT probe: no matching opaque instance\n");
+            stop();
+        }
+    }
+    static void buildCall(uint64_t self, uint64_t list, uint64_t count, uint64_t descs) {
+        auto& probe = *current().rayProbe_;
+        if (current().host_.invokeAddress(probe.build.target,
+                                          std::array{self, list, count, descs})) {
+            probe.observe(uint32_t(count), descs, 80);
+        }
+    }
+    static uint32_t rehydrateCall(uint64_t self, uint64_t list, uint64_t count, uint64_t descs,
+                                  uint64_t cpu) {
+        auto& probe = *current().rayProbe_;
+        auto result = current().host_.invokeAddress(probe.rehydrate.target,
+                                                    std::array{self, list, count, descs, cpu});
+        if (!result) {
+            return fail;
+        }
+        if (int32_t(result->r[0]) >= 0) {
+            probe.observe(uint32_t(count), descs, 48);
+        }
+        return uint32_t(result->r[0]);
+    }
+    static void copyCall(uint64_t self, uint64_t list, uint64_t dest, uint64_t src, uint64_t mode) {
+        auto& probe = *current().rayProbe_;
+        if (current().host_.invokeAddress(probe.copy.target,
+                                          std::array{self, list, dest, src, mode})) {
+            std::scoped_lock guard(probe.lock);
+            auto it = probe.samples.find(src);
+            if (it != probe.samples.end() && probe.samples.size() < 1024) {
+                auto copy = it->second;
+                probe.samples[dest] = copy;
+            } else {
+                probe.samples.erase(dest);
+            }
+        }
+    }
+};
+void installRayProbe(Host& host, const Image& image) {
+    if (!ProbeRound::enabled("MARTINI_RT_PROBE")) {
+        return;
+    }
+    auto& device = GraphicsDevice::forHost(host);
+    auto dll = host.module("XboxBvhBuilder.dll");
+    using Probe = GraphicsDevice::RayProbe;
+    auto probe = std::make_shared<Probe>();
+    for (const auto& item : image.imports) {
+        if (!dll || host.module(item.module) != dll) {
+            continue;
+        }
+        uint64_t address = host.address(item.slot);
+        uint64_t target = guest_acquire(address, 64);
+        if (!target || host.containingModule(target) != dll) {
+            continue;
+        }
+        // A different overload can have a different guest calling convention.
+        // Match all argument types before installing any of the three observers.
+        constexpr std::string_view build =
+            "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12"
+            "GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_"
+            "BATCHED_DESC2@@@Z";
+        constexpr std::string_view rehydrate =
+            "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12"
+            "GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@"
+            "Z";
+        constexpr std::string_view copy =
+            "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@"
+            "QEAAXPEAUID3D12GraphicsCommandList"
+            "4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z";
+        if (item.name == build) {
+            probe->build = {address, target};
+        } else if (item.name == rehydrate) {
+            probe->rehydrate = {address, target};
+        } else if (item.name == copy) {
+            probe->copy = {address, target};
+        }
+    }
+    if (!probe->build.target || !probe->rehydrate.target || !probe->copy.target) {
+        std::fprintf(stderr, "Metal RT probe: missing builder imports\n");
+        return;
+    }
+    device.rayProbe_ = probe;
+    guest_release(probe->build.address, 64, host.method("iiii>v", Probe::buildCall));
+    guest_release(probe->rehydrate.address, 64, host.method("iiiii>w", Probe::rehydrateCall));
+    guest_release(probe->copy.address, 64, host.method("iiiii>v", Probe::copyCall));
+    std::fprintf(stderr, "Metal RT probe: observing XboxBvhBuilder calls\n");
+}
 void prepareGraphics(Host& host) {
     GraphicsDevice::forHost(host).prepareGraphics();
 }

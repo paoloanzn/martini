@@ -1260,6 +1260,35 @@ void testDescriptorHandoff() {
     pending.drain(consume);
     check(order == std::vector<uint64_t>{base + 32}, "batch removes null and stale copies");
 }
+void testBufferDecodes() {
+    using Views = xbox::DescriptorViews;
+    Views views;
+    Views::BufferDecodes<Views::Buffer> decodes;
+    std::array<std::array<uint64_t, 4>, 2> slots{};
+    auto at = pointer(slots.data());
+    Views::View view{Views::unordered, false, 1, 2};
+    views.record(at, view);
+    slots[1] = slots[0];
+    auto snapshot = views.snapshot<Views::Mirror>(at, slots.size());
+    auto id = snapshot.slots[0].identity;
+    auto epoch = snapshot.objectEpoch;
+    auto range = Views::Buffer::whole(0x1000, 64u << 20);
+    check(!decodes.find(id, epoch), "unseen descriptor must be decoded");
+    decodes.remember(id, epoch, range);
+    auto* hit = decodes.find(snapshot.slots[1].identity, epoch);
+    check(hit && hit->words() == range.words(), "guest copy reuses a decoded range");
+    views.erase(2);
+    check(!decodes.find(id, views.objectEpoch()), "counter release invalidates a decoded UAV");
+    views.record(at, view);
+    auto next = views.snapshot<Views::Mirror>(at, slots.size());
+    check(!decodes.find(next.slots[0].identity, epoch),
+          "republished view does not inherit a stale range");
+    decodes.remember(id + 256, epoch, Views::Buffer::whole(0x2000, 128));
+    check(!decodes.find(id, epoch) && decodes.find(id + 256, epoch),
+          "colliding identities cannot return each other's ranges");
+    decodes.remember(0, epoch, range);
+    check(!decodes.find(0, epoch), "identity exhaustion disables range reuse");
+}
 void testViewSlots() {
     xbox::DescriptorViews views;
     uint64_t slots[3][4]{};
@@ -2809,6 +2838,13 @@ void testGraphicsContainers() {
     check(integer->source.contains("float4 c0") && integer->source.contains("uint4 c1") &&
               integer->source.contains("out.c1[0]=as_type<uint>(") && ps->cached({.integer = 2}),
           "integer export preserves bits after container release");
+    auto paired = std::make_shared<shader::MetalProgram>(*ps->native());
+    paired->referenceSource = paired->source + "// reference";
+    auto specialized = xbox::integerOutputs(paired, 2);
+    check(specialized->source == integer->source &&
+              specialized->referenceSource == integer->source + "// reference" &&
+              paired->referenceSource.contains("float4 c1") && integer->referenceSource.empty(),
+          "paired integer exports preserve the reference and the cached original");
     std::array<uint8_t, 4> root{1, 2, 3, 4};
     xbox::GraphicsContainers rooted(pieces, root);
     for (auto* bytes : {&rooted.vertex, &rooted.pixel}) {
@@ -4695,6 +4731,7 @@ int main(int argc, char** argv) {
         testHandlers();
         testExit();
         testDescriptorHandoff();
+        testBufferDecodes();
         testViewSlots();
         testTexture(false);
         testTexture(true);

@@ -93,12 +93,16 @@ These switches change shader translation or command scheduling. They are not a r
 
 | Environment variable | Effect |
 | --- | --- |
-| `MARTINI_REDUCE_PS_GUARDS=1` | Reduce redundant control-flow checks in eligible pixel shaders with at least 128 blocks. Changing this setting can trigger recompilation. |
+| `MARTINI_REDUCE_PS_GUARDS` | Defaults to ten verified FreeRoam material shaders. A comma-separated list of 16-digit hexadecimal pixel shader IDs replaces the default set. `1` requests all eligible pixel shaders with at least 128 blocks. `0` keeps the original layout. |
+| `MARTINI_VERIFY_FRAGMENT` | Compare selected pixel shader IDs with their original implementations on scratch render targets. The original handles the live draw. |
+| `MARTINI_VERIFY_FRAGMENT_COUNT` | Limit comparisons per selected shader per process. Defaults to one. |
 | `MARTINI_REDUCE_PC_GUARDS=1` | Apply guard reduction to eligible non-pixel shaders. |
 | `MARTINI_FRAME_OVERLAP=1` | Allow eligible lists of 16 or more passes to split into smaller command buffers. |
 | `MARTINI_EMPTY_DISPATCH` | Experimental. Use `verify` to check a GPU prediction against the original indirect compute grids, `1` to skip confirmed empty work, or `0` to disable (default). |
 | `MARTINI_PASSES_PER_BUFFER` | Set an explicit pass limit instead of automatic overlap splitting. The 384-pass ceiling still applies. |
 | `MARTINI_BVH_BUILDER=1` | Enable the guest's structure builders and software intersection routines. Run pipeline discovery with this setting before relying on a saved plan. Upload caching and chunk reuse default to on in this mode. |
+| `MARTINI_DESCRIPTOR_REUSE` | Reuse repeated buffer lookups by default (`1`). Use `verify` to compare with fresh bindings or `0` to disable. |
+| `MARTINI_RT_PROBE=1` | Compare native Metal ray intersections against a CPU reference for an isolated sample of guest geometry. Leaves game lighting and traversal unchanged. |
 | `MARTINI_CACHE_UPLOADS` | Reuse live Metal buffer registrations for matching upload ranges across commands. On by default. Setting `0` can expose stale reads between aliases. |
 | `MARTINI_UPLOAD_CHUNKS` | Allow wider registrations for direct upload views. Requires caching and defaults to on with the BVH builder. Turning either setting off with the builder can exceed the Metal working set. |
 | `MARTINI_METAL_RT=1` | Enable experimental Metal ray query selection. Requires `MARTINI_RAY_QUERIES`. |
@@ -135,6 +139,35 @@ For **Dispatch checks**, select **Scheduling → Compute → Skip empty dispatch
 
 The check looks for runs of at least 128 uncounted, single-record indirect compute dispatches after a barrier or memory write. It stops at the first potentially live dispatch because that shader could rewrite the remaining arguments. Unavailable or expired mappings and late results fall back to normal encoding. Pipeline discovery, per-pass GPU timestamps and detailed resource tracing can disable the check. Keep **Cache uploads** enabled for host-backed arguments. Use light telemetry without graph capture for timing. The extra command boundaries can cost more than the work saved.
 
+`MARTINI_FRAME_GRAPH_FRAMES` takes `FIRST[,COUNT]` (up to 120 frames). For a scripted drive, use `route,5` to record five frames starting with the next frame after the first timed input. This avoids guessing how many frames loading will take. Use `frames` for final images only or omit `MARTINI_FRAME_GRAPH_IMAGES` to skip readbacks. For timing runs, omit all three graph flags and use `--telemetry light --jsonl PATH`.
+
+### Comparing pixel shaders
+
+Copy the **PS** hash from a captured pass. Use the same input sequence and saved pipeline plan for both runs. These are the three busiest pixel shaders in the December FreeRoam material pass.
+
+```sh
+pixels=1cd9bc634417a981,78a7a69c077ecfdc,01999631eaafe981
+MARTINI_VERIFY_FRAGMENT="$pixels" MARTINI_VERIFY_FRAGMENT_COUNT=5 ./run_game.sh
+```
+
+Look for `MRTVERIFY` in the log. Each comparison replays one single-record indirect rectangle twice with the same bindings and read-only depth. Only eligible draws use a comparison slot. An eligible draw can still be empty, so request several samples and check each ID separately. Separate RGBA16Float and R32Uint targets start with sentinel values so an empty draw or a missing output cannot pass as a match. Only `status=equal` with nonzero coverage and zero differing pixels on both targets counts. A missing ID, a rejected layout or a failed command leaves that shader unverified. A match establishes agreement with Martini's original shader on those inputs. It cannot establish console correctness.
+
+For timing, remove both verification variables. Compare `MARTINI_REDUCE_PS_GUARDS=0` and `MARTINI_REDUCE_PS_GUARDS="$pixels"` with light telemetry. Use a separate deep capture to identify individual GPU stages. Verification adds extra draws and readbacks. Changing a list only changes translation keys for the selected shaders and pipelines linked to them.
+
+### Isolating depth rejection
+
+When moving black patches appear, inspect the material buffers before lighting. In the FreeRoam arm capture, mesh shader `b354dadf022cb415` wrote depth and `5bd95fdec765c0d6` drew the same geometry into the material buffers. A multiply-add in the prepass and separate multiplies and adds in the color pass must round consistently. Martini disables implicit contraction in mesh shaders containing non-fused FP32 MAD or MAC instructions. Explicit fused operations stay fused.
+
+Compare the same draw with normal depth and with `MARTINI_DEBUG_DEPTH_ALWAYS=398971d1222d8f95+w`. Replace the example with the PS or MS hash from the affected pass. The override forces the depth test to pass. The `+w` suffix enables depth writes. Without it, writes are disabled. The stencil test and face culling remain active.
+
+Use an existing pipeline plan collected with normal depth. The renderer applies the override to the loaded plan and live pipelines for that process. Check the pass in Frame Graph for depth comparison `8` (Always). If missing pixels return, compare the prepass and color pass vertex inputs, rounding and depth bias. Clear the override before timing, collecting a plan or evaluating the final image. It can expose hidden surfaces.
+
+### Checking buffer bindings
+
+With `MARTINI_DESCRIPTOR_REUSE=verify` and `MARTINI_SUBMIT_TIMING=1`, inspect each `submit timing` line. The renderer decodes each cache hit (`decoded_hits`) again and checks the shared buffer, bounds, format and write metadata for every reused span. For uploads split across VM regions it checks the mapping against a fresh view. Require `span_hits == checked_bindings`, `split_hits == checked_splits` and `refused == 0`. Any mismatch invalidates the run. The renderer still scans descriptor snapshots for changes.
+
+### Checking hardware ray queries
+
 For a compute shader with BVH operations, **Ray path** identifies the translated intersection code. A dispatch with a nonempty grid can still branch around that code. To test software traversal in a windowed benchmark, set `MARTINI_BVH_BUILDER=1` on `benchmarking/replay_route.sh`. The first run collects the additional pipelines when the saved plan lacks a builder-enabled discovery receipt. Check the log for zero playback misses and refusals before comparing results.
 
-`MARTINI_FRAME_GRAPH_FRAMES` takes `FIRST[,COUNT]` (up to 120 frames). For a scripted drive, use `route,5` to record five frames starting with the next frame after the first timed input. This avoids guessing how many frames loading will take. Use `frames` for final images only or omit `MARTINI_FRAME_GRAPH_IMAGES` to skip readbacks. For timing runs, omit all three graph flags and use `--telemetry light --jsonl PATH`.
+Use `MARTINI_RT_PROBE=1` alone to sample an opaque geometry and instance submitted through XboxBvhBuilder. Look for `Metal RT probe` lines in the run log. The probe builds separate Metal acceleration structures, aims validation rays at the sampled triangles and checks nearest hits, instance metadata and a masked miss. The log distinguishes a full geometry range from the single-triangle fallback. This probe cannot establish image parity or the cost of full-scene ray tracing. Run `"$MARTINI_BUILD/output-equivalence" --metal-ray-query` to exercise the hardware query path on known geometry without loading the game.

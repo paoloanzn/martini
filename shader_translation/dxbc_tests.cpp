@@ -992,13 +992,16 @@ void testPixelExitLayout() {
     words[0] = 0xbf068080u;
     words[1] = 0xbf840001u;
     words[2] = 0xbf810000u;
-    auto translate = [&] {
+    auto translate = [&](PixelFlow flow = PixelFlow::configured) {
         std::vector<uint8_t> code(words.size() * 4);
         std::memcpy(code.data(), words.data(), code.size());
-        return metalProgram(Program::ps, buildValues(code, false, 8), {}).source;
+        return metalProgram(Program::ps, buildValues(code, false, 8), {}, 0, {}, {}, 0, false,
+                            false, {}, nullptr, code, {}, flow)
+            .source;
     };
     words.back() = 0xbf810000u; // Two exits.
     check(translate().contains("switch(pc)"));
+    check(translate(PixelFlow::reduced) == translate(PixelFlow::original));
     words.back() = 0xbf82ffffu; // Sole exit, followed by a self-loop.
     check(translate().contains("switch(pc)"));
     words.back() = 0xbf82ff81u; // Jump to block 1, now the final block in layout.
@@ -1006,6 +1009,13 @@ void testPixelExitLayout() {
     check(source.contains("switch(pc)") != reducePixelGuards());
     check(source.contains("pc=~0u;") == reducePixelGuards());
     check(source.contains("uint pc=0;{\n") == reducePixelGuards());
+    // A targeted comparison must produce both layouts in one process, even
+    // when the global switch would otherwise choose the opposite layout.
+    auto original = translate(PixelFlow::original);
+    auto reduced = translate(PixelFlow::reduced);
+    check(original.contains("switch(pc)") && !reduced.contains("switch(pc)"));
+    check(source == (reducePixelGuards() ? reduced : original));
+    check(original == translate(PixelFlow::original));
     words.resize(513, 0xbf820000u);
     words[128] = 0xbf820000u;
     words.back() = 0xbf810000u;
@@ -1223,6 +1233,40 @@ void testMeshLayout() {
     data[4] = 0x2c0a0887;
     check(programs(payload).at(0).mesh.threads == 0);
 }
+void testMeshContraction() {
+    auto mesh = [](std::initializer_list<uint32_t> product) {
+        // (1 + 2^-23) * (1 - 2^-23) - 1 rounds to zero only when split.
+        // Export the product in v2 and the explicit FMA in v3 as position components.
+        std::vector<uint32_t> words{0x7e0002ff, 0x3f800001, 0x7e0202ff, 0x3f7ffffe, 0x7e0402f3};
+        words.insert(words.end(), product);
+        words.insert(words.end(), {0xd54b0003, 0x040a0300, 0x7e0802ff, 0x00200400, 0xf80000cf,
+                                   0x00010203, 0xf8000941, 0x00000004, 0xbf810000});
+        Program p{};
+        p.stage = Program::ms;
+        p.waveSize = 32;
+        p.vectorRegisters = 8;
+        p.mesh = {64, 3, 1, 2};
+        p.code.resize(words.size() * 4);
+        std::memcpy(p.code.data(), words.data(), p.code.size());
+        return computeProgram(p, buildValues(p.code, false, 8)).source;
+    };
+    constexpr auto directive = "#pragma clang fp contract(off)";
+    constexpr auto fused = "v[3]=as_type<uint>(fma(";
+    auto separate = [&](std::initializer_list<uint32_t> product) {
+        auto source = mesh(product);
+        check(source.find(directive) < source.find("[[mesh]]"));
+        check(source.contains("v[2]=as_type<uint>((as_type<float>(v[0])*") &&
+              source.contains(fused));
+    };
+    separate({0x3e040300});             // v_mac_f32
+    separate({0xd5410002, 0x040a0300}); // v_mad_f32
+    separate({0x40040500, 0x3f7ffffe}); // v_madmk_f32
+    separate({0x42040300, 0xbf800000}); // v_madak_f32
+    auto onlyFused = mesh({});
+    check(!onlyFused.contains(directive) && onlyFused.contains(fused));
+    auto compute = translated({0x7e0002f2, 0x7e0202f4, 0x7e0402f3, 0x3e040300, 0xbf810000}, {});
+    check(!compute.source.contains(directive) && compute.source.contains("v[2]=as_type<uint>(("));
+}
 void testGraphicsLayout() {
     // One two-word root constant followed by a directly indexed sampler heap.
     std::array<uint8_t, 132> data{};
@@ -1387,6 +1431,7 @@ int main() {
         testStaticSamplers();
         testMipFilters();
         testMeshLayout();
+        testMeshContraction();
         testAlternateBindings();
         testNativeOptions();
         testGroupDimensions();

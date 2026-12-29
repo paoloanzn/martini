@@ -1,3 +1,4 @@
+#include "metal_graphics/queue_dependencies.hpp"
 #include "metal_graphics/render_pipeline.hpp"
 #import "presentation/metal_window.h"
 #import "presentation/present_planes.hpp"
@@ -389,6 +390,9 @@ int launchGuest(const fs::path& pe, const fs::path& path, const fs::path& units,
     std::cout << "libraries=" << host.libraryCount() << " dll_linked=" << libraries.count
               << " dll_imports=" << libraries.total << '\n';
     auto bound = host.link(image);
+    if (!audit) {
+        xbox::installRayProbe(host, image);
+    }
     std::cout << "compiled=" << count << " linked=" << bound << " imports=" << image.imports.size()
               << '\n';
     if (audit) {

@@ -130,6 +130,8 @@ struct MetalProgram {
     std::vector<LoopBinding> loopBindings;
     std::vector<RootParameter> constants;
     std::string source;
+    // Only the in-memory fragment comparison carries a second implementation.
+    std::string referenceSource;
     unsigned groupsPerDispatch = 1;
     uint16_t comparisonSamplers = 0;
     bool quadSampleMask = false;
@@ -224,6 +226,7 @@ struct ComputeOptions {
 };
 MetalProgram computeProgram(const Program& stage, const RegisterValues& values,
                             const RasterWidths* link, ComputeOptions options);
+enum class PixelFlow { configured, original, reduced };
 MetalProgram metalProgram(Program::Stage stage, const RegisterValues& values,
                           std::span<const RootParameter> roots = {}, uint32_t pixelAddress = 0,
                           std::span<const VertexAttribute> attributes = {},
@@ -231,5 +234,6 @@ MetalProgram metalProgram(Program::Stage stage, const RegisterValues& values,
                           bool enableEarlyDepth = false, bool quadMask = quadMaskEnabled(),
                           std::span<const ParameterOutput> outputs = {},
                           RasterWidths* link = nullptr, Bytes code = {},
-                          std::optional<uint32_t> frameSecondsAt = {});
+                          std::optional<uint32_t> frameSecondsAt = {},
+                          PixelFlow pixelFlow = PixelFlow::configured);
 } // namespace martini::shader
