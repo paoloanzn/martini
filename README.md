@@ -1,5 +1,25 @@
 # Martini
 
+## Martini Launcher
+
+See the [Martini Launcher guide](launch/README.md) for screenshots, scheme setup, profiling, and troubleshooting.
+
+Build and open the macOS development tool from the checkout with Swift 6. Use a macOS 26 or newer SDK for Liquid Glass.
+
+```sh
+open "$(./launch/build-app.sh)"
+```
+
+In **General**, select a CMake build folder outside the checkout. Choose **Render Test** and turn on **Build before running** to check Metal without a game. New builds use Ninja and need CMake, LLVM, Zydis and Opus. The launcher can also use an existing build.
+
+- Use the toolbar to switch actions or duplicate a scheme for an experiment. Schemes save locally. **⌘B** builds the selected target, **⌘R** runs the current action and **⌘.** stops it.
+- For **Run Game**, choose the executable, matching translated libraries and a writable copy of the title data. **Translate Images** uses the same display settings and writes to new, out-of-tree paths. Choose an empty DLL folder to translate all DLLs beside the executable.
+- **Pipelines Only** uses the same discovery and cache options as `run_game.sh`. Select **Rebuild from shader inputs** and **Discard cache changes** together for a disposable cold run.
+- Search by setting or variable name. **Modified Flags** shows runtime overrides. **⇧⌘L** previews the zsh command. The first scheme picks up paths from the launcher's environment. Runs clear inherited `MARTINI_*` and `MTL_*` values before applying scheme settings.
+- **Telemetry** saves each capture in a new folder under `~/Library/Logs/Martini` by default. To use **Open in Frame Graph**, build the viewer once with `./frame_graph/build-app.sh`.
+
+The CLI source lives in `launch/Sources/MartiniLauncher/command_line.mm`. CMake builds it with the native engine, and the launcher uses the selected build's `martini`. Run the launcher tests with `swift test --package-path launch`.
+
 ## Run a game
 
 On Apple silicon (macOS 15+), start with a built `martini` binary, the game installation and matching translated libraries. Use a writable **copy** of the title data for saves. Set these paths in your shell, then run `./run_game.sh` from the repository root:
