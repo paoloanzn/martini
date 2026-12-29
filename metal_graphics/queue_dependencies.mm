@@ -2464,7 +2464,15 @@ QueueDependencies::Backlog QueueDependencies::backlog(id<MTLCommandQueue> queue)
     }
     return count;
 }
-void QueueDependencies::issue(const Step& step, bool first) {
+bool QueueDependencies::issue(const Step& step, bool first) {
+    if (step.prepare) {
+        step.prepare();
+    }
+    // Encoding runs unlocked. If a native failure arrived while preparing
+    // this command, keep it at the FIFO head for cancellation by finish().
+    if (step.command && halted_.test()) {
+        return false;
+    }
     // A fence token is retired by dropping its retained event, not GPU work.
     if (step.kind == Kind::fence) {
         ++pumped_.retired;
@@ -2482,6 +2490,7 @@ void QueueDependencies::issue(const Step& step, bool first) {
             step.fence->submitted(step.command.commandQueue, step.target);
         }
     }
+    return true;
 }
 void QueueDependencies::enqueue(id<MTLCommandQueue> queue, Step step, const Ticket& unmade) {
     if (closed_) {
@@ -2513,11 +2522,7 @@ void QueueDependencies::enqueue(id<MTLCommandQueue> queue, Step step, const Tick
         notifyTimer();
         return;
     }
-    if (!step.segment && runnable(step, 1)) {
-        if (step.prepare) {
-            step.prepare();
-        }
-        issue(step);
+    if (!halted_.test() && !step.segment && runnable(step, 1) && issue(step)) {
         return;
     }
     held_.push_back({queue, {std::move(step)}});
@@ -2602,13 +2607,9 @@ void QueueDependencies::finishSegment(const std::shared_ptr<Segment>& segment, E
         head.ready = [count, present = std::move(result.present)] {
             return *count < 64 && present();
         };
-    } else if (!result.command && !result.recover && !segment->points.empty()) {
-        // An empty presentation still consumes a position in the FIFO. Without
-        // a Metal command carry its waits forward at the head of the queue.
-        head.ready = [points = segment->points] {
-            return std::ranges::all_of(points, &MetalFence::Point::reached);
-        };
-    } else if (result.recover) {
+        return;
+    }
+    if (result.recover) {
         // A refused piece's fills cannot become visible ahead of either its
         // producers or earlier commands on this queue. Never wait here.
         head.ready = [queue, points = segment->points, recover = std::move(result.recover)] {
@@ -2619,14 +2620,24 @@ void QueueDependencies::finishSegment(const std::shared_ptr<Segment>& segment, E
             recover();
             return true;
         };
-    } else {
-        head.command = result.command;
-        issue(head);
-        lower_->verify(*segment, queue, std::move(result.verify));
-        it->work.pop_front();
-        if (it->work.empty()) {
-            held_.erase(it);
-        }
+        return;
+    }
+    if (!result.command && !segment->points.empty()) {
+        // An empty presentation still consumes a position in the FIFO. Without
+        // a Metal command carry its waits forward at the head of the queue.
+        head.ready = [points = segment->points] {
+            return std::ranges::all_of(points, &MetalFence::Point::reached);
+        };
+        return;
+    }
+    head.command = result.command;
+    if (!issue(head)) {
+        return;
+    }
+    lower_->verify(*segment, queue, std::move(result.verify));
+    it->work.pop_front();
+    if (it->work.empty()) {
+        held_.erase(it);
     }
 }
 bool QueueDependencies::verifyHeld(id<MTLCommandQueue> queue,
@@ -2647,7 +2658,7 @@ void QueueDependencies::drainSegments(bool posted) {
     if (posted) {
         lower_->posted = false;
     }
-    while (!closed_) {
+    while (!closed_ && !halted_.test()) {
         lower_->wanted = false;
         lower_->taking = true;
         advance();
@@ -2788,14 +2799,8 @@ bool QueueDependencies::tryLower(Held& queue) {
 bool QueueDependencies::issueReady(Held& queue) {
     bool moved = false;
     bool first = true;
-    while (!queue.work.empty()) {
+    while (!queue.work.empty() && !queue.work.front().segment) {
         auto& step = queue.work.front();
-        if (step.segment) {
-            if (lower_->selectNow()) {
-                lower_->selected = step.segment;
-            }
-            break;
-        }
         if (!runnable(step, queue.work.size())) {
             if (!tryLower(queue)) {
                 break;
@@ -2806,14 +2811,22 @@ bool QueueDependencies::issueReady(Held& queue) {
         if (step.prepare) {
             preparePiece(queue);
         }
-        issue(step, first);
+        if (!issue(step, first)) {
+            break;
+        }
         first = !step.command || step.kind != Kind::action;
         queue.work.pop_front();
         moved = true;
     }
+    if (!queue.work.empty() && queue.work.front().segment && lower_->selectNow()) {
+        lower_->selected = queue.work.front().segment;
+    }
     return moved;
 }
 void QueueDependencies::advance() {
+    if (halted_.test()) {
+        return;
+    }
     lower_->handedOff = false;
     std::erase_if(lower_->unmade,
                   [&](const Ticket& ticket) { return resolve(ticket, false) != nil; });

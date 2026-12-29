@@ -248,6 +248,35 @@ void testOrderedValueWait(bool ordered) {
     expect(!early && cleared && released,
            "a wait must not consume a stale value before its writer");
 }
+void testRemovalDuringEncoding() {
+    using Dependencies = xbox::QueueDependencies;
+    auto queue = [MTLCreateSystemDefaultDevice() newCommandQueue];
+    auto command = [queue commandBuffer];
+    auto event = [queue.device newSharedEvent];
+    [command encodeSignalEvent:event value:1];
+    __block unsigned cancellations = 0;
+    xbox::MetalQueue::onRetire(command, ^(id<MTLCommandBuffer> work) {
+        if (work && work.status == MTLCommandBufferStatusNotEnqueued) {
+            ++cancellations;
+        }
+    });
+    xbox::SubmitJobs jobs({false});
+    Dependencies dependencies([] { return martini::now(); });
+    bool first = false, resumed = false;
+    Dependencies::Segment current, next;
+    current.encode = [&](auto) {
+        first = dependencies.halt();
+        return Dependencies::Encoded{.command = command};
+    };
+    next.encode = [&](auto) {
+        resumed = true;
+        return Dependencies::Encoded{};
+    };
+    dependencies.schedule(jobs, queue, {std::move(current), std::move(next)});
+    expect(first && !dependencies.halt(), "device loss must stop submission exactly once");
+    expect(dependencies.finish() && !resumed && cancellations == 1 && !event.signaledValue,
+           "cancel the encoded command without publishing its signal or running its successor");
+}
 void testOrderedPacing() {
     auto device = MTLCreateSystemDefaultDevice();
     auto queue = [device newCommandQueueWithMaxCommandBufferCount:96];
@@ -1181,6 +1210,7 @@ int main(int argc, char** argv) {
             }
             testSubmitJobs();
             testFrameLookahead();
+            testRemovalDuringEncoding();
             testOrderedPacing();
             testPoolRegistrations();
             testNaturalDrain();

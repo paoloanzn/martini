@@ -1153,7 +1153,6 @@ class GraphicsDevice {
     }
     MetalBackend backend_;
     std::atomic_bool newer_ = false, removed_ = false;
-    std::atomic_flag fatalReported_{};
     std::atomic_bool builderHeld_ = false;
     std::shared_ptr<Events> events_;
     std::unique_ptr<GuestRecording> graph_ = GuestRecording::open();
@@ -1595,6 +1594,7 @@ class GraphicsDevice {
         // lost its writes. A successful retirement with a failed dependency
         // is handled separately below, as are cancelled, unsubmitted signals.
         bool fatal = !work || work.status == MTLCommandBufferStatusError;
+        bool requestExit = fatal && dependencies_.halt();
         bool alreadyRemoved = removed_.exchange(true);
         if (!fatal && alreadyRemoved) {
             return;
@@ -1615,7 +1615,7 @@ class GraphicsDevice {
         // An event tied to an unsubmitted GPU fence can never signal. Interrupt
         // guest waits too, without publishing a successful fence or joining here.
         if (fatal) {
-            if (!fatalReported_.test_and_set()) {
+            if (requestExit) {
                 host_.requestExit(removed);
             }
             return;
@@ -14961,7 +14961,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     // Current allocations include other in-flight command buffers. Let those
     // retire under pressure before handing another large resource list to
     // Metal. A command over budget can reset the whole GPU without a callback.
-    bool withinWorkingSet(uint64_t frame, uint64_t heapBytes) {
+    bool canSubmit(uint64_t frame, uint64_t heapBytes) {
+        if (removed_) {
+            return false;
+        }
         auto budget = backend_.workingSet();
         if (!budget) {
             return true;
@@ -15046,9 +15049,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         encode.end();
         backend_.commitHeaps(encoder.heaps);
-        if (!withinWorkingSet(frame, encoder.heaps.bytes)) {
+        if (!canSubmit(frame, encoder.heaps.bytes)) {
             if (encoder.graph) {
-                graph_->abandoned(std::move(encoder.graph), piece->lists, "working set exceeded");
+                graph_->abandoned(std::move(encoder.graph), piece->lists,
+                                  "device removed before submission");
             }
             dependencies_.abandon(command);
             return {};

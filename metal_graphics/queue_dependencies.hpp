@@ -394,7 +394,7 @@ class QueueDependencies {
     void finishSegment(const std::shared_ptr<Segment>& segment, Encoded result);
     void releaseWork(std::unique_lock<std::mutex>& lock);
     void warmHeld();
-    void issue(const Step& step, bool first = true);
+    bool issue(const Step& step, bool first = true);
     bool test(const MemoryPoint& point) const;
     void wake();
     void advance();
@@ -407,6 +407,7 @@ class QueueDependencies {
     std::jthread worker_;
     bool closed_ = false;
     std::atomic_bool failed_ = false;
+    std::atomic_flag halted_{};
     void run();
     struct TimerGuard;
     void notifyTimer();
@@ -430,6 +431,11 @@ class QueueDependencies {
     void ordered(id<MTLCommandQueue> queue, std::function<bool()> action);
     void submit(id<MTLCommandBuffer> command, std::span<const MemoryPoint> waitAfter = {},
                 std::function<void()> prepare = {});
+    // Called on a Metal callback. Stop accepting work without taking the
+    // scheduler lock or starving CPU events of commands already committed.
+    bool halt() {
+        return !halted_.test_and_set();
+    }
     bool failed() const {
         return failed_.load();
     }
