@@ -7493,24 +7493,27 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return range;
         }
-        BufferSlice rasterBuffer(const ShaderWork& work, const shader::MetalProgram& program,
+        BufferSlice shaderBuffer(const ShaderWork& work, const shader::MetalProgram& program,
                                  unsigned i, std::array<uint32_t, 8>& range) {
             auto& ref = program.buffers[i];
             auto& b = work.bindings;
-            auto view = ref.attribute ? attributeBuffer(b, attribute(work, ref.slot))
-                                      : resolve(b, program, ref);
-            if (ref.vertex || ref.attribute) {
+            bool raster = work.kind != ShaderWork::dispatch;
+            auto view = !raster         ? resolveBuffer(b, program, ref)
+                        : ref.attribute ? attributeBuffer(b, attribute(work, ref.slot))
+                                        : resolve(b, program, ref);
+            if (raster && (ref.vertex || ref.attribute)) {
                 view.size = mappedPrefix(view);
             }
             auto src = shaderSlice(view);
             range = shaderRange(program, i, view, src);
-            if (device.flow_ && device.flow_->remaining && namedStage(work, device.flow_->dump)) {
+            if (raster && device.flow_ && device.flow_->remaining &&
+                namedStage(work, device.flow_->dump)) {
                 auto line = std::format(
                     "flow: bind b{} slot={} address={:#x} size={} offset={} stride={} fmt={:#x}\n",
                     i, ref.slot, view.address, view.size, src.offset, range[2], range[3]);
                 std::fputs(line.c_str(), stderr);
             }
-            if (ref.attribute) {
+            if (raster && ref.attribute) {
                 auto& a = attribute(work, ref.slot);
                 range[4] = a.instance;
                 range[5] = a.step;
@@ -7544,12 +7547,19 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 stageBuffer(enc, slot, indexedSamplers(b, program.samplerWords), 25);
             }
             if (program.bufferTable) {
-                return rasterBufferTable(enc, work, program, slot);
+                auto storage =
+                    compactViews(work, program, [&](const auto& group, MTLResourceUsage usage) {
+                        static constexpr MTLRenderStages stages[] = {
+                            MTLRenderStageVertex, MTLRenderStageFragment, MTLRenderStageMesh};
+                        rasterUse(enc, group, usage, stages[unsigned(slot)]);
+                    });
+                stageBuffer(enc, slot, storage.buffer, 24, storage.offset);
+                return;
             }
             std::array<std::array<uint32_t, 8>, 29> ranges{};
             unsigned i = 0;
             for (; i < program.buffers.size(); ++i) {
-                auto src = rasterBuffer(work, program, i, ranges.at(i));
+                auto src = shaderBuffer(work, program, i, ranges.at(i));
                 stageBuffer(enc, slot, src.buffer, i);
             }
             if (i) {
@@ -8342,17 +8352,17 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 from = item.bound;
             }
         }
+        static uint64_t workerClock(pthread_t submitter) {
+            // dispatch_apply can replay a child on the thread already timed by cpu_ms.
+            if (!submitter || pthread_equal(pthread_self(), submitter)) {
+                return 0;
+            }
+            return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+        }
         struct MeshChild {
             id<MTLRenderCommandEncoder> draw = nil;
             std::exception_ptr error;
             uint64_t workerNs = 0;
-            static uint64_t workerClock(pthread_t submitter) {
-                // dispatch_apply can replay a child on the thread already timed by cpu_ms.
-                if (!submitter || pthread_equal(pthread_self(), submitter)) {
-                    return 0;
-                }
-                return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
-            }
         };
         void replayChildren(id<MTLParallelRenderCommandEncoder> parent, const MeshPass& pending,
                             std::span<MeshChild> children) {
@@ -8377,14 +8387,14 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                                @autoreleasepool {
                                    auto& child = children[i];
                                    const auto count = pending.draws.size();
-                                   auto start = MeshChild::workerClock(submitter);
+                                   auto start = workerClock(submitter);
                                    try {
                                        replayRange(child.draw, pending, i * count / children.size(),
                                                    (i + 1) * count / children.size(), false);
                                    } catch (...) {
                                        child.error = std::current_exception();
                                    }
-                                   child.workerNs = MeshChild::workerClock(submitter) - start;
+                                   child.workerNs = workerClock(submitter) - start;
                                }
                            });
             for (size_t i = 0; i + 1 < children.size(); ++i) {
@@ -8608,31 +8618,42 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             size_t start, pitch, bytes;
             bool ready = false;
         };
+        uint64_t probeWorkerNs = 0, mipWorkerNs = 0;
+        // dispatch_apply is synchronous, but its workers are not charged to
+        // the submit thread. Measure only callbacks running on other threads.
+        static uint64_t runReaders(auto& batch, size_t count) {
+            if (count <= 1) {
+                batch.read();
+                return 0;
+            }
+            constexpr size_t limit = 6;
+            const bool timing = SubmissionTimes::stamp() != SubmissionTimes::Clock::time_point{};
+            auto submitter = timing ? pthread_self() : nullptr;
+            std::array<uint64_t, limit> costs{};
+            auto* times = costs.data();
+            dispatch_apply(std::min(count, limit),
+                           dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+                               auto start = workerClock(submitter);
+                               batch.read();
+                               times[i] = workerClock(submitter) - start;
+                           });
+            uint64_t sum = 0;
+            for (auto cpu : costs) {
+                sum += cpu;
+            }
+            return sum;
+        }
         struct PrepareMips {
             uint32_t format;
             std::span<const uint8_t> snapshot;
             std::span<PreparedMip> jobs;
             std::span<uint8_t> output;
             std::atomic_size_t next = 0;
-            static void read(void* ctx, size_t) {
-                auto& work = *static_cast<PrepareMips*>(ctx);
-                for (size_t n = work.next++; n < work.jobs.size(); n = work.next++) {
-                    auto& job = work.jobs[n];
-                    job.ready =
-                        detileHostTexture(job.addr, work.format, work.snapshot,
-                                          work.output.subspan(job.start, job.bytes), job.pitch);
-                }
-            }
-            void run() {
-                if (jobs.size() > 1 && output.size() >= (1u << 20)) {
-                    dispatch_apply_f(std::min<size_t>(6, jobs.size()),
-                                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), this,
-                                     read);
-                } else {
-                    read(this, 0);
-                }
-                if (!std::ranges::all_of(jobs, &PreparedMip::ready)) {
-                    throw shader::Error("swizzle outside texture");
+            void read() {
+                for (size_t n = next++; n < jobs.size(); n = next++) {
+                    auto& job = jobs[n];
+                    job.ready = detileHostTexture(job.addr, format, snapshot,
+                                                  output.subspan(job.start, job.bytes), job.pitch);
                 }
             }
         };
@@ -8721,7 +8742,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
             }
             auto* dst = direct ? mipScratch.data() : static_cast<uint8_t*>(buf.contents);
-            PrepareMips{data.resource.format, snapshot, batch, {dst, bytes}}.run();
+            PrepareMips mips{data.resource.format, snapshot, batch, {dst, bytes}};
+            mipWorkerNs += runReaders(mips, bytes >= (1u << 20) ? batch.size() : 1);
+            if (!std::ranges::all_of(batch, &PreparedMip::ready)) {
+                throw shader::Error("swizzle outside texture");
+            }
             for (const auto& job : batch) {
                 auto hostLevel = job.level - data.droppedLevels;
                 auto rows = uploadRows(data, job, dst + job.start);
@@ -9260,18 +9285,16 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::span<TextureJob> jobs;
             uint64_t serial;
             std::atomic_size_t next = 0;
-            static void prepare(void* ctx, size_t) {
-                auto& batch = *static_cast<TextureBatch*>(ctx);
+            void read() {
                 for (;;) {
-                    auto n = batch.next.fetch_add(1, std::memory_order_relaxed);
-                    if (n >= batch.jobs.size()) {
+                    auto n = next.fetch_add(1, std::memory_order_relaxed);
+                    if (n >= jobs.size()) {
                         return;
                     }
-                    auto& job = batch.jobs[n];
                     try {
-                        job.prepare(batch.serial);
+                        jobs[n].prepare(serial);
                     } catch (...) {
-                        job.error = true;
+                        jobs[n].error = true;
                     }
                 }
             }
@@ -9297,13 +9320,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return;
             }
             TextureBatch batch{jobs, serial};
-            if (jobs.size() > 1) {
-                dispatch_apply_f(std::min<size_t>(6, jobs.size()),
-                                 dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &batch,
-                                 TextureBatch::prepare);
-            } else {
-                TextureBatch::prepare(&batch, 0);
-            }
+            probeWorkerNs += runReaders(batch, jobs.size());
             for (auto& job : jobs) {
                 try {
                     syncApply(job);
@@ -12104,7 +12121,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         // A stage can name more views than Metal has buffer slots. Unlike the
         // heap at 29 these records have no header; range.x holds the offset.
-        BufferSlice compactViews(const shader::MetalProgram& program, const auto& resolveView,
+        BufferSlice compactViews(const ShaderWork& work, const shader::MetalProgram& program,
                                  const auto& declare) {
             if (program.buffers.size() > 64) {
                 throw shader::Error("view table limit");
@@ -12116,7 +12133,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::array<std::vector<__unsafe_unretained id<MTLResource>>, 2> resources;
             for (unsigned i = 0; i < program.buffers.size(); ++i) {
                 auto& entry = entries[i];
-                auto src = resolveView(i, entry.words);
+                auto src = shaderBuffer(work, program, i, entry.words);
                 entry.address = src.buffer.gpuAddress;
                 entry.padding = 0;
                 [indirectResources addObject:src.buffer];
@@ -12131,33 +12148,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
             }
             return storage;
-        }
-        void rasterBufferTable(auto& enc, const ShaderWork& work,
-                               const shader::MetalProgram& program, StageSlot stage) {
-            constexpr MTLRenderStages stages[] = {MTLRenderStageVertex, MTLRenderStageFragment,
-                                                  MTLRenderStageMesh};
-            auto storage = compactViews(
-                program,
-                [&](unsigned i, auto& range) { return rasterBuffer(work, program, i, range); },
-                [&](const auto& group, MTLResourceUsage usage) {
-                    rasterUse(enc, group, usage, stages[unsigned(stage)]);
-                });
-            stageBuffer(enc, stage, storage.buffer, 24, storage.offset);
-        }
-        void computeBufferTable(id<MTLComputeCommandEncoder> enc, const Bindings& bindings,
-                                const shader::MetalProgram& program) {
-            auto storage = compactViews(
-                program,
-                [&](unsigned i, auto& range) {
-                    auto view = resolveBuffer(bindings, program, program.buffers[i]);
-                    auto src = shaderSlice(view);
-                    range = shaderRange(program, i, view, src);
-                    return src;
-                },
-                [&](const auto& group, MTLResourceUsage usage) {
-                    heldCompute.declare(enc, group, usage);
-                });
-            [enc setBuffer:storage.buffer offset:storage.offset atIndex:24];
         }
         void computeResources(id<MTLComputeCommandEncoder> enc, const ShaderWork& work,
                               const shader::MetalProgram& program) {
@@ -12180,16 +12170,18 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 heldCompute.roots.reset();
             }
             if (program.bufferTable) {
-                return computeBufferTable(enc, bindings, program);
+                auto storage =
+                    compactViews(work, program, [&](const auto& group, MTLResourceUsage usage) {
+                        heldCompute.declare(enc, group, usage);
+                    });
+                [enc setBuffer:storage.buffer offset:storage.offset atIndex:24];
+                return;
             }
             std::array<std::array<uint32_t, 8>, 29> ranges{};
             unsigned i = 0;
-            for (auto& binding : program.buffers) {
-                auto view = resolveBuffer(bindings, program, binding);
-                auto src = shaderSlice(view);
-                ranges.at(i) = shaderRange(program, i, view, src);
+            for (; i < program.buffers.size(); ++i) {
+                auto src = shaderBuffer(work, program, i, ranges.at(i));
                 [enc setBuffer:src.buffer offset:0 atIndex:i];
-                ++i;
             }
             if (i) {
                 [enc setBytes:ranges.data() length:i * 32 atIndex:30];
@@ -14695,6 +14687,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto line = submitTimingLine(lists.size(), commands, nanoseconds(ready - start).count(),
                                          nanoseconds(end - ready).count(), encoder.heapTimes);
             line += encoder.profile.report();
+            line +=
+                std::format(" probe_workers_ms={:.3f} mip_workers_ms={:.3f}",
+                            double(encoder.probeWorkerNs) / 1e6, double(encoder.mipWorkerNs) / 1e6);
             line += std::format(" execute={} piece={} predicates={} destinations={} passes={}",
                                 piece.submission->serial, piece.ordinal, piece.comparisons,
                                 piece.destinations, piece.passes);
