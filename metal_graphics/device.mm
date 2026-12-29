@@ -6799,13 +6799,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return arg.address + binding.offset;
         }
         std::map<uint64_t, ViewRecord> mirroredRecords{};
+        // Acquire once after the queue waits. Every root, heap and copy in this
+        // segment uses that address space; a later segment takes a fresh lease.
+        std::shared_ptr<const MappingSnapshot> poolMaps{};
         // A command already pins every mapped physical run. Reuse its last
         // descriptor run, never the contents: guest ring slots can be rewritten.
         const Host::GpuMapping* descriptorRun = nullptr;
         const Host::GpuMapping* descriptorMapping(uint64_t at, size_t bytes) {
-            if (!poolMaps) {
-                return nullptr;
-            }
             auto& run = descriptorRun;
             if (!run || at - run->address >= run->size) {
                 run = poolMaps->find(at);
@@ -6856,35 +6856,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return view;
         }
         using PoolRange = Host::GpuMapping;
-        std::map<uint64_t, PoolRange> poolLookups{};
-        uint64_t mappingGeneration = 0;
-        const PoolRange* cachedPool(uint64_t at) const {
-            auto after = poolLookups.upper_bound(at);
-            if (after == poolLookups.begin()) {
-                return nullptr;
-            }
-            auto& current = std::prev(after)->second;
-            return at - current.address < current.size ? &current : nullptr;
-        }
-        // A root descriptor needs the suffix of one mapping, not a walk of
-        // every pool. Cache the aligned lookup across other views on that run.
-        const PoolRange* mappingAt(uint64_t at) {
-            if (poolMaps && poolMaps->generation == mappingGeneration) {
-                return poolMaps->find(at);
-            }
-            if (auto* hit = cachedPool(at)) {
-                return hit;
-            }
-            if (!mappingGeneration) {
-                mappingGeneration = device.host_.gpuMappingGeneration();
-            }
-            auto base = at & ~(guestPage - 1);
-            auto mapping = device.host_.gpuMappingAt(base);
-            if (!mapping || at - base >= mapping->size) {
-                return nullptr;
-            }
-            return &poolLookups.insert_or_assign(base, std::move(*mapping)).first->second;
-        }
         // The size of one physical run. Only untracked host regions and
         // ordinary Metal buffers are bounded by that run alone.
         uint64_t hostExtent(uint64_t address) {
@@ -6914,7 +6885,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             limit -= address % guestPage;
             if (constant) {
                 limit = std::min<uint64_t>(limit, 65536);
-            } else if (auto* mapping = mappingAt(address)) {
+            } else if (auto* mapping = poolMaps->find(address)) {
                 auto linear = mapping->size - (address - mapping->address);
                 limit = std::min(limit, std::max(linear, spanLimit - address % guestPage));
             }
@@ -7017,10 +6988,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (auto hit = poolWraps.find({at, bytes}); hit != poolWraps.end()) {
                 return hit->second;
             }
-            MetalBackend::Buffer buffer;
-            if (poolMaps && poolMaps->generation == mappingGeneration) {
-                buffer = poolMaps->registration(device.backend_, at, bytes, owner);
-            }
+            auto buffer = poolMaps->registration(device.backend_, at, bytes, owner);
             if (!buffer) {
                 buffer = device.backend_.wrap(source, bytes, owner, allowSuffix);
             }
@@ -7178,10 +7146,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             auto& span = poolSpans[{start, size}];
             if (!span) {
-                poolSnapshot();
                 auto gather = [&] { return spanPieces(start, start + size); };
                 static const bool reuse = !std::getenv("BAREMETAL_NO_STITCH_CACHE");
-                if (reuse && poolMaps->generation == mappingGeneration) {
+                if (reuse) {
                     span = poolMaps->stitch(device.backend_, start, size, gather);
                 } else if (auto pieces = gather(); !pieces.empty()) {
                     span.allocation = device.backend_.stitch(size, pieces);
@@ -7190,7 +7157,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return span.slice(offset);
         }
         std::vector<MetalBackend::Piece> spanPieces(uint64_t first, uint64_t end) {
-            const auto& maps = poolSnapshot();
+            const auto& maps = poolMaps->ranges;
             auto it = std::ranges::upper_bound(maps, first, {}, &PoolRange::address);
             if (it == maps.begin()) {
                 return {};
@@ -7211,17 +7178,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return pieces;
         }
         BufferSlice resolvePool(uint64_t address, uint64_t length) {
-            if (auto* hit = cachedPool(address);
-                hit && length <= hit->size - (address - hit->address)) {
-                return linearPool(*hit, address, length);
-            }
-            if (!mappingGeneration) {
-                mappingGeneration = device.host_.gpuMappingGeneration();
-            }
             auto base = address & ~(guestPage - 1);
             auto bytes = (address - base + length + guestPage - 1) & ~(guestPage - 1);
-            // A known-size view gives no bound for an unbounded root SRV.
-            // Keep it out of the suffix cache, even when it starts at the same VA.
             if (bytes > device.metal_.maxBufferLength || bytes > UINT64_MAX - base) {
                 return {};
             }
@@ -7229,9 +7187,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (it != poolSpans.end() && it->second) {
                 return it->second.slice(address - base);
             }
-            auto backing = poolMaps && poolMaps->generation == mappingGeneration
-                               ? poolMaps->linearBacking(base, bytes)
-                               : device.host_.gpuBacking(base, bytes);
+            auto backing = poolMaps->linearBacking(base, bytes);
             if (!backing) {
                 return {};
             }
@@ -7252,7 +7208,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (auto buffer = device.findBuffer(address, length)) {
                 return {buffer, address - reinterpret_cast<uint64_t>(buffer.contents)};
             }
-            if (mappingAt(address)) {
+            if (poolMaps->find(address)) {
                 return stitchedPool(address, length);
             }
             return hostAlias(address, length);
@@ -7282,20 +7238,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!view.address || !view.size || view.address > UINT64_MAX - view.size) {
                 return 0;
             }
-            auto* mapping = mappingAt(view.address);
+            auto* mapping = poolMaps->find(view.address);
             if (!mapping) {
                 return uint32_t(std::min<uint64_t>(view.size, hostExtent(view.address)));
             }
-            auto covered = mapping->size - (view.address - mapping->address);
-            if (covered >= view.size) {
-                return view.size;
-            }
-            poolSnapshot();
-            // Look up the range in this snapshot: the initial lookup may
-            // have used a suffix retained by command preparation.
-            if (auto* first = poolMaps->find(view.address)) {
-                covered = poolMaps->coveredUntil(*first) - view.address;
-            }
+            auto covered = poolMaps->coveredUntil(*mapping) - view.address;
             return uint32_t(std::min<uint64_t>(covered, view.size));
         }
         BufferSlice indexSpan(BufferView view) {
@@ -8833,7 +8780,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         };
         id<MTLBuffer> detileScratch = nil;
         PoolSource detileSource(uint64_t at, size_t size) {
-            auto& pool = poolSnapshot();
+            auto& pool = poolMaps->ranges;
             auto it = std::ranges::upper_bound(pool, at, {}, &Host::GpuMapping::address);
             if (it == pool.begin()) {
                 return {};
@@ -9550,29 +9497,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             [blit copyFromTexture:source toTexture:data.texture];
             return data.texture;
         }
-        std::shared_ptr<const MappingSnapshot> poolMaps{};
-        const MappingList& poolSnapshot() {
-            if (!poolMaps) {
-                poolMaps = device.mappingList();
-                if (!mappingGeneration) {
-                    mappingGeneration = poolMaps->generation;
-                }
-            }
-            return poolMaps->ranges;
-        }
-        // A segment starts after its queue waits. All passes in that segment
-        // must resolve the same physical pages, even if another thread starts
-        // mapping pages for a later submission while we encode this one.
-        // A compare or queue wait starts another segment with a fresh map.
-        void beginMappings() {
-            poolMaps = device.mappingList();
-            if (mappingGeneration != poolMaps->generation) {
-                poolLookups.clear();
-            }
-            mappingGeneration = poolMaps->generation;
-        }
         bool poolMapped(uint64_t at, uint64_t length) {
-            auto& pool = poolSnapshot();
+            auto& pool = poolMaps->ranges;
             auto pos = std::ranges::upper_bound(pool, at, {}, &Host::GpuMapping::address);
             if (pos != pool.end() && pos->address - at < length) {
                 return true;
@@ -9598,7 +9524,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto& index = device.textureOwners_;
             std::scoped_lock guard(device.textureOwnerLock_);
             auto& data = obj->data();
-            if (auto owner = previousOwner(data, origin, bytes, poolSnapshot())) {
+            if (auto owner = previousOwner(data, origin, bytes, poolMaps->ranges)) {
                 return owner;
             }
             if (serial > device.lastOwnerSweep_ + 512) {
@@ -9622,7 +9548,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     ++it;
                     continue;
                 }
-                if (poolOrigin(poolSnapshot(), other.address, bytes) != origin) {
+                if (poolOrigin(poolMaps->ranges, other.address, bytes) != origin) {
                     it = index.erase(it);
                     continue;
                 }
@@ -9657,7 +9583,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             TextureAlias alias{obj, layout.size};
             alias.modified(data.address);
             alias.ownerCursor = alias.guestCursor;
-            auto origin = poolOrigin(poolSnapshot(), data.address, layout.size);
+            auto origin = poolOrigin(poolMaps->ranges, data.address, layout.size);
             alias.owner = canonicalTexture(obj, origin, alias);
             textureAliases.emplace(obj, alias);
             return alias.owner;
@@ -10578,7 +10504,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         void buildGlobalTable() {
             CpuProfile::Scope timed(profile, CpuProfile::global);
-            poolSnapshot();
             retainTable(globalTable);
             std::shared_ptr<const AddressSpace> space;
             {
@@ -11098,7 +11023,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // their own backing. The shader still sees the original view bounds.
         void bindRuns(HeapMirror& mirror, BufferEntry* entries, std::span<HeapBinding> batch,
                       BindingDirectory* directory) {
-            const auto& maps = poolSnapshot();
+            const auto& maps = poolMaps->ranges;
             auto mapping = maps.begin();
             while (!batch.empty()) {
                 auto base = batch.front().first(guestPage);
@@ -11149,7 +11074,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
         }
         uint64_t uploadAddress(HeapMirror& mirror, uint64_t base, size_t size) {
-            const auto& maps = poolSnapshot();
+            const auto& maps = poolMaps->ranges;
             auto end = base + size;
             auto after = std::ranges::lower_bound(maps, end, {}, &PoolRange::address);
             if (after != maps.begin()) {
@@ -11241,7 +11166,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             ++heapTimes.tables;
         }
         void validateRegions(HeapMirror& mirror, BindingDirectory& plan) {
-            poolSnapshot();
             bool lostRegion = false;
             for (size_t i = 0; i < plan.regions.size(); ++i) {
                 auto& region = plan.regions[i];
@@ -14640,73 +14564,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         return ok || std::holds_alternative<ShaderWork>(op);
     }
-    // Preparation caches CPU lookups only. Registering even a single byte with
-    // Metal here can pin a whole pool while its segment is waiting. A table
-    // or a mapping can still change before the head of the queue is released.
-    struct HeldPreparation {
-        uint64_t generation, resources;
-        decltype(Encoder::poolLookups) lookups;
-        bool current(GraphicsDevice& device) const {
-            return device.host_.gpuMappingGeneration() == generation &&
-                   device.twinGeneration_.load() == resources;
-        }
-        void take(Encoder& encoder) {
-            if (current(encoder.device)) {
-                encoder.mappingGeneration = generation;
-                encoder.poolLookups = std::move(lookups);
-            }
-        }
-        struct Scan {
-            Encoder& encoder;
-            std::set<uint64_t> pages{}, tables{};
-            bool locks = false;
-            void address(uint64_t at) {
-                if (!at || !pages.insert(at >> 12).second) {
-                    return;
-                }
-                encoder.mappingAt(at);
-            }
-            void table(const Payload& heap, uint64_t at) {
-                auto delta = at - heap.address;
-                if (delta % 32 || delta / 32 >= heap.descriptors.count ||
-                    !tables.insert(at).second) {
-                    return;
-                }
-                for (auto& [slot, view] :
-                     encoder.device.snapshotHeap(heap, uint32_t(delta / 32), 16)) {
-                    if (view.kind == DescriptorViews::constant) {
-                        address(view.bufferView(0, 0, 0).address);
-                    }
-                }
-            }
-            void shader(const ShaderWork& work) {
-                auto& bindings = work.bindings;
-                auto& heap = bindings.heaps[0];
-                auto& stage = *bindings.stage;
-                for (auto& arg : stage.args) {
-                    if (arg.table && heap) {
-                        table(heap->data(), arg.address);
-                    } else if (!arg.table) {
-                        address(arg.address);
-                    }
-                }
-                for (auto& vertex : bindings.raster->vertex) {
-                    address(vertex.address);
-                }
-                address(bindings.raster->index.address);
-                if (work.pipeline && work.pipeline->data().program) {
-                    lookupLocks(*work.pipeline->data().program);
-                }
-            }
-            void lookupLocks(const Pipeline& pipeline) {
-                for (auto& stage : pipeline.shaders) {
-                    if (!locks && stage && stage->nativeInMemory()) {
-                        locks = stage->native()->atomicLocks;
-                    }
-                }
-            }
-        };
-    };
     struct ListPiece {
         std::shared_ptr<SubmissionResources> submission;
         size_t ordinal = 0, comparisons = 0, destinations = 0;
@@ -14720,57 +14577,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             auto& data = obj->data();
             return (data.address ?: uintptr_t(data.buffer.contents) + data.bufferOffset) + offset;
-        }
-        std::optional<HeldPreparation> prepared;
-        void warmOp(HeldPreparation::Scan& scan, const Operation& op) const {
-            if (auto* work = std::get_if<ShaderWork>(&op)) {
-                scan.shader(*work);
-                auto& records = work->records;
-                if (records.args) {
-                    scan.address(address(records.args, records.offset));
-                }
-                if (records.counter) {
-                    scan.address(address(records.counter, records.countOffset));
-                }
-            } else if (auto* fill = std::get_if<BufferFill>(&op)) {
-                scan.address(address(fill->dest, fill->offset));
-            } else if (auto* copy = std::get_if<BufferCopy>(&op)) {
-                scan.address(address(copy->source, copy->from));
-                scan.address(address(copy->dest, copy->to));
-            } else if (auto* raw = std::get_if<MemoryCopy>(&op)) {
-                scan.address(raw->source);
-                scan.address(raw->dest);
-            } else if (auto* transfer = std::get_if<TextureCopy>(&op)) {
-                auto& buffer = transfer->source.buffer ? transfer->source : transfer->dest;
-                if (buffer.buffer) {
-                    scan.address(address(buffer.resource, buffer.footprint.offset));
-                }
-            }
-        }
-        bool warm(GraphicsDevice& device) {
-            if (prepared && prepared->current(device)) {
-                return false;
-            }
-            auto& cache = prepared.emplace();
-            cache.generation = device.host_.gpuMappingGeneration();
-            cache.resources = device.twinGeneration_.load();
-            Encoder scratch{
-                .device = device, .command = nil, .order = EncoderOrder(nil), .serial = 0};
-            HeldPreparation::Scan scan{scratch};
-            try {
-                for (auto& list : lists) {
-                    for (auto& op : list.operations()) {
-                        warmOp(scan, op);
-                    }
-                }
-                if (scan.locks) {
-                    device.atomicLocks();
-                }
-            } catch (const shader::Error&) {
-                // A failed warm-up never refuses a draw. Recheck at first use.
-            }
-            cache.lookups = std::move(scratch.poolLookups);
-            return true;
         }
         void note(const Operation& op) {
             if (auto* value = std::get_if<MemoryPoint>(&op)) {
@@ -14959,6 +14765,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             Encoder scratch{
                 .device = *this, .command = nil, .order = EncoderOrder(nil), .serial = 0};
             SubmissionResources local;
+            scratch.poolMaps = mappingList();
             NamedImages audit(local);
             audit.verify = &slots;
             audit.prepare(scratch, lists);
@@ -15034,13 +14841,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             encoder.graph = graph_->begin(frame, queue);
         }
         encoder.submitResources = piece->submission.get();
-        if (piece->prepared) {
-            piece->prepared->take(encoder);
-        }
         try {
             // Look up live table records only after all CPU waits have passed.
             // No operation after the next predicate can enter this scan.
-            encoder.beginMappings();
+            encoder.poolMaps = mappingList();
             encoder.profile.begin(timing.cpu);
             NamedImages(*piece->submission).prepare(encoder, piece->lists);
             encoder.profile.enter(CpuProfile::other);
@@ -15101,7 +14905,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             segment.waits = std::move(piece.waits);
             segment.writes = std::move(piece.writes);
             auto retained = std::make_shared<ListPiece>(std::move(piece));
-            segment.warm = [this, retained] { return retained->warm(*this); };
             segment.encode = [this, owner, retained, frame](WaitPoints points) {
                 return encodePiece(ensureQueue(owner.get()), retained, frame, points);
             };

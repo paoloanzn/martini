@@ -2571,27 +2571,6 @@ void QueueDependencies::schedule(SubmitJobs& jobs, id<MTLCommandQueue> queue,
     }
     drainSegments(false);
 }
-void QueueDependencies::warmHeld() {
-    std::vector<std::shared_ptr<Segment>> held;
-    {
-        std::scoped_lock guard(lock_);
-        for (auto& queue : held_) {
-            for (auto& step : queue.work) {
-                if (step.segment && step.segment->warm) {
-                    held.push_back(step.segment);
-                }
-            }
-        }
-    }
-    unsigned prepared = 0;
-    for (auto& segment : held) {
-        if (segment->warm() && ++prepared == 8) {
-            std::scoped_lock guard(lock_);
-            lower_->wanted = true;
-            break;
-        }
-    }
-}
 void QueueDependencies::finishSegment(const std::shared_ptr<Segment>& segment, Encoded result) {
     auto it = std::ranges::find_if(held_, [&](const Held& queue) {
         return !queue.work.empty() && queue.work.front().segment == segment;
@@ -2682,7 +2661,6 @@ void QueueDependencies::drainSegments(bool posted) {
             }
         }
         if (!segment) {
-            warmHeld();
             return;
         }
         check.clear();

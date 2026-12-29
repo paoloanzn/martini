@@ -313,7 +313,6 @@ class QueueDependencies {
         std::vector<MemoryPoint> waits;
         std::vector<WriteRange> writes;
         std::function<Encoded(std::span<const MetalFence::Point>)> encode;
-        std::function<bool()> warm{};
         Points points{};
         // A GPU event cannot protect descriptor and index reads made by
         // the CPU while encoding the consumer.
@@ -393,7 +392,6 @@ class QueueDependencies {
     void drainSegments(bool posted);
     void finishSegment(const std::shared_ptr<Segment>& segment, Encoded result);
     void releaseWork(std::unique_lock<std::mutex>& lock);
-    void warmHeld();
     bool issue(const Step& step, bool first = true);
     bool test(const MemoryPoint& point) const;
     void wake();
