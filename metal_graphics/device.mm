@@ -5726,34 +5726,42 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 recency.pop_back();
             }
         }
-        // A mapping generation changes for unrelated streaming allocations.
-        // Preserve only fully aliased registrations whose entire physical
-        // backing and owner still match. No sparse zero pages enter joined.
-        void inheritRegistrations(const MappingSnapshot& previous) {
-            std::unique_lock guard(previous.lock, std::try_to_lock);
-            if (!guard) {
-                return;
+        // A VM edit replaces address translations, not the physical registrations.
+        // Move the lookup indices as a unit. Old commands own their buffers; a
+        // reader of a retired snapshot can still populate its own empty index.
+        void takeRegistrations(const MappingSnapshot& previous) {
+            {
+                std::unique_lock guard(previous.lock, std::try_to_lock);
+                if (!guard) {
+                    return;
+                }
+                windows.swap(previous.windows);
+                recency.swap(previous.recency);
+                joined.swap(previous.joined);
+                previous.bytes = previous.joinedBytes = 0;
             }
-            // The mapping's lifetime, not a global page counter, bounds a
-            // no-copy view. Reject stale aliases, including pointer reuse.
-            windows.reserve(previous.windows.size());
-            for (const auto& [first, entry] : previous.windows) {
+            // No range can survive on an address alone. Require the complete
+            // clipped window and the same allocation, even on pointer reuse.
+            std::erase_if(windows, [&](const auto& pair) {
+                const auto& [first, entry] = pair;
                 auto length = entry.buffer->length;
                 auto* run = physicalRange(first, length);
-                if (run && run->clip(first) == std::pair{first, first + length} &&
-                    !entry.owner.owner_before(*run->owner) &&
-                    !run->owner->owner_before(entry.owner)) {
-                    windows.emplace(first, entry);
-                    bytes += length;
+                if (!run || run->clip(first) != std::pair{first, first + length} ||
+                    entry.owner.owner_before(*run->owner) ||
+                    run->owner->owner_before(entry.owner)) {
+                    return true;
                 }
-            }
-            for (const auto& region : previous.recency) {
-                if (previous.sameBacking(*this, region.start, region.buffer->length)) {
-                    recency.push_back(region);
-                    joined.emplace(region.start, std::prev(recency.end()));
-                    joinedBytes += region.buffer->length;
+                bytes += length;
+                return false;
+            });
+            recency.remove_if([&](const Region& region) {
+                if (!previous.sameBacking(*this, region.start, region.buffer->length)) {
+                    joined.erase(region.start);
+                    return true;
                 }
-            }
+                joinedBytes += region.buffer->length;
+                return false;
+            });
         }
         PoolSpan stitch(MetalBackend& backend, uint64_t start, size_t size,
                         const auto& gather) const {
@@ -5840,7 +5848,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto updated = std::make_shared<MappingSnapshot>(generation, host_.gpuMappings());
             updated->planPools();
             if (mappings_) {
-                updated->inheritRegistrations(*mappings_);
+                updated->takeRegistrations(*mappings_);
             }
             oldSpace = std::move(currentSpace_);
             retired = std::exchange(mappings_, std::move(updated));
