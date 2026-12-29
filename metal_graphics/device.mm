@@ -15774,8 +15774,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         presenter_ = std::move(presenter);
     }
     void inputBoundary(bool start) {
+        auto frame = frame_.load();
+        if (start && graph_) {
+            graph_->routeStarted(frame);
+        }
         if (events_) {
-            events_->push({start ? Event::routeStart : Event::routeEnd, frame_.load(), now()});
+            events_->push({start ? Event::routeStart : Event::routeEnd, frame, now()});
         }
     }
     void setTelemetry(std::shared_ptr<Events> events) {

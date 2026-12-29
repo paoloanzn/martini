@@ -30,13 +30,13 @@ namespace martini::xbox {
 // Snapshot on the submitter. No guest reads, descriptor lookups, texture creation,
 // encoder breaks, command-buffer waits or retained recordings on behalf of the graph.
 class GuestRecording {
-    // A compute pass can walk several descriptor tables. Limit a single pass
-    // separately from the whole capture without cutting off wide binding lists.
-    static constexpr size_t passLimit = 32768, accessLimit = 262144, perPass = 1024;
-    // The submitter charges every operation and binding to the capture before
-    // enqueue. The writer may be waiting on the first image until the whole
-    // frame has arrived, so the queue must accept that same budget.
-    uint64_t first_ = 0, count_ = 0;
+    std::atomic_uint64_t first_ = 0;
+    uint64_t count_ = 0;
+    bool onRoute_ = false;
+    bool selected(uint64_t frame) const noexcept {
+        auto first = first_.load();
+        return frame >= first && frame - first < count_;
+    }
     std::atomic_uint64_t dropped_ = 0;
     std::atomic_bool stopped_ = false, outputFailed_ = false;
     // Reserve up to one present per selected frame even when graph bookkeeping
@@ -53,16 +53,13 @@ class GuestRecording {
     using Weak = std::weak_ptr<GraphicsObject>;
     std::map<Weak, uint64_t, std::owner_less<Weak>> guest_;
     uint64_t nextID_ = 0;
-    size_t passes_ = 0, accesses_ = 0;
+    uint64_t guestFrame_ = 0;
     uint64_t identity(id object) {
         if (!object) {
             return 0;
         }
         if (NSNumber* number = [metal_ objectForKey:object]) {
             return number.unsignedLongLongValue;
-        }
-        if (nextID_ >= 131072) {
-            throw std::length_error("guest graph identity limit");
         }
         [metal_ setObject:@(++nextID_) forKey:object];
         return nextID_;
@@ -73,9 +70,6 @@ class GuestRecording {
         }
         auto [it, added] = guest_.try_emplace(object, 0);
         if (added) {
-            if (guest_.size() > 16384) {
-                throw std::length_error("guest graph object limit");
-            }
             it->second = ++nextID_;
         }
         return it->second;
@@ -467,21 +461,7 @@ class GuestRecording {
                 }
             }
         }
-        bool room(Pass& pass) {
-            if (pass.uses.size() >= perPass || owner.accesses_ >= accessLimit) {
-                pass.truncated = true;
-                // Attachments, explicit copies and indirect inputs are stored before
-                // optional shader bindings. Losing bindings is local to this pass.
-                if (pass.uses.size() < perPass) {
-                    owner.stopped_ = true;
-                }
-                ++owner.dropped_;
-                return false;
-            }
-            return true;
-        }
         Access& use(Pass& pass, const char* mode, const char* evidence, const Object& obj = {}) {
-            ++owner.accesses_;
             auto& a = pass.uses.emplace_back();
             a.mode = mode;
             a.evidence = evidence;
@@ -703,7 +683,7 @@ class GuestRecording {
                 }
             }
             const char* mode = why ? "binding" : "read";
-            for (size_t i = 0; i < planes.size() && room(pass); ++i) {
+            for (size_t i = 0; i < planes.size(); ++i) {
                 auto& a = use(pass, mode, "selected presentation plane");
                 a.texture(owner, planes[i]);
                 a.number("slot", i);
@@ -713,15 +693,12 @@ class GuestRecording {
         void start() noexcept {
             current = nullptr;
             ++attempted;
-            if (!reservedPresent && (owner.stopped_ || owner.passes_ >= passLimit ||
-                                     owner.accesses_ + 12 > accessLimit)) {
-                owner.stopped_ = true;
+            if (!reservedPresent && owner.stopped_) {
                 ++owner.dropped_;
                 return;
             }
             try {
                 current = &passes.emplace_back();
-                ++owner.passes_;
                 current->ts = now();
             } catch (...) {
                 owner.stopped_ = true;
@@ -997,28 +974,26 @@ class GuestRecording {
                     ++pass.missingImages;
                     return;
                 }
-                if (room(pass)) {
-                    auto& a = use(pass, "binding", "resolved shader texture");
-                    a.texture(owner, tex);
-                    a.tag("stage", pass.imageStage(fragment));
-                    if (pass.walks) {
-                        a.number("walk", pass.walks);
-                    }
-                    a.number("sampled", ref.sampled);
-                    a.number("slot", index);
-                    a.number("origin_slot", ref.origin.slot);
-                    a.number("origin_offset", ref.origin.offset);
-                    a.number("heap", ref.origin.heap);
-                    a.number("writable", ref.writable);
-                    a.number("atomic", ref.atomic);
-                    a.number("comparison", ref.comparison);
+                auto& a = use(pass, "binding", "resolved shader texture");
+                a.texture(owner, tex);
+                a.tag("stage", pass.imageStage(fragment));
+                if (pass.walks) {
+                    a.number("walk", pass.walks);
                 }
+                a.number("sampled", ref.sampled);
+                a.number("slot", index);
+                a.number("origin_slot", ref.origin.slot);
+                a.number("origin_offset", ref.origin.offset);
+                a.number("heap", ref.origin.heap);
+                a.number("writable", ref.writable);
+                a.number("atomic", ref.atomic);
+                a.number("comparison", ref.comparison);
             });
         }
         void shaderBuffer(const auto& slice, uint64_t length, const shader::MetalProgram& program,
                           unsigned index) noexcept {
             observe([&](Pass& pass) {
-                if (length && slice.buffer && room(pass)) {
+                if (length && slice.buffer) {
                     auto& a = use(pass, "binding", "resolved shader buffer");
                     a.bytes(owner, slice, length);
                     a.tag("stage", pass.raster ? rasterStage : "compute");
@@ -1039,12 +1014,29 @@ class GuestRecording {
         }
     };
 
+    // Input can arrive mid-frame. Select the next complete frame and publish
+    // its number before the writer emits the capture header.
+    void routeStarted(uint64_t frame) {
+        if (onRoute_ && frame <= UINT64_MAX - count_) {
+            std::scoped_lock guard(lock_);
+            if (first_ == UINT64_MAX) {
+                first_ = frame + 1;
+                changed_->notify_all();
+            }
+        }
+    }
     using Pending = std::unique_ptr<Batch>;
     Pending begin(uint64_t frame, id<MTLCommandQueue> queue, bool reserve = false) noexcept {
-        if (frame < first_ || frame - first_ >= count_ || (reserve ? outputFailed_ : stopped_)) {
+        if (!selected(frame) || (reserve ? outputFailed_ : stopped_)) {
             return {};
         }
         try {
+            // Preserve IDs for live resources across frames, without retaining every
+            // expired guest control block for the duration of a long capture.
+            if (guestFrame_ != frame) {
+                std::erase_if(guest_, [](const auto& entry) { return entry.first.expired(); });
+                guestFrame_ = frame;
+            }
             return std::make_unique<Batch>(*this, frame, queue);
         } catch (...) {
             ++dropped_;
@@ -1107,7 +1099,7 @@ class GuestRecording {
         enqueue(std::move(batch));
     }
     bool wantsFrame(uint64_t frame) const noexcept {
-        return composites_ && frame >= first_ && frame - first_ < count_ && !outputFailed_ &&
+        return composites_ && selected(frame) && !outputFailed_ &&
                (!stopped_ || reservedPresents_ < count_);
     }
     void present(uint64_t frame, uint64_t number, id<MTLCommandBuffer> command, const auto& planes,
@@ -1150,8 +1142,16 @@ class GuestRecording {
             return;
         }
         try {
-            std::scoped_lock guard(lock_);
-            if (closing_ || (!batch->reservedPresent && pending_.size() >= 256)) {
+            std::unique_lock guard(lock_);
+            // A slow JSON writer can catch up on retired work. Never wait for GPU
+            // retirement here: the caller hasn't committed this command yet.
+            constexpr size_t backlog = 256;
+            while (!closing_ && !outputFailed_ && !batch->reservedPresent &&
+                   pending_.size() >= backlog && pending_.front()->receipt->ready.load()) {
+                changed_->wait_for(guard, std::chrono::milliseconds(25));
+            }
+            if (closing_ || outputFailed_ ||
+                (!batch->reservedPresent && pending_.size() >= backlog)) {
                 stopped_ = true;
                 dropped_ += n;
                 return;
@@ -1176,6 +1176,7 @@ class GuestRecording {
         }
         auto batch = std::move(pending_.front());
         pending_.pop_front();
+        changed_->notify_all();
         return batch;
     }
     struct Output {
@@ -1370,7 +1371,9 @@ class GuestRecording {
                 writePipeline(pass);
             }
             for (const auto& a : pass.uses) {
-                access(a, complete, a.target >= 0 ? images.after[a.target] : nil);
+                @autoreleasepool {
+                    access(a, complete, a.target >= 0 ? images.after[a.target] : nil);
+                }
             }
         }
         void flush() const {
@@ -1381,6 +1384,10 @@ class GuestRecording {
     };
     void writeFile(FILE* file) {
         Output out{file};
+        if (onRoute_) {
+            std::unique_lock guard(lock_);
+            changed_->wait(guard, [&] { return closing_ || first_ != UINT64_MAX; });
+        }
         out.write(@{
             @"event" : @"capture",
             @"capture" : NSUUID.UUID.UUIDString,
@@ -1389,7 +1396,7 @@ class GuestRecording {
                                                   : @"off",
             @"pid" : @(getpid()),
             @"source" : @"Martini guest",
-            @"first_frame" : @(first_),
+            @"first_frame" : @(first_.load()),
             @"frame_count" : @(count_),
             @"clock" : @"CLOCK_UPTIME_RAW",
             @"cpu_clock" : @"CLOCK_THREAD_CPUTIME_ID"
@@ -1457,17 +1464,19 @@ class GuestRecording {
         std::string_view range(selection ?: "");
         auto comma = range.find(',');
         uint64_t first = 0, count = 1;
-        if (*path != '/' || !number(range.substr(0, comma), first) ||
+        bool route = range.substr(0, comma) == "route";
+        if (*path != '/' || (!route && !number(range.substr(0, comma), first)) ||
             (comma != range.npos && !number(range.substr(comma + 1), count)) || !count ||
             count > 120 || first > UINT64_MAX - (count - 1)) {
-            std::fputs(
-                "Martini guest graph: expected absolute file and FIRST[,COUNT] (1..120 frames)\n",
-                stderr);
+            std::fputs("Martini guest graph: expected absolute file and FIRST[,COUNT] or "
+                       "route[,COUNT] (1..120 frames)\n",
+                       stderr);
             return {};
         }
         try {
             auto graph = std::make_unique<GuestRecording>();
-            graph->first_ = first;
+            graph->onRoute_ = route;
+            graph->first_ = route ? UINT64_MAX : first;
             graph->count_ = count;
             auto env = std::getenv("MARTINI_FRAME_GRAPH_IMAGES");
             std::string_view mode(env ?: "");
