@@ -407,6 +407,7 @@ int launchGuest(const fs::path& pe, const fs::path& path, const fs::path& units,
     if (!title.empty() || std::getenv("MARTINI_AOT")) {
         xbox::prepareGraphics(host);
     }
+    GuestThread guest(events.get());
     return runTimed(host, entry, callbacks, diagnostic, startup, display, seconds);
 }
 class WindowInput {

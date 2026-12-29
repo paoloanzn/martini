@@ -78,13 +78,14 @@ id<MTLRenderPipelineState> makePipeline(Events* events, id<MTLDevice> device) {
     return state;
 }
 void encode(id<MTLCommandBuffer> commands, id<MTLRenderPipelineState> pipeline,
-            id<MTLTexture> texture, id<MTLBuffer> data) {
+            id<MTLTexture> texture, id<MTLBuffer> data, StageSamples* samples) {
     auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
     auto* color = pass.colorAttachments[0];
     color.texture = texture;
     color.loadAction = MTLLoadActionDontCare;
     color.storeAction = MTLStoreActionStore;
-    auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    auto encoder =
+        [commands renderCommandEncoderWithDescriptor:samples ? samples->render(pass) : pass];
     require(encoder != nil, "no render encoder");
     [encoder setRenderPipelineState:pipeline];
     [encoder setFragmentBuffer:data offset:0 atIndex:0];
@@ -219,13 +220,15 @@ struct Renderer {
         }
         upload.end();
         Interval encoding(events.get(), Stage::encoding, frame);
-        encode(commands, pipeline, drawable ? drawable.texture : texture, data);
+        auto stages = StageSamples::make(events.get(), device);
+        encoding.link(1);
+        encode(commands, pipeline, drawable ? drawable.texture : texture, data, stages.get());
         if (readback && frame == options.frames) {
             copyPixels(commands, texture, readback);
         }
         encoding.end();
         if (events) {
-            trackCompletion(events, commands, drawable, frame, flight.callbacks);
+            trackCompletion(events, commands, drawable, frame, flight.callbacks, 1, true, stages);
         }
         if (drawable) {
             Interval present(events.get(), Stage::presentation, frame);

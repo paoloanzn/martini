@@ -299,7 +299,8 @@ struct Report {
             finish(item);
         } else if ([kind isEqual:@"route_start"] || [kind isEqual:@"route_end"]) {
             route([kind isEqual:@"route_start"], stamp);
-        } else if (![kind isEqual:@"device"]) {
+        } else if (![kind isEqual:@"device"] && ![kind isEqual:@"profile"] &&
+                   ![kind isEqual:@"overhead"]) {
             throw std::runtime_error("unknown event");
         }
     }

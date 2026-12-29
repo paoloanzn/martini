@@ -63,6 +63,21 @@ struct Comparison: Codable, Sendable {
         if let a = current.busyNS, let b = baseline.busyNS {
             report.notes.append("Live buffer union: \(timing(b)) → \(timing(a)).")
         }
+        for key in ["thread_cpu", "encoding", "wait"] {
+            if let a = current.stages[key], let b = baseline.stages[key] {
+                let names = ["thread_cpu": "Encoding thread CPU", "encoding": "Encoding wall sum", "wait": "Recorded wait sum"]
+                report.notes.append("\(names[key]!): \(timing(b)) → \(timing(a)).")
+            }
+        }
+        let after = ProfileWindow(candidate, frame: frame, count: 1)
+        let before = ProfileWindow(reference, frame: referenceFrame, count: 1)
+        if min(after.gpu, before.gpu, after.encoding, before.encoding) > 0 {
+            report.notes.append("Encoding and GPU overlap: \(timing(before.overlap)) → \(timing(after.overlap)).")
+        }
+        if let old = before.gaps.first, let new = after.gaps.first {
+            report.notes.append("Longest recorded GPU gap: \(timing(before.spans[old].length)) → \(timing(after.spans[new].length)).")
+        }
+        if before.incomplete || after.incomplete { report.notes.append("Incomplete timing coverage. Missing events can change the comparison.") }
         if current.fields["draws"] != baseline.fields["draws"] {
             report.notes.append("Submitted draws: \(baseline.fields["draws"] ?? "unavailable") → \(current.fields["draws"] ?? "unavailable").")
         }

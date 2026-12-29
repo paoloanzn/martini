@@ -6,8 +6,14 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
+#include <cxxabi.h>
+#include <dlfcn.h>
+#include <execinfo.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <mutex>
+#include <pthread.h>
 #include <system_error>
 #include <thread>
 #include <unistd.h>
@@ -21,6 +27,73 @@ constexpr std::array names = {"startup", "first_frame", "loading", "shader",    
 constexpr std::array kinds = {"interval",         "submit",      "complete",
                               "display",          "miss",        "command_submit",
                               "command_complete", "route_start", "route_end"};
+constexpr std::array activityNames = {
+    "guest_wait",     "semaphore",       "guest_lock", "guest_record", "mapping",
+    "preparation",    "discovery",       "heap",       "images",       "buffers",
+    "global",         "raster",          "compute",    "replay",       "mesh_worker",
+    "texture_worker", "mip_worker",      "fence",      "pacing",       "lock",
+    "queue",          "residency",       "barrier",    "allocation",   "release",
+    "transfer",       "dispatch",        "gpu_vertex", "gpu_fragment", "gpu_compute",
+    "gpu_blit",       "descriptor_scan", "cache_hits", "cache_misses", "missing_gpu"};
+static_assert(activityNames.size() == static_cast<size_t>(Activity::count));
+Tick threadID() {
+    uint64_t id = 0;
+    pthread_threadid_np(nullptr, &id);
+    return id;
+}
+struct Detail {
+    Activity activity;
+    Tick frame, command, start, end, cpu, amount;
+    int depth;
+    void* pcs[20];
+};
+// One producer per ring; a worker never takes a lock or needs to allocate in
+// steady state. The writer owns the storage even after a producer exits.
+struct ThreadLog {
+    Tick id = threadID(), nextSample = 0;
+    std::atomic<mach_port_t> guest = MACH_PORT_NULL;
+    std::atomic_bool enrolled = false;
+    Tick snapshot = 0, cpu = 0;
+    ~ThreadLog() {
+        if (auto port = guest.load()) {
+            mach_port_deallocate(mach_task_self(), port);
+        }
+    }
+    std::atomic<Tick> cost = 0;
+    // A single Metal completion can deliver up to 1,024 stage pairs at once.
+    std::array<Detail, 2048> entries;
+    alignas(64) std::atomic<Tick> write = 0;
+    alignas(64) std::atomic<Tick> read = 0;
+};
+void writeName(FILE* out, const char* name) {
+    for (auto p = name; *p; ++p) {
+        if (*p == '"' || *p == '\\') {
+            std::fputc('\\', out);
+        }
+        std::fputc(*p >= 32 && *p < 127 ? *p : '?', out);
+    }
+}
+void symbol(FILE* out, void* pc) {
+    Dl_info image{};
+    dladdr(pc, &image);
+    const char* name = image.dli_sname;
+    std::fputc('"', out);
+    if (name) {
+        char* pretty = abi::__cxa_demangle(name, nullptr, nullptr, nullptr);
+        writeName(out, pretty ? pretty : name);
+        std::free(pretty);
+    } else if (image.dli_fbase) {
+        auto file = image.dli_fname ? image.dli_fname : "image";
+        auto slash = std::strrchr(file, '/');
+        writeName(out, slash ? slash + 1 : file);
+        std::fprintf(out, " + 0x%zx",
+                     reinterpret_cast<uintptr_t>(pc) -
+                         reinterpret_cast<uintptr_t>(image.dli_fbase));
+    } else {
+        std::fputs("Unknown", out);
+    }
+    std::fputc('"', out);
+}
 constexpr size_t capacity = 16384;
 static_assert(std::atomic<Tick>::is_always_lock_free);
 struct Slot {
@@ -81,7 +154,112 @@ struct Events::Writer {
     std::atomic<Tick> dropped = 0, uploaded = 0, frameUploads = 0, pending = 0;
     std::array<std::atomic<Tick>, static_cast<size_t>(Owner::count)> bytes{};
     int64_t previousSwap = -1;
+    static inline std::atomic<Tick> nextSession = 1;
+    const Tick session = nextSession.fetch_add(1, relaxed);
+    std::array<std::atomic<ThreadLog*>, 128> logs{};
+    std::atomic<size_t> logCount = 0;
+    std::atomic<Tick> lost = 0;
+    Tick records = 0, samples = 0, writeCost = 0;
     std::jthread worker;
+    ~Writer() {
+        if (worker.joinable()) {
+            worker.request_stop();
+            worker.join();
+        }
+        for (auto& log : logs) {
+            delete log.load();
+        }
+    }
+    ThreadLog* local() noexcept {
+        static thread_local Tick seen = 0;
+        static thread_local ThreadLog* ring = nullptr;
+        if (seen != session) {
+            seen = session;
+            const size_t index = logCount.fetch_add(1, relaxed);
+            ring = nullptr;
+            if (index < logs.size()) {
+                ring = new (std::nothrow) ThreadLog;
+                logs[index].store(ring, std::memory_order_release);
+            }
+        }
+        return ring;
+    }
+    Tick sampleAfter = 0;
+    void guestCPU(ThreadLog& ring, Tick time) {
+        if (!ring.enrolled.load(std::memory_order_acquire)) {
+            ring.snapshot = 0;
+            return;
+        }
+        thread_basic_info_data_t usage{};
+        mach_msg_type_number_t size = THREAD_BASIC_INFO_COUNT;
+        if (thread_info(ring.guest.load(relaxed), THREAD_BASIC_INFO,
+                        reinterpret_cast<thread_info_t>(&usage), &size) != KERN_SUCCESS) {
+            return;
+        }
+        auto nanos = [](time_value_t t) {
+            return Tick(t.seconds) * 1'000'000'000 + Tick(t.microseconds) * 1000;
+        };
+        auto cpu = nanos(usage.user_time) + nanos(usage.system_time);
+        if (ring.snapshot && cpu > ring.cpu) {
+            std::fprintf(output.get(),
+                         "{\"event\":\"profile\",\"stage\":\"guest_cpu\",\"frame\":0,\"thread\":%"
+                         "llu,\"start_ns\":%llu,\"ts_ns\":%llu,\"cpu_ns\":%llu}\n",
+                         ring.id, ring.snapshot, time, cpu - ring.cpu);
+            ++records;
+        }
+        ring.cpu = cpu;
+        ring.snapshot = time;
+    }
+    void writeDetail(FILE* out, const Detail& d, Tick id) {
+        std::fprintf(
+            out,
+            "{\"event\":\"profile\",\"ts_ns\":%llu,\"start_ns\":%llu,\"frame\":%llu,\"thread\":%"
+            "llu,\"command\":%llu,\"stage\":\"%s\",\"cpu_ns\":%llu,\"amount\":%llu",
+            d.end, d.start, d.frame, id, d.command, activityNames[static_cast<size_t>(d.activity)],
+            d.cpu, d.amount);
+        if (d.depth > 2) {
+            std::fputs(",\"stack\":[", out);
+            for (int i = d.depth - 1; i >= 2; --i) {
+                if (i != d.depth - 1) {
+                    std::fputc(',', out);
+                }
+                symbol(out, d.pcs[i]);
+            }
+            std::fputc(']', out);
+            ++samples;
+        }
+        std::fputs("}\n", out);
+        ++records;
+    }
+    void details() {
+        const auto count = std::min(logs.size(), logCount.load(relaxed));
+        if (!count) {
+            return;
+        }
+        const auto began = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+        auto out = output.get();
+        auto time = now();
+        bool inspect = time >= sampleAfter;
+        if (inspect) {
+            sampleAfter = time + 20'000'000;
+        }
+        for (size_t n = 0; n < count; ++n) {
+            auto ring = logs[n].load(std::memory_order_acquire);
+            if (!ring) {
+                continue;
+            }
+            if (inspect) {
+                guestCPU(*ring, time);
+            }
+            auto w = ring->write.load(std::memory_order_acquire);
+            for (auto r = ring->read.load(relaxed); r < w; ++r) {
+                auto& d = ring->entries[r % ring->entries.size()];
+                writeDetail(out, d, ring->id);
+                ring->read.store(r + 1, std::memory_order_release);
+            }
+        }
+        writeCost += clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - began;
+    }
 
     Writer(Mode mode, const std::string& path, DeviceInfo device)
         : info(std::move(device)), output(createLog(path), fclose) {
@@ -145,6 +323,12 @@ struct Events::Writer {
         if (event.command) {
             std::fprintf(out, ",\"command\":%llu", event.command);
         }
+        if (event.thread) {
+            std::fprintf(out, ",\"thread\":%llu", event.thread);
+        }
+        if (event.queue) {
+            std::fprintf(out, ",\"queue\":%llu", event.queue);
+        }
         switch (event.kind) {
         case Event::interval:
             std::fprintf(out, ",\"stage\":\"%s\",\"duration_ns\":%llu",
@@ -178,6 +362,7 @@ struct Events::Writer {
     void run(std::stop_token token) {
         auto next = std::chrono::steady_clock::now() + 250ms;
         while (!token.stop_requested()) {
+            details();
             for (int i = 0; i < 1024 && consume(); ++i) {}
             if (std::chrono::steady_clock::now() >= next) {
                 sample();
@@ -186,6 +371,19 @@ struct Events::Writer {
             if (head.load(relaxed) == tail.load(relaxed)) {
                 std::this_thread::sleep_for(2ms);
             }
+        }
+        details();
+        if (logCount.load()) {
+            Tick cost = 0;
+            for (auto& slot : logs) {
+                if (auto log = slot.load()) {
+                    cost += log->cost.load(relaxed);
+                }
+            }
+            std::fprintf(output.get(),
+                         "{\"event\":\"overhead\",\"ts_ns\":%llu,\"records\":%llu,\"samples\":%llu,"
+                         "\"producer_ns\":%llu,\"writer_cpu_ns\":%llu,\"lost\":%llu}\n",
+                         now(), records, samples, cost, writeCost, lost.load());
         }
         while (consume()) {}
         sample();
@@ -196,6 +394,25 @@ struct Events::Writer {
     }
 };
 
+GuestThread::GuestThread(Events* events) : prior_(active_) {
+    active_ = events && events->deep() ? events : nullptr;
+    if (active_ && !prior_) {
+        if (auto ring = active_->writer_->local()) {
+            if (!ring->guest.load(relaxed)) {
+                ring->guest.store(mach_thread_self(), relaxed);
+            }
+            ring->enrolled.store(true, std::memory_order_release);
+        }
+    }
+}
+GuestThread::~GuestThread() {
+    if (active_ && !prior_) {
+        if (auto ring = active_->writer_->local()) {
+            ring->enrolled.store(false, std::memory_order_release);
+        }
+    }
+    active_ = prior_;
+}
 Events::Events(Mode mode, const std::string& path, DeviceInfo info) : mode_(mode) {
     if (enabled()) {
         writer_ = std::make_unique<Writer>(mode, path, std::move(info));
@@ -218,7 +435,44 @@ void Events::push(Event event) noexcept {
         writer_->enqueue(event);
     }
 }
+void Events::detail(Activity activity, Tick frame, Tick command, Tick start, Tick end, Tick cpu,
+                    Tick amount) noexcept {
+    if (!deep() || end < start || activity >= Activity::count) {
+        return;
+    }
+    auto began = now();
+    auto* ring = writer_->local();
+    auto n = ring ? ring->write.load(relaxed) : 0;
+    if (!ring || n - ring->read.load(std::memory_order_acquire) >= ring->entries.size()) {
+        writer_->lost.fetch_add(1, relaxed);
+        return;
+    }
+    auto& d = ring->entries[n % ring->entries.size()];
+    d.activity = activity;
+    d.frame = frame;
+    d.command = command;
+    d.start = start;
+    d.end = end;
+    d.cpu = cpu;
+    d.amount = amount;
+    d.depth = 0;
+    // Cooperative samples: collect PCs only at scoped CPU boundaries. Do not
+    // suspend the guest or symbolize stacks under renderer locks.
+    if (activity < Activity::gpuVertex && end > start && began >= ring->nextSample) {
+        ring->nextSample = began + 4'000'000;
+        d.depth = backtrace(d.pcs, static_cast<int>(std::size(d.pcs)));
+    }
+    ring->write.store(n + 1, std::memory_order_release);
+    ring->cost.fetch_add(now() - began, relaxed);
+}
+void Events::mark(Activity activity, Tick amount) noexcept {
+    if (deep()) {
+        auto t = now();
+        detail(activity, 0, 0, t, t, 0, amount);
+    }
+}
 void Events::upload(Tick bytes) noexcept {
+    mark(Activity::transfer, bytes);
     if (writer_) {
         writer_->uploaded.fetch_add(bytes, relaxed);
         writer_->frameUploads.fetch_add(bytes, relaxed);
@@ -260,6 +514,7 @@ bool Events::finish() {
 }
 Allocation::Allocation(Events& events, Owner owner, Tick bytes)
     : events_(events), owner_(owner), bytes_(bytes) {
+    events_.mark(Activity::allocation, bytes);
     if (events_.writer_) {
         events_.writer_->bytes[static_cast<size_t>(owner_)].fetch_add(bytes_, relaxed);
     }
@@ -274,6 +529,7 @@ Allocation::~Allocation() {
     if (!events_.writer_) {
         return;
     }
+    events_.mark(Activity::release, bytes_);
     if (pending_) {
         events_.writer_->pending.fetch_sub(bytes_, relaxed);
     }
@@ -284,6 +540,7 @@ Interval::Interval(Events* events, Stage stage, Tick frame, Tick start)
     if (!events_) {
         return;
     }
+    thread_ = threadID();
     if (!start_) {
         start_ = now();
     }
@@ -311,6 +568,8 @@ void Interval::end() {
     if (stage_ == Stage::encoding) {
         event.cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpuStart_;
     }
+    event.command = command_;
+    event.thread = threadID() == thread_ ? thread_ : 0;
     events_->push(event);
     events_ = nullptr;
 }

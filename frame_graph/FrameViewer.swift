@@ -10,6 +10,16 @@ struct FrameViewer {
             case "--extract":
                 guard args.count == 3 || (args.count == 4 && args.last == "--previews") else { throw CaptureError(help) }
                 try MetalTrace.extract(trace: URL(fileURLWithPath: args[1]), destination: URL(fileURLWithPath: args[2]), previews: args.count == 4)
+            case "--profile":
+                guard (3...4).contains(args.count), let number = Int(args[2]),
+                      let count = Int(args.count == 4 ? args[3] : "1"), (1...10).contains(count) else { throw CaptureError(help) }
+                let capture = try CaptureReader.open(URL(fileURLWithPath: args[1]))
+                guard capture.frames[number]?.ids.isEmpty == false else { throw CaptureError("No commands for frame \(number).") }
+                let w = ProfileWindow(capture, frame: number, count: count)
+                guard !w.anchors.isEmpty else { throw CaptureError("No live intervals for this window.") }
+                print("\(w.anchors.count) frames from #\(number) · \(w.lanes.count) lanes · \(w.samples.count) stack samples")
+                print("Window \(timing(w.duration)) · encoding CPU \(w.encodingCPU.map(timing) ?? "unavailable") · encoding wall \(timing(w.encoding)) · GPU commands \(timing(w.gpu)) · overlap \(timing(w.overlap)) · waits \(timing(w.wait))")
+                for note in w.findings { print(note) }
             case "--report":
                 guard [4, 6].contains(args.count), let number = Int(args[2]) else { throw CaptureError(help) }
                 let capture = try CaptureReader.open(URL(fileURLWithPath: args[1]))
@@ -37,6 +47,7 @@ struct FrameViewer {
 
     private static let help = """
     Frame Graph [capture.jsonl | folder] [frame]
+    Frame Graph --profile capture frame [count: 1–10]
     Frame Graph --report capture frame report.{jsonl,html} [reference frame]
     Frame Graph --extract scene.gputrace metal.jsonl [--previews]
     """
@@ -351,6 +362,12 @@ private struct Viewer: View {
         VStack(spacing: 0) {
             if study.workspace == .changes {
                 Changes(study: study)
+            } else if study.workspace == .costs {
+                ProcessorTimeline(study: study, capture: capture) {
+                    controls(capture)
+                    Divider()
+                    CostTimeline(study: study, capture: capture)
+                }
             } else {
                 controls(capture)
                 Divider()
@@ -364,7 +381,7 @@ private struct Viewer: View {
                     DependencyMap(graph: study.projection, coloring: study.coloring,
                                   selected: study.selected.flatMap { study.projection.memberToNode[$0] },
                                   select: study.select, expand: study.expand)
-                } else { CostTimeline(study: study, capture: capture) }
+                }
             }
         }
     }

@@ -510,3 +510,491 @@ struct CostTimeline: View {
         }.padding().frame(width: 290)
     }
 }
+
+private enum ProfilerPage: String, CaseIterable {
+    case tracks = "Tracks", findings = "Insights", stacks = "Stacks", costs = "Passes"
+}
+
+/// The toolbar changes the period, never the meaning of the underlying clocks.
+struct ProcessorTimeline<Costs: View>: View {
+    let study: Investigation
+    let capture: Capture
+    @ViewBuilder let costs: () -> Costs
+    @ViewState private var page: ProfilerPage = .tracks
+    @ViewState private var count = 3
+    @ViewState private var window: ProfileWindow?
+    @ViewState private var focus: Int?
+    @ViewState private var path = false
+    @ViewState private var scope = false
+    @ViewState private var scale = 1.0
+    @ViewState private var offset = 0.0
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                ViewThatFits(in: .horizontal) {
+                    analysisPicker.pickerStyle(.segmented).fixedSize()
+                    analysisPicker.pickerStyle(.menu).labelsHidden()
+                }
+                Spacer(minLength: 4)
+                if page != .costs {
+                    Menu {
+                        Picker("Frames starting here", selection: $count) {
+                            ForEach([1, 3, 5, 10], id: \.self) { Text($0 == 1 ? "This frame" : "Up to \($0) frames").tag($0) }
+                        }
+                    } label: { Label("Frame range: \(count)", systemImage: "rectangle.stack") }
+                    .menuStyle(.borderlessButton).fixedSize().labelStyle(.iconOnly).help("Frames starting at the selection (up to \(count))")
+                    Button("Capture Details", systemImage: window?.incomplete == true ? "exclamationmark.triangle.fill" : "info.circle") { scope.toggle() }
+                        .buttonStyle(.borderless).labelStyle(.iconOnly).foregroundStyle(window?.incomplete == true ? Color.orange : Color.accentColor)
+                        .help(window?.incomplete == true ? "Timing coverage is incomplete. See details." : "Clock sources, missing data and recording cost")
+                        .popover(isPresented: $scope) { about }
+                }
+            }.padding(.horizontal, 12).padding(.vertical, 9)
+            Divider()
+            if page == .costs { costs() }
+            else if let window {
+                if window.anchors.isEmpty {
+                    ContentUnavailableView {
+                        Label("No Live Intervals", systemImage: "waveform.path.ecg")
+                    } description: { Text("Open a capture with runtime telemetry, or inspect recorded pass costs.") }
+                    actions: { Button("Show Passes") { page = .costs } }
+                } else {
+                    summary(window)
+                    Divider()
+                    switch page {
+                    case .tracks: tracks(window)
+                    case .findings: insights(window)
+                    case .stacks: FlameChart(samples: window.samples)
+                    case .costs: EmptyView()
+                    }
+                }
+            } else { ProgressView("Aligning tracks…").frame(maxWidth: .infinity, maxHeight: .infinity) }
+        }
+        .task(id: [study.generation, study.frame, count]) {
+            focus = nil; scale = 1; offset = 0; window = nil
+            let frame = study.frame, size = count
+            let job = Task.detached(priority: .userInitiated) { [capture] in ProfileWindow(capture, frame: frame, count: size) }
+            let analysis = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
+            if !Task.isCancelled { window = analysis }
+        }
+    }
+
+    private var analysisPicker: some View {
+        Picker("Analysis", selection: $page) {
+            ForEach(ProfilerPage.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }.labelsHidden()
+    }
+
+    private var about: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Label("Capture Details", systemImage: "clock").font(.headline)
+            Text("Live CPU intervals and Metal commands share system uptime. Encoding CPU sums the selected frames’ submitter clocks. Wall measures elapsed time across the window, including overlapping frames. GPU commands are elapsed intervals, not hardware utilization. The overlap percentage is the share of encoding covered by recorded GPU commands. Replay times appear only in Passes.")
+            if !capture.overhead.isEmpty {
+                Divider()
+                ForEach(["records", "samples", "lost", "producer_ns", "writer_cpu_ns"], id: \.self) { key in
+                    if let n = capture.overhead[key].flatMap(Int.init) {
+                        LabeledContent(key.replacingOccurrences(of: "_ns", with: "").replacingOccurrences(of: "_", with: " ").capitalized,
+                                       value: key.hasSuffix("ns") ? timing(n) : n.formatted()).monospacedDigit()
+                    }
+                }
+                Text("Producer cost sums record writes and stack collection; writer CPU covers draining details. These exclude image capture and are not an estimate of the frame time penalty.").foregroundStyle(.secondary)
+            } else { Text("Deep profiler overhead wasn’t recorded.").foregroundStyle(.secondary) }
+            ForEach(capture.notes.prefix(4), id: \.self) { Text($0).foregroundStyle(.secondary) }
+        }.font(.callout).padding().frame(width: 336).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func summary(_ w: ProfileWindow) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 22) {
+                metric("Span", timing(w.duration), .primary)
+                metric("Encoding CPU", w.encodingCPU.map(timing) ?? "—", .blue)
+                metric("Encoding wall", w.encoding > 0 ? timing(w.encoding) : "—", .primary)
+                metric("GPU commands", w.gpu > 0 ? timing(w.gpu) : "—", .teal)
+                metric("Overlap", w.encoding > 0 && w.gpu > 0 ? (Double(w.overlap) / Double(w.encoding)).formatted(.percent.precision(.fractionLength(1))) : "—", .primary)
+                metric("Longest gap", w.gaps.first.map { timing(w.spans[$0].length) } ?? "—", .orange)
+            }.padding(.horizontal, 14).padding(.vertical, 10)
+        }.background(.background)
+    }
+
+    private func metric(_ key: String, _ value: String, _ tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(key).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.system(.body, design: .rounded).weight(.semibold)).foregroundStyle(tint).monospacedDigit()
+        }.accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder private func tools(_ w: ProfileWindow) -> some View {
+        let buttons = HStack(spacing: 12) {
+            Button("Zoom Out", systemImage: "minus.magnifyingglass") { zoom(0.5) }.disabled(scale == 1)
+                .keyboardShortcut("-").help("Zoom out (⌘−)")
+            Button("Fit to Window") { scale = 1; offset = 0 }.labelStyle(.titleOnly).help("Show the entire period (⌘0)").keyboardShortcut("0")
+            Button("Zoom In", systemImage: "plus.magnifyingglass") { zoom(2) }.disabled(scale >= 128)
+                .keyboardShortcut("=").help("Zoom in (⌘=)")
+            Divider().frame(height: 15)
+            Toggle("Critical Chain", systemImage: "point.topleft.down.to.point.bottomright.curvepath", isOn: $path)
+                .toggleStyle(.button).disabled(w.chain.isEmpty).help("Highlight longest observed dependency chain")
+        }.font(.callout).labelStyle(.iconOnly).buttonStyle(.borderless).padding(.horizontal, 13).padding(.vertical, 7)
+        if #available(macOS 26, *), !opaque { buttons.glassEffect(.regular, in: Capsule()) }
+        else if opaque { buttons.background(Color(nsColor: .controlBackgroundColor), in: Capsule()).overlay(Capsule().stroke(.separator)) }
+        else { buttons.background(.regularMaterial, in: Capsule()) }
+    }
+
+    private func zoom(_ factor: Double) {
+        let center = offset + 0.5 / scale
+        scale = min(128, max(1, scale * factor))
+        offset = min(1 - 1 / scale, max(0, center - 0.5 / scale))
+    }
+
+    private func reveal(_ id: Int, in w: ProfileWindow) {
+        focus = id; page = .tracks
+        let s = w.spans[id]
+        if s.length > 0 { scale = min(128, max(1, Double(w.duration) / Double(s.length) / 4)) }
+        let t = Double(s.start - w.begin) + Double(s.length) * 0.5
+        offset = min(1 - 1 / scale, max(0, t / Double(w.duration) - 0.5 / scale))
+    }
+
+    private func tracks(_ w: ProfileWindow) -> some View {
+        VStack(spacing: 0) {
+            ScrollViewReader { reader in
+                ScrollView(.vertical) {
+                    TrackPlot(window: w, scale: scale, offset: offset, path: path, focus: $focus)
+                        .frame(height: 32 + CGFloat(w.lanes.count) * 32)
+                        .overlay(alignment: .top) {
+                            VStack(spacing: 0) {
+                                Color.clear.frame(height: 32)
+                                ForEach(w.lanes.indices, id: \.self) { i in
+                                    Color.clear.frame(height: 32).id(i)
+                                }
+                            }.allowsHitTesting(false).accessibilityHidden(true)
+                        }
+                    Color.clear.frame(height: 38)
+                }
+                .overlay(alignment: .bottomTrailing) { tools(w).padding(10) }
+                .onChange(of: focus, initial: true) { _, value in
+                    guard let id = value, let row = w.lanes.firstIndex(where: { $0.ids.contains(id) }) else { return }
+                    reader.scrollTo(row)
+                    let item = w.spans[id]
+                    let start = Double(item.start - w.begin) / Double(w.duration)
+                    let end = Double(item.end - w.begin) / Double(w.duration)
+                    if end < offset || start > offset + 1 / scale {
+                        offset = min(1 - 1 / scale, max(0, (start + end - 1 / scale) / 2))
+                    }
+                }
+            }
+            if scale > 1 {
+                Slider(value: $offset, in: 0...(1 - 1 / scale)) { Text("Timeline position") }
+                    .labelsHidden().controlSize(.small).padding(.horizontal, 12).padding(.vertical, 4)
+            }
+            Divider()
+            if let focus, w.spans.indices.contains(focus) {
+                selection(w, focus)
+            } else {
+                HStack {
+                    Text("Select an interval to inspect it.").foregroundStyle(.secondary)
+                    Spacer()
+                    if let gap = w.gaps.first { Button("Largest Gap") { reveal(gap, in: w) } }
+                }.font(.callout).padding(12)
+            }
+        }
+    }
+
+    private func selection(_ w: ProfileWindow, _ id: Int) -> some View {
+        let s = w.spans[id]
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(s.name).fontWeight(.semibold).lineLimit(1).help(s.title)
+                Spacer()
+                if let p = s.pass {
+                    Button("Inspect", systemImage: "sidebar.trailing") { study.select(p); study.workspace = .costs }
+                }
+                Button("Zoom to Selection", systemImage: "scope") { reveal(id, in: w) }.labelStyle(.iconOnly)
+                Button("Clear Selection", systemImage: "xmark.circle.fill") { focus = nil }.labelStyle(.iconOnly).buttonStyle(.plain)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    if s.frame > 0 && s.track != .gap { Text("Frame \(String(s.frame))") }
+                    if let command = s.command { Text("Command \(String(command))") }
+                    if s.thread > 0 && [.cpu, .detail, .guest].contains(s.track) { Text("Thread \(String(s.thread))") }
+                    if s.length > 0 { Text("Duration \(timing(s.length))") }
+                    if let n = s.cpu { Text("CPU \(timing(n))") }
+                    if let n = s.amount, n > 0 {
+                        if s.title.hasSuffix("bytes") || ["allocation", "release", "transfer", "residency"].contains(s.title) {
+                            Text(ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .memory))
+                        } else if s.track == .stage { Text("Sample \(n.formatted())") }
+                        else if s.title == "descriptor_scan" { Text("\(n.formatted()) slots") }
+                        else { Text("Value \(n.formatted())") }
+                    }
+                    ForEach(w.links.filter { $0.to == id || $0.from == id }.prefix(8), id: \.self) { edge in
+                        Button(edge.reason, systemImage: edge.to == id ? "arrow.left" : "arrow.right") {
+                            reveal(edge.to == id ? edge.from : edge.to, in: w)
+                        }.buttonStyle(.link)
+                    }
+                }.font(.callout).monospacedDigit().foregroundStyle(.secondary)
+            }
+        }.padding(12).controlSize(.small)
+    }
+
+    private func insights(_ w: ProfileWindow) -> some View {
+        List {
+            Section("Observations") {
+                ForEach(w.findings.indices, id: \.self) { i in
+                    Label(w.findings[i], systemImage: "waveform.path.ecg").font(.callout).padding(.vertical, 4)
+                }
+                if w.findings.isEmpty { Text("No gaps or waits identified in this range.").foregroundStyle(.secondary) }
+            }
+            if !w.gaps.isEmpty {
+                Section("Gaps between recorded GPU commands") { rows(w, Array(w.gaps.prefix(20))) }
+            }
+            if !w.chain.isEmpty {
+                Section("Longest observed chain") {
+                    Text("A lower bound from linked work and thread order. Missing dependencies can change the critical path.").font(.callout).foregroundStyle(.secondary)
+                    rows(w, w.chain)
+                }
+            }
+            Section("Intervals by duration") { rows(w, w.ranking) }
+        }.listStyle(.inset(alternatesRowBackgrounds: true))
+    }
+
+    private func rows(_ w: ProfileWindow, _ ids: [Int]) -> some View {
+        ForEach(ids, id: \.self) { id in
+            let s = w.spans[id]
+            Button {
+                reveal(id, in: w)
+            } label: {
+                HStack {
+                    Image(systemName: s.track == .gap ? "pause.circle" : "scope").foregroundStyle(s.tint)
+                    Text(s.name).lineLimit(1)
+                    Spacer()
+                    if s.frame > 0 && s.track != .gap { Text("#\(String(s.frame))").foregroundStyle(.secondary) }
+                    Text(timing(s.length)).monospacedDigit()
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain).help("Show on timeline")
+        }
+    }
+}
+
+private extension TraceSpan {
+    var tint: Color {
+        if waiting { return .orange }
+        switch track {
+        case .cpu: return .blue
+        case .detail: return .indigo
+        case .guest: return .cyan
+        case .operation: return .purple
+        case .queue: return .secondary
+        case .gpu: return .teal
+        case .stage: return .green
+        case .memory: return .purple
+        case .gap: return .orange
+        }
+    }
+}
+
+extension ProfileWindow {
+    func move(_ source: Int?, _ direction: MoveCommandDirection) -> Int? {
+        guard let source, let lane = lanes.firstIndex(where: { $0.ids.contains(source) }),
+              let index = lanes[lane].ids.firstIndex(of: source) else { return lanes.first?.ids.first }
+        switch direction {
+        case .left: return lanes[lane].ids[max(0, index - 1)]
+        case .right: return lanes[lane].ids[min(lanes[lane].ids.count - 1, index + 1)]
+        case .up, .down:
+            let row = lane + (direction == .up ? -1 : 1)
+            guard lanes.indices.contains(row) else { return source }
+            let time = spans[source].start + spans[source].length / 2
+            func distance(_ id: Int) -> Int { max(0, spans[id].start - time, time - spans[id].end) }
+            return lanes[row].ids.min { distance($0) < distance($1) }
+        @unknown default: return source
+        }
+    }
+}
+
+struct TrackPlot: View {
+    let window: ProfileWindow
+    let scale: Double
+    let offset: Double
+    let path: Bool
+    @Binding var focus: Int?
+    @ViewState private var hover: Int?
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var distinct
+    private let gutter: CGFloat = 114
+    private let pitch: CGFloat = 32
+
+    private func x(_ ns: Int, _ width: CGFloat) -> CGFloat {
+        gutter + (Double(ns - window.begin) / Double(window.duration) - offset) * scale * max(1, width - gutter)
+    }
+
+    private func hit(_ p: CGPoint, _ width: CGFloat) -> Int? {
+        let lane = Int(p.y / pitch) - 1
+        guard p.x >= gutter, window.lanes.indices.contains(lane) else { return nil }
+        return window.lanes[lane].ids.last { id in
+            let s = window.spans[id]
+            return p.x >= x(s.start, width) - 1 && p.x <= max(x(s.end, width), x(s.start, width) + 3)
+        }
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            Canvas { context, size in paint(&context, size) }
+                .contentShape(Rectangle())
+                .onTapGesture { focus = hit($0, proxy.size.width) }
+                .onContinuousHover { phase in
+                    if case .active(let p) = phase { hover = hit(p, proxy.size.width) } else { hover = nil }
+                }
+                .help(hover.flatMap { window.spans.indices.contains($0) ? "\(window.spans[$0].name) · \(timing(window.spans[$0].length))" : nil } ?? "Choose an interval to see details")
+                .focusable()
+                .onMoveCommand { direction in focus = window.move(focus, direction) }
+                .accessibilityLabel("Timeline. Use arrow keys to inspect intervals. Insights lists durations and gaps.")
+                .accessibilityValue(focus.map { "\(window.spans[$0].name), \(timing(window.spans[$0].length))" } ?? "No selection")
+        }.background(Color(nsColor: .textBackgroundColor))
+    }
+
+    private func paint(_ context: inout GraphicsContext, _ size: CGSize) {
+        let width = size.width, range = max(1, width - gutter)
+        let divisions = max(1, Int(range / 104))
+        let chain = path ? Set(window.chain) : []
+        var rects: [Int: CGRect] = [:]
+        for step in 0..<divisions {
+            let fraction = Double(step) / Double(divisions)
+            let point = gutter + fraction * range
+            let elapsed = Int(Double(window.duration) * (offset + fraction / scale))
+            context.fill(Path(CGRect(x: point, y: 0, width: 1, height: size.height)), with: .color(.secondary.opacity(0.16)))
+            context.draw(Text(timing(elapsed)).font(.caption.monospacedDigit()).foregroundStyle(.secondary),
+                         at: CGPoint(x: point + 4, y: 9), anchor: .leading)
+        }
+        var last: CGFloat = -100
+        for anchor in window.anchors {
+            let at = x(anchor.time, width)
+            guard at >= gutter && at < width else { continue }
+            context.fill(Path(CGRect(x: at, y: pitch, width: 1, height: size.height)), with: .color(.accentColor.opacity(0.5)))
+            if at - last > 56, at + 50 < width {
+                context.draw(Text("#\(String(anchor.frame))").font(.caption2.weight(.medium)).foregroundStyle(Color.accentColor), at: CGPoint(x: at + 4, y: 24), anchor: .leading)
+                last = at
+            }
+        }
+        for (i, lane) in window.lanes.enumerated() {
+            let y = CGFloat(i + 1) * pitch
+            if i.isMultiple(of: 2) { context.fill(Path(CGRect(x: 0, y: y, width: width, height: pitch)), with: .color(.secondary.opacity(0.055))) }
+            let text = lane.level > 0 ? "↳ \(lane.name)" : lane.name
+            context.draw(Text(text).font(.caption.weight(.medium)), in: CGRect(x: 9, y: y + 9, width: gutter - 12, height: 15))
+            let maximum = lane.track == .memory ? lane.ids.compactMap { window.spans[$0].amount }.max() ?? 1 : 1
+            var line = Path()
+            for id in lane.ids {
+                let s = window.spans[id]
+                let left = x(s.start, width), right = x(s.end, width)
+                if left > width { break }
+                if right < gutter { continue }
+                let low = max(gutter, left), high = min(width, right)
+                var box = CGRect(x: low, y: y + 5, width: max(1.5, high - low - 0.6), height: pitch - 10)
+                if lane.track == .guest {
+                    let height = max(2, min(1, CGFloat(s.cpu ?? 0) / CGFloat(max(1, s.length))) * (pitch - 10))
+                    box.origin.y = y + pitch - 5 - height
+                    box.size.height = height
+                }
+                if lane.track == .memory {
+                    let value = CGFloat(s.amount ?? 0) / CGFloat(max(1, maximum))
+                    box.origin.y = y + pitch - 5 - value * 18
+                    box.size = CGSize(width: 3, height: 3)
+                    if s.title.hasSuffix("bytes") {
+                        if line.isEmpty { line.move(to: box.origin) } else { line.addLine(to: box.origin) }
+                    } else { box.size.height += value * 18 }
+                }
+                let highlighted = focus == id || hover == id || chain.contains(id)
+                if highlighted || !window.links.isEmpty { rects[id] = box }
+                let shape = Path(roundedRect: box, cornerRadius: min(4, box.width / 3))
+                let strength = highlighted ? 0.58 : (path ? 0.11 : contrast == .increased ? 0.44 : 0.28)
+                context.fill(shape, with: .color(s.tint.opacity(strength)))
+                if highlighted || (distinct && box.width > 4) {
+                    let dash: [CGFloat] = (s.waiting || s.track == .gap) ? [3, 2] : []
+                    context.stroke(shape, with: .color(focus == id ? .primary : s.tint), style: StrokeStyle(lineWidth: highlighted ? 1.8 : 1, dash: dash))
+                }
+                if box.width >= 42 && box.height >= 18 && lane.track != .queue {
+                    let label = box.width > 150 ? s.name + "  " + timing(s.length) : s.name
+                    context.draw(Text(label).font(.caption.weight(.medium)), in: box.insetBy(dx: 4, dy: 3))
+                }
+            }
+            context.stroke(line, with: .color(.purple), lineWidth: 1.5)
+        }
+        for edge in window.links where edge.from == focus || edge.to == focus || (chain.contains(edge.from) && chain.contains(edge.to)) {
+            guard let from = rects[edge.from], let to = rects[edge.to] else { continue }
+            var curve = Path()
+            let center = (from.maxX + to.minX) * 0.5
+            curve.move(to: CGPoint(x: from.maxX, y: from.midY))
+            curve.addCurve(to: CGPoint(x: to.minX, y: to.midY), control1: CGPoint(x: center, y: from.midY), control2: CGPoint(x: center, y: to.midY))
+            curve.addLines([CGPoint(x: to.minX - 4, y: to.midY - 3), CGPoint(x: to.minX, y: to.midY), CGPoint(x: to.minX - 4, y: to.midY + 3)])
+            context.stroke(curve, with: .color(.accentColor), lineWidth: 1.6)
+        }
+    }
+}
+
+private struct FlameCell: Identifiable {
+    let id: Int
+    let depth: Int
+    let name: String
+    let count: Int
+    let first: Int
+    let prefix: [String]
+}
+
+private struct FlameChart: View {
+    let samples: [[String]]
+    @ViewState private var prefix = [String]()
+
+    private func cells(_ stacks: [[String]]) -> [FlameCell] {
+        var result: [FlameCell] = []
+        func walk(_ stacks: [[String]], _ depth: Int, _ offset: Int) {
+            let children = Dictionary(grouping: stacks.filter { $0.count > depth }) { $0[depth] }
+            var start = offset
+            for name in children.keys.sorted() {
+                let branch = children[name]!
+                result.append(FlameCell(id: result.count, depth: depth - prefix.count, name: name, count: branch.count,
+                                        first: start, prefix: Array(branch[0].prefix(depth + 1))))
+                walk(branch, depth + 1, start)
+                start += branch.count
+            }
+        }
+        walk(stacks, prefix.count, 0)
+        return result
+    }
+
+    var body: some View {
+        if samples.isEmpty {
+            ContentUnavailableView("No Stack Samples", systemImage: "square.stack.3d.up",
+                description: Text("Record with deep telemetry to sample CPU work at instrumented boundaries."))
+        } else {
+            let active = samples.filter { $0.starts(with: prefix) }
+            let chart = cells(active)
+            VStack(alignment: .leading, spacing: 9) {
+                HStack {
+                    Button("All Samples", systemImage: "arrow.uturn.backward") { prefix = [] }.disabled(prefix.isEmpty)
+                    if let name = prefix.last { Text(name).lineLimit(1).truncationMode(.middle).help(name) }
+                    Spacer()
+                    Text("\(active.count) of \(samples.count)").monospacedDigit()
+                }
+                Text("Width is sample count at CPU boundaries, not duration. Choose a function to isolate its callers and descendants.")
+                    .foregroundStyle(.secondary).font(.callout)
+                GeometryReader { proxy in
+                    ScrollView([.vertical, .horizontal]) {
+                        let width = max(proxy.size.width, min(3200, CGFloat(active.count) * 5))
+                        let step = width / CGFloat(max(active.count, 1))
+                        ZStack(alignment: .topLeading) {
+                            ForEach(chart) { cell in
+                                let size = max(1, CGFloat(cell.count) * step - 1)
+                                Button {
+                                    prefix = cell.prefix
+                                } label: {
+                                    Text(cell.name).font(.caption).lineLimit(1).padding(.horizontal, 4)
+                                        .frame(width: size, height: 23, alignment: .leading).clipped()
+                                        .background((cell.depth.isMultiple(of: 2) ? Color.orange : .pink).opacity(0.26), in: .rect(cornerRadius: 3))
+                                }.buttonStyle(.plain).help("\(cell.name) · \(cell.count) samples")
+                                    .accessibilityLabel("\(cell.name), \(cell.count) samples")
+                                    .offset(x: CGFloat(cell.first) * step, y: CGFloat(cell.depth * 24))
+                            }
+                        }.frame(width: width, height: CGFloat(((chart.map(\.depth).max() ?? 0) + 1) * 24), alignment: .topLeading)
+                    }
+                }
+            }.padding(14)
+        }
+    }
+}

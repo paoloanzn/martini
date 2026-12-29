@@ -1,3 +1,4 @@
+#include "telemetry/frame_events.hpp"
 #include "xbox_host/game_runtime.hpp"
 #include "xbox_host/import_dispatch.hpp"
 #include "xbox_host/thread_environment.hpp"
@@ -689,6 +690,12 @@ class WaitHandles {
         if (!ms) {
             return timedOut;
         }
+        auto kind = items.size() == 1 ? items.front()->kind : Kind::automatic;
+        DetailSpan pause(GuestThread::current(),
+                         kind == Kind::semaphore ? Activity::semaphore
+                         : kind == Kind::mutex   ? Activity::guestLock
+                                                 : Activity::guestWait,
+                         0, 0, items.size());
         Registration registration(multiWaiters_, items.size() > 1);
         if (traceWaits_ && ms > 3000) {
             return tracePending(guard, items, all, ms, ready) ? *index : timedOut;
@@ -732,6 +739,7 @@ class WaitHandles {
                 count.fetch_sub(1, std::memory_order_release);
                 return timeout;
             }
+            DetailSpan pause(GuestThread::current(), Activity::guestWait, 0);
             auto item = waiting.emplace(waiting.end(), address);
             auto ready = [&] { return item->notified; };
             if (deadline == steady_clock::time_point::max()) {
@@ -1128,7 +1136,10 @@ class WaitHandles {
         next_ += 4;
         objects_.emplace(handle, item);
         try {
-            workers_.emplace_back(item, [this, item, launch] { worker(item, launch); });
+            workers_.emplace_back(item, [this, item, launch, events = GuestThread::current()] {
+                GuestThread guest(events);
+                worker(item, launch);
+            });
         } catch (...) {
             objects_.erase(handle);
             return error(8);

@@ -25,10 +25,33 @@ void expect(bool success, const char* what) {
 }
 struct Check {
     std::set<unsigned> submitted, completed;
-    bool upload = false, clean = false;
+    bool upload = false, clean = false, overhead = false, supported = false;
+    unsigned stages = 0, missing = 0, threads = 0;
     void consume(NSDictionary* row) {
         const auto frame = [row[@"frame"] unsignedIntValue];
         id event = row[@"event"];
+        if ([event isEqual:@"device"]) {
+            supported = [row[@"timestamp"] boolValue] && [row[@"stage"] boolValue];
+        }
+        if ([event isEqual:@"interval"] && [row[@"stage"] isEqual:@"encoding"]) {
+            threads += [row[@"thread"] unsignedLongLongValue] != 0;
+        }
+        if ([event isEqual:@"profile"]) {
+            if ([row[@"stage"] hasPrefix:@"gpu_"]) {
+                ++stages;
+                expect([row[@"command"] intValue] == 1 &&
+                           [row[@"ts_ns"] unsignedLongLongValue] >
+                               [row[@"start_ns"] unsignedLongLongValue],
+                       "invalid stage range");
+            }
+            if ([row[@"stage"] isEqual:@"missing_gpu"]) {
+                missing += [row[@"amount"] unsignedIntValue];
+            }
+        }
+        if ([event isEqual:@"overhead"]) {
+            overhead = true;
+            expect([row[@"lost"] intValue] == 0, "profiler overflow");
+        }
         if ([event isEqual:@"submit"]) {
             expect(submitted.insert(frame).second, "duplicate submit");
         }
@@ -48,7 +71,7 @@ struct Check {
         expect(![event isEqual:@"display"], "offscreen frames reported as displayed");
     }
 };
-void verify(const std::string& path) {
+void verify(const std::string& path, Mode mode) {
     Check check;
     std::ifstream input(path);
     std::string line;
@@ -59,6 +82,15 @@ void verify(const std::string& path) {
             expect([row isKindOfClass:NSDictionary.class], "malformed JSONL");
             check.consume(row);
         }
+    }
+    expect(check.threads == 32 && check.overhead == (mode == Mode::deep),
+           "missing thread IDs or unexpected deep profile");
+    if (mode == Mode::deep && check.supported) {
+        std::printf("Timestamp intervals: %u measured, %u unavailable\n", check.stages,
+                    check.missing);
+        expect(check.stages > 0, "no calibrated GPU timestamps");
+    } else {
+        expect(!check.stages, "unexpected GPU sampling");
     }
     expect(check.clean && check.upload, "log missing end or upload accounting");
     expect(check.completed == check.submitted && check.completed.size() == 32, "missing frame IDs");
@@ -1196,7 +1228,7 @@ void testRender() {
                 expect(!fs::exists(options.report), "disabled telemetry wrote a report");
             } else {
                 expect(digest != 0 && result.digest == digest, "telemetry changed rendered output");
-                verify(options.report);
+                verify(options.report, mode);
                 fs::remove(options.report);
             }
         }

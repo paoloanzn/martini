@@ -67,7 +67,39 @@ struct Frame: Identifiable, Codable, Sendable {
     var fields: Fields = [:]
 }
 
+struct TraceSpan: Sendable {
+    enum Track: Int, Sendable { case cpu, gpu, gap, stage, queue, operation, detail, memory, guest }
+    let track: Track
+    let title: String
+    let frame: Int
+    let start: Int
+    let end: Int
+    var thread = 0
+    var command: Int?
+    var pass: Int?
+    var cpu: Int?
+    var amount: Int?
+    var stack: [String] = []
+    var length: Int { end - start }
+    var name: String {
+        switch title {
+        case "guest_cpu": return "Guest CPU"
+        case "missing_gpu": return "Missing GPU samples"
+        case "cache_hits": return "Reused slots"
+        case "cache_misses": return "Rescanned slots"
+        case "descriptor_scan": return "Descriptor scan"
+        default:
+            if title.hasPrefix("gpu_") { return "GPU " + title.dropFirst(4).capitalized }
+            return title.contains("_") || title == title.lowercased() ? title.replacingOccurrences(of: "_", with: " ").capitalized : title
+        }
+    }
+    var waiting: Bool { ["wait", "fence", "lock", "pacing", "guest_wait", "guest_lock", "semaphore"].contains(title) }
+}
+
 struct Capture: Sendable {
+    var spans: [TraceSpan] = []
+    var overhead: Fields = [:]
+    var missingGPU = 0
     var url: URL
     var sources: [URL] = []
     var fields: Fields = [:]
@@ -178,10 +210,35 @@ struct CaptureReader {
                         embedded[owner, default: [:]][reference] = parts.url
                         return
                     }
+                    if event == "profile" {
+                        guard let frame = row["frame"] as? Int, let stage = row["stage"] as? String,
+                              let start = row["start_ns"] as? Int, let end = row["ts_ns"] as? Int,
+                              start >= 0, end >= start else { throw CaptureError("Invalid profiling interval.") }
+                        if stage == "missing_gpu" {
+                            let missing = row["amount"] as? Int ?? 1
+                            guard missing > 0, missing <= Int.max - result.missingGPU else { throw CaptureError("Invalid GPU sample count.") }
+                            result.missingGPU += missing
+                            return
+                        }
+                        let gpu = stage.hasPrefix("gpu_")
+                        let memory = ["allocation", "release", "transfer", "cache_hits", "cache_misses"].contains(stage)
+                        let command = (row["command"] as? Int).flatMap { $0 > 0 ? $0 : nil }
+                        result.spans.append(TraceSpan(track: gpu ? .stage : stage == "guest_cpu" ? .guest : memory ? .memory : .detail,
+                            title: stage, frame: frame, start: start, end: end,
+                            thread: gpu ? 0 : row["thread"] as? Int ?? 0, command: command,
+                            cpu: gpu || start == end ? nil : row["cpu_ns"] as? Int,
+                            amount: row["amount"] as? Int, stack: Array((row["stack"] as? [String] ?? []).prefix(96))))
+                        return
+                    }
                     if event == "interval" {
                         guard let frame = row["frame"] as? Int, let stage = row["stage"] as? String,
                               let duration = row["duration_ns"] as? Int, duration >= 0 else {
                             throw CaptureError("Invalid CPU interval.")
+                        }
+                        if let end = row["ts_ns"] as? Int, end >= duration {
+                            result.spans.append(TraceSpan(track: .cpu, title: stage, frame: frame,
+                                start: end - duration, end: end, thread: row["thread"] as? Int ?? 0,
+                                command: row["command"] as? Int, cpu: row["thread_cpu_ns"] as? Int))
                         }
                         try stageTime(frame, stage, duration)
                         if let cpu = row["thread_cpu_ns"] as? Int { try stageTime(frame, "thread_cpu", cpu) }
@@ -281,7 +338,17 @@ struct CaptureReader {
         case "access", "gpu_profile", "pipeline", "operation", "sync", "warning", "error":
             attachments.append((layer, row))
         case "route_start", "route_end": result.fields[event] = row["ts_ns"]
-        case "memory": break
+        case "overhead":
+            result.overhead = row
+            if let lost = row["lost"], lost != "0" { result.notes.append("\(lost) profiler events dropped. Timing coverage is incomplete.") }
+        case "memory":
+            if let time = row["ts_ns"].flatMap(Int.init), time >= 0 {
+                for key in ["metal_bytes", "process_bytes", "pending_bytes", "uploaded_bytes"] {
+                    if let bytes = row[key].flatMap(Int.init), bytes >= 0 {
+                        result.spans.append(TraceSpan(track: .memory, title: key, frame: 0, start: time, end: time, amount: bytes))
+                    }
+                }
+            }
         default: ignored[event, default: 0] += 1
         }
     }
@@ -460,6 +527,7 @@ struct CaptureReader {
         if passIDs.isEmpty {
             result.notes.append("Command buffers only. Open a folder with graph.jsonl or metal.jsonl to investigate individual passes and resources.")
         }
+        if result.missingGPU > 0 { result.notes.append("\(result.missingGPU) GPU measurements unavailable. Command-level timing may still be present.") }
         if guestCapture && !guestEnded { result.notes.append("Guest sidecar has no end record. More work may be missing.") }
         if sawRuntime && !runtimeEnded { result.notes.append("Telemetry has no end record. This capture may be incomplete.") }
         for key in ignored.keys.sorted() { result.notes.append("Skipped \(ignored[key]!) \(key) records.") }
@@ -479,7 +547,241 @@ struct CaptureReader {
             if !spans.isEmpty { result.frames[number]?.busyNS = busy }
         }
         try Task.checkCancellation()
+        for pass in result.passes {
+            if pass.layer == .runtime, let begin = pass.gpuStart, let duration = pass.gpuNS, duration > 0 {
+                let queue = pass.fields["queue"].flatMap(Int.init) ?? 0
+                if let sent = pass.fields["submitted_ns"].flatMap(Int.init), sent >= 0, sent < begin {
+                    result.spans.append(TraceSpan(track: .queue, title: "submitted", frame: pass.frame, start: sent,
+                        end: begin, thread: queue, command: pass.command, pass: pass.id))
+                }
+                result.spans.append(TraceSpan(track: .gpu, title: pass.label, frame: pass.frame, start: begin,
+                    end: begin + duration, thread: queue, command: pass.command, pass: pass.id))
+            } else if pass.layer == .guest, let start = pass.fields["ts_ns"].flatMap(Int.init),
+                      let end = pass.fields["end_ns"].flatMap(Int.init), start >= 0, end >= start {
+                result.spans.append(TraceSpan(track: .operation, title: pass.label, frame: pass.frame,
+                    start: start, end: end, command: pass.command, pass: pass.id, cpu: pass.fields["cpu_ns"].flatMap(Int.init)))
+            }
+        }
+        for i in result.spans.indices where result.spans[i].pass == nil {
+            if let key = result.spans[i].command {
+                let frame = result.spans[i].frame
+                result.spans[i].pass = commands[CommandKey(frame: frame, sequence: key)]
+            }
+        }
+        result.spans.sort { $0.start == $1.start ? $0.end > $1.end : $0.start < $1.start }
         ResourceFlow.analyze(&result)
         return result
+    }
+}
+
+/// Time is in live host uptime. A replay duration can be compared in the cost
+/// list, but must never fill a hole in a live command stream.
+struct ProfileWindow: Sendable {
+    struct Lane: Sendable {
+        var name: String
+        var track: TraceSpan.Track
+        var ids: [Int]
+        var level: Int
+    }
+    struct Edge: Hashable, Sendable {
+        let from: Int
+        let to: Int
+        let reason: String
+    }
+    struct Anchor: Sendable { let frame: Int; let time: Int }
+    var anchors: [Anchor] = []
+    var spans: [TraceSpan] = []
+    var lanes: [Lane] = []
+    var gaps: [Int] = []
+    var links: [Edge] = []
+    var chain: [Int] = []
+    var findings: [String] = []
+    var begin = 0, end = 0, gpu = 0, encoding = 0, overlap = 0, wait = 0
+    var duration: Int { max(1, end - begin) }
+    var encodingCPU: Int?
+    var incomplete = false
+    var guestThreads: Set<Int> = []
+    var ranking: [Int] = []
+    var samples: [[String]] = []
+
+    private static func union(_ spans: [TraceSpan], _ bounds: Range<Int>) -> [Range<Int>] {
+        var out: [Range<Int>] = []
+        for span in spans {
+            let start = max(bounds.lowerBound, span.start), end = min(bounds.upperBound, span.end)
+            guard end > start else { continue }
+            if let last = out.last, last.upperBound >= start {
+                out[out.count - 1] = last.lowerBound..<max(last.upperBound, end)
+            } else { out.append(start..<end) }
+        }
+        return out
+    }
+
+    init(_ capture: Capture, frame: Int, count: Int) {
+        incomplete = capture.missingGPU > 0 || capture.notes.contains { $0.contains("dropped") || $0.contains("incomplete") }
+        guard count > 0 else { return }
+        let frames = capture.frames.keys.filter { $0 >= frame && capture.frames[$0]?.ids.isEmpty == false }.sorted().prefix(count)
+        let selected = Set(frames)
+        var first: [Int: Int] = [:]
+        for s in capture.spans where selected.contains(s.frame) && s.track != .memory && s.track != .guest && !["loading", "startup", "first_frame"].contains(s.title) {
+            first[s.frame] = min(first[s.frame] ?? s.start, s.start)
+            end = max(end, s.end)
+        }
+        anchors = first.map { Anchor(frame: $0.key, time: $0.value) }.sorted { $0.time < $1.time }
+        guard let origin = anchors.first?.time, end > origin else { return }
+        begin = origin
+        let bounds = begin..<end
+        for span in capture.spans {
+            if span.start >= end { break }
+            if (span.end > begin || (span.length == 0 && span.start >= begin)) && !["loading", "startup", "first_frame"].contains(span.title) {
+                if span.track == .guest { guestThreads.insert(span.thread) }
+                spans.append(span)
+                if !span.stack.isEmpty { samples.append(span.stack) }
+            }
+        }
+        let commands = spans.filter { $0.track == .gpu }
+        let encoders = spans.filter { $0.track == .cpu && $0.title == "encoding" }
+        // CPU clocks cannot be apportioned when a neighboring interval crosses
+        // the viewport boundary. Sum only full intervals of the selected frames.
+        let measured = encoders.filter { selected.contains($0.frame) }
+        if !measured.isEmpty && measured.allSatisfy({ $0.cpu != nil }) {
+            encodingCPU = measured.reduce(0) { $0 &+ ($1.cpu ?? 0) }
+        }
+        let queued = Self.union(spans.filter { $0.track == .queue }, bounds)
+        let work = Self.union(commands, bounds)
+        let cpu = Self.union(encoders, bounds)
+        gpu = work.reduce(0) { $0 + $1.count }
+        encoding = cpu.reduce(0) { $0 + $1.count }
+        wait = Self.union(spans.filter(\.waiting), bounds).reduce(0) { $0 + $1.count }
+        var i = 0, j = 0
+        while i < work.count && j < cpu.count {
+            overlap += max(0, min(work[i].upperBound, cpu[j].upperBound) - max(work[i].lowerBound, cpu[j].lowerBound))
+            if work[i].upperBound < cpu[j].upperBound { i += 1 } else { j += 1 }
+        }
+        // Include neighboring frames and all queues. Only internal gaps are
+        // bounded by evidence at both ends. Never infer why a core was idle.
+        for (a, b) in zip(work, work.dropFirst()) {
+            let hole = a.upperBound..<b.lowerBound
+            let title = queued.contains { $0.overlaps(hole) } ? "Submitted work pending" :
+                cpu.contains { $0.overlaps(hole) } ? "Encoding in progress" : "No submitted work visible"
+            gaps.append(spans.count)
+            spans.append(TraceSpan(track: .gap, title: title, frame: frame, start: hole.lowerBound, end: hole.upperBound))
+        }
+        gaps.sort { spans[$0].length > spans[$1].length }
+        if let n = gaps.first {
+            findings.append("Largest gap in recorded GPU work: \(timing(spans[n].length)). \(spans[n].title). This does not prove device idleness.")
+        }
+        if let pause = spans.filter(\.waiting).max(by: { $0.length < $1.length }) {
+            findings.append("Longest recorded wait: \(pause.name), \(timing(pause.length)). Check its overlap with other threads before changing synchronization.")
+        }
+        let workers = spans.filter { $0.title.hasSuffix("_worker") && $0.cpu != nil && $0.start >= begin && $0.end <= end }
+        if !workers.isEmpty {
+            let totals = Dictionary(grouping: workers, by: \.thread).values.map { $0.reduce(0) { $0 &+ ($1.cpu ?? 0) } }
+            let sum = totals.reduce(0, &+)
+            if sum > 0, let most = totals.max() {
+                let percent = (Double(most) / Double(sum)).formatted(.percent.precision(.fractionLength(1)))
+                findings.append("Worker callbacks used \(timing(sum)) of CPU on \(totals.count) threads. The busiest accounted for \(percent). Includes callbacks run on the submitter.")
+            }
+        }
+        if !guestThreads.isEmpty {
+            findings.append("\(guestThreads.count) guest threads recorded CPU use. Bar height shows CPU time as a fraction of each sample window, including host calls on that thread.")
+        }
+        let scans = spans.filter { $0.title == "descriptor_scan" }
+        if scans.count > 1 {
+            let hits = spans.filter { $0.title == "cache_hits" }.reduce(0) { $0 &+ ($1.amount ?? 0) }
+            let total = scans.reduce(0) { $0 &+ ($1.amount ?? 0) }
+            findings.append("\(scans.count) descriptor scans · \(hits.formatted()) reused slots of \(total.formatted()). Reuse measures validation work, not permission to skip it.")
+        }
+        if encoding > 0 && gpu > 0 && overlap < min(encoding, gpu) / 3 {
+            findings.append("Limited encoding and GPU overlap. Check dependencies between adjacent commands for work that could start earlier.")
+        }
+        if !capture.notes.isEmpty { findings += capture.notes.prefix(3) }
+        arrange(capture)
+    }
+
+    private mutating func arrange(_ capture: Capture) {
+        struct Key: Hashable { let track: TraceSpan.Track; let id: Int; let label: String }
+        var groups: [Key: [Int]] = [:]
+        var threads: [Int: Int] = [:], queues: [Int: Int] = [:]
+        let owners = Set(spans.filter { $0.title == "encoding" }.map(\.thread))
+        for (i, s) in spans.enumerated() {
+            let name: String
+            switch s.track {
+            case .cpu, .detail, .guest:
+                if s.thread == 0 { name = s.name }
+                else {
+                    if threads[s.thread] == nil { threads[s.thread] = threads.count + 1 }
+                    let role = owners.contains(s.thread) ? "Submit" : guestThreads.contains(s.thread) ? "Guest" : "Worker"
+                    name = role + " \(threads[s.thread]!)" + (s.track == .guest ? " · CPU" : "")
+                }
+            case .queue: name = "Pending"
+            case .operation: name = "Guest passes"
+            case .stage: name = s.name
+            case .memory: name = s.name
+            case .gpu:
+                if queues[s.thread] == nil { queues[s.thread] = queues.count + 1 }
+                name = s.thread == 0 ? "GPU" : "GPU \(queues[s.thread]!)"
+            case .gap: name = "GPU gaps"
+            }
+            let track: TraceSpan.Track = s.track == .detail && owners.contains(s.thread) ? .cpu : s.track
+            let key = Key(track: track, id: track == .memory || track == .queue ? 0 : s.thread, label: name)
+            groups[key, default: []].append(i)
+        }
+        let keys = groups.keys.sorted {
+            $0.track != $1.track ? $0.track.rawValue < $1.track.rawValue : $0.label.localizedStandardCompare($1.label) == .orderedAscending
+        }
+        for key in keys {
+            if key.track == .queue {
+                // The pending intervals share one ribbon. Preserve each ID for
+                // selection and navigation without pushing GPU tracks offscreen.
+                lanes.append(Lane(name: key.label, track: key.track, ids: groups[key]!, level: 0))
+                continue
+            }
+            var rows: [[Int]] = []
+            for id in groups[key]! {
+                let slot = rows.firstIndex { row in spans[row.last!].end <= spans[id].start } ?? rows.count
+                if slot == rows.count { rows.append([]) }
+                rows[slot].append(id)
+            }
+            for (depth, ids) in rows.enumerated() {
+                lanes.append(Lane(name: key.label, track: key.track, ids: ids, level: depth))
+            }
+        }
+        ranking = spans.indices.filter { spans[$0].length > 0 && ![.memory, .queue, .guest].contains(spans[$0].track) }.sorted { spans[$0].length > spans[$1].length }
+        // A lower bound, not a speculative hardware schedule. Serialize only
+        // known CPU threads, connect encodes by command, and use explicit sync
+        // or resource dependencies between temporally disjoint observations.
+        var previous: [Int: Int] = [:], byPass: [Int: Int] = [:], encoded: [Int: Int] = [:]
+        var incoming: [Int: [Int]] = [:]
+        func connect(_ from: Int, _ to: Int, _ reason: String) {
+            guard from < to, spans[from].end <= spans[to].start else { return }
+            links.append(Edge(from: from, to: to, reason: reason))
+            incoming[to, default: []].append(from)
+        }
+        for (i, s) in spans.enumerated() where s.length > 0 {
+            if s.track == .cpu && s.title == "encoding" {
+                if s.thread > 0 {
+                    if let p = previous[s.thread] { connect(p, i, "Same encoding thread") }
+                    previous[s.thread] = i
+                }
+                if let p = s.pass { encoded[p] = i }
+            }
+            if let p = s.pass, s.track == .gpu || s.track == .operation {
+                byPass[p] = i
+                if let e = encoded[p] { connect(e, i, "Encoded command") }
+            }
+        }
+        for link in capture.links {
+            if let a = byPass[link.from], let b = byPass[link.to] { connect(a, b, link.evidence) }
+        }
+        var cost = [Int](repeating: 0, count: spans.count), pred: [Int: Int] = [:]
+        for id in Set(incoming.keys).union(incoming.values.joined()).sorted() {
+            if let best = incoming[id]?.max(by: { cost[$0] < cost[$1] }) { pred[id] = best; cost[id] = cost[best] }
+            cost[id] += min(end, spans[id].end) - max(begin, spans[id].start)
+        }
+        if var cursor = incoming.keys.max(by: { cost[$0] < cost[$1] }) {
+            chain = [cursor]
+            while let prior = pred[cursor] { chain.append(prior); cursor = prior }
+            chain.reverse()
+        }
     }
 }

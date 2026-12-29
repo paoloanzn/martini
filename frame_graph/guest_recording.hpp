@@ -666,6 +666,7 @@ class GuestRecording {
         }
         void end(bool ok, bool deferred, uint64_t draws, bool batched) noexcept {
             observe([&](Pass& pass) {
+                pass.number("end_ns", now());
                 auto finish = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
                 if (pass.cpu && finish >= pass.cpu) {
                     pass.number("cpu_ns", finish - pass.cpu);

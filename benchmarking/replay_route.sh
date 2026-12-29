@@ -326,7 +326,7 @@ def candidate(label,start,diagnostic=False):
                  '-p','(version 1)(allow default)(deny network-outbound)(deny file-write*)(allow file-write* (subpath (param "CACHE")) (subpath (param "METAL")) (literal (param "MAINSEEDS")) (literal (param "DLLSEEDS")) (subpath (param "SAVES")) (literal (param "REPORT")) (literal (param "FAILED")) (literal (param "PIXEL")) (literal (param "BATCH")) (literal (param "SNAPSHOT")) (literal (param "GRAPH")))']
         cmd=sandbox+[build/'martini','probe-entry' if diagnostic else 'guest',exe,unit,units,
                      '--title-data',Path(tmp)/'7952987A','--seconds',str(seconds),
-                     '--telemetry','light','--jsonl',report]
+                     '--telemetry','deep' if diagnostic and os.getenv('MARTINI_PROFILE')=='1' else 'light','--jsonl',report]
         # Match tools/macos/run-native.sh for normal play. A probe must still
         # stop on the first unimplemented import to identify missing behavior.
         if not diagnostic: cmd.extend(['--unimplemented','zero'])

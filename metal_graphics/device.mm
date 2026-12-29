@@ -1651,6 +1651,7 @@ class GraphicsDevice {
         std::unique_lock lock(obj->data().lock);
         if (!handle) {
             Interval interval(self.events_.get(), Stage::wait, self.frame_.load());
+            DetailSpan fence(self.events_.get(), Activity::fence, self.frame_.load(), 0, value);
             obj->data().reached.wait(lock, self.shutdown_.get_token(), [&] {
                 return obj->value.load() >= value || self.removed_.load();
             });
@@ -1662,14 +1663,18 @@ class GraphicsDevice {
         obj->data().waits.emplace(value, handle);
         return 0;
     }
-    uint64_t track(id<MTLCommandBuffer> command, uint64_t frame) {
+    uint64_t track(id<MTLCommandBuffer> command, uint64_t frame, Tick sequence = 0,
+                   std::shared_ptr<StageSamples> stages = {}) {
         static const bool times = ProbeRound::enabled("BAREMETAL_SUBMIT_TIMING");
         if ((times || backend_.traceFails(frame, false)) && !command.label) {
             command.label = [NSString stringWithFormat:@"guest frame %llu", frame];
         }
-        auto sequence = events_ || graph_ ? ++command_ : 0;
+        if (!sequence && (events_ || graph_)) {
+            sequence = ++command_;
+        }
         if (events_) {
-            trackCompletion(events_, command, nil, frame, traceCallbacks_, sequence, false);
+            trackCompletion(events_, command, nil, frame, traceCallbacks_, sequence, false,
+                            std::move(stages));
         }
         return sequence;
     }
@@ -5515,14 +5520,36 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         std::array<uint64_t, count> ns{};
         Part current = other;
         uint64_t last = 0;
+        Events* sink = nullptr;
+        Tick frame = 0, sequence = 0, wall = 0;
         void begin(uint64_t start) {
             static const bool enabled = ProbeRound::enabled("MARTINI_CPU_PHASES");
+            if (sink) {
+                wall = martini::now();
+                last = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+                current = preparation;
+                return;
+            }
             last = enabled ? start : 0;
             current = preparation;
         }
         void enter(Part next) {
             if (last) {
                 auto now = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+                if (sink) {
+                    static constexpr std::array phases = {
+                        Activity::record, Activity::preparation, Activity::discovery,
+                        Activity::heap,   Activity::images,      Activity::buffers,
+                        Activity::global, Activity::raster,      Activity::compute,
+                        Activity::replay};
+                    static_assert(phases.size() == count);
+                    auto end = martini::now();
+                    // Exclude short fragments from the timeline, not the enclosing encoding clock.
+                    if (current != other && end - wall >= 20'000) {
+                        sink->detail(phases[current], frame, sequence, wall, end, now - last);
+                    }
+                    wall = end;
+                }
                 ns[current] += now - last;
                 last = now;
                 current = next;
@@ -6131,6 +6158,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto scope = bufferOnly && policy.mode == "1"
                              ? MTLBarrierScopeBuffers
                              : MTLBarrierScopeBuffers | MTLBarrierScopeTextures;
+            if (profile.sink) {
+                auto t = now();
+                profile.sink->detail(Activity::barrier, profile.frame, profile.sequence, t, t, 0,
+                                     scope);
+            }
             [activeCompute memoryBarrierWithScope:scope];
         }
         id<MTLComputeCommandEncoder> computeEncoder(bool images) {
@@ -6141,7 +6173,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 order.barrier();
                 auto dispatch =
                     computePolicy().concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
-                activeCompute = [command computeCommandEncoderWithDispatchType:dispatch];
+                activeCompute =
+                    samples
+                        ? [command computeCommandEncoderWithDescriptor:samples->compute(dispatch)]
+                        : [command computeCommandEncoderWithDispatchType:dispatch];
                 if (!activeCompute) {
                     throw shader::Error("compute encoder");
                 }
@@ -6169,7 +6204,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             finishMeshes();
             endCompute();
             order.barrier();
-            blit = [command blitCommandEncoder];
+            blit = samples ? [command blitCommandEncoderWithDescriptor:samples->blit()]
+                           : [command blitCommandEncoder];
             if (blit) {
                 order.wait(blit);
             }
@@ -8162,7 +8198,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto pipeline = device.byteTransferState();
             end();
             order.barrier();
-            auto encoder = [command computeCommandEncoder];
+            auto encoder =
+                samples ? [command computeCommandEncoderWithDescriptor:samples->compute(
+                                                                           MTLDispatchTypeSerial)]
+                        : [command computeCommandEncoder];
             if (!encoder || !pipeline) {
                 [encoder endEncoding];
                 throw shader::Error("missing byte atomic transfer");
@@ -8445,6 +8484,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             dispatch_apply(children.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
                            ^(size_t i) {
                                @autoreleasepool {
+                                   DetailSpan worker(profile.sink, Activity::meshWorker,
+                                                     profile.frame, profile.sequence);
                                    auto& child = children[i];
                                    const auto count = pending.draws.size();
                                    auto start = workerClock(submitter);
@@ -8473,7 +8514,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 parallelMeshes += pending.draws.size();
             }
         }
+        MTLRenderPassDescriptor* renderPass(MTLRenderPassDescriptor* pass) {
+            return samples ? samples->render(pass) : pass;
+        }
         void encodeMeshPass(const MeshPass& pending, MTLRenderPassDescriptor* descriptor) {
+            descriptor = renderPass(descriptor);
             // Keep short runs, direct raster and ordered diagnostic labels serial.
             constexpr size_t minDraws = 24, maxChildren = 4;
             auto count = std::min(maxChildren, pending.draws.size() / minDraws);
@@ -8607,6 +8652,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto batch = records(work);
             order.barrier();
             auto* descriptor = p.descriptor();
+            descriptor = renderPass(descriptor);
             auto draw = [command renderCommandEncoderWithDescriptor:descriptor];
             if (!draw) {
                 throw shader::Error("failed to create encoder");
@@ -8682,7 +8728,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         uint64_t probeWorkerNs = 0, mipWorkerNs = 0;
         // dispatch_apply is synchronous, but its workers are not charged to
         // the submit thread. Measure only callbacks running on other threads.
-        static uint64_t runReaders(auto& batch, size_t count) {
+        uint64_t runReaders(auto& batch, size_t count, Activity phase) {
             if (count <= 1) {
                 batch.read();
                 return 0;
@@ -8695,6 +8741,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             dispatch_apply(std::min(count, limit),
                            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
                                auto start = workerClock(submitter);
+                               DetailSpan worker(profile.sink, phase, profile.frame,
+                                                 profile.sequence);
                                batch.read();
                                times[i] = workerClock(submitter) - start;
                            });
@@ -8804,7 +8852,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             auto* dst = direct ? mipScratch.data() : static_cast<uint8_t*>(buf.contents);
             PrepareMips mips{data.resource.format, snapshot, batch, {dst, bytes}};
-            mipWorkerNs += runReaders(mips, bytes >= (1u << 20) ? batch.size() : 1);
+            mipWorkerNs +=
+                runReaders(mips, bytes >= (1u << 20) ? batch.size() : 1, Activity::mipWorker);
             if (!std::ranges::all_of(batch, &PreparedMip::ready)) {
                 throw shader::Error("swizzle outside texture");
             }
@@ -8961,7 +9010,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return false;
             }
             end();
-            auto enc = [command computeCommandEncoder];
+            auto enc =
+                samples ? [command computeCommandEncoderWithDescriptor:samples->compute(
+                                                                           MTLDispatchTypeSerial)]
+                        : [command computeCommandEncoder];
             if (!enc) {
                 return false;
             }
@@ -9405,7 +9457,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return;
             }
             TextureBatch batch{jobs, serial};
-            probeWorkerNs += runReaders(batch, jobs.size());
+            probeWorkerNs += runReaders(batch, jobs.size(), Activity::textureWorker);
             for (auto& job : jobs) {
                 try {
                     syncApply(job);
@@ -9962,7 +10014,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 pass.depthAttachment.loadAction = MTLLoadActionDontCare;
                 pass.depthAttachment.storeAction = MTLStoreActionStore;
                 order.barrier();
-                auto draw = [command renderCommandEncoderWithDescriptor:pass];
+                auto draw = [command renderCommandEncoderWithDescriptor:renderPass(pass)];
                 if (!draw) {
                     throw shader::Error("comparison view encoder");
                 }
@@ -10850,6 +10902,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         std::map<const Object*, HeapMirror> mirrors{};
         HeapTimes heapTimes{};
         CpuProfile profile{};
+        std::shared_ptr<StageSamples> samples{};
         struct alignas(16) BufferEntry {
             uint64_t address, padding;
             std::array<uint32_t, 8> words;
@@ -12029,7 +12082,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto words = beginImageTable(mirror.textures, count, cache);
             auto controls = words + size_t(count) + 1;
             if (cache) {
+                DetailSpan waiting(profile.sink, Activity::lock, profile.frame, profile.sequence);
                 std::scoped_lock lock(device.layoutLock_);
+                waiting.end();
                 device.imageLayouts_.resize((count + 1023) / 1024);
                 fillImageTable(mirror, {words, controls, {}});
             } else {
@@ -12121,7 +12176,17 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             // API marks do not cover ordinary guest stores. Recheck all token
             // heads after waits, sharing the immutable directory and unchanged
             // pages across commands, even across different guest submits.
+            auto begin = profile.sink ? now() : 0;
             records = device.mirrorHeap(data);
+            if (profile.sink) {
+                auto end = now();
+                profile.sink->detail(Activity::descriptorScan, profile.frame, profile.sequence,
+                                     begin, end, 0, data.descriptors.count);
+                profile.sink->detail(Activity::cacheHits, profile.frame, profile.sequence, end, end,
+                                     0, records.reusedSlots);
+                profile.sink->detail(Activity::cacheMisses, profile.frame, profile.sequence, end,
+                                     end, 0, data.descriptors.count - records.reusedSlots);
+            }
             auto* watch = device.activeWatch_.load(std::memory_order_acquire);
             if (watch && watch->marks.start == data.address) {
                 auditDescriptors(*watch, records);
@@ -12561,7 +12626,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 [enc setTexture:images[i] atIndex:i];
             }
             debugFill(work);
+            DetailSpan dispatch(profile.sink, Activity::dispatch, profile.frame, profile.sequence,
+                                std::max(1u, batch.count));
             launchBatch(enc, pipeline, work, batch);
+            dispatch.end();
             publishTwins(true);
             if (stage && MetalBackend::barrierAfter(stage->hash)) {
                 endCompute();
@@ -13061,7 +13129,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         if (encoder.drawCount) {
             draws_.fetch_add(encoder.drawCount, std::memory_order_relaxed);
         }
-        auto sequence = track(command, frame);
+        auto sequence = track(command, frame, encoder.profile.sequence, encoder.samples);
+        submit.link(sequence);
         if (encoder.graph) {
             graph_->submitted(std::move(encoder.graph), command, sequence);
         }
@@ -14954,6 +15023,14 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
         }
     }
+    void beginProfile(Encoder& encoder, Interval& encode, Tick frame) {
+        auto& profile = encoder.profile;
+        profile.sink = events_ && events_->deep() ? events_.get() : nullptr;
+        profile.frame = frame;
+        profile.sequence = events_ || graph_ ? ++command_ : 0;
+        encode.link(profile.sequence);
+        encoder.samples = StageSamples::make(profile.sink, metal_);
+    }
     Encoded encodePiece(id<MTLCommandQueue> queue, const std::shared_ptr<ListPiece>& piece,
                         uint64_t frame, WaitPoints waits) {
         paceEncoding(*piece);
@@ -14969,6 +15046,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         waitBefore(command, waits);
         Encoder encoder{*this, command};
+        beginProfile(encoder, encode, frame);
+        auto& profile = encoder.profile;
         if (graph_) {
             encoder.graph = graph_->begin(frame, queue);
         }
@@ -14976,7 +15055,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         try {
             // Look up live table records only after all CPU waits have passed.
             // No operation after the next predicate can enter this scan.
+            DetailSpan mapping(profile.sink, Activity::mapping, frame, profile.sequence);
             encoder.poolMaps = mappingList();
+            mapping.end();
             encoder.profile.begin(timing.cpu);
             NamedImages{}.prepare(encoder, piece->lists);
             encoder.profile.enter(CpuProfile::other);
@@ -14995,6 +15076,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return refusedPiece(piece, e.what());
         }
         encode.end();
+        DetailSpan residency(profile.sink, Activity::residency, frame, profile.sequence,
+                             encoder.heaps.bytes);
         backend_.commitHeaps(encoder.heaps);
         if (!admitMemory(frame, encoder.heaps.bytes, 0)) {
             if (encoder.graph) {
@@ -15005,6 +15088,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return {};
         }
         backend_.bindHeaps(command, encoder.heaps);
+        residency.end();
         auto result = submitSegment(encoder, frame);
         if (dependencies_.verifyHeld(queue, waits)) {
             result.verify = inspectHeld(piece->lists);
@@ -15015,6 +15099,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     uint64_t executeSerial_ = 0;
     void runLists(const std::shared_ptr<Object>& owner, std::span<const ClosedList> lists,
                   uint64_t frame) {
+        DetailSpan record(events_.get(), Activity::record, frame, 0, lists.size());
         std::vector<ListPiece> pieces(1);
         for (auto& list : lists) {
             if (!list) {
@@ -15041,6 +15126,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return encodePiece(ensureQueue(owner.get()), retained, frame, points);
             };
         }
+        record.end();
+        DetailSpan queued(events_.get(), Activity::queue, frame, 0, segments.size());
         dependencies_.schedule(jobs_, queue, std::move(segments), owner->data().unmadeQueue);
     }
     static void executeX(Object* queue, uint32_t count, Object* const* lists, uint64_t token,
@@ -15275,6 +15362,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return;
         }
         std::unique_lock lock(paceLock_);
+        DetailSpan pace(events_.get(), Activity::pacing, frame_.load(), 0, target);
         ++paceWaiters_;
         paceChanged_.wait_for(lock, shutdown_.get_token(), timeout,
                               [&] { return flights_ <= target; });

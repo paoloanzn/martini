@@ -30,6 +30,8 @@ enum ReportExport {
         var findings = ["note": 0, "warning": 0, "error": 0]
         var links = ["data": 0, "sync": 0]
         var crossFrameLinks = 0
+        var timeline: [String: Int] = [:]
+        var observations: [String] = []
     }
 
     private struct Provenance: Encodable {
@@ -76,6 +78,16 @@ enum ReportExport {
                                 finalImage: capture.finalImage, frame: selected)
         var summary = Summary(frame: frame, passes: selected.ids.count, busyNS: selected.busyNS,
                               differences: changes?.differences.count)
+        let window = ProfileWindow(capture, frame: frame, count: 1)
+        if !window.anchors.isEmpty {
+            summary.timeline["Window (ns)"] = window.duration
+            summary.timeline["Encoding CPU (ns)"] = window.encodingCPU
+            if window.encoding > 0 { summary.timeline["Encoding wall union (ns)"] = window.encoding }
+            if window.gpu > 0 { summary.timeline["GPU command union in window (ns)"] = window.gpu }
+            if window.encoding > 0 && window.gpu > 0 { summary.timeline["Overlap (ns)"] = window.overlap }
+            if let longest = window.gaps.first { summary.timeline["Largest GPU gap (ns)"] = window.spans[longest].length }
+            summary.observations = window.findings.filter { !capture.notes.contains($0) }
+        }
         var boundary = Set<Int>()
         for id in selected.ids {
             let pass = capture.passes[id]
@@ -345,6 +357,11 @@ enum ReportExport {
           properties(frame,{'Live GPU busy (ns)':summary.busyNS,'Cross-frame links':summary.crossFrameLinks});
           properties(frame,capture.frame.fields);
           properties(frame,capture.frame.stages);
+          if (Object.keys(summary.timeline).length) {
+            const timeline = section(content,'Live timing · including overlapping commands');
+            properties(timeline,summary.timeline);
+            for (const note of summary.observations) add(timeline,'p',note);
+          }
           properties(section(content,'Pass outcomes'),summary.outcomes);
           properties(section(content,'Links'),summary.links);
           properties(section(content,'Findings'),summary.findings);

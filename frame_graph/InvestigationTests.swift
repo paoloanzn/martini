@@ -1,14 +1,54 @@
 import Foundation
+import SwiftUI
 
 /// Offline only: exercise the same reader and analyses used by the viewer.
 @main
 struct InvestigationTests {
-    static func main() throws {
+    @MainActor static func main() throws {
         let location = URL(fileURLWithPath: "/graph.jsonl")
         func read(_ lines: String) throws -> Capture { try CaptureReader.decode(Data(lines.utf8), at: location) }
         func check(_ condition: @autoclosure () -> Bool, _ why: String) throws {
             if !condition() { throw CaptureError("Failed: " + why) }
         }
+        let sampled = try read(#"""
+        {"event":"interval","stage":"encoding","frame":4,"thread":7,"command":1,"duration_ns":10,"thread_cpu_ns":8,"ts_ns":20}
+        {"event":"command_submit","command":1,"frame":4,"ts_ns":21,"queue":3}
+        {"event":"command_complete","command":1,"frame":4,"ok":1,"gpu_start_ns":25,"gpu_end_ns":40}
+        {"event":"interval","stage":"encoding","frame":4,"thread":7,"command":2,"duration_ns":30,"thread_cpu_ns":18,"ts_ns":55}
+        {"event":"command_submit","command":2,"frame":4,"ts_ns":56,"queue":3}
+        {"event":"command_complete","command":2,"frame":4,"ok":1,"gpu_start_ns":60,"gpu_end_ns":80}
+        {"event":"command_complete","command":3,"frame":5,"ok":1,"gpu_start_ns":48,"gpu_end_ns":52}
+        {"event":"command_complete","command":4,"frame":5,"ok":1,"gpu_start_ns":73,"gpu_end_ns":90}
+        {"event":"profile","command":2,"frame":4,"thread":7,"stage":"heap","start_ns":30,"ts_ns":47,"stack":["guest","encode"]}
+        {"event":"profile","command":2,"frame":4,"stage":"gpu_compute","start_ns":62,"ts_ns":75}
+        {"event":"memory","ts_ns":68,"metal_bytes":1000}
+        {"event":"overhead","records":2,"lost":1}
+        """#)
+        let period = ProfileWindow(sampled, frame: 4, count: 1)
+        try check(period.duration == 70 && period.encoding == 40 && period.gpu == 39 && period.overlap == 19,
+                  "clipped CPU and GPU unions across frames and queues")
+        try check(period.gaps.map { period.spans[$0].length } == [8, 8] &&
+                  Set(period.gaps.map { period.spans[$0].title }) == ["Encoding in progress", "Submitted work pending"], "pending vs uncovered gaps")
+        try check(period.samples == [["guest", "encode"]] && period.spans.contains { $0.track == .stage && $0.pass == 1 } &&
+                  period.chain.count == 3 && period.spans.contains { $0.amount == 1000 }, "sample, interval and dependency correlation")
+        try check(sampled.notes.contains { $0.contains("dropped") } && sampled.frames[4]?.stages["thread_cpu"] == 26, "incomplete profile and CPU accounting")
+        let measured = try Comparison.compare(sampled, frame: 4, to: sampled, referenceFrame: 4)
+        try check(measured.notes.contains { $0.contains("overlap: 19 ns") } && measured.notes.contains { $0.contains("gap: 8 ns") },
+                  "comparison uses the same window and clock domains as the chart")
+        let first = period.move(nil, .right)
+        try check(first != nil && period.move(first, .right) != first && period.move(first, .down) != first,
+                  "keyboard navigation across time and between lanes")
+        if ProcessInfo.processInfo.environment["MARTINI_RENDER_TESTS"] == "1" {
+            for width in [340, 950] {
+                let chart = TrackPlot(window: period, scale: 1, offset: 0, path: true, focus: .constant(first))
+                    .frame(width: CGFloat(width), height: CGFloat(period.lanes.count + 1) * 32)
+                    .environment(\.colorScheme, width == 340 ? .dark : .light)
+                let render = ImageRenderer(content: chart)
+                try check(render.cgImage?.width == width, "offscreen plot geometry")
+            }
+        }
+        let reversed = try? read(#"{"event":"profile","frame":4,"stage":"heap","start_ns":4,"ts_ns":2}"#)
+        try check(reversed == nil, "reject negative profiler durations")
         // References are scoped to their owner. Only a successful composition is a frame image.
         let recorded = try read(#"""
         {"event":"pass","frame":4,"type":"render","status":"completed","pass":1,"preview":"image:1"}
