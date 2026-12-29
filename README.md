@@ -45,6 +45,17 @@ Use the same output, scale and upscaler settings when translating and launching 
 
 ### Pipeline preparation and caching
 
+```sh
+./run_game.sh --pipelines-only                              # saved plan, save cache misses
+./run_game.sh --pipelines-only --skip-discovery --keep-cache # discard all Martini cache changes
+./run_game.sh --pipelines-only --rebuild-cache               # rebuild from saved shader inputs
+./run_game.sh --pipelines-only --discover --rebuild-cache    # extend the plan first, then rebuild
+```
+
+Choose discovery and cache behavior independently. `--skip-discovery` (default) needs only `MARTINI_BUILD` and a populated cache. It never loads the guest. Keep the same shader options as your normal launch. `--discover` runs the guest behind the collection progress window using a temporary copy of the title data, then compiles and exits. It uses `MARTINI_COLLECTION_SECONDS` (default 240) and `MARTINI_KEYS` (default Enter at 42 seconds). Neither mode enters gameplay after compilation.
+
+`--update-cache` (default) reuses the current cache and saves new entries. `--keep-cache` works on a disposable copy, including any discovery changes. `--rebuild-cache` ignores Martini's translations, libraries and GPU archives, and publishes rebuilt entries after successful compilation. It doesn't clear Apple's system caches or delete entries for other settings. Pipeline-only mode uses Python 3 and disables frame graph capture.
+
 | Environment variable | Effect |
 | --- | --- |
 | `MARTINI_AOT=1` | Request pipeline preparation before guest entry. `run_game.sh` already requests it through `--title-data`. |

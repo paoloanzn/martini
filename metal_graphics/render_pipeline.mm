@@ -575,6 +575,8 @@ void PipelineArchive::finishPreparation() const {
     if (!store || !store->binary) {
         return;
     }
+    std::fprintf(stderr, "Metal AOT archives: hits=%llu misses=%llu\n",
+                 (unsigned long long)store->hits.load(), (unsigned long long)store->misses.load());
     // All worker batches have been published. Drain even split retries before
     // guest entry, so the archive writer never starts a compile during play.
     dispatch_sync(store->writer, ^{

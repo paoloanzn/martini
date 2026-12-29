@@ -41,7 +41,8 @@ namespace fs = std::filesystem;
 using Args = std::span<char*>;
 constexpr auto usage =
     "usage: martini [--frames N] [--window | --verify] [--telemetry off|light|deep --jsonl PATH] "
-    "[--gpu-capture PATH.gputrace]\n       martini capabilities | shader-info FILE_OR_DIRECTORY\n  "
+    "[--gpu-capture PATH.gputrace]\n       martini capabilities | pipelines | shader-info "
+    "FILE_OR_DIRECTORY\n  "
     "     martini guest IMAGE TRANSLATED_UNIT [DLL_UNITS] [--title-data DIR] [--seconds N] "
     "[--window] [--collect-seconds N] [--unimplemented trap|zero] "
     "[--telemetry off|light|deep "
@@ -758,10 +759,30 @@ std::optional<int> guestCommand(Args args) {
     }
     return {};
 }
+int preparePipelines() {
+    auto device = MTLCreateSystemDefaultDevice();
+    if (!device) {
+        throw std::runtime_error("pipeline preparation requires Metal");
+    }
+    xbox::PipelineCompiler compiler;
+    compiler.open(device, {}, false);
+    xbox::ShaderCache shaders;
+    shaders.files = compiler.files();
+    std::atomic_size_t remaining{}, total{};
+    compiler.prepare(shaders, remaining, total);
+    compiler.finish();
+    if (!total) {
+        throw std::runtime_error("empty pipeline plan; run --pipelines-only --discover first");
+    }
+    return compiler.ready() ? 0 : 75;
+}
 int run(Args args) {
     if (args.size() == 1 && std::string_view(args[0]) == "--help") {
         std::cout << usage << '\n';
         return 0;
+    }
+    if (args.size() == 1 && std::string_view(args[0]) == "pipelines") {
+        return preparePipelines();
     }
     if (args.size() == 1 && std::string_view(args[0]) == "capabilities") {
         return capabilities();
