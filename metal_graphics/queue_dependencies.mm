@@ -611,6 +611,14 @@ MetalBuffer::~MetalBuffer() {
         residencyTimed("pool_commit", set, [&] { [set commit]; });
     }
 }
+MetalBackend::Buffer MetalBackend::registered(uintptr_t start, size_t bytes,
+                                              const std::shared_ptr<uint8_t>& owner) const {
+    if (!start || !owner || bytes > UINTPTR_MAX - start) {
+        return {};
+    }
+    std::scoped_lock lock(sets_->registrationsLock);
+    return sets_->lookup(start + bytes, bytes, owner, false);
+}
 MetalBackend::Buffer MetalBackend::wrap(void* base, size_t bytes, std::shared_ptr<uint8_t> owner,
                                         bool allowSuffix) const {
     if (!base || bytes > UINTPTR_MAX - uintptr_t(base)) {

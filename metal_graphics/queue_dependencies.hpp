@@ -198,6 +198,7 @@ class MetalBackend {
         return device_.currentAllocatedSize;
     }
     using Buffer = std::shared_ptr<MetalBuffer>;
+    Buffer registered(uintptr_t start, size_t bytes, const std::shared_ptr<uint8_t>& owner) const;
     // Only callers that rebase their offsets may share a larger physical suffix.
     Buffer wrap(void* base, size_t bytes, std::shared_ptr<uint8_t> owner = {},
                 bool allowSuffix = false) const;

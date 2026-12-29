@@ -5510,7 +5510,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         size_t slotPages = 0, copiedPages = 0;
         size_t scannedSlots = 0, unchangedSlots = 0, recycledBuffers = 0, staticSlots = 0;
         size_t snapshots = 0, tables = 0, candidates = 0, grouped = 0, runs = 0;
-        size_t spaceHits = 0, spaceBuilds = 0, reads = 0, live = 0;
+        size_t spaceHits = 0, spaceBuilds = 0, spaceBytes = 0, reads = 0, live = 0;
         size_t reused = 0, cached = 0, hostViews = 0, rebased = 0;
     };
     static std::string submitTimingLine(size_t lists, size_t commands, uint64_t prepNs,
@@ -5523,7 +5523,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             "retained_images={} "
             "scanned_slots={} unchanged_slots={} slot_pages={} copied_pages={} "
             "recycled_buffers={} static_slots={} validate={:.3f}ms map={:.3f}ms bind={:.3f}ms "
-            "publish={:.3f}ms space_hits={} space_builds={} fast_reads={} reads={}",
+            "publish={:.3f}ms space_hits={} space_builds={} space_bytes={} fast_reads={} reads={}",
             lists, commands, prepNs / 1e6, submitNs / 1e6, (prepNs + submitNs) / 1e6,
             heap.scan.count() / 1e6, heap.snapshots, heap.buffers.count() / 1e6, heap.tables,
             heap.grouped, heap.candidates, heap.runs, heap.reused, heap.cached, heap.hostViews,
@@ -5531,7 +5531,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             heap.sharedImages, heap.retainedImages, heap.scannedSlots, heap.unchangedSlots,
             heap.slotPages, heap.copiedPages, heap.recycledBuffers, heap.staticSlots,
             heap.validate.count() / 1e6, heap.map.count() / 1e6, heap.bind.count() / 1e6,
-            heap.publish.count() / 1e6, heap.spaceHits, heap.spaceBuilds, heap.live, heap.reads);
+            heap.publish.count() / 1e6, heap.spaceHits, heap.spaceBuilds, heap.spaceBytes,
+            heap.live, heap.reads);
     }
     struct PoolSpan {
         MetalBackend::Buffer allocation;
@@ -5562,6 +5563,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             uintptr_t start, end, origin;
             const std::shared_ptr<uint8_t>* owner;
             static constexpr uintptr_t window = 128u << 10;
+            // End interior chunks on allocation-aligned window boundaries.
+            // A short final registration must not expand into its predecessor.
+            size_t chunkLength(uintptr_t at, size_t limit) const {
+                return end - at <= limit ? end - at : limit - (at + limit - origin) % window;
+            }
             std::pair<uintptr_t, uintptr_t> clip(uintptr_t address) const {
                 auto aligned = address - (address - origin) % window;
                 return {std::max(aligned, start), std::min(aligned + window, end)};
@@ -10561,24 +10567,37 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (chunk < MappingSnapshot::PhysicalRun::window) {
                 throw shader::Error("Metal pool buffer limit");
             }
+            // Hold each exact registration through admission. A weak hit that expires
+            // while we wait would undercount the memory needed for the new space.
+            struct Missing {
+                uintptr_t first;
+                size_t length;
+                const std::shared_ptr<uint8_t>* owner;
+            };
+            std::vector<Missing> missing;
             PoolBuffers buffers;
             for (const auto& run : mappings.physical) {
                 for (auto start = run.start; start < run.end;) {
-                    // End interior chunks on allocation-aligned window boundaries.
-                    // A short final registration must not expand into its predecessor.
-                    auto length = std::min<uint64_t>(chunk, run.end - start);
-                    if (length < run.end - start) {
-                        length -=
-                            (start + length - run.origin) % MappingSnapshot::PhysicalRun::window;
+                    auto length = run.chunkLength(start, chunk);
+                    if (auto existing = device.backend_.registered(start, length, *run.owner)) {
+                        buffers.emplace(start, std::move(existing));
+                    } else {
+                        missing.push_back({start, length, run.owner});
+                        heapTimes.spaceBytes += length;
                     }
-                    auto buffer = poolWrap(reinterpret_cast<uint8_t*>(start), length, *run.owner);
-                    if (!buffer) {
-                        throw shader::Error("Metal guest pool allocation");
-                    }
-                    buffers.emplace(buffer->base, buffer);
-                    globalTable.add(buffer->buffer);
                     start += length;
                 }
+            }
+            if (!missing.empty() &&
+                !device.admitMemory(device.frame_.load(), 0, heapTimes.spaceBytes)) {
+                throw shader::Error("Metal guest pool working set");
+            }
+            for (const auto& [first, length, owner] : missing) {
+                auto buffer = poolWrap(reinterpret_cast<uint8_t*>(first), length, *owner);
+                if (!buffer) {
+                    throw shader::Error("Metal guest pool allocation");
+                }
+                buffers.emplace(buffer->base, std::move(buffer));
             }
             return buffers;
         }
@@ -10640,11 +10659,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             if (space) {
                 ++heapTimes.spaceHits;
-                for (auto& allocation : space->allocations) {
-                    poolWraps.try_emplace(AliasKey{allocation->base, allocation->length},
-                                          allocation);
-                    globalTable.add(allocation->buffer);
-                }
             } else {
                 ++heapTimes.spaceBuilds;
                 space = addressSpace(*poolMaps);
@@ -10653,6 +10667,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     poolMaps->active = space;
                 }
                 device.cacheSpace(*poolMaps, space);
+            }
+            for (auto& allocation : space->allocations) {
+                poolWraps.try_emplace(AliasKey{allocation->base, allocation->length}, allocation);
+                globalTable.add(allocation->buffer);
             }
             if (!device.backend_.makeResident(command.commandQueue, space->allocations)) {
                 throw shader::Error("Metal pool residency");
@@ -14885,7 +14903,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     // Current allocations include other in-flight command buffers. Let those
     // retire under pressure before handing another large resource list to
     // Metal. A command over budget can reset the whole GPU without a callback.
-    bool canSubmit(uint64_t frame, uint64_t heapBytes) {
+    bool admitMemory(uint64_t frame, uint64_t heapBytes, uint64_t additional) {
         if (removed_) {
             return false;
         }
@@ -14896,7 +14914,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // Waiting cannot reduce the footprint of this command's own tables.
         // Leave headroom for direct bindings and driver allocations.
         auto high = budget - budget / 8;
-        if (heapBytes < high && backend_.allocatedBytes() < high) {
+        auto fits = [&](uint64_t used, uint64_t limit) {
+            return additional < limit && used < limit - additional;
+        };
+        if (heapBytes < high && fits(backend_.allocatedBytes(), high)) {
             return true;
         }
         forgetSpace();
@@ -14904,13 +14925,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             paceFlights(0, std::chrono::milliseconds(500));
         }
         auto allocated = backend_.allocatedBytes();
-        if (heapBytes < high && allocated < budget - budget / 16) {
+        if (heapBytes < high && fits(allocated, budget - budget / 16)) {
             return true;
         }
         std::fprintf(stderr,
-                     "Metal working set exceeded before commit: frame=%llu heap_bytes=%llu "
-                     "allocated=%llu budget=%llu\n",
-                     frame, heapBytes, allocated, budget);
+                     "Metal working set exceeded: frame=%llu heap_bytes=%llu "
+                     "allocated=%llu additional=%llu budget=%llu\n",
+                     frame, heapBytes, allocated, additional, budget);
         removed_ = true;
         host_.requestExit(removed);
         return false;
@@ -14970,7 +14991,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         encode.end();
         backend_.commitHeaps(encoder.heaps);
-        if (!canSubmit(frame, encoder.heaps.bytes)) {
+        if (!admitMemory(frame, encoder.heaps.bytes, 0)) {
             if (encoder.graph) {
                 graph_->abandoned(std::move(encoder.graph), piece->lists,
                                   "device removed before submission");

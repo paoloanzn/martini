@@ -124,6 +124,10 @@ void testPoolRegistrations() {
         auto first = backend.wrap(bytes, 2 * page, owner);
         auto alias = backend.wrap(bytes, 2 * page, {owner, owner.get() + page});
         expect(first && first == alias, "overlapping commands share the physical registration");
+        auto start = reinterpret_cast<uintptr_t>(bytes);
+        expect(backend.registered(start, 2 * page, owner) == first &&
+                   !backend.registered(start + page, page, owner),
+               "admission must hold the exact range, not a suffix");
         auto suffix = backend.wrap(owner.get() + page, page, owner, true);
         expect(suffix == first && uintptr_t(owner.get() + page) - suffix->base == page,
                "a contained suffix shares the physical registration with a byte bias");
@@ -132,6 +136,8 @@ void testPoolRegistrations() {
         auto smaller = backend.wrap(bytes, page, owner);
         expect(smaller && smaller->length == page && first != smaller, "pool view bounds");
         auto other = std::shared_ptr<uint8_t>(owner.get(), [owner](uint8_t*) {});
+        expect(!backend.registered(start, 2 * page, other),
+               "a new physical owner cannot borrow a previous admission");
         auto replaced = backend.wrap(bytes, 2 * page, other);
         expect(replaced && replaced != first, "physical owner is part of the registration key");
         original = replaced;
