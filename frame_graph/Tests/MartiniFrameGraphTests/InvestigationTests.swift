@@ -1,10 +1,11 @@
 import Foundation
 import SwiftUI
+import Testing
+@testable import MartiniFrameGraph
 
 /// Offline only: exercise the same reader and analyses used by the viewer.
-@main
 struct InvestigationTests {
-    @MainActor static func main() throws {
+    @Test @MainActor func investigateCaptures() throws {
         let location = URL(fileURLWithPath: "/graph.jsonl")
         func read(_ lines: String) throws -> Capture { try CaptureReader.decode(Data(lines.utf8), at: location) }
         func check(_ condition: @autoclosure () -> Bool, _ why: String) throws {
@@ -207,6 +208,5 @@ struct InvestigationTests {
         } catch let error as CaptureError {
             try check(error.message.contains("graph.jsonl:2"), "file and line diagnostics")
         }
-        print("Frame investigation checks passed.")
     }
 }

@@ -1235,7 +1235,7 @@ static_assert(offsetof(GraphicsObject, value) == 16 && sizeof(GraphicsObject) ==
 static_assert(offsetof(ListBytes, shadow) + sizeof(GraphicsObject) == 0x544);
 static_assert(sizeof(Record) == sizeof(Payload) + sizeof(GraphicsObject));
 } // namespace martini::xbox
-#include "frame_graph/guest_recording.hpp"
+#include "guest_recording.hpp"
 namespace martini::xbox {
 class GraphicsDevice {
     using Object = GraphicsObject;
