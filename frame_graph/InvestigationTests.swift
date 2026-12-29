@@ -47,6 +47,17 @@ struct InvestigationTests {
                 try check(render.cgImage?.width == width, "offscreen plot geometry")
             }
         }
+        let referenced = try read(#"""
+        {"event":"profile","frame":4,"stage":"heap","start_ns":1,"ts_ns":3,"stack_id":1,"stack":["guest","encode"]}
+        {"event":"profile","frame":4,"stage":"heap","start_ns":5,"ts_ns":7,"stack_id":1}
+        {"event":"command_submit","command":1,"frame":4,"ts_ns":9}
+        """#)
+        try check(referenced.spans.filter { $0.stack == ["guest", "encode"] }.count == 2, "resolve repeated stacks")
+        let orphan = try? read(#"""
+        {"event":"profile","frame":4,"stage":"heap","start_ns":1,"ts_ns":3,"stack_id":1}
+        {"event":"command_submit","command":1,"frame":4,"ts_ns":9}
+        """#)
+        try check(orphan == nil, "stack references cannot cross files")
         let reversed = try? read(#"{"event":"profile","frame":4,"stage":"heap","start_ns":4,"ts_ns":2}"#)
         try check(reversed == nil, "reject negative profiler durations")
         // References are scoped to their owner. Only a successful composition is a frame image.

@@ -184,6 +184,7 @@ struct CaptureReader {
         let name = file.lastPathComponent
         var start = data.startIndex
         var line = 0
+        var stacks: [Int: [String]] = [:]
         var layer: Layer = name == "metal.jsonl" ? .metal : .guest
         while start < data.endIndex {
             let end = data[start...].firstIndex(of: 10) ?? data.endIndex
@@ -220,6 +221,21 @@ struct CaptureReader {
                             result.missingGPU += missing
                             return
                         }
+                        var stack: [String] = []
+                        if let names = row["stack"] as? [String] {
+                            stack = Array(names.prefix(96))
+                        }
+                        if let id = row["stack_id"] as? Int {
+                            if let existing = stacks[id] {
+                                guard stack.isEmpty else { throw CaptureError("Duplicate profiler stack definition.") }
+                                stack = existing
+                            } else {
+                                guard id > 0, stacks.count < 16384, !stack.isEmpty else {
+                                    throw CaptureError("Invalid profiler stack reference.")
+                                }
+                                stacks[id] = stack
+                            }
+                        }
                         let gpu = stage.hasPrefix("gpu_")
                         let memory = ["allocation", "release", "transfer", "cache_hits", "cache_misses"].contains(stage)
                         let command = (row["command"] as? Int).flatMap { $0 > 0 ? $0 : nil }
@@ -227,7 +243,7 @@ struct CaptureReader {
                             title: stage, frame: frame, start: start, end: end,
                             thread: gpu ? 0 : row["thread"] as? Int ?? 0, command: command,
                             cpu: gpu || start == end ? nil : row["cpu_ns"] as? Int,
-                            amount: row["amount"] as? Int, stack: Array((row["stack"] as? [String] ?? []).prefix(96))))
+                            amount: row["amount"] as? Int, stack: stack))
                         return
                     }
                     if event == "interval" {

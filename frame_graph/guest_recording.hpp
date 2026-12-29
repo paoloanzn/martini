@@ -30,8 +30,12 @@ namespace martini::xbox {
 // Snapshot on the submitter. No guest reads, descriptor lookups, texture creation,
 // encoder breaks, command-buffer waits or retained recordings on behalf of the graph.
 class GuestRecording {
-    static constexpr size_t passLimit = 32768, accessLimit = 262144, perPass = 96;
-    static constexpr size_t queuedPasses = 4096, queuedAccesses = 49152;
+    // A compute pass can walk several descriptor tables. Limit a single pass
+    // separately from the whole capture without cutting off wide binding lists.
+    static constexpr size_t passLimit = 32768, accessLimit = 262144, perPass = 1024;
+    // The submitter charges every operation and binding to the capture before
+    // enqueue. The writer may be waiting on the first image until the whole
+    // frame has arrived, so the queue must accept that same budget.
     uint64_t first_ = 0, count_ = 0;
     std::atomic_uint64_t dropped_ = 0;
     std::atomic_bool stopped_ = false, outputFailed_ = false;
@@ -393,7 +397,7 @@ class GuestRecording {
         uint64_t frame, queue, command = 0, presentation = 0;
         std::vector<Pass> passes;
         std::shared_ptr<Receipt> receipt = std::make_shared<Receipt>();
-        size_t accesses = 0, attempted = 0;
+        size_t attempted = 0;
         Pass* current = nullptr;
         bool reservedPresent = false;
         const char* rasterStage = nullptr;
@@ -412,8 +416,7 @@ class GuestRecording {
             }
         }
         bool room(Pass& pass) {
-            if (pass.uses.size() >= perPass || owner.accesses_ >= accessLimit ||
-                accesses >= queuedAccesses) {
+            if (pass.uses.size() >= perPass || owner.accesses_ >= accessLimit) {
                 pass.truncated = true;
                 // Attachments, explicit copies and indirect inputs are stored before
                 // optional shader bindings. Losing bindings is local to this pass.
@@ -427,7 +430,6 @@ class GuestRecording {
         }
         Access& use(Pass& pass, const char* mode, const char* evidence, const Object& obj = {}) {
             ++owner.accesses_;
-            ++accesses;
             auto& a = pass.uses.emplace_back();
             a.mode = mode;
             a.evidence = evidence;
@@ -632,9 +634,8 @@ class GuestRecording {
         void start() noexcept {
             current = nullptr;
             ++attempted;
-            if (!reservedPresent &&
-                (owner.stopped_ || owner.passes_ >= passLimit || passes.size() >= queuedPasses ||
-                 owner.accesses_ + 12 > accessLimit || accesses + 12 > queuedAccesses)) {
+            if (!reservedPresent && (owner.stopped_ || owner.passes_ >= passLimit ||
+                                     owner.accesses_ + 12 > accessLimit)) {
                 owner.stopped_ = true;
                 ++owner.dropped_;
                 return;
@@ -1087,7 +1088,6 @@ class GuestRecording {
     std::mutex lock_;
     std::shared_ptr<std::condition_variable> changed_ = std::make_shared<std::condition_variable>();
     std::deque<Pending> pending_;
-    size_t waitingPasses_ = 0, waitingAccesses_ = 0;
     bool closing_ = false;
     std::thread writer_;
     void enqueue(Pending batch) noexcept {
@@ -1097,16 +1097,12 @@ class GuestRecording {
         }
         try {
             std::scoped_lock guard(lock_);
-            if (closing_ || (!batch->reservedPresent &&
-                             (pending_.size() >= 256 || waitingPasses_ + n > queuedPasses ||
-                              waitingAccesses_ + batch->accesses > queuedAccesses))) {
+            if (closing_ || (!batch->reservedPresent && pending_.size() >= 256)) {
                 stopped_ = true;
                 dropped_ += n;
                 return;
             }
             pending_.push_back(std::move(batch));
-            waitingPasses_ += n;
-            waitingAccesses_ += pending_.back()->accesses;
             changed_->notify_one();
         } catch (...) {
             stopped_ = true;
@@ -1126,8 +1122,6 @@ class GuestRecording {
         }
         auto batch = std::move(pending_.front());
         pending_.pop_front();
-        waitingPasses_ -= batch->passes.size();
-        waitingAccesses_ -= batch->accesses;
         return batch;
     }
     struct Output {

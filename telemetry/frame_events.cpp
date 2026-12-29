@@ -14,9 +14,11 @@
 #include <mach/mach.h>
 #include <mutex>
 #include <pthread.h>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace martini {
 namespace {
@@ -65,34 +67,38 @@ struct ThreadLog {
     alignas(64) std::atomic<Tick> write = 0;
     alignas(64) std::atomic<Tick> read = 0;
 };
-void writeName(FILE* out, const char* name) {
-    for (auto p = name; *p; ++p) {
-        if (*p == '"' || *p == '\\') {
-            std::fputc('\\', out);
-        }
-        std::fputc(*p >= 32 && *p < 127 ? *p : '?', out);
-    }
-}
-void symbol(FILE* out, void* pc) {
+std::string symbolName(void* pc) {
     Dl_info image{};
     dladdr(pc, &image);
-    const char* name = image.dli_sname;
-    std::fputc('"', out);
-    if (name) {
-        char* pretty = abi::__cxa_demangle(name, nullptr, nullptr, nullptr);
-        writeName(out, pretty ? pretty : name);
+    std::string result;
+    if (image.dli_sname) {
+        char* pretty = abi::__cxa_demangle(image.dli_sname, nullptr, nullptr, nullptr);
+        result = pretty ? pretty : image.dli_sname;
         std::free(pretty);
     } else if (image.dli_fbase) {
         auto file = image.dli_fname ? image.dli_fname : "image";
         auto slash = std::strrchr(file, '/');
-        writeName(out, slash ? slash + 1 : file);
-        std::fprintf(out, " + 0x%zx",
-                     reinterpret_cast<uintptr_t>(pc) -
-                         reinterpret_cast<uintptr_t>(image.dli_fbase));
+        result = slash ? slash + 1 : file;
+        char offset[32];
+        std::snprintf(offset, sizeof(offset), " + 0x%zx",
+                      reinterpret_cast<uintptr_t>(pc) -
+                          reinterpret_cast<uintptr_t>(image.dli_fbase));
+        result += offset;
     } else {
-        std::fputs("Unknown", out);
+        result = "Unknown";
     }
-    std::fputc('"', out);
+    return result;
+}
+std::string symbol(void* pc) {
+    std::string quoted = "\"";
+    for (char c : symbolName(pc)) {
+        if (c == '"' || c == '\\') {
+            quoted += '\\';
+        }
+        quoted += c >= 32 && c < 127 ? c : '?';
+    }
+    quoted += '"';
+    return quoted;
 }
 constexpr size_t capacity = 16384;
 static_assert(std::atomic<Tick>::is_always_lock_free);
@@ -210,6 +216,40 @@ struct Events::Writer {
         ring.cpu = cpu;
         ring.snapshot = time;
     }
+    // Owned by the writer for this recording only. Resolving each occurrence
+    // against a large translated image can starve the command event queue.
+    std::unordered_map<void*, std::string> symbols;
+    // A definition travels with its first sample. File-local references keep
+    // high-frequency worker waits from repeating kilobytes of identical text.
+    std::unordered_map<std::string, size_t> stacks;
+    void writeStack(FILE* out, const Detail& d) {
+        std::string key(reinterpret_cast<const char*>(d.pcs + 2), (d.depth - 2) * sizeof(void*));
+        if (auto found = stacks.find(key); found != stacks.end()) {
+            std::fprintf(out, ",\"stack_id\":%zu", found->second);
+            return;
+        }
+        if (stacks.size() < 16384) {
+            auto index = stacks.size() + 1;
+            stacks.emplace(std::move(key), index);
+            std::fprintf(out, ",\"stack_id\":%zu", index);
+        }
+        std::fputs(",\"stack\":[", out);
+        for (int i = d.depth - 1; i >= 2; --i) {
+            if (i != d.depth - 1) {
+                std::fputc(',', out);
+            }
+            auto pc = d.pcs[i];
+            auto entry = symbols.find(pc);
+            if (entry == symbols.end()) {
+                if (symbols.size() >= 16384) {
+                    symbols.clear();
+                }
+                entry = symbols.emplace(pc, symbol(pc)).first;
+            }
+            std::fputs(entry->second.c_str(), out);
+        }
+        std::fputc(']', out);
+    }
     void writeDetail(FILE* out, const Detail& d, Tick id) {
         std::fprintf(
             out,
@@ -218,14 +258,7 @@ struct Events::Writer {
             d.end, d.start, d.frame, id, d.command, activityNames[static_cast<size_t>(d.activity)],
             d.cpu, d.amount);
         if (d.depth > 2) {
-            std::fputs(",\"stack\":[", out);
-            for (int i = d.depth - 1; i >= 2; --i) {
-                if (i != d.depth - 1) {
-                    std::fputc(',', out);
-                }
-                symbol(out, d.pcs[i]);
-            }
-            std::fputc(']', out);
+            writeStack(out, d);
             ++samples;
         }
         std::fputs("}\n", out);
@@ -362,8 +395,8 @@ struct Events::Writer {
     void run(std::stop_token token) {
         auto next = std::chrono::steady_clock::now() + 250ms;
         while (!token.stop_requested()) {
+            for (size_t i = 0; i < capacity && consume(); ++i) {}
             details();
-            for (int i = 0; i < 1024 && consume(); ++i) {}
             if (std::chrono::steady_clock::now() >= next) {
                 sample();
                 next = std::chrono::steady_clock::now() + 250ms;
