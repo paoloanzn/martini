@@ -3645,12 +3645,22 @@ void testPhysicalRunSplit(xbox::Host& host, const auto& call, const auto& ptr, u
 }
 void testTexturePins(xbox::Host& host, const auto& call, uint64_t base) {
     constexpr uint64_t page = 65536;
+    auto stream = xbox::ResidentTexture::acquire(host, base + page + 1, 2 * page);
+    check(stream && !stream->current.expired() && stream->pieces.size() == 1 &&
+              stream->pieces[0].offset == 0 && stream->pieces[0].size == page - 1 &&
+              stream->pieces[0].bytes == host.gpuBacking(base + page + 1, page - 1),
+          "sparse texture keeps the readable suffix and skips the uncommitted tail");
     auto direct = xbox::UploadPin::texture(host, base + 3, 5);
     check(direct.backing && !direct.independentView && !direct.current.expired(),
           "interior physical texture pin is job-local");
     auto dst = call(6, 0, page, 0x2000, 3, 4);
     check(dst && call(6, base, page, 0x1000, 3, 1) == base && direct.current.expired(),
           "protecting physical page revokes pin");
+    auto protectedPrefix = xbox::ResidentTexture::acquire(host, base + 3, 2 * page);
+    check(stream->current.expired() && protectedPrefix && protectedPrefix->pieces.size() == 1 &&
+              protectedPrefix->pieces[0].offset == page - 3 &&
+              protectedPrefix->pieces[0].size == page,
+          "permission change revokes old spans; an unreadable prefix hides no readable bytes");
     check(!xbox::UploadPin::texture(host, base, page).backing,
           "unreadable physical page cannot bypass permission through backing");
     const xbox::Host::PageRun alias{dst, base, page};

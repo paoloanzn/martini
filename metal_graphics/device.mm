@@ -499,8 +499,35 @@ struct WatchedRows {
         return partial && end ? Band{first, end - first} : all;
     }
 };
+// Keep only the bytes' identities between submissions. Physical pins last
+// through the reader batch; an old probe cannot retain a page allocation.
+struct ResidentContent {
+    struct Piece {
+        size_t offset, size;
+        TextureHash content;
+    };
+    TextureHash full;
+    size_t extent;
+    std::vector<Piece> pieces;
+    ResidentContent(const ResidentTexture& source, std::span<const uint8_t> image, TextureHash hash)
+        : full(hash), extent(image.size()) {
+        pieces.reserve(source.pieces.size());
+        for (const auto& part : source.pieces) {
+            pieces.push_back(
+                {part.offset, part.size, textureHash(image.subspan(part.offset, part.size))});
+        }
+    }
+    bool matches(const ResidentTexture& source) const {
+        return std::ranges::equal(
+            pieces, source.pieces, [](const Piece& then, const ResidentTexture::Piece& now) {
+                return then.offset == now.offset && then.size == now.size &&
+                       then.content == textureHash({now.bytes.get(), now.size});
+            });
+    }
+};
 struct TextureProbe {
     TextureHash samples{}, full{};
+    std::shared_ptr<const ResidentContent> resident{};
     WatchedRows rows{};
     uint64_t cursor = 0, residentBytes = 0;
     unsigned skipped = 0, backoff = 0, first = UINT32_MAX;
@@ -686,15 +713,12 @@ struct TextureProbe {
         notified |= textureWrittenSince(cursor, address, layout.size);
         return !loaded || notified;
     }
-    bool readChanged(const ResourceDesc& desc, const TextureLayout& layout, uint64_t address,
-                     std::vector<uint8_t>& snapshot, uint64_t serial) {
+    bool compare(const ResourceDesc& desc, const TextureLayout& layout, uint64_t address,
+                 std::span<const uint8_t> snapshot, uint64_t serial,
+                 const ResidentTexture* source) {
         skipped = 0;
-        snapshot.resize(layout.size);
-        sparse = !read(address, snapshot, sparse);
         auto hash = textureHash(snapshot);
-        if (watch) {
-            watch->saw(hash, sparse);
-        }
+        resident = source ? std::make_shared<ResidentContent>(*source, snapshot, hash) : nullptr;
         if (loaded && full == hash) {
             unchanged();
             return false;
@@ -9123,23 +9147,49 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             bool changed = false;
             bool error = false;
             UploadPin lease{};
+            std::unique_ptr<ResidentTexture> source{};
             bool verified = false;
+            bool revoked() const {
+                return source ? source->current.expired() : verified && lease.current.expired();
+            }
+            bool matches() const {
+                if (source) {
+                    return next.resident && next.resident->extent == layout.size &&
+                           next.resident->full == next.full && next.resident->matches(*source);
+                }
+                return lease.backing && !lease.current.expired() &&
+                       textureHash({lease.backing.get(), next.residentBytes}) == next.full;
+            }
             void prepare(uint64_t submission) {
                 // No Metal or mutable device state on the readers. The watch
                 // sees a new baseline only after the parent is revalidated.
                 next.watch.reset();
-                if (lease.backing && !lease.current.expired()) {
-                    auto hash = textureHash({lease.backing.get(), next.residentBytes});
+                verified = matches();
+                if (verified) {
                     std::atomic_thread_fence(std::memory_order_acq_rel);
-                    if (hash == next.full && !lease.current.expired()) {
+                    if (!revoked()) {
                         next.skipped = 0;
                         next.unchanged();
-                        verified = true;
                         return;
                     }
+                    verified = false;
                 }
-                // Re-read a changed source once into stable detile storage.
-                changed = next.readChanged(desc, layout, address, snapshot, submission);
+                // Materialize a dense image only for a new upload candidate.
+                // A missing physical run is not proof of an unreadable page.
+                snapshot.resize(layout.size);
+                if (source) {
+                    for (const auto& part : source->pieces) {
+                        std::memcpy(snapshot.data() + part.offset, part.bytes.get(), part.size);
+                    }
+                    std::atomic_thread_fence(std::memory_order_acq_rel);
+                    if (revoked()) {
+                        source.reset();
+                    }
+                }
+                if (!source) {
+                    next.sparse = !TextureProbe::read(address, snapshot, next.sparse);
+                }
+                changed = next.compare(desc, layout, address, snapshot, submission, source.get());
             }
         };
         std::shared_ptr<ProbeReads> nextReads{};
@@ -9201,6 +9251,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             TextureJob job{data,         tex,   layout,           data.resource,
                            data.address, probe, data.writeSerial, direct};
             job.lease = std::move(lease);
+            if (owner && probe.loaded && probe.sparse) {
+                job.source = ResidentTexture::acquire(device.host_, data.address, layout.size);
+            }
             return job;
         }
         void applyTexture(TextureJob& job) {
@@ -9303,8 +9356,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto& data = job.data;
             std::scoped_lock lock(data.lock);
             auto& probe = data.probe;
-            bool revoked = job.verified && job.lease.current.expired();
-            if (revoked || job.error || data.gpuOwned || data.texture != job.texture ||
+            if (job.revoked() || job.error || data.gpuOwned || data.texture != job.texture ||
                 data.address != job.address || job.writes != data.writeSerial ||
                 probe.uploads != job.next.uploads || probe.first != job.next.first ||
                 probe.forceWhole ||

@@ -73,6 +73,12 @@ struct Region {
     // Pool aliases retain source permissions even though guest metadata
     // reports read/write. Reject direct reads if a remap was not all readable.
     bool trustedTextureReads = true;
+    std::weak_ptr<const uint8_t> uploadLease() {
+        if (!uploads) {
+            uploads = std::make_shared<uint8_t>(0);
+        }
+        return uploads;
+    }
     bool readable(uint64_t start, uint64_t last) const {
         auto it = std::prev(runs.upper_bound(start));
         for (; it != runs.end() && it->first < last; ++it) {
@@ -352,6 +358,37 @@ class VirtualMemory {
         }
         auto& run = std::prev(after)->second;
         return at - run.address < run.size ? &run : nullptr;
+    }
+    bool texturePieces(ResidentTexture& source, const Region& region, uint64_t address,
+                       uint64_t end) const {
+        auto permission = std::prev(region.runs.upper_bound(address));
+        // Guest permissions, not missing GPU pages, distinguish a hole from
+        // committed private RAM. Leave mixed backing to the normal guarded read.
+        for (auto at = address; at < end;) {
+            auto access = permission->second;
+            auto prot = access ? protection(access) : VM_PROT_NONE;
+            if (prot < 0) {
+                return false;
+            }
+            ++permission;
+            auto stop = permission == region.runs.end() ? end : std::min(end, permission->first);
+            if (!(prot & VM_PROT_READ)) {
+                at = stop;
+                continue;
+            }
+            while (at < stop) {
+                auto* run = runAt(at);
+                if (!run) {
+                    return false;
+                }
+                auto offset = at - run->address;
+                auto length = std::min(stop - at, run->size - offset);
+                source.pieces.push_back(
+                    {at - address, length, {run->backing, run->backing.get() + offset}});
+                at += length;
+            }
+        }
+        return true;
     }
     uint64_t mappingGeneration_ = 1;
     std::atomic<uint64_t> publishedGeneration_{1};
@@ -1101,6 +1138,7 @@ class VirtualMemory {
 
   public:
     static std::optional<UploadPin> pin(Host& host, uint64_t address, size_t bytes);
+    static std::unique_ptr<ResidentTexture> resident(Host&, uint64_t address, size_t bytes);
     static UploadPin texturePin(Host& host, uint64_t address, size_t bytes);
     static uint64_t graphics(size_t size, size_t alignment, bool low) {
         // arm64 macOS reserves the first 4 GiB. Keep requests for the low
@@ -1193,6 +1231,36 @@ bool Host::mapPool(std::span<const PageRun> plan) {
 std::optional<UploadPin> UploadPin::acquire(Host& host, uint64_t address, size_t bytes) {
     return VirtualMemory::pin(host, address, bytes);
 }
+std::unique_ptr<ResidentTexture> ResidentTexture::acquire(Host& host, uint64_t address,
+                                                          size_t bytes) {
+    return VirtualMemory::resident(host, address, bytes);
+}
+std::unique_ptr<ResidentTexture> VirtualMemory::resident(Host& host, uint64_t address,
+                                                         size_t bytes) {
+    if (!address || !bytes || bytes > UINT64_MAX - address) {
+        return {};
+    }
+    auto& memory = *host.memoryManager_;
+    std::unique_lock lock(memory.lock_, std::try_to_lock);
+    if (!lock) {
+        return {};
+    }
+    auto end = address + bytes;
+    auto it = memory.region(address, end);
+    if (it == memory.regions_.end() || !it->second.trustedTextureReads) {
+        return {};
+    }
+    auto& region = it->second;
+    if (region.readable(address, end)) {
+        return {};
+    }
+    auto source = std::make_unique<ResidentTexture>();
+    if (!memory.texturePieces(*source, region, address, end)) {
+        return {};
+    }
+    source->current = region.uploadLease();
+    return source;
+}
 UploadPin UploadPin::texture(Host& host, uint64_t address, size_t bytes) {
     auto mask = uint64_t(vm_page_size) - 1;
     if (!address || !bytes || address > UINT64_MAX - mask || bytes > UINT64_MAX - mask - address) {
@@ -1222,11 +1290,7 @@ static UploadPin pinAlias(Region& region, uint64_t address, size_t bytes) {
     if (!(current & VM_PROT_READ)) {
         return UploadPin{};
     }
-    auto& token = region.uploads;
-    if (!token) {
-        token = std::make_shared<uint8_t>(0);
-    }
-    return UploadPin{token, std::move(backing), true};
+    return UploadPin{region.uploadLease(), std::move(backing), true};
 }
 UploadPin VirtualMemory::texturePin(Host& host, uint64_t address, size_t bytes) {
     auto& memory = *host.memoryManager_;
@@ -1243,11 +1307,8 @@ UploadPin VirtualMemory::texturePin(Host& host, uint64_t address, size_t bytes) 
     // A linear allocation can be borrowed until this job finishes. Any
     // reservation mutation revokes the token before changing the mapping.
     if (auto* run = memory.runAt(address); run && bytes <= run->size - (address - run->address)) {
-        auto& current = it->second.uploads;
-        if (!current) {
-            current = std::make_shared<uint8_t>(0);
-        }
-        return {current, {run->backing, run->backing.get() + (address - run->address)}};
+        return {it->second.uploadLease(),
+                {run->backing, run->backing.get() + (address - run->address)}};
     }
     // Avoid remapping thousands of tiny non-linear or private sources.
     if (bytes <= granule || bytes > (8u << 20)) {

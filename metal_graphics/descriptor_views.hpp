@@ -32,6 +32,17 @@ struct UploadPin {
     // CPU verification only. Never use as a replacement for a GPU registration.
     static UploadPin texture(Host& host, uint64_t address, size_t bytes);
 };
+// A short-lived CPU read lease for a streamed texture. The reservation
+// proves which gaps are zero. Every other byte must have a physical owner.
+struct ResidentTexture {
+    struct Piece {
+        size_t offset, size;
+        std::shared_ptr<uint8_t> bytes;
+    };
+    std::weak_ptr<const uint8_t> current;
+    std::vector<Piece> pieces;
+    static std::unique_ptr<ResidentTexture> acquire(Host&, uint64_t address, size_t bytes);
+};
 // One native/twin.rs index per resource-heap snapshot. A descriptor can be
 // mirrored before its first writable view creates a twin. The source lists
 // therefore outlive the filtered lists, even if a refresh found no twins.
