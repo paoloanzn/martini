@@ -474,10 +474,16 @@ class DescriptorViews {
             return indices()[i];
         }
     };
+    // A snapshot keeps retired views readable, but does not keep the guest
+    // objects they name alive. Check before reusing resolved object addresses.
+    uint64_t objectEpoch() const {
+        return decodeEpoch_.load(std::memory_order_acquire);
+    }
     struct Mirror : Index {
         std::deque<View> copies;
         std::shared_ptr<Retired> retired;
         Pages pages;
+        uint64_t objectEpoch = 0;
         size_t reusedSlots = 0;
         Mirror() = default;
         Mirror(Mirror&&) = default;
@@ -700,6 +706,7 @@ class DescriptorViews {
     };
     bool setupMirror(Mirror& result, std::span<const Run> runs, size_t stride) {
         size_t count = 0;
+        result.objectEpoch = objectEpoch();
         bool aligned = stride == 32;
         for (auto run : runs) {
             aligned &= count % blockSlots == 0;
