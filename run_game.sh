@@ -22,9 +22,10 @@ discovery = parser.add_mutually_exclusive_group()
 discovery.add_argument('--discover', action='store_true', help='collect with the guest before compiling')
 discovery.add_argument('--skip-discovery', action='store_true', help='use the saved plan (default)')
 mode = parser.add_mutually_exclusive_group()
-mode.add_argument('--update-cache', action='store_true', help='reuse entries and save misses (default)')
+mode.add_argument('--update-cache', action='store_true', help='save new entries (default)')
 mode.add_argument('--keep-cache', action='store_true', help='discard all Martini cache changes')
-mode.add_argument('--rebuild-cache', action='store_true', help='compile from inputs without cached binaries')
+parser.add_argument('--rebuild-cache', action='store_true', help='ignore cached binaries; combine with --keep-cache for a disposable cold run')
+parser.add_argument('--window', action='store_true', help='show the native Metal preparation window')
 parser.add_argument('--telemetry', choices=['off'], default='off')
 args = parser.parse_args()
 program = Path(os.environ['MARTINI_BUILD']).resolve() / 'martini'
@@ -61,8 +62,9 @@ def collect(tmp):
     if result.returncode or b'Martini collection complete' not in result.stdout.splitlines():
         raise SystemExit('Discovery interrupted or incomplete; compilation skipped')
 
-# Stage isolated runs on the same volume so publishing a file is atomic.
-with tempfile.TemporaryDirectory(prefix='martini-prepare-', dir=cache.parent if args.rebuild_cache else None) as folder:
+# Only rebuilds that publish files need to stage on the same volume.
+publish = args.rebuild_cache and not args.keep_cache
+with tempfile.TemporaryDirectory(prefix='martini-prepare-', dir=cache.parent if publish else None) as folder:
     tmp = Path(folder)
     if args.keep_cache or args.rebuild_cache:
         work = tmp / 'cache'
@@ -77,7 +79,7 @@ with tempfile.TemporaryDirectory(prefix='martini-prepare-', dir=cache.parent if 
         inputs = (plan.name, 'containers', 'first-binds.txt', 'linked-pairs')
         outputs = ('martini-msl-', 'martini-air-', 'martini-gpu-')
         for path in cache.iterdir():
-            if path.name not in inputs and not (args.keep_cache and path.name.startswith(outputs)):
+            if path.name not in inputs and (args.rebuild_cache or not path.name.startswith(outputs)):
                 continue
             if path.is_symlink() or (path.is_dir() and any(p.is_symlink() for p in path.rglob('*'))):
                 parser.error(f'linked cache input: {path}')
@@ -87,11 +89,16 @@ with tempfile.TemporaryDirectory(prefix='martini-prepare-', dir=cache.parent if 
                 copy_input(path, work / path.name)
     if args.discover:
         collect(tmp)
-    print('Martini: compiling pipelines only; cache:', cache, flush=True)
-    status = subprocess.run([program, 'pipelines'], env=env).returncode
+    print('Martini: compiling pipelines only; cache:', env.get('MARTINI_CACHE', cache), flush=True)
+    if args.rebuild_cache and args.keep_cache:
+        print('Cold run: using shader inputs only. Rebuilt entries will be discarded.', flush=True)
+    command = [program, 'pipelines']
+    if args.window:
+        command.append('--window')
+    status = subprocess.run(command, env=env).returncode
     if status:
         raise SystemExit(status)
-    if args.rebuild_cache:
+    if publish:
         # Publish dependencies before the plan, preserving other targets and settings.
         for path in work.iterdir():
             if path.is_file() and path.name.startswith(outputs):

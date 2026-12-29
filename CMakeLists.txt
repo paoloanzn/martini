@@ -51,7 +51,7 @@ add_library(frame-events STATIC telemetry/frame_events.cpp telemetry/process_mem
     telemetry/metal_completion.mm presentation/metal_window.m presentation/present_planes.mm presentation/render_frame.mm)
 target_link_libraries(frame-events PUBLIC "-framework Metal" "-framework MetalFX" "-framework Foundation"
     "-framework QuartzCore" "-framework AppKit")
-add_executable(martini launch/command_line.mm)
+add_executable(martini launch/Sources/MartiniLauncher/command_line.mm)
 target_link_libraries(martini PRIVATE frame-events dxbc xbox-host)
 add_executable(summarize telemetry/summarize.cpp)
 set_source_files_properties(telemetry/summarize.cpp PROPERTIES LANGUAGE OBJCXX)

@@ -41,7 +41,8 @@ namespace fs = std::filesystem;
 using Args = std::span<char*>;
 constexpr auto usage =
     "usage: martini [--frames N] [--window | --verify] [--telemetry off|light|deep --jsonl PATH] "
-    "[--gpu-capture PATH.gputrace]\n       martini capabilities | pipelines | shader-info "
+    "[--gpu-capture PATH.gputrace]\n       martini capabilities | pipelines [--window] | "
+    "shader-info "
     "FILE_OR_DIRECTORY\n  "
     "     martini guest IMAGE TRANSLATED_UNIT [DLL_UNITS] [--title-data DIR] [--seconds N] "
     "[--window] [--collect-seconds N] [--unimplemented trap|zero] "
@@ -579,13 +580,17 @@ class PreparationBar {
         }
         frameRate(window, display);
         auto left = display.preparing.load();
+        preparation(window, left, display.pipelineCount.load());
+    }
+    void preparation(NSWindow* window, size_t left, size_t total, bool standalone = false) {
         const auto stamp = now();
-        if (previous_ == left && (!left || stamp - refreshed_ < NSEC_PER_SEC)) {
+        if (previous_ == left &&
+            ((!standalone && !left) || (panel_ && stamp - refreshed_ < NSEC_PER_SEC))) {
             return;
         }
         refreshed_ = stamp;
         previous_ = left;
-        if (!left) {
+        if (!left && !standalone) {
             [panel_ removeFromSuperview];
             panel_ = nil;
             return;
@@ -598,7 +603,10 @@ class PreparationBar {
         window.title =
             [NSString stringWithFormat:@"Martini — Preparing Metal · %llu:%02llu elapsed",
                                        elapsed / 60, elapsed % 60];
-        auto total = display.pipelineCount.load();
+        if (!total) {
+            caption_.stringValue = @"Loading Metal pipeline plan…";
+            return;
+        }
         bar_.maxValue = double(total);
         bar_.doubleValue = double(total - left);
         caption_.stringValue = [NSString
@@ -759,18 +767,59 @@ std::optional<int> guestCommand(Args args) {
     }
     return {};
 }
-int preparePipelines() {
+bool waitForPreparation(std::future<void>& job, NSWindow* window, xbox::PipelineCompiler& compiler,
+                        const std::atomic_size_t& remaining, const std::atomic_size_t& total) {
+    PreparationBar progress;
+    bool cancelled = false;
+    while (job.wait_for(std::chrono::milliseconds(16)) != std::future_status::ready) {
+        @autoreleasepool {
+            auto left = remaining.load();
+            auto count = total.load();
+            progress.preparation(window, left, count, true);
+            if (!pump_window(window) && !window.miniaturized) {
+                cancelled = true;
+                if (count) {
+                    compiler.interrupt();
+                    break;
+                }
+            }
+        }
+    }
+    return !cancelled;
+}
+int preparePipelines(bool windowed) {
     auto device = MTLCreateSystemDefaultDevice();
     if (!device) {
         throw std::runtime_error("pipeline preparation requires Metal");
     }
     xbox::PipelineCompiler compiler;
-    compiler.open(device, {}, false);
-    xbox::ShaderCache shaders;
-    shaders.files = compiler.files();
     std::atomic_size_t remaining{}, total{};
-    compiler.prepare(shaders, remaining, total);
-    compiler.finish();
+    auto prepare = [&] {
+        @autoreleasepool {
+            compiler.open(device, {}, false);
+            xbox::ShaderCache shaders;
+            shaders.files = compiler.files();
+            compiler.prepare(shaders, remaining, total);
+            compiler.finish();
+        }
+    };
+    if (windowed) {
+        NSWindow* window = create_metal_window(device, CGSizeMake(520, 200));
+        MartiniGuestQuit* quit = [MartiniGuestQuit new];
+        quit.window = window;
+        auto previous = NSApp.delegate;
+        NSApp.delegate = quit;
+        auto job = std::async(std::launch::async, prepare);
+        const bool completed = waitForPreparation(job, window, compiler, remaining, total);
+        NSApp.delegate = previous;
+        [window close];
+        job.get();
+        if (!completed) {
+            return 130;
+        }
+    } else {
+        prepare();
+    }
     if (!total) {
         throw std::runtime_error("empty pipeline plan; run --pipelines-only --discover first");
     }
@@ -781,8 +830,11 @@ int run(Args args) {
         std::cout << usage << '\n';
         return 0;
     }
-    if (args.size() == 1 && std::string_view(args[0]) == "pipelines") {
-        return preparePipelines();
+    if (!args.empty() && std::string_view(args[0]) == "pipelines") {
+        if (args.size() > 2 || (args.size() == 2 && std::string_view(args[1]) != "--window")) {
+            throw std::runtime_error("usage: martini pipelines [--window]");
+        }
+        return preparePipelines(args.size() == 2);
     }
     if (args.size() == 1 && std::string_view(args[0]) == "capabilities") {
         return capabilities();

@@ -2195,12 +2195,18 @@ void PipelineCompiler::Pool::prepare(ShaderCache& shaders, std::atomic_size_t& r
             auto builder = archive.builder();
             for (;;) {
                 std::unique_lock guard(lock);
-                if (nextGroup == groups.end()) {
+                if (stopped || nextGroup == groups.end()) {
                     return;
                 }
                 auto& [job, keys] = (nextGroup++)->second;
                 guard.unlock();
                 for (auto& key : keys) {
+                    {
+                        std::scoped_lock check(lock);
+                        if (stopped) {
+                            return;
+                        }
+                    }
                     @autoreleasepool {
                         buildVariant(job, key, builder, remaining);
                     }
