@@ -1086,14 +1086,10 @@ struct ImportHistory {
     };
     std::array<Item, 32> calls{};
     size_t cursor = 0;
-    // The rolling call stack is thread-local. Only formatting a trace needs
-    // the registry, whose method names can grow as new modules are attached.
-    void record(size_t index, uint64_t result, const auto& methods,
-                std::recursive_mutex& registry) {
+    void record(size_t index, uint64_t result, const auto& methods) {
         static const bool trace = std::getenv("MARTINI_TRACE_METHODS") != nullptr;
         push(index, result != 0);
         if (trace) {
-            std::scoped_lock guard(registry);
             auto it = methods.find(index);
             if (it != methods.end()) {
                 std::fprintf(stderr, "method: %s (%s)\n", it->second.c_str(),
@@ -1394,8 +1390,7 @@ struct ImportHistory {
         std::ranges::fill(timing, ImportTime{});
         since = now;
     }
-    void progress(const GuestCpu& cpu, const auto& names, const auto& methods,
-                  std::recursive_mutex& registry) {
+    void progress(const GuestCpu& cpu, const auto& names, const auto& methods) {
         static const bool enabled = std::getenv("MARTINI_TRACE_PROGRESS") != nullptr;
         if (!enabled || cursor % 128 != 1) {
             return;
@@ -1407,7 +1402,6 @@ struct ImportHistory {
             return;
         }
         next = now + std::chrono::seconds(4);
-        std::scoped_lock guard(registry);
         if (transition) {
             observers().inspect(now, transition->image, names, methods);
         }
@@ -1530,8 +1524,9 @@ int Host::dispatchOther(GuestCpu& cpu, uint64_t target) {
         } else {
             history.measure(binding, cpu, index, count,
                             reinterpret_cast<uint64_t>(interface_.image));
-            history.record(index, cpu.r[0], methodNames_, published_->registration);
-            history.progress(cpu, names_, methodNames_, published_->registration);
+            std::scoped_lock guard(published_->registration);
+            history.record(index, cpu.r[0], methodNames_);
+            history.progress(cpu, names_, methodNames_);
         }
         if (LiftedFrame::pending) {
             return -1;
