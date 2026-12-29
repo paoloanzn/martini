@@ -12,6 +12,10 @@ permissions:
   contents: read
 jobs:
   native:
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [tests, lint]
     # The Xcode 16.4 default on macos-15 lacks libc++ jthread and stop_token.
     runs-on: macos-26
     steps:
@@ -22,18 +26,45 @@ jobs:
         run: |
           brew install llvm ninja zydis opus
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-      - name: Compile and lint all four languages
+      - name: Configure native targets
         run: |
-          cmake -S . -B "$RUNNER_TEMP/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          cmake -S . -B "$RUNNER_TEMP/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DMARTINI_LINT=OFF \
             -DCMAKE_PREFIX_PATH="$(brew --prefix)" -DCMAKE_OSX_SYSROOT="$(xcrun --show-sdk-path)" \
             -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
             -DCMAKE_OBJC_COMPILER=/usr/bin/clang -DCMAKE_OBJCXX_COMPILER=/usr/bin/clang++
-          cmake --build "$RUNNER_TEMP/build" -j 3
+      - name: Lint native targets
+        if: matrix.check == 'lint'
+        run: |
+          # The compilation database includes the generated guest fixtures.
+          cmake --build "$RUNNER_TEMP/build" --target translated_fixtures.c -j 3
           cmake --build "$RUNNER_TEMP/build" --target lint
-          ctest --test-dir "$RUNNER_TEMP/build" --output-on-failure
+      - name: Compile native targets
+        if: matrix.check == 'tests'
+        run: cmake --build "$RUNNER_TEMP/build" -j 3
+      - name: Run native tests
+        if: matrix.check == 'tests'
+        id: tests
+        run: ctest --test-dir "$RUNNER_TEMP/build" --output-on-failure
+      - name: Diagnose native crashes
+        if: ${{ failure() && steps.tests.outcome == 'failure' }}
+        run: |
+          cd "$RUNNER_TEMP/build"
+          system_profiler SPDisplaysDataType
+          while IFS=: read -r index test; do
+            case "$test" in
+              guest-abi) binary=guest-tests ;;
+              telemetry) binary=output-equivalence ;;
+              *) continue ;;
+            esac
+            xcrun lldb --batch -o 'settings set target.disable-aslr false' -o run -k 'thread backtrace all' -- "./$binary" || true
+          done < Testing/Temporary/LastTestsFailed.log
+  reference:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Verify pinned shader reference on public tests
-        # A failed native or Metal test must not suppress the reference checks.
-        if: ${{ !cancelled() }}
         run: |
           git clone --no-checkout https://github.com/BareMetalVI/BareMetalVI "$RUNNER_TEMP/upstream"
           cd "$RUNNER_TEMP/upstream"
