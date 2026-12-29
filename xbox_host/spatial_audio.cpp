@@ -192,7 +192,7 @@ class WaveWriter {
 
   public:
     static std::unique_ptr<WaveWriter> open() {
-        auto* path = std::getenv("BAREMETAL_WASAPI_WAV");
+        auto* path = std::getenv("MARTINI_WASAPI_WAV");
         auto* file = path ? std::fopen(path, "wb") : nullptr;
         if (!file) {
             return {};

@@ -225,7 +225,7 @@ struct Layers {
         if (interface) {
             paint(encoder, interface->first, interface->second ? premultiplied : over);
         }
-        auto state = enabled("BAREMETAL_INTERFACE_PLANE") ? premultiplied : over;
+        auto state = enabled("MARTINI_INTERFACE_PLANE") ? premultiplied : over;
         for (auto layer : overlays) {
             paint(encoder, layer, state);
         }
@@ -328,7 +328,7 @@ struct PresentPlanes::Interpolation {
         return nil;
     }
     Interpolation() {
-        const char* text = std::getenv("BAREMETAL_PRESENT_INTERPOLATION");
+        const char* text = std::getenv("MARTINI_PRESENT_INTERPOLATION");
         std::string_view value = text ? text : "";
         if (value == "scene") {
             mode = scene;
@@ -450,7 +450,7 @@ struct PresentPlanes::Pacing {
 };
 void PresentPlanes::presented(id<MTLCommandBuffer> command, id<MTLTexture> target) {
     auto number = ++frames_;
-    static const bool count = std::getenv("BAREMETAL_COUNT_GREEN") != nullptr;
+    static const bool count = std::getenv("MARTINI_COUNT_GREEN") != nullptr;
     if (count) {
         if (!pacing_) {
             pacing_ = std::make_shared<Pacing>();
@@ -609,7 +609,7 @@ bool PresentPlanes::prepare(id<MTLDevice> device, Events* events) {
     // The title can switch between SDR and HDR planes during playback.
     auto format = worker_ ? worker_->format : MTLPixelFormatBGRA8Unorm;
     if (!composite(device, events, 0, format) ||
-        (worker_ && enabled("BAREMETAL_REPORT_HDR") &&
+        (worker_ && enabled("MARTINI_REPORT_HDR") &&
          !composite(device, events, 0, MTLPixelFormatBGR10A2Unorm))) {
         return false;
     }
@@ -689,7 +689,7 @@ PresentPlanes::Result PresentPlanes::acquire(id<MTLTexture> source,
         return Result::available;
     }
     const bool hdr =
-        enabled("BAREMETAL_REPORT_HDR") && source.pixelFormat == MTLPixelFormatRGB10A2Unorm;
+        enabled("MARTINI_REPORT_HDR") && source.pixelFormat == MTLPixelFormatRGB10A2Unorm;
     std::scoped_lock guard(worker_->lock);
     if (!worker_->pending) {
         return startRequest(hdr, inspectHidden);
@@ -736,7 +736,7 @@ bool PresentPlanes::compose(id<MTLCommandBuffer> command, std::span<const id<MTL
 bool PresentPlanes::presentPair(id<MTLCommandBuffer> command, std::span<const Texture> planes,
                                 Events* events, Tick frame) {
     const bool hdr =
-        enabled("BAREMETAL_REPORT_HDR") && planes.front().pixelFormat == MTLPixelFormatRGB10A2Unorm;
+        enabled("MARTINI_REPORT_HDR") && planes.front().pixelFormat == MTLPixelFormatRGB10A2Unorm;
     auto format = hdr ? MTLPixelFormatBGR10A2Unorm : worker_->format;
     auto* pipeline = composite(command.device, events, frame, format);
     if (!pipeline) {

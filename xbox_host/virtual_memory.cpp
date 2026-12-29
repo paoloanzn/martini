@@ -652,10 +652,10 @@ class VirtualMemory {
             static constexpr Site squeeze[]{{0x3e446e0, 0x11e, 0x01a09f7b},
                                             {0x3e44840, 0x176, 0x66722a82},
                                             {0x5097550, 0xe, 0x649358e0}};
-            const auto* requested = std::getenv("BAREMETAL_STREAM_POOL_MB");
+            const auto* requested = std::getenv("MARTINI_STREAM_POOL_MB");
             if (image.size() < held + 80) {
                 if (requested) {
-                    std::fprintf(stderr, "BAREMETAL_STREAM_POOL_MB disabled: short title image\n");
+                    std::fprintf(stderr, "MARTINI_STREAM_POOL_MB disabled: short title image\n");
                 }
                 return;
             }
@@ -667,10 +667,10 @@ class VirtualMemory {
             }
             auto [first, last] = range(requested ? requested : "2000");
             if (!first) {
-                std::fprintf(stderr, "BAREMETAL_STREAM_POOL_MB disabled: expected MB or MB-MB\n");
+                std::fprintf(stderr, "MARTINI_STREAM_POOL_MB disabled: expected MB or MB-MB\n");
                 return;
             }
-            if (!matches(image, books, "BAREMETAL_STREAM_POOL_MB")) {
+            if (!matches(image, books, "MARTINI_STREAM_POOL_MB")) {
                 return;
             }
             keep = first;
@@ -679,15 +679,15 @@ class VirtualMemory {
         }
         void configurePasses(Bytes image, bool small, std::span<const Site> stop,
                              std::span<const Site> squeeze) {
-            const auto* enabled = std::getenv("BAREMETAL_STREAM_POOL_GO_ON");
-            const auto* value = std::getenv("BAREMETAL_STREAM_SQUEEZE_FLOOR_MB");
+            const auto* enabled = std::getenv("MARTINI_STREAM_POOL_GO_ON");
+            const auto* value = std::getenv("MARTINI_STREAM_SQUEEZE_FLOOR_MB");
             bool requested = enabled ? std::string_view(enabled) == "1" : small;
             if ((!requested && !value && !small) || image.size() <= forced ||
                 !matches(image, stop, "streaming regulator")) {
                 return;
             }
             goOn = requested;
-            measureLevels = matches(image, squeeze, "BAREMETAL_STREAM_SQUEEZE_FLOOR_MB");
+            measureLevels = matches(image, squeeze, "MARTINI_STREAM_SQUEEZE_FLOOR_MB");
             if (measureLevels) {
                 floor = uint64_t(value ? number(value) : (small ? 256 : 0)) << 20;
             }
@@ -863,7 +863,7 @@ class VirtualMemory {
             return true;
         }
         void watch(Host& host) {
-            const auto* enabled = std::getenv("BAREMETAL_STREAM_POOL_STARVED");
+            const auto* enabled = std::getenv("MARTINI_STREAM_POOL_STARVED");
             if (!keep || watcher.joinable() || (enabled && std::string_view(enabled) == "0")) {
                 return;
             }

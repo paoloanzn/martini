@@ -716,7 +716,7 @@ static bool coversTarget(const std::vector<TargetRect>& rects, id<MTLTexture> te
     return true;
 }
 EncoderOrder::EncoderOrder(id<MTLDevice> device) : device_(device) {
-    static const auto* waves = std::getenv("BAREMETAL_FENCE_ON_BARRIER");
+    static const auto* waves = std::getenv("MARTINI_FENCE_ON_BARRIER");
     if (!waves || std::string_view(waves) != "1") {
         single_ = [device newFence];
     }
@@ -922,7 +922,7 @@ uint32_t DepthTwin::viewFormat(MTLPixelFormat format, unsigned plane, unsigned r
     return physical == 41 && view == MTLPixelFormatR16Unorm ? physical : 0;
 }
 bool DepthTwin::preserveView() {
-    auto* setting = std::getenv("BAREMETAL_DEPTH_TWIN_VIEWS");
+    auto* setting = std::getenv("MARTINI_DEPTH_TWIN_VIEWS");
     return !setting || std::string_view(setting) != "0";
 }
 static id<MTLTexture> counterpart(id<MTLTexture> base, MTLPixelFormat format, bool comparison) {

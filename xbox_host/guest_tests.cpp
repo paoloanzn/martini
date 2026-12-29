@@ -761,8 +761,13 @@ void testDsp() {
     check(!call(2, stream, pointer(&cmd), pointer(&ticket)) && ticket == 1 &&
               guest_load(status + 4, 32) == 1 && samples[1023] == 0 && samples[1024] == 1,
           "default DSP");
-    check(!call(3, stream), "DSP stop");
+    setenv("MARTINI_GUESS_DSP", "0", 1);
+    samples.fill(1);
+    check(!call(2, stream, pointer(&cmd), pointer(&ticket)) && samples[0] == 0, "disabled DSP");
     setenv("MARTINI_GUESS_DSP", "1", 1);
+    samples.fill(1);
+    check(!call(2, stream, pointer(&cmd), pointer(&ticket)) && samples[0] != 0, "live DSP opt-in");
+    check(!call(3, stream), "DSP stop");
     check(!start(), "DSP convolution");
     unsetenv("MARTINI_GUESS_DSP");
     samples.fill(0);
@@ -1711,7 +1716,7 @@ GuestObject testSamplerHeap(GuestObject root, GuestObject list, unsigned mode) {
     return views;
 }
 struct GuessGraphics {
-    static constexpr auto key = "BAREMETAL_GUESS_GRAPHICS";
+    static constexpr auto key = "MARTINI_GUESS_GRAPHICS";
     std::optional<std::string> saved;
     explicit GuessGraphics(bool enabled) {
         if (auto* value = std::getenv(key)) {
@@ -2232,7 +2237,7 @@ void testRectangle(GuestObject root, GuestObject queue, GuestObject fence, unsig
     if (sampler.object) {
         check(!sampler(2), "sampler lifetime");
     }
-    auto* mask = std::getenv("BAREMETAL_SAMPLE_MASK");
+    auto* mask = std::getenv("MARTINI_SAMPLE_MASK");
     bool masked = n && mask && std::string_view(mask) == "1";
     verifyRectangle(out, expected, masked);
     if (sampled == 7) {

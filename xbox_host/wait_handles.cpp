@@ -163,7 +163,7 @@ struct AsyncPlaces {
         return true;
     }
     static AsyncPlaces requested(Host& host) {
-        const auto* value = std::getenv("BAREMETAL_TITLE_ASYNC");
+        const auto* value = std::getenv("MARTINI_TITLE_ASYNC");
         if (!value || std::string_view(value) != "0") {
             return {};
         }
@@ -173,7 +173,7 @@ struct AsyncPlaces {
             const auto& site = sites[i];
             if (site.at > image.size() || !site.matches(image.subspan(site.at))) {
                 std::fprintf(stderr,
-                             "BAREMETAL_TITLE_ASYNC: mismatch at %s (+%x), keeping title mode\n",
+                             "MARTINI_TITLE_ASYNC: mismatch at %s (+%x), keeping title mode\n",
                              site.name, site.at);
                 return {};
             }

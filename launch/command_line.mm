@@ -644,7 +644,7 @@ struct GuestLaunch {
         auto game = run.get_future();
         xbox::TranslatedWorker worker([&run] { run(); });
         id passKey = nil;
-        if (std::getenv("BAREMETAL_TRACE_PASSES_KEY")) {
+        if (std::getenv("MARTINI_TRACE_PASSES_KEY")) {
             passKey = [NSEvent
                 addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
                                              handler:^NSEvent*(NSEvent* event) {

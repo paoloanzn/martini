@@ -592,19 +592,19 @@ void testDisplay() {
     }
     check(!api.host.invoke(0x2500, std::array{ptr(hdr), ptr(iid), ptr(&api.area)}).value().r[0],
           "hdr provider");
-    setenv("BAREMETAL_REPORT_HDR", "true", 1);
+    setenv("MARTINI_REPORT_HDR", "true", 1);
     std::array<uint32_t, 4> untouched = {1, 2, 3, 4};
     check(api.method(4, {1, ptr(&untouched) + 1}) == 2 &&
               untouched == std::array<uint32_t, 4>{1, 2, 3, 4},
           "SDR mode calibration");
     check(api.method(4, {1, 0}) == 2, "SDR without calibration");
-    setenv("BAREMETAL_REPORT_HDR", "1", 1);
+    setenv("MARTINI_REPORT_HDR", "1", 1);
     std::array<uint8_t, 14> data{};
     check(api.method(4, {1, ptr(&data) + 1}) == 1 && api.method(4, {0, 0}) == 1, "HDR mode");
     constexpr float expected[] = {0.f, 1600.f, 1000.f};
     check(!data.front() && !data.back() && !std::memcmp(data.data() + 1, expected, 12),
           "unaligned HDR calibration");
-    unsetenv("BAREMETAL_REPORT_HDR");
+    unsetenv("MARTINI_REPORT_HDR");
 }
 void testDialogs() {
     Workspace tmp;

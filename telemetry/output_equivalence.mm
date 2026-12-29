@@ -383,7 +383,7 @@ void testHiddenWindow(id<MTLDevice> device, id<MTLTexture> source) {
            "close stops outstanding window request");
 }
 void testPresentPair() {
-    setenv("BAREMETAL_PRESENT_INTERPOLATION", "on", 1);
+    setenv("MARTINI_PRESENT_INTERPOLATION", "on", 1);
     auto device = MTLCreateSystemDefaultDevice();
     auto queue = [device newCommandQueue];
     constexpr unsigned width = 160, height = 90;

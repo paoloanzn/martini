@@ -655,8 +655,8 @@ struct TextureProbe {
     template <class Pin>
     bool due(const ResourceDesc& desc, const TextureLayout& layout, uint64_t address,
              ProbeRound& round, Pin&& pin) {
-        static const bool once = ProbeRound::enabled("BAREMETAL_PROBE_ONCE_A_FRAME", true);
-        static const bool everyFilm = ProbeRound::enabled("BAREMETAL_FILMS_EACH_SUBMISSION");
+        static const bool once = ProbeRound::enabled("MARTINI_PROBE_ONCE_A_FRAME", true);
+        static const bool everyFilm = ProbeRound::enabled("MARTINI_FILMS_EACH_SUBMISSION");
         bool video = everyFilm && film(desc) && round.films++ < 64;
         if (round.frame && round.frame == lastFrame && !video && once) {
             return false;
@@ -755,7 +755,7 @@ class TextureScanner {
     }
     bool pace(size_t bytes) {
         static const auto rate = [] {
-            auto* raw = std::getenv("BAREMETAL_TEXTURE_SCAN_MBPS");
+            auto* raw = std::getenv("MARTINI_TEXTURE_SCAN_MBPS");
             return scanRate(raw ? raw : "");
         }();
         return rate && pause(std::chrono::nanoseconds(((bytes * 1000000000ull) >> 20) / rate));
@@ -820,7 +820,7 @@ class TextureScanner {
     }
     void follow(TextureProbe& probe, uint64_t address, size_t length, bool target) {
         static const bool scanTargets = [] {
-            auto* raw = std::getenv("BAREMETAL_SCAN_TARGETS");
+            auto* raw = std::getenv("MARTINI_SCAN_TARGETS");
             return raw && *raw && std::string_view(raw) != "0";
         }();
         if ((target && !scanTargets) || !length || !address || length > UINT64_MAX - address) {
@@ -1326,7 +1326,7 @@ class GraphicsDevice {
         std::getenv("MARTINI_INSPECT_PLANES") || std::getenv("MARTINI_FAILED_BATCH");
     void reportHeldWrites(uint64_t frame) const {
         static const bool verify = [] {
-            auto mode = std::getenv("BAREMETAL_VALUE_EVENTS");
+            auto mode = std::getenv("MARTINI_VALUE_EVENTS");
             return mode && std::string_view(mode) == "verify";
         }();
         if (!verify || frame % 64) {
@@ -1343,7 +1343,7 @@ class GraphicsDevice {
     void inspectWork(uint64_t frame) const {
         reportHeldWrites(frame);
         static const bool cacheTrace = [] {
-            auto value = std::getenv("BAREMETAL_TRACE_SHADER_CACHE");
+            auto value = std::getenv("MARTINI_TRACE_SHADER_CACHE");
             return value && *value && std::string_view(value) != "0";
         }();
         if (cacheTrace && frame % 64 == 0) {
@@ -1665,7 +1665,7 @@ class GraphicsDevice {
     }
     uint64_t track(id<MTLCommandBuffer> command, uint64_t frame, Tick sequence = 0,
                    std::shared_ptr<StageSamples> stages = {}) {
-        static const bool times = ProbeRound::enabled("BAREMETAL_SUBMIT_TIMING");
+        static const bool times = ProbeRound::enabled("MARTINI_SUBMIT_TIMING");
         if ((times || backend_.traceFails(frame, false)) && !command.label) {
             command.label = [NSString stringWithFormat:@"guest frame %llu", frame];
         }
@@ -1904,18 +1904,18 @@ class GraphicsDevice {
     };
     std::atomic_bool capturingPasses_ = false, capturingFlow_ = false;
     static bool sharedRecording() {
-        constexpr const char* all[] = {"BAREMETAL_TRACE_TARGETS",    "BAREMETAL_TRACE_ROOT_MEMORY",
-                                       "BAREMETAL_SKIP_PIPELINES",   "BAREMETAL_SKIP_DRAWS",
-                                       "BAREMETAL_TRACE_RECORDS",    "BAREMETAL_TRACE_IC",
-                                       "BAREMETAL_TRACE_BVH_COPIES", "BAREMETAL_DEBUG_FILL_INPUT"};
+        constexpr const char* all[] = {"MARTINI_TRACE_TARGETS",    "MARTINI_TRACE_ROOT_MEMORY",
+                                       "MARTINI_SKIP_PIPELINES",   "MARTINI_SKIP_DRAWS",
+                                       "MARTINI_TRACE_RECORDS",    "MARTINI_TRACE_IC",
+                                       "MARTINI_TRACE_BVH_COPIES", "MARTINI_DEBUG_FILL_INPUT"};
         return std::ranges::any_of(all,
                                    [](const char* key) { return std::getenv(key) != nullptr; }) ||
-               (ProbeRound::enabled("BAREMETAL_AMBIENT") &&
-                !ProbeRound::enabled("BAREMETAL_AMBIENT_FAST"));
+               (ProbeRound::enabled("MARTINI_AMBIENT") &&
+                !ProbeRound::enabled("MARTINI_AMBIENT_FAST"));
     }
     bool serialized(RecordPath path) const {
-        static const bool plain = !ProbeRound::enabled("BAREMETAL_LIST_LOCAL", true);
-        static const bool bindings = !ProbeRound::enabled("BAREMETAL_LIST_BINDS_LOCAL", true);
+        static const bool plain = !ProbeRound::enabled("MARTINI_LIST_LOCAL", true);
+        static const bool bindings = !ProbeRound::enabled("MARTINI_LIST_BINDS_LOCAL", true);
         static const bool all = sharedRecording();
         if (plain || path == RecordPath::plain) {
             return plain;
@@ -1927,10 +1927,10 @@ class GraphicsDevice {
                capturingFlow_.load(std::memory_order_relaxed) || traceRecording(path);
     }
     static bool traceRecording(RecordPath path) {
-        static const bool draws = std::getenv("BAREMETAL_TRACE_RECTS") != nullptr;
-        static const bool flags = std::getenv("BAREMETAL_TRACE_DISPATCH_FLAGS") != nullptr;
-        static const bool writers = std::getenv("BAREMETAL_TRACE_RECORD_WRITERS") != nullptr;
-        static const bool present = std::getenv("BAREMETAL_TRACE_PRESENT") != nullptr;
+        static const bool draws = std::getenv("MARTINI_TRACE_RECTS") != nullptr;
+        static const bool flags = std::getenv("MARTINI_TRACE_DISPATCH_FLAGS") != nullptr;
+        static const bool writers = std::getenv("MARTINI_TRACE_RECORD_WRITERS") != nullptr;
+        static const bool present = std::getenv("MARTINI_TRACE_PRESENT") != nullptr;
         switch (path) {
         case RecordPath::dispatch:
             return writers;
@@ -2139,7 +2139,7 @@ class GraphicsDevice {
         }
     }
     static void append(Object* list, Operation op) {
-        static const bool trace = std::getenv("BAREMETAL_TRACE_WRITES") != nullptr;
+        static const bool trace = std::getenv("MARTINI_TRACE_WRITES") != nullptr;
         if (trace && std::holds_alternative<MemoryPoint>(op)) {
             tracePoint(list, std::get<MemoryPoint>(op));
         }
@@ -2209,7 +2209,7 @@ class GraphicsDevice {
     // CopyTextureRegion and ResolveSubresource refuse only the current operation.
     // The guest must still be able to close and submit subsequent commands.
     static void droppedCopy(const char* operation) {
-        static const bool trace = std::getenv("BAREMETAL_TRACE_TARGETS") != nullptr;
+        static const bool trace = std::getenv("MARTINI_TRACE_TARGETS") != nullptr;
         static std::atomic_uint64_t rejected = 0;
         auto n = ++rejected;
         if (trace && (n <= 16 || std::has_single_bit(n))) {
@@ -2363,7 +2363,7 @@ class GraphicsDevice {
         auto& p = recording(list);
         std::scoped_lock lock(p.lock);
         p.bindings.raster().colors = std::move(colors);
-        static const bool noDepth = std::getenv("BAREMETAL_DEBUG_NO_DEPTH_ATTACH") != nullptr;
+        static const bool noDepth = std::getenv("MARTINI_DEBUG_NO_DEPTH_ATTACH") != nullptr;
         p.bindings.raster().depth = noDepth ? decltype(dsv){} : std::move(dsv);
     }
     static void clear(Object* list, ClearTarget action, uint32_t count, const TargetRect* rects) {
@@ -2444,7 +2444,7 @@ class GraphicsDevice {
             return {};
         }
         static const bool enabled = [] {
-            auto setting = std::getenv("BAREMETAL_DEPTH_TWINS");
+            auto setting = std::getenv("MARTINI_DEPTH_TWINS");
             return !setting || std::string_view(setting) != "0";
         }();
         auto d = v.descriptor();
@@ -2588,10 +2588,10 @@ class GraphicsDevice {
         slots[48] = host_.method("iwwi>v", vertexBuffers);
     }
     bool skippedDraw(const Pipeline& pipeline, ShaderWork::Kind kind) const {
-        static const bool indexed = std::getenv("BAREMETAL_DEBUG_ONLY_INDEXED") != nullptr;
-        static const bool alternate = std::getenv("BAREMETAL_SKIP_DRAWS_ALTERNATE") != nullptr;
+        static const bool indexed = std::getenv("MARTINI_DEBUG_ONLY_INDEXED") != nullptr;
+        static const bool alternate = std::getenv("MARTINI_SKIP_DRAWS_ALTERNATE") != nullptr;
         static const auto hashes = [] {
-            auto input = std::getenv("BAREMETAL_SKIP_DRAWS");
+            auto input = std::getenv("MARTINI_SKIP_DRAWS");
             return parseSkipHashes(input ? input : "");
         }();
         if (kind == ShaderWork::draw && indexed) {
@@ -2604,7 +2604,7 @@ class GraphicsDevice {
     }
     static auto depthSuffixes() {
         std::vector<std::pair<std::string, bool>> suffixes;
-        auto input = std::getenv("BAREMETAL_DEBUG_DEPTH_ALWAYS");
+        auto input = std::getenv("MARTINI_DEBUG_DEPTH_ALWAYS");
         std::string_view text = input ? input : "";
         while (!text.empty()) {
             auto split = text.find(',');
@@ -2685,7 +2685,7 @@ class GraphicsDevice {
         }
     };
     static void traceDispatchFlags(const ShaderWork& work) {
-        static const bool trace = std::getenv("BAREMETAL_TRACE_DISPATCH_FLAGS") != nullptr;
+        static const bool trace = std::getenv("MARTINI_TRACE_DISPATCH_FLAGS") != nullptr;
         auto& records = work.records;
         if (!trace || !records.args || work.kind != ShaderWork::dispatch) {
             return;
@@ -2730,7 +2730,7 @@ class GraphicsDevice {
         }
         ShaderWork work{kind, args, p.pipeline, p.bindings.capture(program.compute, p.commands),
                         std::move(records)};
-        static const bool counts = std::getenv("BAREMETAL_TRACE_MESH_COUNTS") != nullptr;
+        static const bool counts = std::getenv("MARTINI_TRACE_MESH_COUNTS") != nullptr;
         if (counts && kind == ShaderWork::mesh) {
             static MeshCounts tally;
             tally.trace(work);
@@ -2784,7 +2784,7 @@ class GraphicsDevice {
         issue(l, ShaderWork::dispatch, {x, y, z});
     }
     static void dispatchX(Object* l, uint32_t x, uint32_t y, uint32_t z, uint32_t flags) {
-        static const bool trace = std::getenv("BAREMETAL_TRACE_DISPATCH_FLAGS") != nullptr;
+        static const bool trace = std::getenv("MARTINI_TRACE_DISPATCH_FLAGS") != nullptr;
         if (trace) {
             static std::mutex guard;
             static std::set<uint32_t> seen;
@@ -3041,7 +3041,7 @@ class GraphicsDevice {
         if (!desc.kind && desc.count) {
             pendingViews_.watch(heap->data().address, desc.count);
         }
-        static const bool audit = std::getenv("BAREMETAL_CHECK_DIRTY");
+        static const bool audit = std::getenv("MARTINI_CHECK_DIRTY");
         if (!audit || desc.kind || !(desc.flags & 1) || !desc.count) {
             return;
         }
@@ -3133,20 +3133,20 @@ class GraphicsDevice {
     }
     static bool barrierOwnership() {
         static const bool on = [] {
-            auto* raw = std::getenv("BAREMETAL_BARRIER_OWNERSHIP");
+            auto* raw = std::getenv("MARTINI_BARRIER_OWNERSHIP");
             return raw && std::string_view(raw) == "1";
         }();
         return on;
     }
     static bool writtenBeforeSync() {
         static const bool early =
-            barrierOwnership() || ProbeRound::enabled("BAREMETAL_WRITTEN_BEFORE_SYNC");
+            barrierOwnership() || ProbeRound::enabled("MARTINI_WRITTEN_BEFORE_SYNC");
         return early;
     }
     // Floating point controls often carry state across two or more frames.
     // Trace ownership as well as IDs: the same texture may be rebound through a view.
     static void controlEvent(const Payload& data, const char* action, unsigned line = 0) {
-        static const bool watch = std::getenv("BAREMETAL_TRACE_CONTROLS");
+        static const bool watch = std::getenv("MARTINI_TRACE_CONTROLS");
         if (!watch || data.resource.width != 1 || data.resource.height != 1 ||
             data.resource.format != 2) {
             return;
@@ -3597,7 +3597,7 @@ fragment Result copy_red(float4 position [[position]],
     std::set<uint64_t> givenUp_;
     uint64_t largestExtent_ = 0, coveredCursor_ = 0;
     static bool clearCovered() {
-        static const bool on = ProbeRound::enabled("BAREMETAL_COVERED_CLEAR", true);
+        static const bool on = ProbeRound::enabled("MARTINI_COVERED_CLEAR", true);
         return on;
     }
     void copiedWhileCovered(uint64_t address) {
@@ -3629,7 +3629,7 @@ fragment Result copy_red(float4 position [[position]],
         }
     }
     uint64_t viewCoverage(const TextureLayout& layout, unsigned last, unsigned before) const {
-        static const bool levels = ProbeRound::enabled("BAREMETAL_COVERED_LEVELS");
+        static const bool levels = ProbeRound::enabled("MARTINI_COVERED_LEVELS");
         auto sure = liveTextures_->load(std::memory_order_relaxed) < (9ull << 30)
                         ? std::max(last, before)
                         : last;
@@ -3699,7 +3699,7 @@ fragment Result copy_red(float4 position [[position]],
         return total;
     }
     static uint64_t memoryPeriod() {
-        static const auto period = tracePeriod("BAREMETAL_TRACE_MEMORY", 10);
+        static const auto period = tracePeriod("MARTINI_TRACE_MEMORY", 10);
         return period;
     }
     static uint64_t tracePeriod(const char* key, uint64_t fallback) {
@@ -3718,7 +3718,7 @@ fragment Result copy_red(float4 position [[position]],
         return seconds * 1000000000;
     }
     static uint64_t textureLimit() {
-        auto value = std::getenv("BAREMETAL_METAL_TEXTURE_BUDGET_MB");
+        auto value = std::getenv("MARTINI_METAL_TEXTURE_BUDGET_MB");
         if (!value) {
             return 0;
         }
@@ -3824,8 +3824,8 @@ fragment Result copy_red(float4 position [[position]],
     }
     uint64_t lastProbeFrame_ = 0;
     static bool asyncProbes() {
-        static const bool enabled = ProbeRound::enabled("BAREMETAL_PROBES_ASYNC") &&
-                                    ProbeRound::enabled("BAREMETAL_SYNC_PROBES_OFFLOCK", true);
+        static const bool enabled = ProbeRound::enabled("MARTINI_PROBES_ASYNC") &&
+                                    ProbeRound::enabled("MARTINI_SYNC_PROBES_OFFLOCK", true);
         return enabled;
     }
     std::map<TexturePlacement, std::shared_ptr<Record>> placed_;
@@ -3853,7 +3853,7 @@ fragment Result copy_red(float4 position [[position]],
     uint64_t lastOwnerSweep_ = 0;
     static bool sharePlaced() {
         static const bool on = [] {
-            auto* raw = std::getenv("BAREMETAL_PLACED_SHARE");
+            auto* raw = std::getenv("MARTINI_PLACED_SHARE");
             return raw && std::string_view(raw) == "1";
         }();
         return on;
@@ -3912,7 +3912,7 @@ fragment Result copy_red(float4 position [[position]],
     // A read-only slot may keep the previous compatible image for the
     // retry. Never carry it over a write, a null, or a freed allocation.
     static bool keepPlacedSrv() {
-        static const bool enabled = ProbeRound::enabled("BAREMETAL_TEXTURE_KEEP_PLACED_SRV");
+        static const bool enabled = ProbeRound::enabled("MARTINI_TEXTURE_KEEP_PLACED_SRV");
         return enabled;
     }
     using SlotView = DescriptorViews::View;
@@ -4253,7 +4253,7 @@ fragment Result copy_red(float4 position [[position]],
         }
     };
     static uint64_t stalePeriod() {
-        static const auto period = tracePeriod("BAREMETAL_TRACE_STALE", 5);
+        static const auto period = tracePeriod("MARTINI_TRACE_STALE", 5);
         return period;
     }
     uint64_t staleChecked_ = 0, forgotten_ = 0;
@@ -4398,7 +4398,7 @@ fragment Result copy_red(float4 position [[position]],
     DescriptorViews views_;
     DescriptorViews::Handoff pendingViews_;
     static bool deferMirrors() {
-        static const char* mode = std::getenv("BAREMETAL_MIRROR_DEFER");
+        static const char* mode = std::getenv("MARTINI_MIRROR_DEFER");
         return !mode || std::string_view(mode) != "0";
     }
     void drainViews() {
@@ -4420,7 +4420,7 @@ fragment Result copy_red(float4 position [[position]],
     }
     void copiedViews(uint64_t at, uint32_t count) {
         markDescriptors(at, count);
-        static const char* mode = std::getenv("BAREMETAL_MIRROR_BATCH");
+        static const char* mode = std::getenv("MARTINI_MIRROR_BATCH");
         if (count > 1 && (!mode || std::string_view(mode) != "0")) {
             pendingViews_.batch(views_, at, count);
             if (!deferMirrors()) {
@@ -4458,7 +4458,7 @@ fragment Result copy_red(float4 position [[position]],
                             data.buffer != nil || data.freeHook != 0);
     }
     void recordView(uint64_t at, const DescriptorViews::View& v) {
-        static const auto* mode = std::getenv("BAREMETAL_GUEST_DESCRIPTORS");
+        static const auto* mode = std::getenv("MARTINI_GUEST_DESCRIPTORS");
         if (mode && std::string_view(mode) == "0") {
             views_.record(at, v);
         } else {
@@ -4881,13 +4881,13 @@ fragment Result copy_red(float4 position [[position]],
     // pipeline.rs and variant.rs: E_NOTIMPL tells the guest to retry with
     // a stream whose stage descriptions distinguish mesh from vertex code.
     static bool consolePipelines() {
-        static const auto* value = std::getenv("BAREMETAL_CONSOLE_PIPELINES");
+        static const auto* value = std::getenv("MARTINI_CONSOLE_PIPELINES");
         static const bool enabled = !value || std::string_view(value) != "0";
         return enabled;
     }
     static bool consoleCompute() {
         static const bool enabled = consolePipelines() || [] {
-            auto* raw = std::getenv("BAREMETAL_CONSOLE_COMPUTE");
+            auto* raw = std::getenv("MARTINI_CONSOLE_COMPUTE");
             std::string_view value = raw ? raw : "";
             constexpr auto space = " \t\n\r\f\v";
             auto first = value.find_first_not_of(space);
@@ -4899,7 +4899,7 @@ fragment Result copy_red(float4 position [[position]],
                 value.remove_prefix(1);
             }
             if (value.empty() || value.find_first_not_of("0123456789") != value.npos) {
-                std::fputs("BAREMETAL_CONSOLE_COMPUTE: expected 1 or 0, keeping off\n", stderr);
+                std::fputs("MARTINI_CONSOLE_COMPUTE: expected 1 or 0, keeping off\n", stderr);
                 return false;
             }
             return value.find_first_not_of('0') != value.npos;
@@ -5063,7 +5063,7 @@ fragment Result copy_red(float4 position [[position]],
                 std::fprintf(stderr, "graphics stage not read: %s\n", name.data());
             }
         }
-        if (desc && std::getenv("BAREMETAL_GUESS_GRAPHICS")) {
+        if (desc && std::getenv("MARTINI_GUESS_GRAPHICS")) {
             try {
                 return self.loadGraphics(*desc, iid, out);
             } catch (const shader::Error& e) {
@@ -5215,7 +5215,7 @@ fragment Result copy_red(float4 position [[position]],
     // allocation. A finer request replaces it and invalidates derived views.
     static unsigned dropTopMips(const ResourceDesc& desc) {
         static const unsigned setting = [] {
-            auto* raw = std::getenv("BAREMETAL_TEXTURE_DROP_TOP_MIP");
+            auto* raw = std::getenv("MARTINI_TEXTURE_DROP_TOP_MIP");
             std::string_view value = raw ? raw : "";
             if (value == "2") {
                 return 2u;
@@ -5263,7 +5263,7 @@ fragment Result copy_red(float4 position [[position]],
         probe.residentBytes = layout.size;
         textureWrittenSince(probe.cursor, data.address, layout.size);
         textureScanner_.follow(probe, data.address, layout.size, true);
-        static const bool magenta = ProbeRound::enabled("BAREMETAL_MAGENTA");
+        static const bool magenta = ProbeRound::enabled("MARTINI_MAGENTA");
         if (!magenta || tex.storageMode != MTLStorageModeShared ||
             tex.textureType != MTLTextureType2D) {
             return;
@@ -5873,7 +5873,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
             }
             ++joinedMisses;
-            static const bool traceSpans = std::getenv("BAREMETAL_TRACE_SPANS");
+            static const bool traceSpans = std::getenv("MARTINI_TRACE_SPANS");
             auto pieces = gather();
             if (traceSpans && joinedMisses <= 4096) {
                 std::fprintf(stderr, "Metal span: gen=%llu start=%llx bytes=%zu pieces=%zu\n",
@@ -5894,7 +5894,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return {buffer};
         }
         ~MappingSnapshot() {
-            static const bool trace = std::getenv("BAREMETAL_TRACE_POOL");
+            static const bool trace = std::getenv("MARTINI_TRACE_POOL");
             if (trace && (joinedHits || joinedMisses)) {
                 std::fprintf(stderr,
                              "Metal stitched: generation=%llu bytes=%llu hits=%llu misses=%llu\n",
@@ -6102,11 +6102,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 auto flag = std::getenv(key);
                 return !flag || std::string_view(flag) != "0";
             }
-            bool concurrent = on("BAREMETAL_CONCURRENT_COMPUTE");
-            bool batchGates = on("BAREMETAL_COMPUTE_BATCH_GATES");
-            bool bufferBarriers = concurrent && on("BAREMETAL_COMPUTE_BUFFER_BARRIERS");
+            bool concurrent = on("MARTINI_CONCURRENT_COMPUTE");
+            bool batchGates = on("MARTINI_COMPUTE_BATCH_GATES");
+            bool bufferBarriers = concurrent && on("MARTINI_COMPUTE_BUFFER_BARRIERS");
             static std::string_view narrow() {
-                auto flag = std::getenv("BAREMETAL_COMPUTE_NARROW_BARRIERS");
+                auto flag = std::getenv("MARTINI_COMPUTE_NARROW_BARRIERS");
                 return flag ? std::string_view(flag) : std::string_view{};
             }
             std::string_view mode = narrow();
@@ -6117,7 +6117,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         struct HeldCompute {
             static bool enabled() {
-                static const auto* flag = std::getenv("BAREMETAL_ENCODE_DEDUP");
+                static const auto* flag = std::getenv("MARTINI_ENCODE_DEDUP");
                 return flag && std::string_view(flag) == "1";
             }
             std::optional<std::array<uint32_t, 128>> roots;
@@ -7258,7 +7258,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto& span = poolSpans[{start, size}];
             if (!span) {
                 auto gather = [&] { return spanPieces(start, start + size); };
-                static const bool reuse = !std::getenv("BAREMETAL_NO_STITCH_CACHE");
+                static const bool reuse = !std::getenv("MARTINI_NO_STITCH_CACHE");
                 if (reuse) {
                     span = poolMaps->stitch(device.backend_, start, size, gather);
                 } else if (auto pieces = gather(); !pieces.empty()) {
@@ -7885,7 +7885,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return true;
         }
         static bool recordRectangle(const ShaderWork& work, bool dropped) {
-            static const bool trace = ProbeRound::enabled("BAREMETAL_TRACE_RECTS");
+            static const bool trace = ProbeRound::enabled("MARTINI_TRACE_RECTS");
             if (!trace) {
                 return false;
             }
@@ -8285,7 +8285,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                    !std::ranges::any_of(program.heapTextures, writes);
         }
         static bool batchCandidate(const ShaderWork& work) {
-            static const bool raster = ProbeRound::enabled("BAREMETAL_BATCH_RASTER");
+            static const bool raster = ProbeRound::enabled("MARTINI_BATCH_RASTER");
             if (work.kind == ShaderWork::mesh) {
                 return bool(work.records.args);
             }
@@ -9123,7 +9123,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         ProbeRound makeProbeRound() {
             ProbeRound round{serial, device.frame_.load(),
                              device.host_.runtime().console() == GameRuntime::Console::seriesX};
-            static const bool sharing = ProbeRound::enabled("BAREMETAL_PROBE_PER_FRAME");
+            static const bool sharing = ProbeRound::enabled("MARTINI_PROBE_PER_FRAME");
             if (sharing) {
                 round.shared = &device.probeTimes_;
                 round.allowance = round.shared->reserve(round.frame, 0);
@@ -9211,7 +9211,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
         };
         static void noteUpload(const Payload& data) {
-            static const bool watch = std::getenv("BAREMETAL_TRACE_WATCH");
+            static const bool watch = std::getenv("MARTINI_TRACE_WATCH");
             if (watch) {
                 static WatchTrace trace;
                 trace.record(data);
@@ -9532,7 +9532,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
                 current.reset();
             }
-            static const bool once = ProbeRound::enabled("BAREMETAL_PROBE_ONCE_A_FRAME", true);
+            static const bool once = ProbeRound::enabled("MARTINI_PROBE_ONCE_A_FRAME", true);
             if (!once || !probes.frame || probes.frame != device.lastProbeFrame_) {
                 nextReads = std::make_shared<ProbeReads>();
             }
@@ -9912,7 +9912,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return {base, requested};
         }
         static bool tracingFormats() {
-            static const auto* value = std::getenv("BAREMETAL_TRACE_FORMATS");
+            static const auto* value = std::getenv("MARTINI_TRACE_FORMATS");
             return value && std::string_view(value) != "0";
         }
         static void noteUnmapped(uint32_t format) {
@@ -9949,7 +9949,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
         }
         static bool mappedFormat(uint32_t dxgi) {
-            static const auto* extended = std::getenv("BAREMETAL_IMAGE_FORMATS");
+            static const auto* extended = std::getenv("MARTINI_IMAGE_FORMATS");
             constexpr uint32_t extra[] = {4,  12, 14, 18, 25, 31, 32, 37, 38,
                                           43, 52, 58, 59, 63, 64, 81, 84};
             if (extended && std::string_view(extended) == "0" &&
@@ -10294,7 +10294,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // write back; the default keeps GPU writes entirely on the GPU.
         static bool backEnabled(const ResourceDesc& desc) {
             static const auto mode = [] {
-                auto* raw = std::getenv("BAREMETAL_TEXTURE_BACK");
+                auto* raw = std::getenv("MARTINI_TEXTURE_BACK");
                 return std::string_view(raw ? raw : "");
             }();
             if (!(desc.flags & 4) || desc.samples > 1) {
@@ -10328,7 +10328,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             static bool accepts(const ResourceDesc& desc, uint64_t address,
                                 const TextureLayout& info) {
                 static const bool alignWater = [] {
-                    auto* raw = std::getenv("BAREMETAL_TEXTURE_BACK_WATER_ALIGNED");
+                    auto* raw = std::getenv("MARTINI_TEXTURE_BACK_WATER_ALIGNED");
                     return raw && std::string_view(raw) == "1";
                 }();
                 if (info.count != 1 || !info.size || info.size > (4u << 20)) {
@@ -11494,7 +11494,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         std::unique_ptr<BindingDirectory>
         acquireDirectory(HeapMirror& mirror, const std::shared_ptr<BoundPages>& reusable,
                          bool coalesce, std::shared_ptr<BoundPages>& previous) {
-            static const bool cache = !std::getenv("BAREMETAL_NO_POOL_BINDINGS");
+            static const bool cache = !std::getenv("MARTINI_NO_POOL_BINDINGS");
             previous = device.bindings_ ? device.bindings_->published.lock() : nullptr;
             if (!reusable || !coalesce || !cache || tracingFormats() || keepPlacedSrv() ||
                 mirror.records.size() < 16384 ||
@@ -11515,7 +11515,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         void fullBufferTable(HeapMirror& mirror, uint32_t count, BufferEntry* entries,
                              const std::shared_ptr<BoundPages>& reusable) {
-            static const bool coalesce = !std::getenv("BAREMETAL_NO_HEAP_RUNS");
+            static const bool coalesce = !std::getenv("MARTINI_NO_HEAP_RUNS");
             auto start = SubmissionTimes::stamp();
             // Publish only after every registration has been validated. A rejected
             // command must not expose a partially rebuilt directory to the next one.
@@ -11891,9 +11891,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 auto value = std::getenv(name);
                 return !value || std::string_view(value) != "0";
             };
-            static const auto* range = std::getenv("BAREMETAL_VOLUME_UAV_RANGE");
+            static const auto* range = std::getenv("MARTINI_VOLUME_UAV_RANGE");
             static const bool volume = range && std::string_view(range) == "1";
-            static const bool trim = enabled("BAREMETAL_TEXTURE_TRIMMED_LOD");
+            static const bool trim = enabled("MARTINI_TEXTURE_TRIMMED_LOD");
             if (v.kind == DescriptorViews::constant || !v.described || v.descriptor()[1] < 2) {
                 return {};
             }
@@ -12498,7 +12498,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
         };
         void debugFill(const ShaderWork& work) {
-            static const auto request = InputFill::parse(std::getenv("BAREMETAL_DEBUG_FILL_INPUT"));
+            static const auto request = InputFill::parse(std::getenv("MARTINI_DEBUG_FILL_INPUT"));
             if (!request || !namedStage(work, request->hash)) {
                 return;
             }
@@ -12739,7 +12739,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                            bytes, covered);
         }
         static bool traceCoverage() {
-            static const bool trace = ProbeRound::enabled("BAREMETAL_TRACE_COVERAGE");
+            static const bool trace = ProbeRound::enabled("MARTINI_TRACE_COVERAGE");
             return trace;
         }
         void reportCoverage() const {
@@ -13186,8 +13186,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         uint64_t skip = 100, world = 0, seen = 0, num = 0;
         int64_t duration = 4, left = -1;
         std::optional<uint64_t> opened, every;
-        const char* trigger = std::getenv("BAREMETAL_TRACE_PASSES_WHEN");
-        bool key = ProbeRound::enabled("BAREMETAL_TRACE_PASSES_KEY");
+        const char* trigger = std::getenv("MARTINI_TRACE_PASSES_WHEN");
+        bool key = ProbeRound::enabled("MARTINI_TRACE_PASSES_KEY");
         std::chrono::steady_clock::time_point start{};
         std::map<Object*, std::weak_ptr<Object>> targets;
         static std::optional<uint64_t> number(std::string_view text) {
@@ -13209,7 +13209,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (directory.empty()) {
                 directory = ".";
             }
-            if (auto value = std::getenv("BAREMETAL_TRACE_PASSES_EVERY")) {
+            if (auto value = std::getenv("MARTINI_TRACE_PASSES_EVERY")) {
                 every = number(value);
             }
             if (first == text.npos) {
@@ -13238,7 +13238,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
     };
     std::unique_ptr<PassWindow> tracePasses_ = []() -> std::unique_ptr<PassWindow> {
-        auto text = std::getenv("BAREMETAL_TRACE_PASSES");
+        auto text = std::getenv("MARTINI_TRACE_PASSES");
         return text ? std::make_unique<PassWindow>(text) : nullptr;
     }();
     static float unsignedFloat(uint32_t value, unsigned mantissa) {
@@ -13498,7 +13498,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         window.targets[first.get()] = first;
         bool more = window.left-- > 0;
         capturingPasses_ = more;
-        if (more && !std::getenv("BAREMETAL_TRACE_PASSES_DUMP_EACH")) {
+        if (more && !std::getenv("MARTINI_TRACE_PASSES_DUMP_EACH")) {
             return;
         }
         for (const auto& [_, weak] : window.targets) {
@@ -13603,14 +13603,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     };
     struct TargetCapture {
         TargetTrace trace;
-        DumpSchedule title{"BAREMETAL_DUMP_TITLE", false}, gpu{"BAREMETAL_DUMP_TARGETS", true};
+        DumpSchedule title{"MARTINI_DUMP_TITLE", false}, gpu{"MARTINI_DUMP_TARGETS", true};
         std::optional<std::chrono::steady_clock::time_point> start;
-        bool verbose =
-            std::getenv("BAREMETAL_TRACE_TARGETS") || std::getenv("BAREMETAL_TRACE_PRESENT");
+        bool verbose = std::getenv("MARTINI_TRACE_TARGETS") || std::getenv("MARTINI_TRACE_PRESENT");
     };
     std::unique_ptr<TargetCapture> targets_ = []() -> std::unique_ptr<TargetCapture> {
-        if (std::getenv("BAREMETAL_TRACE_TARGETS") || std::getenv("BAREMETAL_TRACE_PRESENT") ||
-            std::getenv("BAREMETAL_DUMP_TARGETS") || std::getenv("BAREMETAL_DUMP_TITLE")) {
+        if (std::getenv("MARTINI_TRACE_TARGETS") || std::getenv("MARTINI_TRACE_PRESENT") ||
+            std::getenv("MARTINI_DUMP_TARGETS") || std::getenv("MARTINI_DUMP_TITLE")) {
             return std::make_unique<TargetCapture>();
         }
         return {};
@@ -13688,7 +13687,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         state.trace = {};
     }
-    // BAREMETAL_VALUE_EVENTS=verify. Keep the table ranges actually declared by
+    // MARTINI_VALUE_EVENTS=verify. Keep the table ranges actually declared by
     // a program separate from the wider constant-buffer scan. A word that looks
     // like a slot number need not be an index the program reads.
     struct LateSlots {
@@ -14015,7 +14014,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     }
     void traceRootMemory(const ShaderWork& work) {
         static const auto names = [] {
-            auto value = std::getenv("BAREMETAL_TRACE_ROOT_MEMORY");
+            auto value = std::getenv("MARTINI_TRACE_ROOT_MEMORY");
             return std::string(value ? value : "");
         }();
         if (!namedStage(work, names)) {
@@ -14338,7 +14337,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
     };
     std::unique_ptr<RecordWriters> writers_ = []() {
-        auto value = std::getenv("BAREMETAL_TRACE_RECORD_WRITERS");
+        auto value = std::getenv("MARTINI_TRACE_RECORD_WRITERS");
         return value ? std::make_unique<RecordWriters>(value) : nullptr;
     }();
     void recordWriters(Encoder& encoder, const Operation& op, bool ok) {
@@ -14361,9 +14360,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         uint64_t delay = 0, frames = 2, remaining = 0, late = 0, sequence = 0;
         bool started = false, collect = false;
         std::optional<std::chrono::steady_clock::time_point> first;
-        const char* trigger = std::getenv("BAREMETAL_TRACE_FLOW_WHEN");
-        const char* images = std::getenv("BAREMETAL_TRACE_FLOW_IMAGES");
-        bool draws = std::getenv("BAREMETAL_TRACE_FLOW_DRAWS");
+        const char* trigger = std::getenv("MARTINI_TRACE_FLOW_WHEN");
+        const char* images = std::getenv("MARTINI_TRACE_FLOW_IMAGES");
+        bool draws = std::getenv("MARTINI_TRACE_FLOW_DRAWS");
         std::map<Object*, std::weak_ptr<Object>> textures;
         std::map<std::string, size_t> drawCounts;
         std::set<std::string> computeSeen;
@@ -14373,16 +14372,16 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto val = std::getenv(name);
             return val ? val : "";
         }
-        const std::string snap = option("BAREMETAL_TRACE_FLOW_SNAP"),
-                          dump = option("BAREMETAL_TRACE_FLOW_DUMP"),
-                          read = option("BAREMETAL_TRACE_FLOW_TEXTURES");
+        const std::string snap = option("MARTINI_TRACE_FLOW_SNAP"),
+                          dump = option("MARTINI_TRACE_FLOW_DUMP"),
+                          read = option("MARTINI_TRACE_FLOW_TEXTURES");
         explicit FlowCapture(std::string_view text) {
             auto comma = text.find(',');
             delay = PassWindow::number(text.substr(0, comma)).value_or(UINT64_MAX);
             if (comma != text.npos) {
                 frames = PassWindow::number(text.substr(comma + 1)).value_or(2);
             }
-            auto at = option("BAREMETAL_TRACE_FLOW_SNAP_AT");
+            auto at = option("MARTINI_TRACE_FLOW_SNAP_AT");
             for (auto field : at | std::views::split(',')) {
                 if (auto n = PassWindow::number({field.begin(), field.end()})) {
                     if (*n > 0 && snapAt.size() < 16) {
@@ -14396,7 +14395,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
     };
     std::unique_ptr<FlowCapture> flow_ = []() {
-        auto val = std::getenv("BAREMETAL_TRACE_FLOW");
+        auto val = std::getenv("MARTINI_TRACE_FLOW");
         return val ? std::make_unique<FlowCapture>(val) : nullptr;
     }();
     static std::string flowRecord(uint64_t at) {
@@ -14645,7 +14644,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         std::fprintf(stderr, "%s\n", note.c_str());
     }
-    const char* traceInputs_ = std::getenv("BAREMETAL_TRACE_INPUTS");
+    const char* traceInputs_ = std::getenv("MARTINI_TRACE_INPUTS");
     void traceInputs(Encoder& encoder, const ShaderWork& work,
                      const std::vector<id<MTLTexture>>& images, bool fragment) {
         if (images.empty() || !namedStage(work, traceInputs_)) {
@@ -14719,7 +14718,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::fprintf(stderr, "%s\n", log.c_str());
         }];
     }
-    const char* traceColors_ = std::getenv("BAREMETAL_TRACE_COLORS");
+    const char* traceColors_ = std::getenv("MARTINI_TRACE_COLORS");
     void traceColors(Encoder& encoder, const Operation& op) {
         auto work = std::get_if<ShaderWork>(&op);
         if (!work || encoder.putOff || work->kind == ShaderWork::dispatch ||
@@ -14869,7 +14868,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     struct SubmissionTimes {
         using Clock = std::chrono::steady_clock;
         static Clock::time_point stamp() {
-            static const bool enabled = ProbeRound::enabled("BAREMETAL_SUBMIT_TIMING");
+            static const bool enabled = ProbeRound::enabled("MARTINI_SUBMIT_TIMING");
             return enabled ? Clock::now() : Clock::time_point{};
         }
         Clock::time_point start = stamp(), ready{};
@@ -15191,7 +15190,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         return first;
     }
     static void selectPlanes(PlaneKeys& result) {
-        const char* value = std::getenv("BAREMETAL_PRESENT_PLANE");
+        const char* value = std::getenv("MARTINI_PRESENT_PLANE");
         if (!value || !*value) {
             return;
         }
@@ -15338,7 +15337,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     std::condition_variable_any paceChanged_;
     std::atomic_uint paceWaiters_ = 0;
     static uint64_t frameTarget() {
-        if (const auto* raw = std::getenv("BAREMETAL_FRAME_PACE_TARGET")) {
+        if (const auto* raw = std::getenv("MARTINI_FRAME_PACE_TARGET")) {
             char* end = nullptr;
             auto value = std::strtoull(raw, &end, 10);
             while (*end && std::isspace(static_cast<unsigned char>(*end))) {
@@ -15467,7 +15466,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return removed;
         }
         static const uint64_t delay = []() -> uint64_t {
-            auto text = std::getenv("BAREMETAL_PRESENT_DELAY_MS");
+            auto text = std::getenv("MARTINI_PRESENT_DELAY_MS");
             if (!text) {
                 return 0;
             }

@@ -93,7 +93,7 @@ struct LiftSettings {
         return value;
     }
     static float frameDelta() {
-        const auto text = option("BAREMETAL_MAX_FRAME_DELTA");
+        const auto text = option("MARTINI_MAX_FRAME_DELTA");
         char* end = nullptr;
         float value = std::strtof(text.c_str(), &end);
         if (!*end) {
@@ -106,7 +106,7 @@ struct LiftSettings {
         return 0.0667f;
     }
     static uint32_t upscaler() {
-        auto value = option("BAREMETAL_UPSCALER", "6");
+        auto value = option("MARTINI_UPSCALER", "6");
         if (value == "9" || value == "9-check") {
             return 7;
         }
@@ -120,9 +120,9 @@ struct LiftSettings {
     static LiftSettings requested() {
         LiftSettings d;
         d.kind = upscaler();
-        d.interfacePlane = option("BAREMETAL_INTERFACE_PLANE") == "1";
-        d.disableWatchdog = option("BAREMETAL_NO_HANG_WATCHDOG") != "0";
-        auto size = option("BAREMETAL_OUTPUT", "1280x720");
+        d.interfacePlane = option("MARTINI_INTERFACE_PLANE") == "1";
+        d.disableWatchdog = option("MARTINI_NO_HANG_WATCHDOG") != "0";
+        auto size = option("MARTINI_OUTPUT", "1280x720");
         std::ranges::replace(size, 'X', 'x');
         constexpr std::pair<uint32_t, uint32_t> modes[]{
             {1280, 720}, {1664, 936}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
@@ -133,7 +133,7 @@ struct LiftSettings {
         }
         d.width = match->first;
         d.height = match->second;
-        if (auto text = option("BAREMETAL_RENDER_SCALE"); !text.empty()) {
+        if (auto text = option("MARTINI_RENDER_SCALE"); !text.empty()) {
             char* end = nullptr;
             d.scale = std::strtof(text.c_str(), &end);
             if (*end || !(d.scale >= 0.5f && d.scale <= 1.0f)) {

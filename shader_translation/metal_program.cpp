@@ -81,13 +81,13 @@ struct NativeOptions {
             return lds;
         }
         if (!value.empty()) {
-            std::fprintf(stderr, "BAREMETAL_BARRIER_FENCE: expected combined, lds or split; "
+            std::fprintf(stderr, "MARTINI_BARRIER_FENCE: expected combined, lds or split; "
                                  "keeping the translator's barriers\n");
         }
         return automatic;
     }
     static uint32_t readBits() {
-        auto text = trimmed(option("BAREMETAL_SHADER_OPT", "1024"));
+        auto text = trimmed(option("MARTINI_SHADER_OPT", "1024"));
         if (text.empty()) {
             return 0;
         }
@@ -98,24 +98,24 @@ struct NativeOptions {
         return ec == std::errc{} && ptr == end ? bits : 0;
     }
     uint32_t shaderBits = readBits();
-    bool builder = numericSwitch("BAREMETAL_BVH_BUILDER");
-    bool paired = trimmed(option("BAREMETAL_PAIRED_WAVES")) != "0";
-    bool graphicsMemory = option("BAREMETAL_GFX_PAGE_TABLE") != "0";
-    bool half = numericSwitch("BAREMETAL_NATIVE_F16");
-    bool volume = option("BAREMETAL_VOLUME_UAV_RANGE") == "1";
-    bool typedUnchecked = numericSwitch("BAREMETAL_TYPED_WRITES_UNCHECKED");
-    bool localWaves = numericSwitch("BAREMETAL_SHADER_PARTICLE_LOCAL_WAVES");
-    bool ifConvert = !numericSwitch("BAREMETAL_NO_IF_CONVERT");
-    bool syncLoops = !numericSwitch("BAREMETAL_NO_SYNC_LOOPS");
-    bool commWaves = !numericSwitch("BAREMETAL_NO_COMM_WAVES");
-    bool wideExits = option("BAREMETAL_SHADER_WIDE_LOOP_EXITS") != "0";
-    bool waterLighting = option("BAREMETAL_SHADER_WATER_TILE_LIGHTING") != "0";
-    bool shadow = numericSwitch("BAREMETAL_SHADER_SHADOW_OCCLUSION");
-    bool init = option("BAREMETAL_LDS_FIRST_INIT") != "0";
-    bool bounds = numericSwitch("BAREMETAL_LDS_BOUNDS");
-    Fence fence = barrierFence(option("BAREMETAL_BARRIER_FENCE"));
+    bool builder = numericSwitch("MARTINI_BVH_BUILDER");
+    bool paired = trimmed(option("MARTINI_PAIRED_WAVES")) != "0";
+    bool graphicsMemory = option("MARTINI_GFX_PAGE_TABLE") != "0";
+    bool half = numericSwitch("MARTINI_NATIVE_F16");
+    bool volume = option("MARTINI_VOLUME_UAV_RANGE") == "1";
+    bool typedUnchecked = numericSwitch("MARTINI_TYPED_WRITES_UNCHECKED");
+    bool localWaves = numericSwitch("MARTINI_SHADER_PARTICLE_LOCAL_WAVES");
+    bool ifConvert = !numericSwitch("MARTINI_NO_IF_CONVERT");
+    bool syncLoops = !numericSwitch("MARTINI_NO_SYNC_LOOPS");
+    bool commWaves = !numericSwitch("MARTINI_NO_COMM_WAVES");
+    bool wideExits = option("MARTINI_SHADER_WIDE_LOOP_EXITS") != "0";
+    bool waterLighting = option("MARTINI_SHADER_WATER_TILE_LIGHTING") != "0";
+    bool shadow = numericSwitch("MARTINI_SHADER_SHADOW_OCCLUSION");
+    bool init = option("MARTINI_LDS_FIRST_INIT") != "0";
+    bool bounds = numericSwitch("MARTINI_LDS_BOUNDS");
+    Fence fence = barrierFence(option("MARTINI_BARRIER_FENCE"));
     unsigned branch() const {
-        auto mode = trimmed(option("BAREMETAL_BVH_BRANCH"));
+        auto mode = trimmed(option("MARTINI_BVH_BRANCH"));
         return !builder ? 0u : unsigned(mode == "1") + 2u * unsigned(mode == "2");
     }
     unsigned bvhBranch = branch();
@@ -11511,7 +11511,7 @@ uint fixed32(device const uchar* p,uint4 r,ulong a){
 };
 } // namespace
 // Set by the device before prewarming. CPU-only translation targets a host
-// with native atomics unless BAREMETAL_ATOMIC_LOCKS overrides that choice.
+// with native atomics unless MARTINI_ATOMIC_LOCKS overrides that choice.
 static std::atomic_bool imageAtomics64{true};
 void setImageAtomics64(bool supported) {
     imageAtomics64.store(supported, std::memory_order_relaxed);
@@ -11524,7 +11524,7 @@ bool locksWanted(std::string_view value, bool supported) {
     return !supported;
 }
 bool useAtomicLocks() {
-    static const std::string mode(trimmed(option("BAREMETAL_ATOMIC_LOCKS")));
+    static const std::string mode(trimmed(option("MARTINI_ATOMIC_LOCKS")));
     return locksWanted(mode, imageAtomics64.load(std::memory_order_relaxed));
 }
 bool builderRuns() {
@@ -11534,7 +11534,7 @@ uint64_t nativeOptionKey() {
     return nativeOptions().key() | (uint64_t(useAtomicLocks()) << 18);
 }
 bool quadMaskEnabled() {
-    static const bool enabled = numericSwitch("BAREMETAL_SAMPLE_MASK");
+    static const bool enabled = numericSwitch("MARTINI_SAMPLE_MASK");
     return enabled;
 }
 bool earlyDepthEnabled() {

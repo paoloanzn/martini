@@ -385,11 +385,11 @@ std::optional<std::vector<std::string>> namedPrograms(std::string_view value) {
 }
 struct RayPrograms {
     std::optional<std::vector<std::string>> queries =
-        option("BAREMETAL_METAL_RT") == "1" ? namedPrograms(option("BAREMETAL_RAY_QUERIES"))
-                                            : std::nullopt;
-    bool alternating = queries && option("BAREMETAL_AB_SCHEDULE").contains("RAY_QUERIES");
+        option("MARTINI_METAL_RT") == "1" ? namedPrograms(option("MARTINI_RAY_QUERIES"))
+                                          : std::nullopt;
+    bool alternating = queries && option("MARTINI_AB_SCHEDULE").contains("RAY_QUERIES");
     std::vector<std::string> counted =
-        namedPrograms(option("BAREMETAL_RAY_COUNT")).value_or(std::vector<std::string>{});
+        namedPrograms(option("MARTINI_RAY_COUNT")).value_or(std::vector<std::string>{});
     static constexpr unsigned own = RayCount::programs / 2;
     RayPrograms() {
         auto limit = alternating ? own : RayCount::programs;
@@ -417,14 +417,14 @@ struct RayPrograms {
                 }));
     }
     static uint32_t queryReach() {
-        std::string text(trimOption(option("BAREMETAL_RAY_QUERY_REACH")));
+        std::string text(trimOption(option("MARTINI_RAY_QUERY_REACH")));
         char* end = nullptr;
         auto value = std::strtof(text.c_str(), &end);
         return end == text.c_str() + text.size() && value > 0 ? std::bit_cast<uint32_t>(value) : 0;
     }
     const uint32_t reach = queryReach();
     const bool seated =
-        optionNumber(trimOption(option("BAREMETAL_METAL_RT_TOP_REFIT"))).value_or(0) > 0;
+        optionNumber(trimOption(option("MARTINI_METAL_RT_TOP_REFIT"))).value_or(0) > 0;
     std::optional<unsigned> base(const ShaderDigest& digest, bool software) const {
         if (counted.empty()) {
             return {};
@@ -474,7 +474,7 @@ struct SecondPick {
     }
 };
 uint32_t secondBits() {
-    static const auto bits = optionNumber(trimOption(option("BAREMETAL_SHADER_OPT_B"))).value_or(0);
+    static const auto bits = optionNumber(trimOption(option("MARTINI_SHADER_OPT_B"))).value_or(0);
     return bits;
 }
 // Only the two switches that change shader dispatch are consumed here. A
@@ -499,8 +499,9 @@ struct ShaderPhases {
         }
     }
     static unsigned assignment(std::string_view key) {
-        if (key.starts_with("BAREMETAL_")) {
-            key.remove_prefix(10);
+        constexpr std::string_view prefix = "MARTINI_";
+        if (key.starts_with(prefix)) {
+            key.remove_prefix(prefix.size());
         }
         if (key == "RAY_QUERIES") {
             return rayPrograms().alternating ? queries : 0;
@@ -585,7 +586,7 @@ struct ShaderPhases {
     }
 };
 ShaderPhases& shaderPhases() {
-    static ShaderPhases phases(option("BAREMETAL_AB_SCHEDULE"));
+    static ShaderPhases phases(option("MARTINI_AB_SCHEDULE"));
     return phases;
 }
 struct SecondForms {
@@ -596,7 +597,7 @@ struct SecondForms {
     std::unordered_set<std::string> reportedShort;
     std::map<std::string, bool, std::less<>> ownWalks;
     SecondForms() {
-        for (auto& text : optionList(option("BAREMETAL_SHADER_OPT_B_PICK"))) {
+        for (auto& text : optionList(option("MARTINI_SHADER_OPT_B_PICK"))) {
             auto value = SecondPick::parse(text);
             if (!value) {
                 picks.clear();
@@ -688,7 +689,7 @@ bool secondFits(std::string_view hash, const shader::MetalProgram& program,
 namespace {
 // native/shaders.rs configures only this pixel program for the measured step.
 bool realTimeExposure() {
-    static const bool enabled = option("BAREMETAL_EXPOSURE_REALTIME") == "1";
+    static const bool enabled = option("MARTINI_EXPOSURE_REALTIME") == "1";
     return enabled;
 }
 std::optional<uint32_t> frameSecondsAt(const PipelineShader& owner) {
@@ -722,7 +723,7 @@ void shaderPresent(bool shown) {
     if (realTimeExposure()) {
         noteInterval();
     }
-    static const bool scheduled = !trimOption(option("BAREMETAL_AB_SCHEDULE")).empty();
+    static const bool scheduled = !trimOption(option("MARTINI_AB_SCHEDULE")).empty();
     if (scheduled) {
         shaderPhases().present(ShaderPhases::Clock::now());
     }
@@ -772,7 +773,7 @@ bool secondFormSelected(std::string_view hash, bool enabled, size_t phase) {
            forms.picks[phase % forms.picks.size()].takes(*key, at - forms.keys.begin());
 }
 std::optional<std::string> secondFormsByPlace() {
-    if (!std::getenv("BAREMETAL_SHADER_OPT_B_PICK")) {
+    if (!std::getenv("MARTINI_SHADER_OPT_B_PICK")) {
         return {};
     }
     auto& forms = secondForms();
@@ -888,21 +889,21 @@ std::optional<AmbientRole> ambientCompute(const std::string& hash, shader::Bytes
         auto selector = selected.substr(0, selected.find(':'));
         return RetainedShaders::valid(selector) ? selector == hash : named(bytes, length, entry);
     };
-    if (matches("BAREMETAL_AMBIENT_PASS", stream ? "34fb51b8a0312e82" : "546300fd7f197dfe", 31,
+    if (matches("MARTINI_AMBIENT_PASS", stream ? "34fb51b8a0312e82" : "546300fd7f197dfe", 31,
                 "cdab26f31ee31927")) {
         return AmbientRole::resolve;
     }
-    if (strength("BAREMETAL_AMBIENT_REFLECT", 0.5f) > 0 &&
-        matches("BAREMETAL_AMBIENT_REFLECT_PASS", stream ? "6fad2980c2774c90" : "2843d1ad7bad2a96",
+    if (strength("MARTINI_AMBIENT_REFLECT", 0.5f) > 0 &&
+        matches("MARTINI_AMBIENT_REFLECT_PASS", stream ? "6fad2980c2774c90" : "2843d1ad7bad2a96",
                 16, "0aff3b1fdfc12fa4")) {
         return AmbientRole::reflection;
     }
-    if (estimate && matches("BAREMETAL_AMBIENT_RADIANCE_PASS", stream ? "" : "bbdaa9795ee289a6", 27,
+    if (estimate && matches("MARTINI_AMBIENT_RADIANCE_PASS", stream ? "" : "bbdaa9795ee289a6", 27,
                             "56194c45852a34cd")) {
         return AmbientRole::radiance;
     }
-    if (estimate && strength("BAREMETAL_AMBIENT_AIR", 1.5f) > 0 &&
-        matches("BAREMETAL_AMBIENT_AIR_PASS", stream ? "" : "7642806bb14db28e", 41,
+    if (estimate && strength("MARTINI_AMBIENT_AIR", 1.5f) > 0 &&
+        matches("MARTINI_AMBIENT_AIR_PASS", stream ? "" : "7642806bb14db28e", 41,
                 "3b8812c437e20469")) {
         return AmbientRole::air;
     }
@@ -948,25 +949,24 @@ bool skyMatch(std::string_view selector, const std::string& hash, shader::Bytes 
     return lower == hash || lower == withoutRoot(bytes);
 }
 std::optional<AmbientRole> role(ShaderStage stage, const std::string& hash, shader::Bytes bytes) {
-    bool building = option("BAREMETAL_BVH_BUILDER", "0") != "0";
+    bool building = option("MARTINI_BVH_BUILDER", "0") != "0";
     if (stage == ShaderStage::compute && !building && hash == "0b922bb75dab88ed" &&
-        strength("BAREMETAL_ALPHA_LIGHT", 1) != 1) {
+        strength("MARTINI_ALPHA_LIGHT", 1) != 1) {
         return AmbientRole::alpha;
     }
-    auto mode = option("BAREMETAL_AMBIENT", building ? "0" : "1");
+    auto mode = option("MARTINI_AMBIENT", building ? "0" : "1");
     if (mode != "1" && mode != "estimate") {
         return {};
     }
-    bool stream = option("BAREMETAL_CONSOLE_PIPELINES") == "0";
+    bool stream = option("MARTINI_CONSOLE_PIPELINES") == "0";
     if (stage == ShaderStage::compute) {
         return ambientCompute(hash, bytes, mode == "estimate", stream);
     }
-    if (stage != ShaderStage::pixel || option("BAREMETAL_AMBIENT_SKY") == "off" ||
-        !strength("BAREMETAL_AMBIENT_SKY", 0.36f)) {
+    if (stage != ShaderStage::pixel || option("MARTINI_AMBIENT_SKY") == "off" ||
+        !strength("MARTINI_AMBIENT_SKY", 0.36f)) {
         return {};
     }
-    auto sky =
-        option("BAREMETAL_AMBIENT_SKY_PASS", stream ? "a7cfe758751c20aa" : "816c71f1835ba589");
+    auto sky = option("MARTINI_AMBIENT_SKY_PASS", stream ? "a7cfe758751c20aa" : "816c71f1835ba589");
     if (skyMatch(sky, hash, bytes)) {
         return AmbientRole::sky;
     }
@@ -1110,8 +1110,8 @@ void PipelineShader::retain(const RetainedShaders& files) const {
     }
 }
 void PipelineShader::translated(bool refused) const {
-    if (auto* dir = std::getenv("BAREMETAL_DUMP_REFUSED");
-        dir && (refused || std::getenv("BAREMETAL_DUMP_ALL_SHADERS"))) {
+    if (auto* dir = std::getenv("MARTINI_DUMP_REFUSED");
+        dir && (refused || std::getenv("MARTINI_DUMP_ALL_SHADERS"))) {
         if (auto bytes = forCapture()) {
             std::ofstream out(fs::path(dir) / std::format("{}_{}.bin", name(), hash),
                               std::ios::binary);
@@ -1279,8 +1279,8 @@ fs::path cacheFile(const RetainedShaders& files, const PipelineShader& stage, st
         shader::earlyDepthEnabled(), shader::quadMaskEnabled(),
         shader::MetalProgram::packedBufferFormats, shader::MetalProgram::heightOneTextures);
     std::format_to(std::back_inserter(settings), ":{}:{}:{}",
-                   stage.rayCounterBase().value_or(UINT32_MAX), option("BAREMETAL_SHADER_OPT"),
-                   option("BAREMETAL_SHADER_OPT_B"));
+                   stage.rayCounterBase().value_or(UINT32_MAX), option("MARTINI_SHADER_OPT"),
+                   option("MARTINI_SHADER_OPT_B"));
     if (frameSecondsAt(pixel ? *pixel : stage)) {
         settings += ":frame-seconds";
     }
@@ -1453,7 +1453,7 @@ MetalShader PipelineShader::standalone(bool warming) const {
         return native_.get().passes.front();
     }
     auto file = cacheFile(files_, *this, "native");
-    auto dump = option("BAREMETAL_DUMP_ALL_SHADERS");
+    auto dump = option("MARTINI_DUMP_ALL_SHADERS");
     auto keep = [&] {
         return !warming ||
                keepsTranslation(wanted.load(relaxed), !file.empty(), !dump.empty() && dump != "0");
@@ -1800,7 +1800,7 @@ bool PipelineShader::cached(const ShaderForm& form) const {
 }
 namespace {
 std::string linkSettings() {
-    return option("BAREMETAL_MESH_FIT") == "0" ? "linked" : "fitted";
+    return option("MARTINI_MESH_FIT") == "0" ? "linked" : "fitted";
 }
 std::optional<ShaderDigest> pixelKey(const PipelineShader* pixel) {
     return pixel ? std::optional{pixel->digest} : std::nullopt;
@@ -1953,9 +1953,9 @@ void PipelineShader::checkRectangle(const GraphicsSettings& settings, bool guess
     if (guessed || program().attributes.empty()) {
         return;
     }
-    if (option("BAREMETAL_RECT_STAGE_IN") == "0") {
+    if (option("MARTINI_RECT_STAGE_IN") == "0") {
         throw shader::Error(
-            "rectangle stage-in vertex expansion disabled (BAREMETAL_RECT_STAGE_IN=0)");
+            "rectangle stage-in vertex expansion disabled (MARTINI_RECT_STAGE_IN=0)");
     }
     if (std::ranges::any_of(settings.inputs, [](const auto& attr) { return attr.instance != 0; })) {
         throw shader::Error("a rectangle list with per-instance vertex attributes");
@@ -1989,12 +1989,12 @@ void PipelineShader::checkMesh(const LinkedShaders& linked) const {
         if (bytes <= 32768) {
             continue;
         }
-        if (option("BAREMETAL_MESH_OVER_LIMIT") != "1") {
+        if (option("MARTINI_MESH_OVER_LIMIT") != "1") {
             throw shader::Error(std::format(
                 "mesh outputs {} bytes exceed Metal's 32,768-byte limit{} "
-                "(BAREMETAL_MESH_OVER_LIMIT=1 bypasses this guard)",
+                "(MARTINI_MESH_OVER_LIMIT=1 bypasses this guard)",
                 bytes,
-                linkSettings() == "linked" ? " and BAREMETAL_MESH_FIT=0 leaves them as they are"
+                linkSettings() == "linked" ? " and MARTINI_MESH_FIT=0 leaves them as they are"
                                            : ""));
         }
         // The switch bypasses only the early guard. The backend still cannot
@@ -2004,7 +2004,7 @@ void PipelineShader::checkMesh(const LinkedShaders& linked) const {
     }
 }
 void Pipeline::checkGraphicsBindings() const {
-    if (compute || guessed || option("BAREMETAL_GFX_PAGE_TABLE") != "0") {
+    if (compute || guessed || option("MARTINI_GFX_PAGE_TABLE") != "0") {
         return;
     }
     if (std::ranges::any_of(shaders, [](const auto& part) {
@@ -2285,7 +2285,7 @@ std::vector<uint8_t> stateBytes(shader::Bytes stream, bool compiled) {
 }
 } // namespace
 PipelineStream::PipelineStream(shader::Bytes stream) {
-    if (std::getenv("BAREMETAL_TRACE_STREAM")) {
+    if (std::getenv("MARTINI_TRACE_STREAM")) {
         traceStream(stream);
     }
     subobjects(stream, [&](unsigned kind, shader::Bytes bytes) {
@@ -2359,7 +2359,7 @@ void recordLine(const fs::path& file, const std::string& line) {
 }
 } // namespace
 void PipelineStream::note(shader::Bytes stream, const RetainedShaders& files) const {
-    auto value = option("BAREMETAL_COMPUTE_AHEAD");
+    auto value = option("MARTINI_COMPUTE_AHEAD");
     if (value.empty() || files.directory.empty() || !settings.inputs.empty() ||
         settings.sampleMask != UINT32_MAX) {
         return;
@@ -2398,7 +2398,7 @@ std::vector<std::string> parseSkipHashes(std::string_view value) {
         }
         text = text.substr(first, text.find_last_not_of(space) - first + 1);
         if (!RetainedShaders::valid(text)) {
-            std::fputs("BAREMETAL_SKIP_PIPELINES expects 16-digit shader hashes\n", stderr);
+            std::fputs("MARTINI_SKIP_PIPELINES expects 16-digit shader hashes\n", stderr);
             continue;
         }
         auto& hash = hashes.emplace_back(text);
@@ -2433,7 +2433,7 @@ std::optional<AmbientRole> Pipeline::ambientRole() const {
 }
 bool Pipeline::bound(const void* object, uint64_t frame) const {
     static const bool trace =
-        !option("BAREMETAL_TRACE_BIND").empty() && option("BAREMETAL_TRACE_BIND") != "0";
+        !option("MARTINI_TRACE_BIND").empty() && option("MARTINI_TRACE_BIND") != "0";
     if (trace) {
         static std::atomic_uint64_t counts[2];
         auto n = counts[hasGraphics].fetch_add(1, relaxed) + 1;
@@ -2457,7 +2457,7 @@ bool Pipeline::hasShader(std::span<const std::string> hashes) const {
         shaders, [&](auto& part) { return std::ranges::contains(hashes, part->hash); });
 }
 bool Pipeline::skipped() const {
-    static const auto hashes = parseSkipHashes(option("BAREMETAL_SKIP_PIPELINES"));
+    static const auto hashes = parseSkipHashes(option("MARTINI_SKIP_PIPELINES"));
     return !hashes.empty() && hasShader(hashes);
 }
 std::vector<std::string_view> unreadStages(std::span<const Bytecode, 16> pieces) {
@@ -2591,7 +2591,7 @@ void tracePiece(unsigned slot, unsigned n, unsigned offset, uintptr_t address, s
     if (!readTitle(address, bytes.data(), length)) {
         return;
     }
-    if (auto* dir = std::getenv("BAREMETAL_DUMP_DESC_DIR"); dir && n < 12) {
+    if (auto* dir = std::getenv("MARTINI_DUMP_DESC_DIR"); dir && n < 12) {
         saveBytes(dir, std::format("{:x}_{}_{:03x}.bin", slot, n, offset), bytes);
     }
     bytes.resize(std::min<size_t>(length, n < 3 ? 0x1000 : 48));
@@ -2611,7 +2611,7 @@ void traceState(unsigned offset, uintptr_t address, bool low) {
 }
 } // namespace
 void dumpDescription(unsigned slot, const void* desc) {
-    if (!desc || !std::getenv("BAREMETAL_DUMP_DESC")) {
+    if (!desc || !std::getenv("MARTINI_DUMP_DESC")) {
         return;
     }
     static std::mutex lock;
@@ -2627,7 +2627,7 @@ void dumpDescription(unsigned slot, const void* desc) {
         std::fprintf(stderr, "  +%#05x %016llx %016llx %016llx %016llx\n", i * 8, words[i],
                      words[i + 1], words[i + 2], words[i + 3]);
     }
-    if (n < 6 && std::getenv("BAREMETAL_DUMP_STATE")) {
+    if (n < 6 && std::getenv("MARTINI_DUMP_STATE")) {
         for (auto offset : {0x110, 0x118, 0x128, 0x130}) {
             auto address = words[1 + offset / 8];
             traceState(offset, address, false);
@@ -2665,7 +2665,7 @@ GraphicsContainers::GraphicsContainers(std::span<const Bytecode, 16> pieces, sha
     } else if (!missing(pieces[2]) || !missing(pieces[3])) {
         throw shader::Error("missing or invalid pixel code or metadata");
     }
-    if (auto* dir = std::getenv("BAREMETAL_DUMP_DESC_DIR");
+    if (auto* dir = std::getenv("MARTINI_DUMP_DESC_DIR");
         dir && !image.empty() && image.size() <= 0x1000) {
         auto names = RetainedShaders::hash(vertex).substr(0, 8);
         if (!pixel.empty()) {

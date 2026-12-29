@@ -23,23 +23,28 @@ case "$mode" in
 esac
 mkdir -p "$2"
 out=$(cd "$2" && pwd -P)
-export BAREMETAL_OUTPUT=1920x1080 BAREMETAL_RENDER_SCALE=0.6667 BAREMETAL_UPSCALER=6 BAREMETAL_NO_HANG_WATCHDOG=1
+export MARTINI_OUTPUT=1920x1080 MARTINI_RENDER_SCALE=0.6667 MARTINI_UPSCALER=6 MARTINI_NO_HANG_WATCHDOG=1
+prefix=MARTINI
 case "$mode" in
     play|probe|candidate)
         : "${MARTINI_BUILD:?Set MARTINI_BUILD to the build directory}"
         : "${MARTINI_UNIT:?Set MARTINI_UNIT to the translated executable}"
         : "${MARTINI_DLLS:?Set MARTINI_DLLS to the translated DLL directory}"
         cmake --build "$MARTINI_BUILD" --target martini -j 4
-        export BAREMETAL_GRAPHICS_BUDGET_MS=${BAREMETAL_GRAPHICS_BUDGET_MS:-10}
+        export MARTINI_GRAPHICS_BUDGET_MS=${MARTINI_GRAPHICS_BUDGET_MS:-10}
         # The host clamps this to Metal's actual concurrent compilation limit.
-        export BAREMETAL_COMPUTE_AHEAD=${BAREMETAL_COMPUTE_AHEAD:-$(/usr/sbin/sysctl -n hw.logicalcpu)}
+        export MARTINI_COMPUTE_AHEAD=${MARTINI_COMPUTE_AHEAD:-$(/usr/sbin/sysctl -n hw.logicalcpu)}
         # Match the Series S hardware-ray profile on machines below 24 GiB.
         if (( $(/usr/sbin/sysctl -n hw.memsize) < 24 * 1073741824 )); then
-            export BAREMETAL_METAL_TEXTURE_BUDGET_MB=${BAREMETAL_METAL_TEXTURE_BUDGET_MB:-2400}
+            export MARTINI_METAL_TEXTURE_BUDGET_MB=${MARTINI_METAL_TEXTURE_BUDGET_MB:-2400}
         fi
         ;;
     collect|time|validate|diagnose)
         ref=$(cd "$1" && pwd -P)
+        # The external reference uses its own flags even when checking lift settings.
+        prefix=BAREMETAL
+        export BAREMETAL_OUTPUT=$MARTINI_OUTPUT BAREMETAL_RENDER_SCALE=$MARTINI_RENDER_SCALE
+        export BAREMETAL_UPSCALER=$MARTINI_UPSCALER BAREMETAL_NO_HANG_WATCHDOG=$MARTINI_NO_HANG_WATCHDOG
         source "$ref/tools/macos/native-binary.sh"
         lift=$(default_lift_dir "$3")
         test -f "$lift/.inputs"
@@ -48,7 +53,7 @@ case "$mode" in
         ;;
     *) echo 'Unknown benchmark mode' >&2; exit 2 ;;
 esac
-if [[ -n $(env | grep -E '^(MTL_HUD_ENABLED|MTL_CAPTURE_ENABLED|BAREMETAL_(DUMP|TRACE_MEMORY|PRESENT_INTERPOLATION))' || true) ]]; then
+if [[ -n $(env | grep -E "^(MTL_HUD_ENABLED|MTL_CAPTURE_ENABLED|${prefix}_(DUMP|TRACE_MEMORY|PRESENT_INTERPOLATION))" || true) ]]; then
     echo 'Trace, dump or frame generation flags already set' >&2; exit 2
 fi
 runner=(/usr/bin/lockf -k /tmp/baremetal-game.lock /usr/bin/lockf -k /tmp/martini-diagnostic.lock nice -n 10)
@@ -267,7 +272,7 @@ def ensure_collection(build,unit,units,cache,env):
     plan=cache/'martini-pipelines-v1'
     receipt=cache/'freeroam-collection-v1.json'
     if plan.is_symlink() or receipt.is_symlink(): raise SystemExit('Linked AOT plan or receipt')
-    identity=[digest_file(exe),digest_file(settings),*(env.get('BAREMETAL_'+key) for key in
+    identity=[digest_file(exe),digest_file(settings),*(env.get('MARTINI_'+key) for key in
               ('OUTPUT','RENDER_SCALE','UPSCALER','CONSOLE_PIPELINES'))]
     if env.get('MARTINI_RECOLLECT')!='1' and collection_ready(plan,receipt,identity):
         print('Martini: using saved FreeRoam pipeline plan',flush=True)
@@ -331,10 +336,10 @@ def candidate(label,start,diagnostic=False):
         # stop on the first unimplemented import to identify missing behavior.
         if not diagnostic: cmd.extend(['--unimplemented','zero'])
         if diagnostic and os.getenv('MARTINI_PROBE_WINDOW')=='1': cmd.append('--window')
-        env=dict(os.environ,MARTINI_CACHE=str(cache),MARTINI_AOT='1',MARTINI_KEYS=','.join(keys),BAREMETAL_TITLE_ASYNC='0')
+        env=dict(os.environ,MARTINI_CACHE=str(cache),MARTINI_AOT='1',MARTINI_KEYS=','.join(keys),MARTINI_TITLE_ASYNC='0')
         if not interactive: env.pop('MARTINI_LIVE_AFTER_KEYS',None)
         # Match the Series S launcher: let the title supply typed shader stages.
-        env.setdefault('BAREMETAL_CONSOLE_PIPELINES','0')
+        env.setdefault('MARTINI_CONSOLE_PIPELINES','0')
         env.pop('MARTINI_FAILED_SHADER',None)
         env.pop('MARTINI_FAILED_BATCH',None)
         env.pop('MARTINI_FINAL_FRAME',None)
@@ -465,8 +470,8 @@ elif mode=='play':
             fresh.rename(data)
     elif not (data/'7952987A'/'saves').is_dir() or any(p.is_symlink() for p in data.rglob('*')):
         raise SystemExit('Existing play profile is incomplete or linked; refusing to overwrite it')
-    env=dict(os.environ,BAREMETAL_TITLE_ASYNC='0')
-    env.setdefault('BAREMETAL_CONSOLE_PIPELINES','0')
+    env=dict(os.environ,MARTINI_TITLE_ASYNC='0')
+    env.setdefault('MARTINI_CONSOLE_PIPELINES','0')
     for key in ('MARTINI_KEYS','MARTINI_FAILED_SHADER','MARTINI_FAILED_BATCH','MARTINI_FINAL_FRAME'):
         env.pop(key,None)
     build=Path(env['MARTINI_BUILD']).resolve(strict=True)

@@ -168,8 +168,8 @@ struct MetalFlights {
         return next++;
     }
     void finish(uint64_t serial, id<MTLCommandBuffer> command) {
-        static const bool trace = std::getenv("BAREMETAL_TRACE_EARLY_REUSE") ||
-                                  std::getenv("BAREMETAL_TRACE_DRAW_TABLES");
+        static const bool trace =
+            std::getenv("MARTINI_TRACE_EARLY_REUSE") || std::getenv("MARTINI_TRACE_DRAW_TABLES");
         std::unique_lock guard(lock);
         auto entry = active.extract(serial);
         if (entry.empty()) {
@@ -387,7 +387,7 @@ uint64_t unsignedValue(std::string_view text) {
     return rest == end && error == std::errc{} ? value : 0;
 }
 uint64_t pretendMemory() {
-    static auto size = unsignedValue(trimmed(std::getenv("BAREMETAL_PRETEND_MEMORY_GB")));
+    static auto size = unsignedValue(trimmed(std::getenv("MARTINI_PRETEND_MEMORY_GB")));
     return size <= 1024 ? size << 30 : 0;
 }
 std::atomic_uint64_t evictions = 0, outsideBuffers = 0;
@@ -423,7 +423,7 @@ struct MetalResidency {
     }
     std::mutex lock;
     id<MTLResidencySet> pool = nil;
-    bool request = metalOption("BAREMETAL_METAL_REQUEST_RESIDENCY");
+    bool request = metalOption("MARTINI_METAL_REQUEST_RESIDENCY");
     MetalBackend::Counts counts;
     std::shared_ptr<std::atomic_uint64_t> committed = std::make_shared<std::atomic_uint64_t>(0);
     bool reportsPasses = false;
@@ -459,7 +459,7 @@ uint64_t MetalBuffer::address(uint64_t location) const {
 namespace {
 struct ResidencyTimer {
     static bool enabled() {
-        static const bool trace = metalOption("BAREMETAL_TRACE_RESIDENCY");
+        static const bool trace = metalOption("MARTINI_TRACE_RESIDENCY");
         return trace;
     }
     struct Measurement {
@@ -554,7 +554,7 @@ struct PoolTrace {
 };
 id<MTLBuffer> newPoolBuffer(id<MTLDevice> device, void* base, size_t bytes, PoolTrace::Kind kind,
                             void (^done)(void*, NSUInteger)) NS_RETURNS_RETAINED {
-    static const bool trace = trimmed(std::getenv("BAREMETAL_TRACE_POOL")) == "1";
+    static const bool trace = trimmed(std::getenv("MARTINI_TRACE_POOL")) == "1";
     if (!trace) {
         return [device newBufferWithBytesNoCopy:base
                                          length:bytes
@@ -583,7 +583,7 @@ id<MTLBuffer> newPoolBuffer(id<MTLDevice> device, void* base, size_t bytes, Pool
 }
 void noteAddress(id<MTLBuffer> buffer, const char* name) {
     static const bool watch = [] {
-        auto text = trimmed(std::getenv("BAREMETAL_TRACE_GPU_FAILS"));
+        auto text = trimmed(std::getenv("MARTINI_TRACE_GPU_FAILS"));
         auto mode = text.substr(0, text.find('/'));
         return mode == "times" || mode == "encoders";
     }();
@@ -776,14 +776,14 @@ size_t MetalBackend::alignment(MTLPixelFormat format, size_t element) {
     return std::max(element, value);
 }
 void MetalBackend::readOptions() {
-    if (auto passes = std::getenv("BAREMETAL_PASSES_PER_BUFFER")) {
+    if (auto passes = std::getenv("MARTINI_PASSES_PER_BUFFER")) {
         passes_ = unsignedValue(passes);
     }
-    overlap_ = trimmed(std::getenv("BAREMETAL_FRAME_OVERLAP")) == "1";
-    auto timing = trimmed(std::getenv("BAREMETAL_PASS_TIMING"));
+    overlap_ = trimmed(std::getenv("MARTINI_FRAME_OVERLAP")) == "1";
+    auto timing = trimmed(std::getenv("MARTINI_PASS_TIMING"));
     sets_->reportsPasses = !timing.empty() && timing != "0" &&
                            [device_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary];
-    auto trace = std::getenv("BAREMETAL_TRACE_GPU_FAILS");
+    auto trace = std::getenv("MARTINI_TRACE_GPU_FAILS");
     auto text = trimmed(trace);
     auto slash = text.find('/');
     auto mode = text.substr(0, slash);
@@ -802,13 +802,12 @@ bool MetalBackend::traceFails(uint64_t frame, bool status) const {
 bool MetalBackend::open(id<MTLDevice> device) {
     device_ = device;
     bool supported = [device respondsToSelector:@selector(newResidencySetWithDescriptor:error:)];
-    mode_ =
-        residencyMode(std::getenv("BAREMETAL_METAL_RESIDENCY_SETS"), supported, physicalMemory());
+    mode_ = residencyMode(std::getenv("MARTINI_METAL_RESIDENCY_SETS"), supported, physicalMemory());
     sets_ = std::make_shared<MetalResidency>();
-    auto limit = unsignedValue(trimmed(std::getenv("BAREMETAL_METAL_RT_TOP_REFIT")));
+    auto limit = unsignedValue(trimmed(std::getenv("MARTINI_METAL_RT_TOP_REFIT")));
     sets_->topRefits = limit > UINT32_MAX ? 0 : uint32_t(limit);
     readOptions();
-    if (metalOption("BAREMETAL_TRACE_GATE")) {
+    if (metalOption("MARTINI_TRACE_GATE")) {
         // Two five-word maximums followed by the four mesh record counters in selectRecords.
         gateStats_ = [device newBufferWithLength:14 * sizeof(uint32_t)
                                          options:MTLResourceStorageModeShared];
@@ -878,7 +877,7 @@ std::optional<uint64_t> programNumber(std::string_view text) {
 }
 const std::set<uint64_t>& barrierPrograms() {
     static const auto list = [] {
-        auto text = trimmed(std::getenv("BAREMETAL_COMPUTE_BARRIER_AFTER"));
+        auto text = trimmed(std::getenv("MARTINI_COMPUTE_BARRIER_AFTER"));
         if (text == "1") {
             return std::set<uint64_t>{0xd511'f57a'b09c'0a90, 0xa1f6'cdf8'8749'60a9};
         }
@@ -904,7 +903,7 @@ bool MetalBackend::barrierAfter(std::string_view hash) {
     return id && barrierPrograms().contains(*id);
 }
 bool MetalBackend::readsDispatchRanges() const {
-    static const std::string mode(trimmed(std::getenv("BAREMETAL_COMPUTE_DEP_BARRIERS")));
+    static const std::string mode(trimmed(std::getenv("MARTINI_COMPUTE_DEP_BARRIERS")));
     return !mode_.heaps || barrierPrograms().empty() || mode == "1" || mode == "verify";
 }
 id<MTLCommandQueue> MetalBackend::makeQueue() const {
@@ -1311,13 +1310,13 @@ bool MetalFence::signal(uint64_t value) {
 }
 SubmitJobs::Options SubmitJobs::Options::launch() {
     Options result;
-    if (auto text = std::getenv("BAREMETAL_SUBMIT_THREAD")) {
+    if (auto text = std::getenv("MARTINI_SUBMIT_THREAD")) {
         result.threaded = std::string_view(text) != "0";
     }
-    if (auto text = std::getenv("BAREMETAL_SUBMIT_LOOKAHEAD")) {
+    if (auto text = std::getenv("MARTINI_SUBMIT_LOOKAHEAD")) {
         result.frame = std::string_view(text) == "frame";
     }
-    if (auto text = std::getenv("BAREMETAL_SUBMIT_LEAD")) {
+    if (auto text = std::getenv("MARTINI_SUBMIT_LEAD")) {
         std::string_view value(text);
         constexpr std::string_view spaces = " \t\n\v\r\f";
         auto start = value.find_first_not_of(spaces);
@@ -1435,7 +1434,7 @@ SubmitJobs::~SubmitJobs() {
 }
 namespace {
 uint64_t holdLimit() {
-    const char* text = std::getenv("BAREMETAL_HOLD_LIMIT");
+    const char* text = std::getenv("MARTINI_HOLD_LIMIT");
     if (!text) {
         return 0;
     }
@@ -1599,7 +1598,7 @@ bool fullGe(const MemoryPoint& wait) {
 }
 unsigned valueEvents() {
     static const unsigned mode = [] {
-        auto text = trimmed(std::getenv("BAREMETAL_VALUE_EVENTS"));
+        auto text = trimmed(std::getenv("MARTINI_VALUE_EVENTS"));
         return text == "2" || text == "verify" ? 2u : text == "1" ? 1u : 0u;
     }();
     return mode;
@@ -1698,8 +1697,8 @@ struct QueueDependencies::Lowering {
         const char* text = std::getenv(name);
         return !text || std::string_view(text) != "0";
     }
-    const bool idle = timerFlag("BAREMETAL_TIMER_IDLE");
-    const bool nonblock = timerFlag("BAREMETAL_TIMER_NONBLOCK");
+    const bool idle = timerFlag("MARTINI_TIMER_IDLE");
+    const bool nonblock = timerFlag("MARTINI_TIMER_NONBLOCK");
     SubmitJobs* jobs = nullptr;
     bool taking = false, wanted = false;
     std::atomic_bool posted = false;
@@ -2440,7 +2439,7 @@ bool QueueDependencies::checkHead(Step& step) {
 }
 bool QueueDependencies::runnable(Step& step, size_t depth) {
     static const auto limit = holdLimit();
-    static const bool trace = std::getenv("BAREMETAL_TRACE_HOLD") != nullptr;
+    static const bool trace = std::getenv("MARTINI_TRACE_HOLD") != nullptr;
     bool ok = checkHead(step);
     if (ok && !step.since) {
         return true;
@@ -2629,7 +2628,7 @@ void QueueDependencies::finishSegment(const std::shared_ptr<Segment>& segment, E
 }
 bool QueueDependencies::verifyHeld(id<MTLCommandQueue> queue,
                                    std::span<const MetalFence::Point> points) const {
-    static const bool enabled = trimmed(std::getenv("BAREMETAL_VALUE_EVENTS")) == "verify";
+    static const bool enabled = trimmed(std::getenv("MARTINI_VALUE_EVENTS")) == "verify";
     if (!enabled) {
         return false;
     }

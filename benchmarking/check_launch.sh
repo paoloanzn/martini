@@ -3,7 +3,7 @@ set -euo pipefail
 build=${1:?build path}
 out=$(mktemp -d "$build/synthetic.XXXXXXXX")
 export MARTINI_RUNTIME_SEEDS="$out/runtime-seeds.txt"
-unset BAREMETAL_OUTPUT BAREMETAL_UPSCALER MARTINI_DISPLAY_UNIT MARTINI_INTERIOR_UNIT MARTINI_ORDERED_UNIT
+unset MARTINI_OUTPUT MARTINI_UPSCALER MARTINI_DISPLAY_UNIT MARTINI_INTERIOR_UNIT MARTINI_ORDERED_UNIT
 "$build/guest-tests" --make-fixture "$out/guest.exe"
 "$(dirname "$0")/compile_image.sh" "$build" "$out/guest.exe" "$out/guest.dylib"
 "$build/martini" guest "$out/guest.exe" "$out/guest.dylib" | grep -Fx 'guest_result=42'
@@ -31,8 +31,8 @@ code[0x201] = 43
 changed = out/'changed.exe'
 changed.write_bytes(code)
 guest(changed, module, 'stale translation')
-guest(image, module, 'stale translation', BAREMETAL_OUTPUT='1920x1080')
-guest(image, module, BAREMETAL_OUTPUT='1280 X 720', BAREMETAL_UPSCALER='+006')
+guest(image, module, 'stale translation', MARTINI_OUTPUT='1920x1080')
+guest(image, module, MARTINI_OUTPUT='1280 X 720', MARTINI_UPSCALER='+006')
 guest(image, module, 'overlays are obsolete', MARTINI_DISPLAY_UNIT=str(module))
 
 # An unsupported reachable instruction must not publish a callable stub.

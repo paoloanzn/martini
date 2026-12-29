@@ -223,9 +223,6 @@ class TitleDrives {
     std::map<std::string, ReadTotals> reads_;
     static bool traceEnabled() {
         auto value = std::getenv("MARTINI_TRACE_FILES");
-        if (!value) {
-            value = std::getenv("BAREMETAL_TRACE_FILES");
-        }
         return value && std::string_view(value) == "1";
     }
     const bool trace_ = traceEnabled();

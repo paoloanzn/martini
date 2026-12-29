@@ -88,7 +88,7 @@ add_library(xbox-host STATIC xbox_host/pe_image.cpp xbox_host/import_dispatch.cp
 # Embed only the fixed BCPack format tables. The decoder and runtime are native C++.
 set(BCPACK_PATH "crates/baremetal-formats/src/bcpack-tables.bin")
 set(BCPACK_SHA256 1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b)
-set(BCPACK_TABLES "$ENV{BAREMETAL_REFERENCE}/${BCPACK_PATH}" CACHE FILEPATH "BareMetalVI BCPack format tables")
+set(BCPACK_TABLES "$ENV{MARTINI_REFERENCE}/${BCPACK_PATH}" CACHE FILEPATH "BareMetalVI BCPack format tables")
 if(NOT EXISTS "${BCPACK_TABLES}")
     set(BCPACK_TABLES "${CMAKE_BINARY_DIR}/bcpack-tables.bin")
     file(DOWNLOAD "https://raw.githubusercontent.com/BareMetalVI/BareMetalVI/9e50e77bb61caeeb1cfd2932701cab27431e6e4f/${BCPACK_PATH}"

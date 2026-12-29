@@ -62,7 +62,7 @@ struct Capture {
         }
     }
     static std::optional<Capture> start(const Description& desc) {
-        auto* dir = std::getenv("BAREMETAL_DUMP_DSP");
+        auto* dir = std::getenv("MARTINI_DUMP_DSP");
         if (!dir || !*dir) {
             return std::nullopt;
         }
@@ -81,7 +81,7 @@ struct Capture {
         return capture;
     }
     static void trace(const Description& desc) {
-        if (desc.kind != 1 || !desc.impulse || !std::getenv("BAREMETAL_TRACE_DSP")) {
+        if (desc.kind != 1 || !desc.impulse || !std::getenv("MARTINI_TRACE_DSP")) {
             return;
         }
         std::fprintf(stderr, "DSP impulse response (%u floats):", desc.length);
@@ -177,6 +177,10 @@ class Convolver {
 };
 } // namespace
 class DspConvolution {
+    static bool guessEnabled() {
+        const char* guess = std::getenv("MARTINI_GUESS_DSP");
+        return guess && std::string_view(guess) == "1";
+    }
     struct Stream {
         std::shared_ptr<Device> parent;
         size_t samples;
@@ -196,7 +200,7 @@ class DspConvolution {
             if (!cmd.output) {
                 return;
             }
-            if (cmd.input && filter && (configured || std::getenv("BAREMETAL_GUESS_DSP"))) {
+            if (cmd.input && filter && (configured || guessEnabled())) {
                 filter->process(cmd);
             } else {
                 std::fill_n(cmd.output, samples, 0.f);
@@ -258,10 +262,8 @@ class DspConvolution {
         stream->parent = found->second;
         stream->samples = desc->frames * desc->channels;
         stream->capture = std::move(capture);
-        // Keep Martini's activation setting in addition to the reference's
-        // per-command switch. Silence remains the default in both cases.
-        const char* guess = std::getenv("MARTINI_GUESS_DSP");
-        stream->configured = guess && std::string_view(guess) == "1";
+        // Streams enabled at activation stay enabled; others can opt in per command.
+        stream->configured = guessEnabled();
         if (desc->kind == 1) {
             stream->filter =
                 std::make_unique<Convolver>(size_t(desc->frames), size_t(desc->channels));

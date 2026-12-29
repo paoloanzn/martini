@@ -214,7 +214,7 @@ void GameRuntime::bindDisplay() {
     displayMethods_[1] = displayMethods_[2] = featureMethods_[1] = featureMethods_[2] = methods_[1];
     displayMethods_[4] = host_.method(
         "iwi>w", +[](Area*, uint32_t, void* info) {
-            const char* hdr = std::getenv("BAREMETAL_REPORT_HDR");
+            const char* hdr = std::getenv("MARTINI_REPORT_HDR");
             if (!hdr || std::string_view(hdr) != "1") {
                 return 2u;
             }

@@ -134,7 +134,7 @@ GuestCpu& Binding::caller() {
 void Binding::invoke(GuestCpu& cpu) {
     ImportScope scope(cpu, name());
     static const bool trace = [] {
-        auto value = std::getenv("BAREMETAL_TRACE_IMPORTS");
+        auto value = std::getenv("MARTINI_TRACE_IMPORTS");
         return value && std::strcmp(value, "0");
     }();
     if (trace) {

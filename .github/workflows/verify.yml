@@ -63,10 +63,10 @@ jobs:
             -DCMAKE_OBJC_COMPILER=/usr/bin/clang -DCMAKE_OBJCXX_COMPILER=/usr/bin/clang++
           cmake --build "$build" -j 3
           ctest --test-dir "$build" --output-on-failure
-          test "$(git -C "$BAREMETAL_REFERENCE" rev-parse HEAD)" = 9e50e77bb61caeeb1cfd2932701cab27431e6e4f
-          (cd "$BAREMETAL_REFERENCE" && cargo build --locked --release -p baremetal-shader --example sweep)
-          reference="$BAREMETAL_REFERENCE/target/release/examples/sweep"
-          benchmarking/compare_native.sh "$BAREMETAL_REFERENCE" "$build" "$MARTINI_CORPUS" "$reports"
+          test "$(git -C "$MARTINI_REFERENCE" rev-parse HEAD)" = 9e50e77bb61caeeb1cfd2932701cab27431e6e4f
+          (cd "$MARTINI_REFERENCE" && cargo build --locked --release -p baremetal-shader --example sweep)
+          reference="$MARTINI_REFERENCE/target/release/examples/sweep"
+          benchmarking/compare_native.sh "$MARTINI_REFERENCE" "$build" "$MARTINI_CORPUS" "$reports"
           if [[ -x "$build/sweep" ]]; then
             benchmarking/sweep_corpus.sh "$MARTINI_CORPUS" "$reports" "$reference" "$build" "$build/sweep"
           else

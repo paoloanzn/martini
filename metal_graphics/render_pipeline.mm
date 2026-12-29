@@ -162,7 +162,7 @@ struct ArchiveCapacity {
     // the same plan directly must not prune a previously prepared archive.
     explicit ArchiveCapacity(const fs::path& directory) {
         std::error_code ec;
-        if (std::getenv("BAREMETAL_COMPUTE_AHEAD") || std::getenv("MARTINI_AOT") ||
+        if (std::getenv("MARTINI_COMPUTE_AHEAD") || std::getenv("MARTINI_AOT") ||
             fs::is_regular_file(directory / pipelinePlanFile, ec)) {
             remaining = 8ull << 30;
         }
@@ -215,7 +215,7 @@ void sweepArchiveScratch() {
     }
 }
 void archiveTiming(const char* stage, id descriptor, uint64_t start, bool ok, NSError* error) {
-    static const bool trace = archiveFlag("BAREMETAL_TRACE_ARCHIVE");
+    static const bool trace = archiveFlag("MARTINI_TRACE_ARCHIVE");
     if (trace || !ok) {
         std::fprintf(stderr, "Metal archive %s %s %.3fms %s\n", stage,
                      [[descriptor label] UTF8String] ?: "unnamed", double(now() - start) / 1e6,
@@ -244,7 +244,7 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
     std::mutex lock;
     NSArray<id<MTLBinaryArchive>>* settled = @[];
     FirstBinds history;
-    bool binary = !archiveFlag("BAREMETAL_NO_PIPELINE_ARCHIVE");
+    bool binary = !archiveFlag("MARTINI_NO_PIPELINE_ARCHIVE");
     RetainedShaders shaders;
     std::unordered_set<std::string> used;
     void keep(std::shared_ptr<const PipelineShader> source, const std::string& hash) {
@@ -268,7 +268,7 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
     Storage(id<MTLDevice> dev, fs::path path) : device(dev), directory(std::move(path)) {
         prefix = std::format("martini-gpu-{}-", binaryTarget(device));
         run = std::format("{}{}-{}-", prefix, now(), getpid());
-        auto disabled = std::getenv("BAREMETAL_NO_SHADER_CACHE");
+        auto disabled = std::getenv("MARTINI_NO_SHADER_CACHE");
         if (!disabled || !*disabled || std::string_view(disabled) == "0") {
             shaders.directory = directory;
         }
@@ -417,7 +417,7 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
             split(part.batch);
         } else if (result == Write::saved) {
             saved += part.batch.count;
-            if (archiveFlag("BAREMETAL_TRACE_ARCHIVE")) {
+            if (archiveFlag("MARTINI_TRACE_ARCHIVE")) {
                 std::fprintf(stderr, "Metal archive saved part=%zu descriptors=%zu\n", index,
                              size_t(part.batch.count));
             }
@@ -463,7 +463,7 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
         if (!parts.empty()) {
             drain();
         }
-        static const bool trace = archiveFlag("BAREMETAL_TRACE_ARCHIVE");
+        static const bool trace = archiveFlag("MARTINI_TRACE_ARCHIVE");
         if (trace) {
             std::fprintf(stderr,
                          "Metal archive: hits=%llu misses=%llu parts=%zu writes=%u "
@@ -513,7 +513,7 @@ struct PipelineArchive::Storage : std::enable_shared_from_this<Storage> {
 void PipelineArchive::open(id<MTLDevice> device) {
     const char* configured = std::getenv("MARTINI_CACHE");
     if (!configured) {
-        configured = std::getenv("BAREMETAL_CACHE_DIR");
+        configured = std::getenv("MARTINI_CACHE_DIR");
     }
     if (!configured) {
         auto dirs = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory
@@ -796,7 +796,7 @@ static void samplerReduction(id<MTLDevice> device, MTLSamplerDescriptor* desc, u
         return;
     }
     static const bool enabled = [] {
-        auto value = std::getenv("BAREMETAL_SAMPLER_REDUCTION");
+        auto value = std::getenv("MARTINI_SAMPLER_REDUCTION");
         return value && std::string_view(value) == "1";
     }();
     if (@available(macOS 26.0, *)) {
@@ -958,7 +958,7 @@ struct ColdCompilation {
     void wait() const {
         // Only a live worker can park a request. During offline preparation the
         // launch watchdog owns the deadline; a slow PSO must not be discarded.
-        static const bool again = archiveFlag("BAREMETAL_COMPILE_AGAIN");
+        static const bool again = archiveFlag("MARTINI_COMPILE_AGAIN");
         auto timeout = parkCompiler ? dispatch_time(DISPATCH_TIME_NOW,
                                                     (again ? 10 : 1) * seconds * NSEC_PER_SEC)
                                     : DISPATCH_TIME_FOREVER;
@@ -1475,7 +1475,7 @@ static void checkRasterTargets(const GraphicsSettings& settings, const RenderVar
 }
 static void tracePipeline(std::string_view name, const GraphicsSettings& settings,
                           const RenderVariant& variant, bool pageTable) {
-    static const bool trace = std::getenv("BAREMETAL_TRACE_PIPES") != nullptr;
+    static const bool trace = std::getenv("MARTINI_TRACE_PIPES") != nullptr;
     if (!trace) {
         return;
     }
@@ -1610,7 +1610,7 @@ unsigned poolSize(bool prewarm = false) {
     if (sysctlbyname("hw.perflevel0.physicalcpu", &fast, &size, nullptr, 0) != 0) {
         fast = total;
     }
-    auto count = prewarm ? positiveNumber("BAREMETAL_PREWARM_WORKERS").value_or(0) : 0;
+    auto count = prewarm ? positiveNumber("MARTINI_PREWARM_WORKERS").value_or(0) : 0;
     return std::min(total, count ? count : std::max(4u, fast) - 2);
 }
 bool screenStages(const Pipeline& pipeline) {
@@ -1816,9 +1816,9 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
     std::mutex lock;
     std::condition_variable changed;
     FrameBudget budget, graphics;
-    std::optional<unsigned> cap = positiveNumber("BAREMETAL_GRAPHICS_BUDGET_MS");
+    std::optional<unsigned> cap = positiveNumber("MARTINI_GRAPHICS_BUDGET_MS");
     unsigned workers = poolSize(), warmers = poolSize(true), extra = 0, active = 0;
-    unsigned aheadWorkers = positiveNumber("BAREMETAL_COMPUTE_AHEAD").value_or(0);
+    unsigned aheadWorkers = positiveNumber("MARTINI_COMPUTE_AHEAD").value_or(0);
     size_t open = 0;
     bool behind = false;
     using ComputeKey = std::pair<ShaderDigest, std::vector<uint8_t>>;
@@ -2137,7 +2137,7 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
     void compile(const Request& request, const PipelineArchive* builder = nullptr);
     void buildVariant(const std::shared_ptr<PipelineJob>& job, const RenderVariant& key,
                       const PipelineArchive& builder, std::atomic_size_t& remaining) {
-        static const bool trace = archiveFlag("BAREMETAL_TRACE_ARCHIVE");
+        static const bool trace = archiveFlag("MARTINI_TRACE_ARCHIVE");
         auto start = now();
         const auto& id = job->program->shaders.front()->hash;
         if (trace) {
@@ -2280,8 +2280,8 @@ bool compileOfflock(bool compute) {
         const char* text = std::getenv(key);
         return !text || std::string_view(text) != "0";
     };
-    static const bool computeWait = on("BAREMETAL_COMPUTE_COMPILE_OFFLOCK");
-    static const bool renderWait = on("BAREMETAL_RENDER_COMPILE_OFFLOCK");
+    static const bool computeWait = on("MARTINI_COMPUTE_COMPILE_OFFLOCK");
+    static const bool renderWait = on("MARTINI_RENDER_COMPILE_OFFLOCK");
     return compute ? computeWait : renderWait;
 }
 } // namespace
@@ -2343,7 +2343,7 @@ void PipelineCompiler::bound(const Pipeline& pipeline, const void* object, uint6
 void PipelineCompiler::prewarm(std::shared_ptr<PipelineJob>& job,
                                const std::shared_ptr<const Pipeline>& pipeline, uint64_t frame,
                                bool priority) {
-    static const auto disabled = std::getenv("BAREMETAL_NO_SHADER_PREWARM");
+    static const auto disabled = std::getenv("MARTINI_NO_SHADER_PREWARM");
     if (disabled && *disabled && std::string_view(disabled) != "0") {
         return;
     }
@@ -2421,7 +2421,7 @@ bool PipelineCompiler::makeAhead(const std::shared_ptr<const Pipeline>& pipeline
         made = std::make_shared<ComputePipeline>(pool->device, *pipeline, pool->events.get(), 0,
                                                  &pool->archive, threadCounts);
     } catch (const std::exception& error) {
-        if (archiveFlag("BAREMETAL_TRACE_WARM_FAILS")) {
+        if (archiveFlag("MARTINI_TRACE_WARM_FAILS")) {
             std::fprintf(stderr, "warm: compute pipeline %s failed before the title: %s\n",
                          stage->hash.c_str(), error.what());
         }
