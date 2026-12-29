@@ -408,16 +408,12 @@ class DescriptorViews {
         // A missing generation can become valid later. Never cache misses.
         return {};
     }
-    std::optional<View> lookup(uint64_t at, uint32_t* identity = nullptr) {
-        if (!at) {
-            return {};
-        }
-        std::scoped_lock guard(lock_);
-        if (auto* entry = entryLocked(at)) {
-            if (identity) {
-                *identity = entry->identity;
+    std::optional<View> lookup(uint64_t at) {
+        if (at) {
+            std::scoped_lock guard(lock_);
+            if (auto* view = lookupLocked(at)) {
+                return *view;
             }
-            return *entry->view;
         }
         return {};
     }
@@ -427,6 +423,40 @@ class DescriptorViews {
     // A command keeps one read lease, not one refcount per descriptor. Values
     // in the index are immutable. Only erased values need to be retained.
     using Retired = std::vector<std::unique_ptr<const View>>;
+    // The caller pins all source records until selection returns. Never take
+    // a VM or device lock while holding the registry lock. A null result keeps
+    // its position so that source-specific filters can run after unlocking.
+    struct Selection {
+        std::shared_ptr<Retired> retired;
+        std::vector<const View*> views;
+    };
+    Selection select(std::span<const uint64_t> sources, bool unique) {
+        Selection result;
+        if (sources.empty()) {
+            return result;
+        }
+        result.views.reserve(sources.size());
+        std::scoped_lock guard(lock_);
+        result.retired = readLease();
+        if (unique && !++selection_) {
+            for (auto& entry : slots_) {
+                entry.selection = 0;
+            }
+            ++selection_;
+        }
+        for (auto source : sources) {
+            auto* entry = entryLocked(source);
+            if (!entry || (unique && entry->selection == selection_)) {
+                result.views.push_back(nullptr);
+                continue;
+            }
+            if (unique) {
+                entry->selection = selection_;
+            }
+            result.views.push_back(entry->view.get());
+        }
+        return result;
+    }
     static constexpr uint32_t blockSlots = 1024;
     struct Index {
         uint64_t revision = 0;
@@ -702,8 +732,18 @@ class DescriptorViews {
         std::unique_ptr<const View> view;
         uint32_t generation = 1, identity = 0;
         uint16_t firstPage = UINT16_MAX, endPage = 0;
+        uint16_t selection = 0;
         bool image = false;
     };
+    uint16_t selection_ = 0;
+    std::shared_ptr<Retired> readLease() {
+        auto held = readers_.lock();
+        if (!held) {
+            held = std::make_shared<Retired>();
+            readers_ = held;
+        }
+        return held;
+    }
     bool setupMirror(Mirror& result, std::span<const Run> runs, size_t stride) {
         size_t count = 0;
         result.objectEpoch = objectEpoch();
@@ -712,11 +752,7 @@ class DescriptorViews {
             aligned &= count % blockSlots == 0;
             count += run.count;
         }
-        result.retired = readers_.lock();
-        if (!result.retired) {
-            result.retired = std::make_shared<Retired>();
-            readers_ = result.retired;
-        }
+        result.retired = readLease();
         if (aligned && count >= 65536 && count <= (2u << 20)) {
             scanBlocks(result, runs, count);
             return true;

@@ -1263,10 +1263,20 @@ void testViewSlots() {
     views.record(at, original);
     views.record(at + 32, original);
     check(slots[0][0] == slots[1][0] && views.lookup(at + 32) == original, "view interning");
+    std::array sources{at, at + 32, at + 64};
+    auto selected = views.select(sources, true);
+    auto traced = views.select(sources, false);
+    check(selected.views[0] && !selected.views[1] && !selected.views[2] &&
+              traced.views[0] == selected.views[0] && traced.views[1] == traced.views[0],
+          "preflight deduplicates views while tracing preserves repeated sources");
     auto before = views.snapshot<xbox::DescriptorViews::Mirror>(at, 3);
     views.erase(2);
     views.record(at + 64, original);
     check(!views.lookup(at) && views.lookup(at + 64) == original, "stale descriptor generation");
+    auto live = views.select(sources, true);
+    check(!live.views[0] && !live.views[1] && live.views[2] && live.views[2] != selected.views[0] &&
+              *selected.views[0] == original,
+          "a later selection resolves republished slots without invalidating the first");
     auto after = views.snapshot<xbox::DescriptorViews::Mirror>(at, 3);
     views.erase(1);
     check(!views.lookup(at + 64), "resource release invalidates UAV");

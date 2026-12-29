@@ -6802,21 +6802,28 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // A command already pins every mapped physical run. Reuse its last
         // descriptor run, never the contents: guest ring slots can be rewritten.
         const Host::GpuMapping* descriptorRun = nullptr;
+        const Host::GpuMapping* descriptorMapping(uint64_t at, size_t bytes) {
+            if (!poolMaps) {
+                return nullptr;
+            }
+            auto& run = descriptorRun;
+            if (!run || at - run->address >= run->size) {
+                run = poolMaps->find(at);
+            }
+            if (run && bytes <= run->size - (at - run->address) &&
+                poolMaps->generation == device.host_.gpuMappingGeneration()) {
+                return run;
+            }
+            return nullptr;
+        }
         template <class T> bool readSlot(uint64_t at, T& record) {
             ++heapTimes.reads;
-            if (poolMaps) {
-                auto& run = descriptorRun;
-                if (!run || at - run->address >= run->size) {
-                    run = poolMaps->find(at);
-                }
-                if (run && sizeof(T) <= run->size - (at - run->address) &&
-                    poolMaps->generation == device.host_.gpuMappingGeneration()) {
-                    std::memcpy(&record, run->backing.get() + (at - run->address), sizeof(T));
-                    std::atomic_thread_fence(std::memory_order_acquire);
-                    if (poolMaps->generation == device.host_.gpuMappingGeneration()) {
-                        ++heapTimes.live;
-                        return true;
-                    }
+            if (auto* run = descriptorMapping(at, sizeof(T))) {
+                std::memcpy(&record, run->backing.get() + (at - run->address), sizeof(T));
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (poolMaps->generation == device.host_.gpuMappingGeneration()) {
+                    ++heapTimes.live;
+                    return true;
                 }
             }
             return device.readDescriptor(at, record);
@@ -9267,7 +9274,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::vector<NamedTexture> entries;
             std::unordered_map<Object*, size_t> indices;
         };
-        void namedTextures(NamedOwners& names, std::span<const DescriptorViews::View> views) {
+        void namedTextures(NamedOwners& names, const auto& views) {
             // Retry-only views can merge with one another, never with a
             // current request (which wins even if its first mip is coarser).
             auto start = names.entries.size();
@@ -9441,10 +9448,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         // native/textures.rs::batches, prepare_with, sync_apply. Owners pin
         // named resources through the entire pass, including the last batch.
-        void prepareNamedTextures(std::span<const DescriptorViews::View> views) {
+        void prepareNamedTextures(const DescriptorViews::Selection& selected) {
             takeProbes();
             NamedOwners names;
-            namedTextures(names, views);
+            namedTextures(names, selected.views | std::views::transform(
+                                                      [](auto* v) -> const auto& { return *v; }));
             if (keepPlacedSrv()) {
                 auto retry = device.takeWantedViews();
                 if (!retry.empty()) {
@@ -11580,19 +11588,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
             }
         }
-        // Preflight only indices recoverable from the work. Neither a runtime
-        // table nor an unresolved GPU register authorizes walking every slot.
-        void collectIndexedTextures(const ShaderWork& work, const ImageOperands& plan,
-                                    auto append) {
-            const auto& b = work.bindings;
-            if (!b.heaps[0] || !plan.usesHeap) {
-                return;
-            }
-            const auto& heap = b.heaps[0]->data();
-            TextureSlots slots{heap.descriptors.count, work.args[0]};
-            indexedSlots(slots, work, plan);
-            collectSlots(heap, slots, append);
-        }
         void indexedSlots(TextureSlots& slots, const ShaderWork& work, const ImageOperands& plan) {
             const auto& program = *plan.stage;
             const auto& b = work.bindings;
@@ -11611,42 +11606,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             if (program.textureList && compute && !work.records.args && !(work.args[3] & 0x20)) {
                 listTextures(slots, b, program);
-            }
-        }
-        // Pin a page only for one shader's preparation scan, not through
-        // subsequent draws. Final binding still resolves the live descriptor.
-        struct DescriptorPage {
-            uint64_t page = UINT64_MAX;
-            std::shared_ptr<uint8_t> backing;
-            uint64_t mapped(GraphicsDevice& graphics, uint64_t at) {
-                auto base = at & ~(guestPage - 1);
-                if (base != page) {
-                    page = base;
-                    backing = graphics.host_.gpuBacking(base, guestPage);
-                }
-                if (!backing || at - base > guestPage - sizeof(ViewRecord)) {
-                    return 0;
-                }
-                return reinterpret_cast<uint64_t>(backing.get() + (at - base));
-            }
-        };
-        void collectSlots(const Payload& heap, const TextureSlots& slots, auto append) {
-            DescriptorPage page;
-            for (auto slot : slots.indices) {
-                auto offset = uint64_t(slot) * 32;
-                if (offset > UINT64_MAX - heap.address) {
-                    break;
-                }
-                auto at = heap.address + offset;
-                auto source = heap.buffer ? at : page.mapped(device, at);
-                ViewRecord words;
-                if (!source) {
-                    if (!device.readDescriptor(at, words)) {
-                        continue;
-                    }
-                    source = reinterpret_cast<uint64_t>(words.data());
-                }
-                append(source);
             }
         }
         void referencedTextures(TextureSlots& slots, const HeapMirror& mirror,
@@ -13702,22 +13661,68 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     };
     struct NamedImages {
         LateSlots* verify = nullptr;
-        std::vector<DescriptorViews::View> views;
-        std::unordered_set<uint64_t> seen;
-        // Preflight only. Distinct slots may name the same immutable view;
-        // reuse its identity, never a slot address or a failed lookup. Leave
-        // tracing, compute inspection and late-slot verification unchanged.
-        std::optional<std::unordered_set<uint32_t>> gathered;
         SubmissionResources& resources;
         explicit NamedImages(SubmissionResources& scope) : resources(scope) {}
-        void append(GraphicsDevice& device, uint64_t source, bool indexed) {
-            uint32_t identity = 0;
-            auto view = device.views_.lookup(source, &identity);
-            if (!view || (indexed && !Encoder::namedView(*view))) {
-                return;
+        // Sources live until the end of preflight. Native heaps are held by
+        // the list; guest runs are held by the encoder's mapping snapshot.
+        // For everything else retain only a private copy of the live header.
+        std::vector<uint64_t> sources;
+        std::deque<ViewRecord> copies;
+        std::unordered_set<uint64_t> seen;
+        std::vector<size_t> indexed;
+        void add(Encoder& encoder, const Payload* heap, uint64_t at, bool indirect) {
+            uint64_t source = 0;
+            if (heap && heap->buffer && (at - heap->address) % 32 == 0 &&
+                (at - heap->address) / 32 < heap->descriptors.count) {
+                source = at;
+            } else if (auto* run = encoder.descriptorMapping(at, sizeof(ViewRecord))) {
+                source = reinterpret_cast<uint64_t>(run->backing.get() + (at - run->address));
             }
-            if (!gathered || !identity || gathered->insert(identity).second) {
-                views.push_back(*view);
+            if (!source) {
+                auto& slot = copies.emplace_back();
+                if (!encoder.device.readDescriptor(at, slot)) {
+                    if (indirect) {
+                        return;
+                    }
+                    TextureProbe::read(at, {reinterpret_cast<uint8_t*>(slot.data()), sizeof(slot)});
+                }
+                source = reinterpret_cast<uint64_t>(slot.data());
+            }
+            if (indirect) {
+                indexed.push_back(sources.size());
+            }
+            sources.push_back(source);
+        }
+        DescriptorViews::Selection resolve(GraphicsDevice& device, bool unique) const {
+            auto selected = device.views_.select(sources, unique);
+            // Preflight filters all non-images during owner resolution. Traces
+            // also show direct buffer references, but never speculative indices.
+            if (!unique) {
+                for (auto i : indexed) {
+                    auto& view = selected.views[i];
+                    if (view && !Encoder::namedView(*view)) {
+                        view = nullptr;
+                    }
+                }
+            }
+            std::erase(selected.views, nullptr);
+            return selected;
+        }
+        void direct(Encoder& encoder, const Bindings& bindings, const Payload* heap,
+                    const ImageOperands& plan) {
+            const auto& args = bindings.stage->args;
+            for (auto b : plan.direct) {
+                if (b.slot >= args.size()) {
+                    continue;
+                }
+                const auto& arg = args[b.slot];
+                if (!arg.table || !arg.address || arg.address > UINT64_MAX - b.offset) {
+                    continue;
+                }
+                auto at = arg.address + b.offset;
+                if (seen.emplace(at).second) {
+                    add(encoder, heap, at, false);
+                }
             }
         }
         void collect(Encoder& encoder, const ShaderWork& work, const ImageOperands& plan) {
@@ -13725,50 +13730,22 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 verify->collect(encoder, work, plan);
                 return;
             }
-            encoder.collectIndexedTextures(
-                work, plan, [&](uint64_t source) { append(encoder.device, source, true); });
-            if (plan.direct.empty()) {
-                return;
-            }
-            Encoder::DescriptorPage page;
-            auto& bindings = work.bindings;
-            auto& args = bindings.stage->args;
-            for (auto b : plan.direct) {
-                if (b.slot >= args.size()) {
-                    continue;
-                }
-                auto& arg = args[b.slot];
-                if (!arg.table || !arg.address || arg.address > UINT64_MAX - b.offset) {
-                    continue;
-                }
-                auto at = arg.address + b.offset;
-                if (seen.emplace(at).second) {
-                    read(encoder.device, bindings, at, page);
+            const auto& bindings = work.bindings;
+            auto* heap = bindings.heaps[0] ? &bindings.heaps[0]->data() : nullptr;
+            if (heap && plan.usesHeap) {
+                Encoder::TextureSlots slots{heap->descriptors.count, work.args[0]};
+                encoder.indexedSlots(slots, work, plan);
+                for (auto slot : slots.indices) {
+                    auto offset = uint64_t(slot) * 32;
+                    if (offset > UINT64_MAX - heap->address) {
+                        break;
+                    }
+                    add(encoder, heap, heap->address + offset, true);
                 }
             }
-        }
-        void read(GraphicsDevice& device, const Bindings& bindings, uint64_t at,
-                  Encoder::DescriptorPage& page) {
-            auto& heap = bindings.heaps[0];
-            uint64_t source = 0;
-            if (heap && heap->data().buffer) {
-                auto& h = heap->data();
-                auto offset = at - h.address;
-                if (offset % 32 == 0 && offset / 32 < h.descriptors.count) {
-                    source = at;
-                }
+            if (!plan.direct.empty()) {
+                direct(encoder, bindings, heap, plan);
             }
-            if (!source) {
-                source = page.mapped(device, at);
-            }
-            ViewRecord slot{};
-            if (!source) {
-                if (!device.readDescriptor(at, slot)) {
-                    TextureProbe::read(at, {reinterpret_cast<uint8_t*>(slot.data()), sizeof(slot)});
-                }
-                source = reinterpret_cast<uint64_t>(slot.data());
-            }
-            append(device, source, false);
         }
         // A missing form can become resident between draws. Cache successful
         // translations only and preserve stage order even on partial failures.
@@ -13817,9 +13794,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
         }
         void prepare(Encoder& encoder, std::span<const ListSlice> lists) {
-            if (!verify) {
-                gathered.emplace();
-            }
             for (auto& list : lists) {
                 for (auto& op : list.operations()) {
                     auto work = std::get_if<ShaderWork>(&op);
@@ -13834,8 +13808,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             if (!verify) {
                 try {
+                    auto selected = resolve(encoder.device, true);
                     encoder.takeDispatchWrites();
-                    encoder.prepareNamedTextures(views);
+                    encoder.prepareNamedTextures(selected);
                 } catch (const shader::Error&) { /* a transient mapping is resolved again on bind */
                 }
             }
@@ -14109,7 +14084,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         } catch (const shader::Error&) {
             note += " unresolved";
         }
-        for (const auto& view : named.views) {
+        auto selected = named.resolve(*this, false);
+        for (auto* value : selected.views) {
+            const auto& view = *value;
             if (view.placed()) {
                 std::format_to(std::back_inserter(note), " {}={:#x}", view.isUav() ? "wr" : "rd",
                                view.placementAddress());
@@ -14413,7 +14390,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         } catch (const shader::Error&) {
             return targets;
         }
-        for (auto& view : named.views) {
+        auto selected = named.resolve(*this, false);
+        for (auto* value : selected.views) {
+            const auto& view = *value;
             if (!view.isUav() || !view.resource) {
                 continue;
             }
