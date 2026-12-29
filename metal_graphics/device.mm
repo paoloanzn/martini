@@ -5855,6 +5855,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         };
         std::vector<Operand> direct;
         std::vector<unsigned> indexed;
+        bool usesHeap;
         explicit ImageOperands(const MetalShader& program) : stage(program) {
             for (unsigned i = 0; i < stage->images.size(); ++i) {
                 const auto& origin = stage->images[i].origin;
@@ -5864,13 +5865,102 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     direct.push_back({origin.slot, origin.offset});
                 }
             }
+            usesHeap = !indexed.empty() || !stage->loopBindings.empty() || stage->textureReach ||
+                       stage->textureList;
         }
     };
-    // A guest execute owns its immutable pipeline lookups. Commands can run
-    // after different waits, so no resolved slot or upload address lives here.
+    // Resolve pipeline wiring once per guest submission. Only the topology
+    // is fixed: a translation may become resident between two uses of a pipeline.
+    struct ImageWiring {
+        struct Part {
+            const PipelineShader& shader;
+            const ImageOperands *native = nullptr, *rect = nullptr, *threads = nullptr;
+        };
+        struct Link {
+            const PipelineShader& raster;
+            const PipelineShader* pixel;
+            std::optional<std::vector<const ImageOperands*>> stages{};
+        };
+        std::vector<Part*> parts;
+        Link* link = nullptr;
+    };
+    // Layouts depend on the resource description, not the view or its
+    // current mapping. Keep full extents for alias and mip checks; a
+    // shorter resident prefix must never change another job's layout.
+    struct TexturePlan {
+        TextureLayout full;
+        bool ready = false;
+        std::map<uint64_t, TextureLayout> prefixes;
+        const TextureLayout& backing(const ResourceDesc& desc) {
+            if (!ready) {
+                ready = textureLayout(desc, full);
+            }
+            return full;
+        }
+        const TextureLayout& resident(uint64_t bytes) {
+            if (bytes == full.size) {
+                return full;
+            }
+            auto [it, inserted] = prefixes.try_emplace(bytes, full);
+            if (inserted) {
+                it->second.size = bytes;
+            }
+            return it->second;
+        }
+    };
+    struct NamedPlans {
+        struct Shape {
+            ResourceDesc desc;
+            auto fields() const {
+                const auto& d = desc;
+                return std::tie(d.dimension, d.alignment, d.width, d.height, d.depth, d.mips,
+                                d.format, d.samples, d.quality, d.layout, d.flags);
+            }
+            bool operator<(const Shape& other) const {
+                return fields() < other.fields();
+            }
+        };
+        std::map<Shape, TexturePlan> plans;
+        TexturePlan& forResource(const ResourceDesc& desc) {
+            return plans[Shape{desc}];
+        }
+    };
+    // Node addresses survive insertion. The submitter fills publication slots
+    // only on success; neither guest addresses nor observed bytes live here.
     struct SubmissionResources {
-        std::map<std::pair<ShaderRef, ShaderRef>, LinkedShaders> links;
+        NamedPlans textures;
+        std::unordered_map<std::shared_ptr<Pipeline>, ImageWiring> pipelines;
+        std::unordered_map<ShaderRef, ImageWiring::Part> parts;
+        std::map<std::pair<ShaderRef, ShaderRef>, ImageWiring::Link> links;
         std::unordered_map<const shader::MetalProgram*, ImageOperands> operands;
+        const ImageWiring* wire(const ShaderWork& work) {
+            if (!work.pipeline || !work.pipeline->data().program) {
+                return nullptr;
+            }
+            const auto& program = work.pipeline->data().program;
+            auto [it, inserted] = pipelines.try_emplace(program);
+            auto& wiring = it->second;
+            if (inserted) {
+                ShaderRef raster, pixel;
+                wiring.parts.reserve(program->shaders.size());
+                for (const auto& part : program->shaders) {
+                    if (part->stage == ShaderStage::mesh || part->stage == ShaderStage::vertex) {
+                        raster = part;
+                    }
+                    if (part->stage == ShaderStage::pixel) {
+                        pixel = part;
+                    }
+                    auto slot = parts.try_emplace(part, ImageWiring::Part{*part});
+                    wiring.parts.push_back(&slot.first->second);
+                }
+                if (raster) {
+                    auto slot = links.try_emplace(std::pair{raster, pixel},
+                                                  ImageWiring::Link{*raster, pixel.get()});
+                    wiring.link = &slot.first->second;
+                }
+            }
+            return &wiring;
+        }
         const ImageOperands& plan(const MetalShader& stage) {
             return operands.try_emplace(stage.get(), stage).first->second;
         }
@@ -8993,47 +9083,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 trace.record(data);
             }
         }
-        // Layouts depend on the resource description, not the view or its
-        // current mapping. Keep full extents for alias and mip checks; a
-        // shorter resident prefix must never change another job's layout.
-        struct TexturePlan {
-            TextureLayout full;
-            bool ready = false;
-            std::map<uint64_t, TextureLayout> prefixes;
-            const TextureLayout& backing(const ResourceDesc& desc) {
-                if (!ready) {
-                    ready = textureLayout(desc, full);
-                }
-                return full;
-            }
-            const TextureLayout& resident(uint64_t bytes) {
-                if (bytes == full.size) {
-                    return full;
-                }
-                auto [it, inserted] = prefixes.try_emplace(bytes, full);
-                if (inserted) {
-                    it->second.size = bytes;
-                }
-                return it->second;
-            }
-        };
-        struct NamedPlans {
-            struct Shape {
-                ResourceDesc desc;
-                auto fields() const {
-                    const auto& d = desc;
-                    return std::tie(d.dimension, d.alignment, d.width, d.height, d.depth, d.mips,
-                                    d.format, d.samples, d.quality, d.layout, d.flags);
-                }
-                bool operator<(const Shape& other) const {
-                    return fields() < other.fields();
-                }
-            };
-            std::map<Shape, TexturePlan> plans;
-            TexturePlan& forResource(const ResourceDesc& desc) {
-                return plans[Shape{desc}];
-            }
-        };
+        // An Execute shares only layout math. Standalone encoders own their
+        // plans for the same lifetime as the synchronous jobs borrowing them.
+        NamedPlans localPlans{};
+        TexturePlan& texturePlan(const ResourceDesc& desc) {
+            return (submitResources ? submitResources->textures : localPlans).forResource(desc);
+        }
         struct TextureJob {
             Payload& data;
             id<MTLTexture> texture;
@@ -9086,14 +9141,14 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return false;
         }
-        std::optional<TextureJob> textureJob(TexturePlan& plan, Payload& data, id<MTLTexture> tex,
-                                             unsigned firstShown,
+        std::optional<TextureJob> textureJob(Payload& data, id<MTLTexture> tex, unsigned firstShown,
                                              const std::shared_ptr<Object>& owner = {},
                                              bool finalSync = false) {
             if (!checkMemory(data, firstShown, finalSync)) {
                 return {};
             }
             auto& probe = data.probe;
+            auto& plan = texturePlan(data.resource);
             const auto& full = plan.backing(data.resource);
             if (!plan.ready || full.count != 1 || full.size > device.metal_.maxBufferLength) {
                 throw shader::Error("unsupported texture layout");
@@ -9155,8 +9210,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::scoped_lock lock(data.lock);
             controlEvent(data, unordered ? "bind-uav" : "bind");
             touchTexture(data, heapRead, unordered);
-            TexturePlan plan;
-            if (auto job = textureJob(plan, data, tex, firstShown)) {
+            if (auto job = textureJob(data, tex, firstShown)) {
                 job->prepare(serial);
                 applyTexture(*job);
             }
@@ -9178,8 +9232,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::vector<NamedTexture> entries;
             std::unordered_map<Object*, size_t> indices;
         };
-        void namedTextures(NamedOwners& names, NamedPlans& plans,
-                           std::span<const DescriptorViews::View> views) {
+        void namedTextures(NamedOwners& names, std::span<const DescriptorViews::View> views) {
             // Retry-only views can merge with one another, never with a
             // current request (which wins even if its first mip is coarser).
             auto start = names.entries.size();
@@ -9195,7 +9248,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     obj->data().resource.dimension < 2) {
                     continue;
                 }
-                auto owner = textureOwner(obj, &plans);
+                auto owner = textureOwner(obj);
                 auto [it, inserted] = names.indices.try_emplace(owner.get(), names.entries.size());
                 auto first = owner->data().sampledPlacement && !v.isUav() ? range->first : 0;
                 if (inserted) {
@@ -9271,29 +9324,28 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::scoped_lock lock(data.lock);
             data.probe.forceWhole = true;
         }
-        std::optional<TextureJob> namedJob(const NamedTexture& name, NamedPlans& plans) {
+        std::optional<TextureJob> namedJob(const NamedTexture& name) {
             try {
-                return prepareOwner(name, plans);
+                return prepareOwner(name);
             } catch (const shader::Error&) {
                 retryTexture(name.owner->data());
                 return {};
             }
         }
-        std::optional<TextureJob> prepareOwner(const NamedTexture& name, NamedPlans& plans) {
+        std::optional<TextureJob> prepareOwner(const NamedTexture& name) {
             auto& data = name.owner->data();
             if (name.first >= mipCount(data.resource) || !data.address ||
                 data.resource.samples > 1) {
                 return {};
             }
-            auto& plan = plans.forResource(data.resource);
             auto tex = device.texture(data, targetStorageFormat(data.resource),
-                                      droppedMips(data, name.first, &plan));
+                                      droppedMips(data, name.first));
             std::scoped_lock lock(data.lock);
             if (data.texture != tex || !data.blockSource.expired()) {
                 return {};
             }
             touchTexture(data, false, name.unordered);
-            return textureJob(plan, data, tex, name.first, name.owner);
+            return textureJob(data, tex, name.first, name.owner);
         }
         // The default ownership transfer occurs after the next memory sync. Keep
         // the GPU copy authoritative for all other binds, including aliases.
@@ -9310,8 +9362,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!write.matches(data) || !data.gpuOwned || !data.probe.loaded || data.barrierOwned) {
                 return;
             }
-            TexturePlan plan;
-            if (auto job = textureJob(plan, data, data.texture, data.probe.first, {}, true)) {
+            if (auto job = textureJob(data, data.texture, data.probe.first, {}, true)) {
                 job->prepare(serial);
                 applyTexture(*job);
             }
@@ -9357,20 +9408,19 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // named resources through the entire pass, including the last batch.
         void prepareNamedTextures(std::span<const DescriptorViews::View> views) {
             takeProbes();
-            NamedPlans plans;
             NamedOwners names;
-            namedTextures(names, plans, views);
+            namedTextures(names, views);
             if (keepPlacedSrv()) {
                 auto retry = device.takeWantedViews();
                 if (!retry.empty()) {
-                    namedTextures(names, plans, retry);
+                    namedTextures(names, retry);
                 }
             }
             std::vector<TextureJob> jobs;
             constexpr uint64_t limit = 256ull << 20;
             uint64_t bytes = 0;
             for (const auto& name : names.entries) {
-                auto job = namedJob(name, plans);
+                auto job = namedJob(name);
                 if (!job) {
                     continue;
                 }
@@ -9537,8 +9587,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             index.emplace(origin, obj);
             return obj;
         }
-        std::shared_ptr<Object> textureOwner(const std::shared_ptr<Object>& obj,
-                                             NamedPlans* plans = nullptr) {
+        std::shared_ptr<Object> textureOwner(const std::shared_ptr<Object>& obj) {
             const auto& data = obj->data();
             if (!data.address || (data.resource.flags & 3) ||
                 depthFormat(pixelFormat(data.resource.format))) {
@@ -9552,8 +9601,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
                 textureAliases.erase(existing);
             }
-            TexturePlan local;
-            auto& plan = plans ? plans->forResource(data.resource) : local;
+            auto& plan = texturePlan(data.resource);
             const auto& layout = plan.backing(data.resource);
             if (!plan.ready || !layout.size) {
                 return obj;
@@ -9566,7 +9614,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             textureAliases.emplace(obj, alias);
             return alias.owner;
         }
-        unsigned droppedMips(Payload& data, unsigned first, TexturePlan* prepared = nullptr) {
+        unsigned droppedMips(Payload& data, unsigned first) {
             std::scoped_lock lock(data.lock);
             const auto& desc = data.resource;
             if ((desc.flags & 7) || data.gpuOwned || desc.dimension == 4 || desc.samples > 1 ||
@@ -9574,8 +9622,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return 0;
             }
             unsigned floor = dropTopMips(desc);
-            TexturePlan local;
-            auto& plan = prepared ? *prepared : local;
+            auto& plan = texturePlan(desc);
             const auto& layout = plan.backing(desc);
             if (!plan.ready || layout.count != 1) {
                 return floor;
@@ -11717,9 +11764,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         void collectIndexedTextures(const ShaderWork& work, const ImageOperands& plan,
                                     auto append) {
             const auto& b = work.bindings;
-            const auto& program = *plan.stage;
-            if (!b.heaps[0] || (plan.indexed.empty() && program.loopBindings.empty() &&
-                                !program.textureReach && !program.textureList)) {
+            if (!b.heaps[0] || !plan.usesHeap) {
                 return;
             }
             const auto& heap = b.heaps[0]->data();
@@ -13845,7 +13890,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // reuse its identity, never a slot address or a failed lookup. Leave
         // tracing, compute inspection and late-slot verification unchanged.
         std::optional<std::unordered_set<uint32_t>> gathered;
-        SubmissionResources local;
+        SubmissionResources& resources;
+        explicit NamedImages(SubmissionResources& scope) : resources(scope) {}
         void append(GraphicsDevice& device, uint64_t source, bool indexed) {
             uint32_t identity = 0;
             auto view = device.views_.lookup(source, &identity);
@@ -13856,15 +13902,16 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 views.push_back(*view);
             }
         }
-        void collect(Encoder& encoder, const ShaderWork& work, const MetalShader& stage) {
-            auto& resources = encoder.submitResources ? *encoder.submitResources : local;
-            const auto& plan = resources.plan(stage);
+        void collect(Encoder& encoder, const ShaderWork& work, const ImageOperands& plan) {
             if (verify) {
                 verify->collect(encoder, work, plan);
                 return;
             }
             encoder.collectIndexedTextures(
                 work, plan, [&](uint64_t source) { append(encoder.device, source, true); });
+            if (plan.direct.empty()) {
+                return;
+            }
             Encoder::DescriptorPage page;
             auto& bindings = work.bindings;
             auto& args = bindings.stages[work.kind == ShaderWork::dispatch].args;
@@ -13905,52 +13952,50 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             append(device, source, false);
         }
+        // A missing form can become resident between draws. Cache successful
+        // translations only and preserve stage order even on partial failures.
+        void resident(Encoder& encoder, const ShaderWork& work, ImageWiring::Part& part) {
+            auto visit = [&](const ImageOperands*& plan, auto ready, auto load) {
+                if (!plan && (part.shader.*ready)()) {
+                    plan = &resources.plan((part.shader.*load)());
+                }
+                if (plan) {
+                    collect(encoder, work, *plan);
+                }
+            };
+            visit(part.native, &PipelineShader::nativeInMemory, &PipelineShader::native);
+            visit(part.rect, &PipelineShader::rectReady, &PipelineShader::nativeRect);
+            visit(part.threads, &PipelineShader::threadsReady, &PipelineShader::nativeThreads);
+        }
         void scan(Encoder& encoder, const ShaderWork& work) {
-            if (!work.pipeline || !work.pipeline->data().program) {
+            auto* wiring = resources.wire(work);
+            if (!wiring) {
                 return;
             }
-            auto& parts = work.pipeline->data().program->shaders;
-            ShaderRef raster, pixel;
-            for (const auto& part : parts) {
-                if (part->stage == ShaderStage::mesh || part->stage == ShaderStage::vertex) {
-                    raster = part;
-                }
-                if (part->stage == ShaderStage::pixel) {
-                    pixel = part;
-                }
+            for (auto* part : wiring->parts) {
                 resident(encoder, work, *part);
             }
-            if (!raster) {
+            auto* link = wiring->link;
+            if (!link) {
                 return;
             }
-            // Published translations are immutable. Recheck misses, and
-            // always resolve the current work's arguments and live slots.
-            auto& links = (encoder.submitResources ? *encoder.submitResources : local).links;
-            auto key = std::pair{raster, pixel};
-            auto it = links.find(key);
-            if (it == links.end()) {
-                if (!raster->linkedReady(pixel.get(), true)) {
+            if (!link->stages) {
+                if (!link->raster.linkedReady(link->pixel, true)) {
                     return;
                 }
-                it = links.emplace(key, raster->nativeLinked(pixel.get())).first;
+                auto linked = link->raster.nativeLinked(link->pixel);
+                std::vector<const ImageOperands*> stages;
+                stages.reserve(linked.passes.size() + bool(linked.pixel));
+                for (const auto& pass : linked.passes) {
+                    stages.push_back(&resources.plan(pass));
+                }
+                if (linked.pixel) {
+                    stages.push_back(&resources.plan(linked.pixel));
+                }
+                link->stages.emplace(std::move(stages));
             }
-            const auto& linked = it->second;
-            for (const auto& pass : linked.passes) {
-                collect(encoder, work, pass);
-            }
-            if (linked.pixel) {
-                collect(encoder, work, linked.pixel);
-            }
-        }
-        void resident(Encoder& encoder, const ShaderWork& work, const PipelineShader& part) {
-            if (part.nativeInMemory()) {
-                collect(encoder, work, part.native());
-            }
-            if (part.rectReady()) {
-                collect(encoder, work, part.nativeRect());
-            }
-            if (part.threadsReady()) {
-                collect(encoder, work, part.nativeThreads());
+            for (const auto* plan : *link->stages) {
+                collect(encoder, work, *plan);
             }
         }
         void prepare(Encoder& encoder, std::span<const ListSlice> lists) {
@@ -14238,7 +14283,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
     }
     void passViews(std::string& note, Encoder& encoder, const ShaderWork& work) {
-        NamedImages named;
+        SubmissionResources local;
+        NamedImages named(encoder.submitResources ? *encoder.submitResources : local);
         try {
             listPassTables(note, encoder, work);
             named.scan(encoder, work);
@@ -14543,7 +14589,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     using Snapshots = std::vector<std::shared_ptr<Object>>;
     Snapshots computeViews(Encoder& encoder, const ShaderWork& work) {
         Snapshots targets;
-        NamedImages named;
+        SubmissionResources local;
+        NamedImages named(encoder.submitResources ? *encoder.submitResources : local);
         try {
             named.scan(encoder, work);
         } catch (const shader::Error&) {
@@ -15110,7 +15157,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             LateSlots slots;
             Encoder scratch{
                 .device = *this, .command = nil, .order = EncoderOrder(nil), .serial = 0};
-            NamedImages audit;
+            SubmissionResources local;
+            NamedImages audit(local);
             audit.verify = &slots;
             audit.prepare(scratch, lists);
             return slots;
@@ -15190,7 +15238,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             // No operation after the next predicate can enter this scan.
             encoder.beginMappings();
             encoder.profile.begin(timing.cpu);
-            NamedImages{}.prepare(encoder, piece->lists);
+            NamedImages(*piece->submission).prepare(encoder, piece->lists);
             encoder.profile.enter(CpuProfile::other);
             timing.ready = SubmissionTimes::stamp();
             for (auto& list : piece->lists) {
