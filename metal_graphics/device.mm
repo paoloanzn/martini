@@ -11024,7 +11024,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             };
             std::unique_ptr<Row[]> rows;
             std::vector<uint16_t> patches;
-            std::vector<uint32_t> regions;
             std::vector<Upload> uploads;
             std::shared_ptr<std::vector<BufferView>> writes;
             size_t hits = 0;
@@ -11037,7 +11036,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             // The Metal table itself is read-only to shaders. Borrow its bytes
             // until the next publication, without keeping idle storage alive.
             std::weak_ptr<BoundPages> published;
-            std::unique_ptr<BufferEntry[]> scratch;
             std::vector<BindingPage> pages;
             std::vector<BindingRegion> regions;
             std::vector<uint32_t> available;
@@ -11049,19 +11047,20 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             size_t pageBytes(uint32_t first) const {
                 return sizeof(BufferEntry) * std::min(count - first, width);
             }
-            void discard(BindingPage& page) {
-                for (auto id : page.regions) {
-                    auto& region = regions[id];
-                    if (--region.users == 0) {
-                        if (region.buffer) {
-                            pins.reset();
-                        }
-                        region = {};
-                        bases[id] = 0;
-                        available.push_back(id);
+            // A live row owns exactly one registration reference. Replacing
+            // another row on its page does not affect that reference.
+            void release(BindingPage::Row& row) {
+                auto id = row.region;
+                row = {};
+                auto& region = regions[id];
+                if (--region.users == 0) {
+                    if (region.buffer) {
+                        pins.reset();
                     }
+                    region = {};
+                    bases[id] = 0;
+                    available.push_back(id);
                 }
-                page = {};
             }
             uint32_t create(const HeapRun& run, const PoolRange* mapping) {
                 auto id = uint32_t(regions.size());
@@ -11085,20 +11084,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
                 return id;
             }
-            void link(uint32_t id, uint32_t slot, uint32_t identity, const BufferView* write) {
-                auto& page = pages[slot / width];
-                auto& region = regions[id];
-                if (page.regions.empty() || page.regions.back() != id) {
-                    page.regions.push_back(id);
-                    ++region.users;
-                }
-                if (!page.rows) {
-                    page.rows = std::make_unique<BindingPage::Row[]>(width);
-                }
-                auto& row = page.rows[slot % width];
-                row = {identity, id, 0};
-                if (!region.buffer) {
-                    page.uploads.push_back({slot, id});
+            void include(BindingPage& page, uint32_t slot, BindingPage::Row& row,
+                         const BufferView* write) {
+                if (!regions[row.region].buffer) {
+                    page.uploads.push_back({slot, row.region});
                 }
                 if (write) {
                     if (!page.writes) {
@@ -11109,31 +11098,35 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
                 ++page.hits;
             }
-            void save(uint32_t id, const HeapBinding& item) {
-                link(id, item.index, item.identity,
-                     item.descriptor->isUav() ? &item.view : nullptr);
-            }
-            // Retain a row before dropping its old page's registration references.
-            // Position alone is not proof: copies and erasures change the identity.
-            bool transfer(const BindingPage& previous, uint32_t slot, uint32_t identity,
-                          HeapMirror& mirror, const BufferEntry* source, BufferEntry* target) {
-                if (!previous.rows || !identity) {
+            bool retainRow(BindingPage& page, uint32_t slot, uint32_t identity,
+                           const std::vector<BufferView>* writes, HeapMirror& mirror) {
+                if (!page.rows) {
                     return false;
                 }
-                auto row = previous.rows[slot % width];
+                auto& row = page.rows[slot % width];
+                if (!row.identity) {
+                    return false;
+                }
                 if (row.identity != identity || regions[row.region].invalid) {
+                    release(row);
                     return false;
                 }
-                auto* write = row.write ? &(*previous.writes)[row.write - 1] : nullptr;
-                link(row.region, slot, identity, write);
-                target[slot] = source[slot % width];
-                if (!regions[row.region].buffer) {
-                    target[slot].address = bases[row.region];
-                }
+                auto* write = row.write ? &(*writes)[row.write - 1] : nullptr;
+                include(page, slot, row, write);
                 if (write) {
                     mirror.writes.push_back(*write);
                 }
                 return true;
+            }
+            void save(uint32_t id, const HeapBinding& item) {
+                auto& page = pages[item.index / width];
+                if (!page.rows) {
+                    page.rows = std::make_unique<BindingPage::Row[]>(width);
+                }
+                auto& row = page.rows[item.index % width];
+                row = {item.identity, id, 0};
+                ++regions[id].users;
+                include(page, item.index, row, item.descriptor->isUav() ? &item.view : nullptr);
             }
             void declare(HeapMirror& mirror, id<MTLCommandBuffer> work) {
                 if (!pins) {
@@ -11334,46 +11327,47 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return;
             }
             for (auto& page : plan.pages) {
-                if (std::ranges::any_of(page.regions,
-                                        [&](auto id) { return plan.regions[id].invalid; })) {
+                if (page.rows &&
+                    std::ranges::any_of(std::span(page.rows.get(), BindingDirectory::width),
+                                        [&](const auto& row) {
+                                            return row.identity && plan.regions[row.region].invalid;
+                                        })) {
                     page.revision = 0;
                 }
             }
         }
-        // Unregistered ranges, including missing mappings, are command-local.
-        void rebuildPage(BindingDirectory& plan, uint32_t i, const DescriptorViews::Index& index,
-                         HeapMirror& mirror, BufferEntry* entries, const BufferEntry* published,
-                         std::vector<HeapBinding>* batch) {
+        // A replica is writable only after retirement. Patch that page in place;
+        // a different replica first inherits the last published bytes. Rows
+        // without an identity (including holes) are always command-local.
+        void editPage(BindingDirectory& plan, uint32_t i, const DescriptorViews::Index& index,
+                      HeapMirror& mirror, BufferEntry* entries, std::vector<HeapBinding>* batch) {
             auto& page = plan.pages[i];
-            auto previous = std::exchange(page, {});
+            auto writes = std::exchange(page.writes, {});
+            page.stamp = page.hits = 0;
             page.revision = index.revision;
+            page.uploads.clear();
+            page.patches.clear();
             auto first = i * BindingDirectory::width;
-            auto bytes = plan.pageBytes(first);
-            const BufferEntry* source = published + first;
-            // A retired table can be its own successor. Preserve only this
-            // page while clearing holes and transferring unchanged rows.
-            if (previous.rows && published == entries) {
-                if (!plan.scratch) {
-                    plan.scratch =
-                        std::make_unique_for_overwrite<BufferEntry[]>(BindingDirectory::width);
-                }
-                std::memcpy(plan.scratch.get(), source, bytes);
-                source = plan.scratch.get();
-            }
-            std::memset(entries + first, 0, bytes);
-            for (uint32_t j = 0; j < index.slots.size(); ++j) {
-                auto [slot, identity, view] = index.slots[j];
-                if (view->kind != DescriptorViews::constant && !view->isBuffer() &&
-                    !view->structureLocation()) {
+            auto end = std::min(first + BindingDirectory::width, plan.count);
+            uint32_t j = 0;
+            for (auto slot = first; slot < end; ++slot) {
+                auto* item = j < index.slots.size() && index.slots[j].first == slot
+                                 ? &index.slots[j++]
+                                 : nullptr;
+                if (plan.retainRow(page, slot, item ? item->identity : 0, writes.get(), mirror)) {
+                    ++heapTimes.reused;
                     continue;
                 }
-                if (plan.transfer(previous, slot, identity, mirror, source, entries)) {
-                    ++heapTimes.reused;
-                } else if (mapEntry(mirror, entries, slot, *view, batch, identity)) {
-                    page.patches.push_back(uint16_t(j));
+                entries[slot] = {};
+                if (item) {
+                    const auto& view = *item->second;
+                    if ((view.kind == DescriptorViews::constant || view.isBuffer() ||
+                         view.structureLocation()) &&
+                        mapEntry(mirror, entries, slot, view, batch, item->identity)) {
+                        page.patches.push_back(uint16_t(j - 1));
+                    }
                 }
             }
-            plan.discard(previous);
             ++heapTimes.slotPages;
         }
         void materialize(const BindingDirectory& plan, BoundPages& replica, uint32_t i,
@@ -11385,8 +11379,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 std::memcpy(entries + first, published + first, plan.pageBytes(first));
                 replica.stamps[i] = page.stamp;
                 ++heapTimes.copiedPages;
-            } else {
-                heapTimes.staticSlots += page.hits;
             }
             if (copy || !sameBases) {
                 for (auto [slot, region] : page.uploads) {
@@ -11404,11 +11396,17 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             for (uint32_t i = 0; i < plan.pages.size(); ++i) {
                 const auto& index = *mirror.records.pages[i];
                 auto& page = plan.pages[i];
-                if (!page.stamp || !page.revision || page.revision != index.revision) {
-                    rebuildPage(plan, i, index, mirror, entries, published, batch);
+                bool unchanged = page.stamp && page.revision && page.revision == index.revision;
+                if (unchanged && page.stamp == replica.stamps[i]) {
+                    heapTimes.staticSlots += page.hits;
+                }
+                if (page.stamp) {
+                    materialize(plan, replica, i, entries, published, sameBases);
+                }
+                if (!unchanged) {
+                    editPage(plan, i, index, mirror, entries, batch);
                     continue;
                 }
-                materialize(plan, replica, i, entries, published, sameBases);
                 heapTimes.reused += page.hits;
                 if (page.writes) {
                     mirror.borrowedWrites.push_back(page.writes);
