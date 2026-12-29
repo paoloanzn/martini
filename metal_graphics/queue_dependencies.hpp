@@ -238,6 +238,7 @@ class MetalBackend {
     void noteFill(uint64_t address, std::string name);
     void encodedFill(id<MTLCommandBuffer> command, uint64_t address);
     void encodeGate(id<MTLComputeCommandEncoder> encoder, uint32_t tag);
+    uint64_t gateDispatches() const;
     bool tracesFills() const {
         return bool(gateStats_);
     }

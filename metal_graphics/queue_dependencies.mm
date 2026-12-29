@@ -430,6 +430,7 @@ struct MetalResidency {
     std::unordered_map<uint64_t, std::string> fills;
     std::unordered_map<uint32_t, std::string> pipelines;
     uint64_t gateStamp = 0;
+    std::atomic_uint64_t gateDispatches = 0;
     std::unordered_map<uint64_t, MetalBackend::Prepared> structures;
     uint64_t lastTitle = 0;
     uint32_t topRefits = 0;
@@ -1138,7 +1139,11 @@ void MetalBackend::encodedFill(id<MTLCommandBuffer> command, uint64_t address) {
         }];
     }
 }
+uint64_t MetalBackend::gateDispatches() const {
+    return sets_->gateDispatches.load(std::memory_order_relaxed);
+}
 void MetalBackend::encodeGate(id<MTLComputeCommandEncoder> encoder, uint32_t tag) {
+    sets_->gateDispatches.fetch_add(1, std::memory_order_relaxed);
     if (!gateStats_) {
         return;
     }

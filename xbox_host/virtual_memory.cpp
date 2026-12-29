@@ -391,7 +391,6 @@ class VirtualMemory {
         return true;
     }
     uint64_t mappingGeneration_ = 1;
-    std::weak_ptr<const Host::GpuAddressMap> gpuMap_;
     std::atomic<uint64_t> publishedGeneration_{1};
     // The guest VA can change before show() updates the physical run index.
     // Readers observing zero take the mutex until both agree. Publish on all
@@ -1386,22 +1385,15 @@ uint64_t Host::gpuMappingGeneration() const {
     std::scoped_lock guard(memory.lock_);
     return memory.mappingGeneration_;
 }
-std::shared_ptr<const Host::GpuAddressMap> Host::gpuMappings() const {
+std::vector<Host::GpuMapping> Host::gpuMappings() const {
     auto& memory = *memoryManager_;
     std::scoped_lock guard(memory.lock_);
-    // Capture the epoch with its runs. A separate generation query can race
-    // a remap. Readers hold the physical pages; the VM owns no extra lease.
-    if (auto map = memory.gpuMap_.lock(); map && map->generation == memory.mappingGeneration_) {
-        return map;
-    }
-    auto map = std::make_shared<GpuAddressMap>();
-    map->generation = memory.mappingGeneration_;
-    map->ranges.reserve(memory.gpuRuns_.size());
+    std::vector<GpuMapping> ranges;
+    ranges.reserve(memory.gpuRuns_.size());
     for (const auto& [address, run] : memory.gpuRuns_) {
-        map->ranges.push_back(run);
+        ranges.push_back(run);
     }
-    memory.gpuMap_ = map;
-    return map;
+    return ranges;
 }
 std::shared_ptr<uint8_t> Host::pageWindow(const uint64_t* ids, size_t offset, size_t length) {
     if (!ids || !length || offset >= granule || length > SIZE_MAX - offset) {

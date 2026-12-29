@@ -17,7 +17,6 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 
 namespace martini::xbox {
@@ -589,66 +588,20 @@ class DescriptorViews {
             revision = 0;
         }
     };
-    // A write is a change to the token itself. Publishing or retiring an object
-    // can change the resolved view without writing any guest bytes. Conversely,
-    // two different pending generations can both resolve to an empty slot.
-    struct Journal {
-        static constexpr size_t slotsPerChunk = 4096 / 32;
-        std::vector<uint8_t> chunks, observed;
-        size_t changed = 0, late = 0, unmarked = 0;
-        uint64_t previous = 0;
-        bool compared = false;
-        explicit Journal(size_t count)
-            : chunks((count + slotsPerChunk - 1) / slotsPerChunk), observed(chunks.size()) {}
-        // Sample before any checked copies of the backing. A notification after
-        // this cut stays armed for the following scan, even if it is seen here.
-        void beginScan() {
-            compared = false;
-            changed = late = unmarked = 0;
-            for (size_t i = 0; i < chunks.size(); ++i) {
-                observed[i] = __atomic_load_n(&chunks[i], __ATOMIC_ACQUIRE) &&
-                              __atomic_exchange_n(&chunks[i], 0, __ATOMIC_ACQ_REL);
-            }
-        }
-        static Journal* matching(Journal* journal, uint64_t serial, bool resized, size_t count) {
-            if (!journal) {
-                return nullptr;
-            }
-            // Another heap may have replaced this directory between cuts.
-            auto last = std::exchange(journal->previous, serial);
-            journal->compared =
-                !resized && last && last == serial - 1 &&
-                journal->chunks.size() == (count + slotsPerChunk - 1) / slotsPerChunk;
-            return journal->compared ? journal : nullptr;
-        }
-        void edit(size_t slot) {
-            auto index = slot / slotsPerChunk;
-            ++changed;
-            if (observed[index]) {
-                return;
-            }
-            if (__atomic_load_n(&chunks[index], __ATOMIC_ACQUIRE)) {
-                ++late;
-            } else {
-                ++unmarked;
-            }
-        }
-    };
     struct Run {
         uint64_t address;
         uint32_t count;
     };
     template <class Result = Snapshot>
-    Result snapshot(uint64_t at, uint32_t count, size_t stride = 32, Journal* journal = nullptr) {
+    Result snapshot(uint64_t at, uint32_t count, size_t stride = 32) {
         const Run run{at, count};
-        return snapshot<Result>({&run, 1}, stride, journal);
+        return snapshot<Result>({&run, 1}, stride);
     }
-    template <class Result = Snapshot>
-    Result snapshot(std::span<const Run> runs, size_t stride, Journal* journal = nullptr) {
+    template <class Result = Snapshot> Result snapshot(std::span<const Run> runs, size_t stride) {
         std::scoped_lock guard(lock_);
         Result result;
         if constexpr (std::is_same_v<Result, Mirror>) {
-            if (setupMirror(result, runs, stride, journal)) {
+            if (setupMirror(result, runs, stride)) {
                 return result;
             }
         }
@@ -805,7 +758,7 @@ class DescriptorViews {
         }
         return held;
     }
-    bool setupMirror(Mirror& result, std::span<const Run> runs, size_t stride, Journal* journal) {
+    bool setupMirror(Mirror& result, std::span<const Run> runs, size_t stride) {
         size_t count = 0;
         result.objectEpoch = objectEpoch();
         bool aligned = stride == 32;
@@ -815,12 +768,8 @@ class DescriptorViews {
         }
         result.retired = readLease();
         if (aligned && count >= 65536 && count <= (2u << 20)) {
-            scanBlocks(result, runs, count, journal);
+            scanBlocks(result, runs, count);
             return true;
-        }
-        if (journal) {
-            // No block baseline was captured for the notifications we consumed.
-            journal->previous = 0;
         }
         result.slots.reserve(count - count / 4);
         result.imageEntries.reserve(count / 4);
@@ -890,7 +839,7 @@ class DescriptorViews {
     // guest read. Only changed tokens and registry transitions need resolving.
     template <unsigned N>
     bool checkHandles(DecodedBlock& block, uint16_t page, uint32_t offset, uint64_t at,
-                      bool invalidated, Journal* journal) {
+                      bool invalidated) {
         std::array<Handle, N> incoming;
         auto* old = block.handles.data() + offset;
         bool extending = offset + N > block.count;
@@ -916,15 +865,12 @@ class DescriptorViews {
             if (!edited && !(recheck & bit)) {
                 continue;
             }
-            if (journal && edited && offset + i < block.count) {
-                journal->edit(size_t(page) * blockSlots + offset + i);
-            }
             old[i] = head;
             changed |= resolveHandle(head, page, bit, live, pending, edited);
         }
         return changed;
     }
-    bool refresh(DecodedBlock& block, uint16_t page, Run run, bool invalidated, Journal* journal) {
+    bool refresh(DecodedBlock& block, uint16_t page, Run run, bool invalidated) {
         bool changed = !block.count;
         if (run.count < block.count) {
             // Shortening the last page only changes its index if live slots fall off.
@@ -938,10 +884,10 @@ class DescriptorViews {
         }
         uint32_t i = 0;
         for (; i + 8 <= run.count; i += 8) {
-            changed |= checkHandles<8>(block, page, i, run.address + 32 * i, invalidated, journal);
+            changed |= checkHandles<8>(block, page, i, run.address + 32 * i, invalidated);
         }
         for (; i < run.count; ++i) {
-            changed |= checkHandles<1>(block, page, i, run.address + 32 * i, invalidated, journal);
+            changed |= checkHandles<1>(block, page, i, run.address + 32 * i, invalidated);
         }
         block.count = run.count;
         return changed;
@@ -997,10 +943,8 @@ class DescriptorViews {
         directory_->count = count;
         return true;
     }
-    uint64_t scanSerial_ = 0;
-    void scanBlocks(Mirror& result, std::span<const Run> runs, size_t count, Journal* journal) {
+    void scanBlocks(Mirror& result, std::span<const Run> runs, size_t count) {
         bool changed = resizeDirectory(count);
-        journal = Journal::matching(journal, ++scanSerial_, changed, count);
         uint16_t page = 0, invalidUntil = 0;
         for (auto run : runs) {
             while (run.count) {
@@ -1011,7 +955,7 @@ class DescriptorViews {
                 }
                 invalidUntil = std::max(invalidUntil, block->invalidUntil);
                 block->invalidUntil = 0;
-                if (refresh(*block, page, {run.address, size}, page < invalidUntil, journal)) {
+                if (refresh(*block, page, {run.address, size}, page < invalidUntil)) {
                     if (!changed) {
                         editDirectory();
                         changed = true;

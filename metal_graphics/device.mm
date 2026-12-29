@@ -3008,13 +3008,14 @@ class GraphicsDevice {
     // the arrays and headers until Host has stopped all guest workers.
     struct DescriptorMarks {
         Object* heap;
-        std::vector<uint8_t> slots;
-        DescriptorViews::Journal journal;
+        std::vector<uint8_t> slots, chunks;
         GuestDescriptorMarks marks;
+        std::mutex auditLock;
+        DescriptorViews::Mirror audited;
         explicit DescriptorMarks(Object* object)
-            : heap(object), slots(object->data().descriptors.count), journal(slots.size()),
-              marks{object->data().address, slots.size() * 32, slots.data(),
-                    journal.chunks.data()} {}
+            : heap(object), slots(object->data().descriptors.count),
+              chunks((slots.size() + 127) / 128),
+              marks{object->data().address, slots.size() * 32, slots.data(), chunks.data()} {}
     };
     std::vector<std::unique_ptr<DescriptorMarks>> descriptorOwners_;
     std::atomic<DescriptorMarks*> activeWatch_{};
@@ -3063,24 +3064,16 @@ class GraphicsDevice {
     void markDescriptors(uint64_t at, uint32_t count) {
         auto* watch = activeWatch_.load(std::memory_order_acquire);
         const auto* m = watch ? &watch->marks : nullptr;
-        if (!m || !count) {
+        if (!m || !count || at - m->start >= m->length) {
             return;
         }
-        uint64_t bytes = uint64_t(count) * 32;
-        if (at < m->start) {
-            auto before = m->start - at;
-            if (before >= bytes) {
-                return;
-            }
-            bytes -= before;
-            at = m->start;
+        auto first = (at - m->start) >> 5;
+        auto end = std::min(first + count, m->length >> 5);
+        for (auto slot = first; slot < end; ++slot) {
+            __atomic_store_n(m->slots + slot, 1, __ATOMIC_RELEASE);
         }
-        auto first = at - m->start;
-        if (first < m->length) {
-            auto last = first + std::min(bytes, m->length - first) - 1;
-            for (auto chunk = first >> 12; chunk <= last >> 12; ++chunk) {
-                __atomic_store_n(m->chunks + chunk, 1, __ATOMIC_RELEASE);
-            }
+        for (auto chunk = first >> 7; chunk <= (end - 1) >> 7; ++chunk) {
+            __atomic_store_n(m->chunks + chunk, 1, __ATOMIC_RELEASE);
         }
     }
     static uint32_t makeDescriptor(Object* device, const DescriptorDesc* desc, const Iid* iid,
@@ -3967,8 +3960,8 @@ fragment Result copy_red(float4 position [[position]],
             }
         }
     }
-    DescriptorViews::Mirror mirrorHeap(const Payload& heap, DescriptorViews::Journal* journal) {
-        auto records = snapshotHeap<DescriptorViews::Mirror>(heap, 0, UINT32_MAX, journal);
+    DescriptorViews::Mirror mirrorHeap(const Payload& heap) {
+        auto records = snapshotHeap<DescriptorViews::Mirror>(heap);
         if (!keepPlacedSrv()) {
             return records;
         }
@@ -4045,8 +4038,7 @@ fragment Result copy_red(float4 position [[position]],
     // owning mapping snapshot alive through the scan. A missing page or a
     // descriptor straddling a boundary requires the checked copy instead.
     std::optional<DescriptorViews::Mirror> scanMappedHeap(uint64_t address, size_t bytes,
-                                                          uint32_t stride,
-                                                          DescriptorViews::Journal* journal) {
+                                                          uint32_t stride) {
         const auto maps = mappingList();
         const auto& ranges = maps->ranges;
         auto it = std::ranges::upper_bound(ranges, address, {}, &Host::GpuMapping::address);
@@ -4068,11 +4060,10 @@ fragment Result copy_red(float4 position [[position]],
             address += length;
             bytes -= length;
         }
-        return views_.snapshot<DescriptorViews::Mirror>(runs, stride, journal);
+        return views_.snapshot<DescriptorViews::Mirror>(runs, stride);
     }
     template <class Result = DescriptorViews::Snapshot>
-    Result snapshotHeap(const Payload& heap, uint32_t first = 0, uint32_t limit = UINT32_MAX,
-                        DescriptorViews::Journal* journal = nullptr) {
+    Result snapshotHeap(const Payload& heap, uint32_t first = 0, uint32_t limit = UINT32_MAX) {
         if (first >= heap.descriptors.count || !limit) {
             return {};
         }
@@ -4080,27 +4071,26 @@ fragment Result copy_red(float4 position [[position]],
         auto stride = increment(nullptr, heap.descriptors.kind);
         auto address = heap.address + uint64_t(first) * stride;
         if (heap.buffer) {
-            return views_.snapshot<Result>(address, count, stride, journal);
+            return views_.snapshot<Result>(address, count, stride);
         }
         // A placed descriptor heap can span unmapped pages in guest VA.
         // A hole must not invalidate readable descriptors farther along.
         // read() fills the entire span, including zeroing every unmapped hole.
         auto bytes = size_t(count) * stride;
         if (auto backing = host_.gpuBacking(address, bytes)) {
-            return views_.snapshot<Result>(reinterpret_cast<uint64_t>(backing.get()), count, stride,
-                                           journal);
+            return views_.snapshot<Result>(reinterpret_cast<uint64_t>(backing.get()), count,
+                                           stride);
         }
         if constexpr (std::is_same_v<Result, DescriptorViews::Mirror>) {
             if (bytes > 65536) {
-                if (auto records = scanMappedHeap(address, bytes, stride, journal)) {
+                if (auto records = scanMappedHeap(address, bytes, stride)) {
                     return std::move(*records);
                 }
             }
         }
         auto slots = std::make_unique_for_overwrite<uint8_t[]>(bytes);
         TextureProbe::read(address, {slots.get(), bytes});
-        return views_.snapshot<Result>(reinterpret_cast<uint64_t>(slots.get()), count, stride,
-                                       journal);
+        return views_.snapshot<Result>(reinterpret_cast<uint64_t>(slots.get()), count, stride);
     }
     // textures.rs::evictable. A pending command shares the physical charge;
     // a texture with a live heap entry must stay in memory even when idle.
@@ -5611,8 +5601,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         std::vector<MetalBackend::Buffer> allocations;
     };
     struct MappingSnapshot {
-        std::shared_ptr<const Host::GpuAddressMap> map;
-        const MappingList& ranges;
+        uint64_t generation;
+        MappingList ranges;
         mutable std::weak_ptr<const AddressSpace> active;
         // A descriptor names a guest VA, but Metal registers a physical allocation.
         // Build this union once per mapping version, independent of which alias or
@@ -5677,8 +5667,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // A guest span can cover thousands of non-adjacent physical pages.
         // Precompute the next hole once per mapping generation, not per root.
         std::vector<uint64_t> limits;
-        explicit MappingSnapshot(std::shared_ptr<const Host::GpuAddressMap> snapshot)
-            : map(std::move(snapshot)), ranges(map->ranges), limits(ranges.size()) {
+        MappingSnapshot(uint64_t revision, MappingList list)
+            : generation(revision), ranges(std::move(list)), limits(ranges.size()) {
             for (size_t i = ranges.size(); i-- > 0;) {
                 auto end = ranges[i].address + ranges[i].size;
                 limits[i] =
@@ -5860,7 +5850,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto pieces = gather();
             if (traceSpans && joinedMisses <= 4096) {
                 std::fprintf(stderr, "Metal span: gen=%llu start=%llx bytes=%zu pieces=%zu\n",
-                             map->generation, start, size, pieces.size());
+                             generation, start, size, pieces.size());
             }
             if (pieces.empty()) {
                 return {};
@@ -5881,12 +5871,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (trace && (joinedHits || joinedMisses)) {
                 std::fprintf(stderr,
                              "Metal stitched: generation=%llu bytes=%llu hits=%llu misses=%llu\n",
-                             map->generation, joinedBytes, joinedHits, joinedMisses);
+                             generation, joinedBytes, joinedHits, joinedMisses);
             }
             if (trace && (hits || misses)) {
                 std::fprintf(stderr,
                              "Metal mappings: generation=%llu bytes=%llu hits=%llu misses=%llu\n",
-                             map->generation, bytes, hits, misses);
+                             generation, bytes, hits, misses);
             }
         }
     };
@@ -5921,8 +5911,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         std::shared_ptr<const MappingSnapshot> retired;
         std::shared_ptr<const AddressSpace> oldSpace;
         std::scoped_lock guard(mappingLock_);
-        if (!mappings_ || mappings_->map->generation != host_.gpuMappingGeneration()) {
-            auto updated = std::make_shared<MappingSnapshot>(host_.gpuMappings());
+        auto generation = host_.gpuMappingGeneration();
+        if (!mappings_ || mappings_->generation != generation) {
+            auto updated = std::make_shared<MappingSnapshot>(generation, host_.gpuMappings());
             updated->planPools();
             if (mappings_) {
                 updated->takeRegistrations(*mappings_);
@@ -6895,7 +6886,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 run = poolMaps->find(at);
             }
             if (run && bytes <= run->size - (at - run->address) &&
-                poolMaps->map->generation == device.host_.gpuMappingGeneration()) {
+                poolMaps->generation == device.host_.gpuMappingGeneration()) {
                 return run;
             }
             return nullptr;
@@ -6905,7 +6896,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (auto* run = descriptorMapping(at, sizeof(T))) {
                 std::memcpy(&record, run->backing.get() + (at - run->address), sizeof(T));
                 std::atomic_thread_fence(std::memory_order_acquire);
-                if (poolMaps->map->generation == device.host_.gpuMappingGeneration()) {
+                if (poolMaps->generation == device.host_.gpuMappingGeneration()) {
                     ++heapTimes.live;
                     return true;
                 }
@@ -10295,8 +10286,21 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                        desc.height != 256 || desc.format != 41 || info.levels != 1 ||
                        info.planes[0].levels[0].swizzle != 27 || !(address % 65536);
             }
-            bool current(Host& host) const {
-                auto now = host.gpuBacking(address, layout.size);
+            static std::shared_ptr<uint8_t> mapping(std::span<const Host::GpuMapping> mappings,
+                                                    uint64_t at, size_t size) {
+                auto entry = std::ranges::upper_bound(mappings, at, {}, &Host::GpuMapping::address);
+                if (entry == mappings.begin()) {
+                    return {};
+                }
+                const auto& range = *std::prev(entry);
+                auto offset = at - range.address;
+                if (offset >= range.size || size > range.size - offset) {
+                    return {};
+                }
+                return {range.backing, range.backing.get() + offset};
+            }
+            bool current(std::span<const Host::GpuMapping> mappings) const {
+                auto now = mapping(mappings, address, layout.size);
                 return now.get() == bytes.get() && !now.owner_before(bytes) &&
                        !bytes.owner_before(now);
             }
@@ -10354,9 +10358,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             // A remap cannot turn a reference into an unsafe guest pointer:
             // bytes aliases the retained physical allocation, never the VA.
-            void write(Host& host) const {
+            void write(Host& host, std::span<const Host::GpuMapping> mappings) const {
                 auto obj = owner.lock();
-                if (!obj || !current(host)) {
+                if (!obj || !current(mappings)) {
                     return;
                 }
                 auto& data = obj->data();
@@ -10372,7 +10376,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     return;
                 }
                 auto hash = textureHash(tiled);
-                if (hash == before || !current(host) || textureHash(live) != before) {
+                if (hash == before || !current(host.gpuMappings()) || textureHash(live) != before) {
                     return;
                 }
                 std::memcpy(live.data(), tiled.data(), tiled.size());
@@ -10387,8 +10391,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (textureWrites.empty()) {
                 return targets;
             }
-            // The destination is the command's backing. A new VM snapshot
-            // taken here could name a different allocation at the same VA.
+            auto mappings = device.host_.gpuMappings();
             auto seriesX = device.host_.runtime().console() == GameRuntime::Console::seriesX;
             for (auto& [key, weak] : textureWrites) {
                 auto obj = weak.lock();
@@ -10403,7 +10406,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     !BackTarget::accepts(data.resource, data.address, layout)) {
                     continue;
                 }
-                if (auto bytes = poolMaps->linearBacking(data.address, layout.size)) {
+                if (auto bytes = BackTarget::mapping(mappings, data.address, layout.size)) {
                     targets.push_back({weak, data.texture, bytes, data.address, ++data.backRevision,
                                        layout, seriesX});
                 }
@@ -10428,8 +10431,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     for (auto& view : writes) {
                         noteTextureWrite(view.address, view.size);
                     }
-                    for (const auto& target : back) {
-                        target.write(*host);
+                    if (!back.empty()) {
+                        auto mappings = host->gpuMappings();
+                        for (const auto& target : back) {
+                            target.write(*host, mappings);
+                        }
                     }
                 }
             };
@@ -11008,6 +11014,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             };
             std::unique_ptr<Row[]> rows;
             std::vector<uint16_t> patches;
+            std::vector<uint32_t> regions;
             std::vector<Upload> uploads;
             std::shared_ptr<std::vector<BufferView>> writes;
             size_t hits = 0;
@@ -11020,6 +11027,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             // The Metal table itself is read-only to shaders. Borrow its bytes
             // until the next publication, without keeping idle storage alive.
             std::weak_ptr<BoundPages> published;
+            std::unique_ptr<BufferEntry[]> scratch;
             std::vector<BindingPage> pages;
             std::vector<BindingRegion> regions;
             std::vector<uint32_t> available;
@@ -11031,20 +11039,19 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             size_t pageBytes(uint32_t first) const {
                 return sizeof(BufferEntry) * std::min(count - first, width);
             }
-            // A live row owns exactly one registration reference. Replacing
-            // another row on its page does not affect that reference.
-            void release(BindingPage::Row& row) {
-                auto id = row.region;
-                row = {};
-                auto& region = regions[id];
-                if (--region.users == 0) {
-                    if (region.buffer) {
-                        pins.reset();
+            void discard(BindingPage& page) {
+                for (auto id : page.regions) {
+                    auto& region = regions[id];
+                    if (--region.users == 0) {
+                        if (region.buffer) {
+                            pins.reset();
+                        }
+                        region = {};
+                        bases[id] = 0;
+                        available.push_back(id);
                     }
-                    region = {};
-                    bases[id] = 0;
-                    available.push_back(id);
                 }
+                page = {};
             }
             uint32_t create(const HeapRun& run, const PoolRange* mapping) {
                 auto id = uint32_t(regions.size());
@@ -11068,10 +11075,20 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
                 return id;
             }
-            void include(BindingPage& page, uint32_t slot, BindingPage::Row& row,
-                         const BufferView* write) {
-                if (!regions[row.region].buffer) {
-                    page.uploads.push_back({slot, row.region});
+            void link(uint32_t id, uint32_t slot, uint32_t identity, const BufferView* write) {
+                auto& page = pages[slot / width];
+                auto& region = regions[id];
+                if (page.regions.empty() || page.regions.back() != id) {
+                    page.regions.push_back(id);
+                    ++region.users;
+                }
+                if (!page.rows) {
+                    page.rows = std::make_unique<BindingPage::Row[]>(width);
+                }
+                auto& row = page.rows[slot % width];
+                row = {identity, id, 0};
+                if (!region.buffer) {
+                    page.uploads.push_back({slot, id});
                 }
                 if (write) {
                     if (!page.writes) {
@@ -11082,35 +11099,31 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
                 ++page.hits;
             }
-            bool retainRow(BindingPage& page, uint32_t slot, uint32_t identity,
-                           const std::vector<BufferView>* writes, HeapMirror& mirror) {
-                if (!page.rows) {
+            void save(uint32_t id, const HeapBinding& item) {
+                link(id, item.index, item.identity,
+                     item.descriptor->isUav() ? &item.view : nullptr);
+            }
+            // Retain a row before dropping its old page's registration references.
+            // Position alone is not proof: copies and erasures change the identity.
+            bool transfer(const BindingPage& previous, uint32_t slot, uint32_t identity,
+                          HeapMirror& mirror, const BufferEntry* source, BufferEntry* target) {
+                if (!previous.rows || !identity) {
                     return false;
                 }
-                auto& row = page.rows[slot % width];
-                if (!row.identity) {
-                    return false;
-                }
+                auto row = previous.rows[slot % width];
                 if (row.identity != identity || regions[row.region].invalid) {
-                    release(row);
                     return false;
                 }
-                auto* write = row.write ? &(*writes)[row.write - 1] : nullptr;
-                include(page, slot, row, write);
+                auto* write = row.write ? &(*previous.writes)[row.write - 1] : nullptr;
+                link(row.region, slot, identity, write);
+                target[slot] = source[slot % width];
+                if (!regions[row.region].buffer) {
+                    target[slot].address = bases[row.region];
+                }
                 if (write) {
                     mirror.writes.push_back(*write);
                 }
                 return true;
-            }
-            void save(uint32_t id, const HeapBinding& item) {
-                auto& page = pages[item.index / width];
-                if (!page.rows) {
-                    page.rows = std::make_unique<BindingPage::Row[]>(width);
-                }
-                auto& row = page.rows[item.index % width];
-                row = {item.identity, id, 0};
-                ++regions[id].users;
-                include(page, item.index, row, item.descriptor->isUav() ? &item.view : nullptr);
             }
             void declare(HeapMirror& mirror, id<MTLCommandBuffer> work) {
                 if (!pins) {
@@ -11299,59 +11312,58 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     if (plan.bases[i]) {
                         continue;
                     }
-                } else if (plan.generation == poolMaps->map->generation ||
+                } else if (plan.generation == poolMaps->generation ||
                            poolMaps->matches(region.backing.data(), region.base, region.bytes)) {
                     continue;
                 }
                 region.invalid = true;
                 lostRegion = true;
             }
-            plan.generation = poolMaps->map->generation;
+            plan.generation = poolMaps->generation;
             if (!lostRegion) {
                 return;
             }
             for (auto& page : plan.pages) {
-                if (page.rows &&
-                    std::ranges::any_of(std::span(page.rows.get(), BindingDirectory::width),
-                                        [&](const auto& row) {
-                                            return row.identity && plan.regions[row.region].invalid;
-                                        })) {
+                if (std::ranges::any_of(page.regions,
+                                        [&](auto id) { return plan.regions[id].invalid; })) {
                     page.revision = 0;
                 }
             }
         }
-        // A replica is writable only after retirement. Patch that page in place;
-        // a different replica first inherits the last published bytes. Rows
-        // without an identity (including holes) are always command-local.
-        void editPage(BindingDirectory& plan, uint32_t i, const DescriptorViews::Index& index,
-                      HeapMirror& mirror, BufferEntry* entries, std::vector<HeapBinding>* batch) {
+        // Unregistered ranges, including missing mappings, are command-local.
+        void rebuildPage(BindingDirectory& plan, uint32_t i, const DescriptorViews::Index& index,
+                         HeapMirror& mirror, BufferEntry* entries, const BufferEntry* published,
+                         std::vector<HeapBinding>* batch) {
             auto& page = plan.pages[i];
-            auto writes = std::exchange(page.writes, {});
-            page.stamp = page.hits = 0;
+            auto previous = std::exchange(page, {});
             page.revision = index.revision;
-            page.uploads.clear();
-            page.patches.clear();
             auto first = i * BindingDirectory::width;
-            auto end = std::min(first + BindingDirectory::width, plan.count);
-            uint32_t j = 0;
-            for (auto slot = first; slot < end; ++slot) {
-                auto* item = j < index.slots.size() && index.slots[j].first == slot
-                                 ? &index.slots[j++]
-                                 : nullptr;
-                if (plan.retainRow(page, slot, item ? item->identity : 0, writes.get(), mirror)) {
-                    ++heapTimes.reused;
+            auto bytes = plan.pageBytes(first);
+            const BufferEntry* source = published + first;
+            // A retired table can be its own successor. Preserve only this
+            // page while clearing holes and transferring unchanged rows.
+            if (previous.rows && published == entries) {
+                if (!plan.scratch) {
+                    plan.scratch =
+                        std::make_unique_for_overwrite<BufferEntry[]>(BindingDirectory::width);
+                }
+                std::memcpy(plan.scratch.get(), source, bytes);
+                source = plan.scratch.get();
+            }
+            std::memset(entries + first, 0, bytes);
+            for (uint32_t j = 0; j < index.slots.size(); ++j) {
+                auto [slot, identity, view] = index.slots[j];
+                if (view->kind != DescriptorViews::constant && !view->isBuffer() &&
+                    !view->structureLocation()) {
                     continue;
                 }
-                entries[slot] = {};
-                if (item) {
-                    const auto& view = *item->second;
-                    if ((view.kind == DescriptorViews::constant || view.isBuffer() ||
-                         view.structureLocation()) &&
-                        mapEntry(mirror, entries, slot, view, batch, item->identity)) {
-                        page.patches.push_back(uint16_t(j - 1));
-                    }
+                if (plan.transfer(previous, slot, identity, mirror, source, entries)) {
+                    ++heapTimes.reused;
+                } else if (mapEntry(mirror, entries, slot, *view, batch, identity)) {
+                    page.patches.push_back(uint16_t(j));
                 }
             }
+            plan.discard(previous);
             ++heapTimes.slotPages;
         }
         void materialize(const BindingDirectory& plan, BoundPages& replica, uint32_t i,
@@ -11363,6 +11375,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 std::memcpy(entries + first, published + first, plan.pageBytes(first));
                 replica.stamps[i] = page.stamp;
                 ++heapTimes.copiedPages;
+            } else {
+                heapTimes.staticSlots += page.hits;
             }
             if (copy || !sameBases) {
                 for (auto [slot, region] : page.uploads) {
@@ -11380,17 +11394,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             for (uint32_t i = 0; i < plan.pages.size(); ++i) {
                 const auto& index = *mirror.records.pages[i];
                 auto& page = plan.pages[i];
-                bool unchanged = page.stamp && page.revision && page.revision == index.revision;
-                if (unchanged && page.stamp == replica.stamps[i]) {
-                    heapTimes.staticSlots += page.hits;
-                }
-                if (page.stamp) {
-                    materialize(plan, replica, i, entries, published, sameBases);
-                }
-                if (!unchanged) {
-                    editPage(plan, i, index, mirror, entries, batch);
+                if (!page.stamp || !page.revision || page.revision != index.revision) {
+                    rebuildPage(plan, i, index, mirror, entries, published, batch);
                     continue;
                 }
+                materialize(plan, replica, i, entries, published, sameBases);
                 heapTimes.reused += page.hits;
                 if (page.writes) {
                     mirror.borrowedWrites.push_back(page.writes);
@@ -12067,25 +12075,56 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return &empty;
         }
+        static void checkDirtyPages(const DescriptorViews::Mirror& old,
+                                    const DescriptorViews::Mirror& now,
+                                    std::span<const uint32_t> dirty) {
+            if (old.pages.empty() || old.pages.size() != now.pages.size()) {
+                return;
+            }
+            unsigned changed = 0, missed = 0, bufferMisses = 0;
+            for (size_t i = 0; i < old.pages.size(); ++i) {
+                const auto& a = *old.pages[i];
+                const auto& b = *now.pages[i];
+                if (&a == &b) {
+                    continue;
+                }
+                ++changed;
+                auto first = i * DescriptorViews::blockSlots;
+                auto page = std::ranges::lower_bound(dirty, first);
+                if (page == dirty.end() || *page >= first + DescriptorViews::blockSlots) {
+                    ++missed;
+                    bufferMisses += !std::ranges::equal(a.slots, b.slots, [](auto& x, auto& y) {
+                        return x.first == y.first && x.identity == y.identity;
+                    });
+                }
+            }
+            std::fprintf(stderr, "Metal dirty: pages=%zu changed=%u missed=%u records=%u\n",
+                         dirty.size(), changed, missed, bufferMisses);
+        }
+        static void auditDescriptors(DescriptorMarks& watch, const DescriptorViews::Mirror& now) {
+            if (now.pages.empty()) {
+                return;
+            }
+            std::scoped_lock audit(watch.auditLock);
+            std::vector<uint32_t> dirty;
+            for (size_t i = 0; i < watch.chunks.size(); ++i) {
+                if (__atomic_load_n(&watch.chunks[i], __ATOMIC_ACQUIRE) &&
+                    __atomic_exchange_n(&watch.chunks[i], 0, __ATOMIC_ACQ_REL)) {
+                    dirty.push_back(uint32_t(i * 128));
+                }
+            }
+            checkDirtyPages(watch.audited, now, dirty);
+            watch.audited.pages = now.pages;
+        }
         void captureHeap(Object* heap, DescriptorViews::Mirror& records) {
             auto& data = heap->data();
             // API marks do not cover ordinary guest stores. Recheck all token
             // heads after waits, sharing the immutable directory and unchanged
             // pages across commands, even across different guest submits.
+            records = device.mirrorHeap(data);
             auto* watch = device.activeWatch_.load(std::memory_order_acquire);
-            DescriptorViews::Journal* journal = nullptr;
-            if (watch && watch->marks.start == data.address &&
-                watch->slots.size() == data.descriptors.count) {
-                journal = &watch->journal;
-                journal->beginScan();
-            }
-            records = device.mirrorHeap(data, journal);
-            if (journal && journal->compared) {
-                std::fprintf(
-                    stderr,
-                    "Metal dirty: pages=%zu changed_slots=%zu late_slots=%zu unmarked_slots=%zu\n",
-                    size_t(std::ranges::count(journal->observed, 1)), journal->changed,
-                    journal->late, journal->unmarked);
+            if (watch && watch->marks.start == data.address) {
+                auditDescriptors(*watch, records);
             }
             heapTimes.scannedSlots += data.descriptors.count;
             heapTimes.unchangedSlots += records.reusedSlots;
@@ -13928,7 +13967,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         for (size_t i = 0; i < root.args.size(); ++i) {
             const auto& arg = root.args[i];
-            auto word = describeArgument(arg, maps->ranges, compute, 256);
+            auto word = describeArgument(arg, maps, compute, 256);
             if (!word.empty()) {
                 std::format_to(std::back_inserter(log), "\n slot={} address={:#x} {}", i,
                                arg.address, word);
@@ -14390,7 +14429,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         auto maps = host_.gpuMappings();
         unsigned slot = 0;
         for (auto& arg : work.bindings.stage->args) {
-            auto text = describeArgument(arg, maps->ranges, true, 384);
+            auto text = describeArgument(arg, maps, true, 384);
             if (!text.empty()) {
                 std::format_to(std::back_inserter(note), " s{}={}", slot, text);
             }
