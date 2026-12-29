@@ -3008,79 +3008,13 @@ class GraphicsDevice {
     // the arrays and headers until Host has stopped all guest workers.
     struct DescriptorMarks {
         Object* heap;
-        std::vector<uint8_t> slots, chunks;
+        std::vector<uint8_t> slots;
+        DescriptorViews::Journal journal;
         GuestDescriptorMarks marks;
-        DescriptorViews::Pages previous;
-        std::vector<uint8_t> observed;
-        // Only the submit thread snapshots a heap. Consume notifications before
-        // reading, so concurrent writes stay marked for the following scan.
-        void beginScan() {
-            observed.resize(chunks.size());
-            for (size_t i = 0; i < chunks.size(); ++i) {
-                observed[i] = __atomic_load_n(&chunks[i], __ATOMIC_ACQUIRE) &&
-                              __atomic_exchange_n(&chunks[i], 0, __ATOMIC_ACQ_REL);
-            }
-        }
-        struct Changes {
-            size_t changed = 0, late = 0, unmarked = 0;
-        };
-        static uint32_t takeIdentity(std::span<const DescriptorViews::Index::Entry>& entries,
-                                     uint32_t slot) {
-            if (entries.empty() || entries.front().first != slot) {
-                return 0;
-            }
-            auto identity = entries.front().identity;
-            entries = entries.subspan(1);
-            return identity;
-        }
-        void comparePage(const DescriptorViews::Index& previousPage,
-                         const DescriptorViews::Index& current, Changes& result) const {
-            auto a = std::span(previousPage.slots);
-            auto b = std::span(current.slots);
-            while (!a.empty() || !b.empty()) {
-                auto slot = std::min(a.empty() ? UINT32_MAX : a.front().first,
-                                     b.empty() ? UINT32_MAX : b.front().first);
-                auto before = takeIdentity(a, slot);
-                auto after = takeIdentity(b, slot);
-                // A zero identity is not proof of equality after ID exhaustion.
-                if (before && before == after) {
-                    continue;
-                }
-                ++result.changed;
-                auto chunk = slot >> 7;
-                if (observed[chunk]) {
-                    continue;
-                }
-                if (__atomic_load_n(&chunks[chunk], __ATOMIC_ACQUIRE)) {
-                    ++result.late;
-                } else {
-                    ++result.unmarked;
-                }
-            }
-        }
-        void finishScan(const DescriptorViews::Pages& now) {
-            auto old = std::exchange(previous, now);
-            if (old.empty() || old.size() != now.size()) {
-                return;
-            }
-            // Renewal of an index alone is not a descriptor change. Compare
-            // the visible slot identities, never a pointer through an old index.
-            Changes result;
-            for (size_t i = 0; i < old.size(); ++i) {
-                if (old[i] != now[i]) {
-                    comparePage(*old[i], *now[i], result);
-                }
-            }
-            std::fprintf(
-                stderr,
-                "Metal dirty: pages=%zu changed_slots=%zu late_slots=%zu unmarked_slots=%zu\n",
-                size_t(std::ranges::count(observed, 1)), result.changed, result.late,
-                result.unmarked);
-        }
         explicit DescriptorMarks(Object* object)
-            : heap(object), slots(object->data().descriptors.count),
-              chunks((slots.size() + 127) / 128),
-              marks{object->data().address, slots.size() * 32, slots.data(), chunks.data()} {}
+            : heap(object), slots(object->data().descriptors.count), journal(slots.size()),
+              marks{object->data().address, slots.size() * 32, slots.data(),
+                    journal.chunks.data()} {}
     };
     std::vector<std::unique_ptr<DescriptorMarks>> descriptorOwners_;
     std::atomic<DescriptorMarks*> activeWatch_{};
@@ -3129,16 +3063,24 @@ class GraphicsDevice {
     void markDescriptors(uint64_t at, uint32_t count) {
         auto* watch = activeWatch_.load(std::memory_order_acquire);
         const auto* m = watch ? &watch->marks : nullptr;
-        if (!m || !count || at - m->start >= m->length) {
+        if (!m || !count) {
             return;
         }
-        auto first = (at - m->start) >> 5;
-        auto end = std::min(first + count, m->length >> 5);
-        for (auto slot = first; slot < end; ++slot) {
-            __atomic_store_n(m->slots + slot, 1, __ATOMIC_RELEASE);
+        uint64_t bytes = uint64_t(count) * 32;
+        if (at < m->start) {
+            auto before = m->start - at;
+            if (before >= bytes) {
+                return;
+            }
+            bytes -= before;
+            at = m->start;
         }
-        for (auto chunk = first >> 7; chunk <= (end - 1) >> 7; ++chunk) {
-            __atomic_store_n(m->chunks + chunk, 1, __ATOMIC_RELEASE);
+        auto first = at - m->start;
+        if (first < m->length) {
+            auto last = first + std::min(bytes, m->length - first) - 1;
+            for (auto chunk = first >> 12; chunk <= last >> 12; ++chunk) {
+                __atomic_store_n(m->chunks + chunk, 1, __ATOMIC_RELEASE);
+            }
         }
     }
     static uint32_t makeDescriptor(Object* device, const DescriptorDesc* desc, const Iid* iid,
@@ -4025,8 +3967,8 @@ fragment Result copy_red(float4 position [[position]],
             }
         }
     }
-    DescriptorViews::Mirror mirrorHeap(const Payload& heap) {
-        auto records = snapshotHeap<DescriptorViews::Mirror>(heap);
+    DescriptorViews::Mirror mirrorHeap(const Payload& heap, DescriptorViews::Journal* journal) {
+        auto records = snapshotHeap<DescriptorViews::Mirror>(heap, 0, UINT32_MAX, journal);
         if (!keepPlacedSrv()) {
             return records;
         }
@@ -4103,7 +4045,8 @@ fragment Result copy_red(float4 position [[position]],
     // owning mapping snapshot alive through the scan. A missing page or a
     // descriptor straddling a boundary requires the checked copy instead.
     std::optional<DescriptorViews::Mirror> scanMappedHeap(uint64_t address, size_t bytes,
-                                                          uint32_t stride) {
+                                                          uint32_t stride,
+                                                          DescriptorViews::Journal* journal) {
         const auto maps = mappingList();
         const auto& ranges = maps->ranges;
         auto it = std::ranges::upper_bound(ranges, address, {}, &Host::GpuMapping::address);
@@ -4125,10 +4068,11 @@ fragment Result copy_red(float4 position [[position]],
             address += length;
             bytes -= length;
         }
-        return views_.snapshot<DescriptorViews::Mirror>(runs, stride);
+        return views_.snapshot<DescriptorViews::Mirror>(runs, stride, journal);
     }
     template <class Result = DescriptorViews::Snapshot>
-    Result snapshotHeap(const Payload& heap, uint32_t first = 0, uint32_t limit = UINT32_MAX) {
+    Result snapshotHeap(const Payload& heap, uint32_t first = 0, uint32_t limit = UINT32_MAX,
+                        DescriptorViews::Journal* journal = nullptr) {
         if (first >= heap.descriptors.count || !limit) {
             return {};
         }
@@ -4136,26 +4080,27 @@ fragment Result copy_red(float4 position [[position]],
         auto stride = increment(nullptr, heap.descriptors.kind);
         auto address = heap.address + uint64_t(first) * stride;
         if (heap.buffer) {
-            return views_.snapshot<Result>(address, count, stride);
+            return views_.snapshot<Result>(address, count, stride, journal);
         }
         // A placed descriptor heap can span unmapped pages in guest VA.
         // A hole must not invalidate readable descriptors farther along.
         // read() fills the entire span, including zeroing every unmapped hole.
         auto bytes = size_t(count) * stride;
         if (auto backing = host_.gpuBacking(address, bytes)) {
-            return views_.snapshot<Result>(reinterpret_cast<uint64_t>(backing.get()), count,
-                                           stride);
+            return views_.snapshot<Result>(reinterpret_cast<uint64_t>(backing.get()), count, stride,
+                                           journal);
         }
         if constexpr (std::is_same_v<Result, DescriptorViews::Mirror>) {
             if (bytes > 65536) {
-                if (auto records = scanMappedHeap(address, bytes, stride)) {
+                if (auto records = scanMappedHeap(address, bytes, stride, journal)) {
                     return std::move(*records);
                 }
             }
         }
         auto slots = std::make_unique_for_overwrite<uint8_t[]>(bytes);
         TextureProbe::read(address, {slots.get(), bytes});
-        return views_.snapshot<Result>(reinterpret_cast<uint64_t>(slots.get()), count, stride);
+        return views_.snapshot<Result>(reinterpret_cast<uint64_t>(slots.get()), count, stride,
+                                       journal);
     }
     // textures.rs::evictable. A pending command shares the physical charge;
     // a texture with a live heap entry must stay in memory even when idle.
@@ -12146,14 +12091,19 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             // heads after waits, sharing the immutable directory and unchanged
             // pages across commands, even across different guest submits.
             auto* watch = device.activeWatch_.load(std::memory_order_acquire);
-            bool audit = watch && watch->marks.start == data.address &&
-                         watch->slots.size() == data.descriptors.count;
-            if (audit) {
-                watch->beginScan();
+            DescriptorViews::Journal* journal = nullptr;
+            if (watch && watch->marks.start == data.address &&
+                watch->slots.size() == data.descriptors.count) {
+                journal = &watch->journal;
+                journal->beginScan();
             }
-            records = device.mirrorHeap(data);
-            if (audit) {
-                watch->finishScan(records.pages);
+            records = device.mirrorHeap(data, journal);
+            if (journal && journal->compared) {
+                std::fprintf(
+                    stderr,
+                    "Metal dirty: pages=%zu changed_slots=%zu late_slots=%zu unmarked_slots=%zu\n",
+                    size_t(std::ranges::count(journal->observed, 1)), journal->changed,
+                    journal->late, journal->unmarked);
             }
             heapTimes.scannedSlots += data.descriptors.count;
             heapTimes.unchangedSlots += records.reusedSlots;
