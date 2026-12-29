@@ -1107,6 +1107,9 @@ struct ListRecord : Record {
 static_assert(offsetof(GraphicsObject, value) == 16 && sizeof(GraphicsObject) == 24);
 static_assert(offsetof(ListBytes, shadow) + sizeof(GraphicsObject) == 0x544);
 static_assert(sizeof(Record) == sizeof(Payload) + sizeof(GraphicsObject));
+} // namespace martini::xbox
+#include "frame_graph/guest_recording.hpp"
+namespace martini::xbox {
 class GraphicsDevice {
     using Object = GraphicsObject;
     Host& host_;
@@ -1153,6 +1156,7 @@ class GraphicsDevice {
     std::atomic_flag fatalReported_{};
     std::atomic_bool builderHeld_ = false;
     std::shared_ptr<Events> events_;
+    std::unique_ptr<GuestRecording> graph_ = GuestRecording::open();
     std::shared_ptr<UploadBlocks> uploadBlocks_ = std::make_shared<UploadBlocks>();
     std::shared_ptr<PresentPlanes> presenter_ = std::make_shared<PresentPlanes>();
     std::atomic_bool initial_ = true;
@@ -1532,14 +1536,16 @@ class GraphicsDevice {
         obj->data().waits.emplace(value, handle);
         return 0;
     }
-    void track(id<MTLCommandBuffer> command, uint64_t frame) {
+    uint64_t track(id<MTLCommandBuffer> command, uint64_t frame) {
         static const bool times = ProbeRound::enabled("BAREMETAL_SUBMIT_TIMING");
         if ((times || backend_.traceFails(frame, false)) && !command.label) {
             command.label = [NSString stringWithFormat:@"guest frame %llu", frame];
         }
+        auto sequence = events_ || graph_ ? ++command_ : 0;
         if (events_) {
-            trackCompletion(events_, command, nil, frame, traceCallbacks_, ++command_, false);
+            trackCompletion(events_, command, nil, frame, traceCallbacks_, sequence, false);
         }
+        return sequence;
     }
     id<MTLCommandBuffer> guestCommand(id<MTLCommandQueue> queue) const {
         if ((!inspectWork_ || !host_.diagnostic()) && !backend_.traceFails(frame_.load(), true)) {
@@ -5873,6 +5879,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     struct Encoder {
         GraphicsDevice& device;
         id<MTLCommandBuffer> command;
+        GuestRecording::Pending graph{};
         EncoderOrder order{device.backend_.residencySets() ? device.metal_ : nil};
         id<MTLBlitCommandEncoder> blit = nil;
         id<MTLComputeCommandEncoder> activeCompute = nil;
@@ -6213,6 +6220,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             QueueDependencies::noteWrite(command, ListPiece::address(fill.dest, fill.offset),
                                          fill.length, fill.byte);
+            if (graph) {
+                graph->buffer(0, dest, fill.length);
+            }
             MetalQueue::oweFill(command, dest.buffer, dest.offset, fill.length, fill.byte);
             [blit fillBuffer:dest.buffer
                        range:NSMakeRange(dest.offset, fill.length)
@@ -6233,6 +6243,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 end();
                 return ok;
             } catch (const shader::Error& e) {
+                if (graph) {
+                    graph->refuse(e.what());
+                }
                 std::fprintf(stderr, "Metal raw copy: %s\n", e.what());
                 return false;
             }
@@ -6246,6 +6259,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             if (!blit) {
                 return false;
+            }
+            if (graph) {
+                graph->buffer(0, src, bytes);
+                graph->buffer(1, dst, bytes);
             }
             QueueDependencies::noteWrite(command, address, bytes);
             [blit copyFromBuffer:src.buffer
@@ -6285,6 +6302,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             auto length = span->end - span->begin;
             auto bytes = resourceSlice(p.resource->data(), span->begin, length);
+            if (graph) {
+                graph->transfer(bytes, length);
+            }
             if (!bytes.buffer || bytes.offset > bytes.buffer.length ||
                 length > bytes.buffer.length - bytes.offset) {
                 return {};
@@ -6309,6 +6329,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto tex = device.texture(data, targetStorageFormat(data.resource));
             if (tex && preserve) {
                 initializeTexture(data, tex);
+            }
+            if (graph) {
+                graph->copyTexture(writes, tex, point);
             }
             usePrimary(data, writes);
             return tex;
@@ -6380,6 +6403,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 publishTwins();
                 return true;
             } catch (const shader::Error& e) {
+                if (graph) {
+                    graph->refuse(e.what());
+                }
                 if (device.host_.diagnostic()) {
                     std::fprintf(stderr, "Metal texture transfer: %s\n", e.what());
                 }
@@ -7369,6 +7395,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         std::array<uint32_t, 8> shaderRange(const shader::MetalProgram& program, unsigned i,
                                             const ResolvedBuffer& view, const BufferSlice& slice) {
+            if (graph) {
+                graph->shaderBuffer(slice, view.size, program, i);
+            }
             auto range = bufferRange(view, slice);
             if ((program.formatted >> i) & 1u) {
                 range[3] = fetchFormat(view);
@@ -7417,6 +7446,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                      StageSlot slot) {
             CpuProfile::Scope timed(profile, CpuProfile::buffers);
             const auto& b = work.bindings;
+            if (graph) {
+                graph->rasterStage = slot == StageSlot::fragment ? "fragment"
+                                     : slot == StageSlot::mesh   ? "mesh"
+                                                                 : "vertex";
+            }
             rasterConstants(enc, work, program, slot);
             bindRasterMemory(enc, program, slot);
             if (program.atomicLocks) {
@@ -7519,6 +7553,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto count = r.counter ? resourceSlice(r.counter->data(), r.countOffset, 4) : input;
             if (!count.buffer) {
                 throw shader::Error("indirect count buffer");
+            }
+            if (graph) {
+                graph->buffer(0, input, uint64_t(r.limit - 1) * r.stride + r.words * 4);
+                if (r.counter) {
+                    graph->buffer(1, count, 4);
+                }
             }
             auto output = gateBuffer(r.limit);
             if (!filterPipeline) {
@@ -8159,6 +8199,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 meshes.filters.push_back(filter);
             }
             meshes.draws.push_back(std::move(item));
+            if (graph) {
+                graph->queuedDraw();
+            }
             ++drawCount;
             publishTwins();
             markAttachments(b, work.pipeline->data().program->settings);
@@ -8322,6 +8365,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             order.barrier();
             encodeMeshPass(pending);
+            if (graph) {
+                graph->rendered(command, order, pending.pass->desc, pending.draws.size());
+            }
             if (pending.mesh()) {
                 batchedMeshes += pending.draws.size();
                 ++meshRuns;
@@ -8371,6 +8417,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!targets(work, p)) {
                 return;
             }
+            if (graph) {
+                graph->targets(p.desc);
+            }
             endBlit();
             auto prepared = compiled(work, p.key);
             if (!prepared) {
@@ -8382,6 +8431,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 throw shader::Error("mesh pipeline mismatch");
             }
             auto state = prepared.variant;
+            if (graph) {
+                graph->outputs(render.stage(true).targets);
+            }
             auto compatible = batchCompatible(work, p, render);
             twinTables(b, render.stage(false), &render.stage(true));
             auto textures = sampledImages(b, false, render.stage(true), fragmentRecords);
@@ -8437,6 +8489,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     table.bind(draw);
                 }
                 issueDraw(draw, work, batch, render, p.key);
+            }
+            if (graph) {
+                graph->rendered(command, order, p.desc);
             }
             finishByteOr();
             ++drawCount;
@@ -12397,12 +12452,19 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!records.empty()) {
                 records[i] = view;
             }
-            return imageTexture(view, image);
+            auto texture = imageTexture(view, image);
+            if (graph) {
+                graph->image(texture, image, i, &records == &fragmentRecords);
+            }
+            return texture;
         }
         std::vector<id<MTLTexture>> sampledImages(const Bindings& b, bool compute,
                                                   const shader::MetalProgram& program,
                                                   ImageRecords& records) {
             CpuProfile::Scope timed(profile, CpuProfile::images);
+            if (graph) {
+                graph->layout(program);
+            }
             std::vector<id<MTLTexture>> images(program.images.size());
             records.clear();
             if (program.imageWords) {
@@ -12689,6 +12751,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return true;
             } catch (const shader::Error& e) {
                 ++refusedPasses;
+                if (graph) {
+                    graph->refuse(e.what());
+                }
                 refuse(work, e);
                 return false;
             }
@@ -12962,6 +13027,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             auto [w, h] = clearExtent(action.rects, dest);
             if (!w || !h) {
+                if (graph) {
+                    graph->skip("empty clear region");
+                }
                 return true;
             }
             auto scratch = device.clearScratch(command, dest.pixelFormat, w, h);
@@ -12993,6 +13061,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return clearTarget(action);
             } catch (const shader::Error& e) {
                 end();
+                if (graph) {
+                    graph->refuse(e.what());
+                }
                 // A failed attachment has no target to modify. Leave the ownership
                 // and all later work, including the list's signal, intact.
                 if (device.host_.diagnostic()) {
@@ -13025,9 +13096,15 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             end();
             bool direct = (texture.usage & MTLTextureUsageRenderTarget) &&
                           (action.flags || action.rects.empty());
+            if (graph) {
+                graph->clear(action, texture, direct);
+            }
             if (!texture ||
                 !(direct ? action.encode(command, texture, order) : stagedClear(action, texture))) {
                 return false;
+            }
+            if (graph && direct) {
+                graph->cleared(command, order, texture, action);
             }
             gpuWritten(data);
             publishTwins();
@@ -13046,6 +13123,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto dest = resourceSlice(action.destination->data(), action.offset, action.length);
             if (!dest.buffer) {
                 return false;
+            }
+            if (graph) {
+                graph->buffer(0, dest, action.length);
             }
             // Match list.rs::resolve_queries. Guest visibility estimates are never telemetry.
             return device.dependencies_.encode(
@@ -13104,7 +13184,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         if (encoder.drawCount) {
             draws_.fetch_add(encoder.drawCount, std::memory_order_relaxed);
         }
-        track(command, frame);
+        auto sequence = track(command, frame);
+        if (encoder.graph) {
+            graph_->submitted(std::move(encoder.graph), command, sequence);
+        }
         auto group = callbacks_;
         dispatch_group_enter(group);
         auto resources = encoder.pendingResources();
@@ -14686,7 +14769,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     }
     bool tracePass(Encoder& encoder, const Recording& list, size_t i) {
         auto& op = list[i];
+        if (encoder.graph) {
+            encoder.graph->begin(op, i, encoder.drawCount);
+        }
         auto ok = flow_ && flow_->remaining ? flowPass(encoder, op) : encoder.encodePass(op);
+        if (encoder.graph) {
+            encoder.graph->end(ok, encoder.putOff, encoder.drawCount, bool(encoder.meshes.pass));
+        }
         if (targets_) {
             targets_->trace.note(op, ok);
         }
@@ -15061,28 +15150,37 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         host_.requestExit(removed);
         return false;
     }
-    Encoded encodePiece(id<MTLCommandQueue> queue, const std::shared_ptr<ListPiece>& piece,
-                        uint64_t frame, WaitPoints waits) {
+    void paceEncoding(const ListPiece& piece) {
         if (flights_ >= 42) {
             paceFlights(38, std::chrono::milliseconds(500));
         }
         // A heap-heavy segment may register several GiB while encoding.
         // Leave room before creating its buffers, not just before commit.
-        if (piece->passes && flights_ > 1) {
+        if (piece.passes && flights_ > 1) {
             auto budget = backend_.workingSet();
             if (budget && backend_.allocatedBytes() > budget * 3 / 5) {
                 paceFlights(1, std::chrono::milliseconds(125));
             }
         }
+    }
+    Encoded encodePiece(id<MTLCommandQueue> queue, const std::shared_ptr<ListPiece>& piece,
+                        uint64_t frame, WaitPoints waits) {
+        paceEncoding(*piece);
         SubmissionTimes timing;
         drainViews();
         Interval encode(events_.get(), Stage::encoding, frame);
         auto command = guestCommand(queue);
         if (!command) {
+            if (graph_) {
+                graph_->abandoned(graph_->begin(frame, queue), piece->lists, "command allocation");
+            }
             return refusedPiece(piece, "Metal command buffer allocation");
         }
         waitBefore(command, waits);
         Encoder encoder{*this, command};
+        if (graph_) {
+            encoder.graph = graph_->begin(frame, queue);
+        }
         encoder.submitResources = piece->submission.get();
         if (piece->prepared) {
             piece->prepared->take(encoder);
@@ -15103,11 +15201,17 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         } catch (const shader::Error& e) {
             encoder.end();
             dependencies_.abandon(command);
+            if (encoder.graph) {
+                graph_->abandoned(std::move(encoder.graph), piece->lists, e.what());
+            }
             return refusedPiece(piece, e.what());
         }
         encode.end();
         backend_.commitHeaps(encoder.heaps);
         if (!withinWorkingSet(frame, encoder.heaps.bytes)) {
+            if (encoder.graph) {
+                graph_->abandoned(std::move(encoder.graph), piece->lists, "working set exceeded");
+            }
             dependencies_.abandon(command);
             return {};
         }
@@ -15392,8 +15496,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     struct Picture {
         id<MTLCommandBuffer> command;
         Planes planes;
-        uint64_t frame, draws, uploads;
+        uint64_t frame, draws, uploads, number;
     };
+    bool inspectHiddenFrame(uint64_t frame) const {
+        return (inspectWork_ && host_.diagnostic()) || (graph_ && graph_->wantsFrame(frame));
+    }
     bool tryPresent(const Picture& picture) {
         if (presenter_->closed() || shutdown_.stop_requested() || removed_) {
             return true;
@@ -15403,17 +15510,25 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
 
         id<CAMetalDrawable> drawable = nil;
-        bool inspectHidden = inspectWork_ && host_.diagnostic();
+        bool inspectHidden = inspectHiddenFrame(picture.frame);
         auto state = presenter_->acquire(picture.planes.front(), drawable, inspectHidden);
         if (state == PresentPlanes::Result::waiting) {
             return false;
         }
         if (state == PresentPlanes::Result::failed) {
+            if (graph_) {
+                graph_->present(picture.frame, picture.number, picture.command, picture.planes, 0,
+                                "drawable acquisition failed");
+            }
             removed_ = true;
             return true;
         }
         if (state == PresentPlanes::Result::hidden) {
             if (!inspectHidden) {
+                if (graph_) {
+                    graph_->present(picture.frame, picture.number, picture.command, picture.planes,
+                                    0, "hidden", true);
+                }
                 return true;
             }
             // Occlusion should suppress window display, not the diagnostic render.
@@ -15422,7 +15537,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         return commitPicture(picture, drawable, state == PresentPlanes::Result::hidden);
     }
     bool commitPicture(const Picture& picture, id<CAMetalDrawable> drawable, bool offscreenOnly) {
-        auto& [command, planes, frame, draws, uploads] = picture;
+        auto& [command, planes, frame, draws, uploads, number] = picture;
         std::shared_ptr<Interval> first;
         if (events_ && initial_.exchange(false)) {
             first = std::make_shared<Interval>(events_.get(), Stage::firstFrame, frame);
@@ -15430,11 +15545,18 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         Interval presentation(events_.get(), Stage::presentation, frame);
         if (!presenter_->composeReady(command, planes, drawable, events_.get(), frame,
                                       offscreenOnly)) {
+            if (graph_) {
+                graph_->present(frame, number, command, planes, 0, "composition failed");
+            }
             removed_ = true;
             return true;
         }
         inspectPlanes(command, planes, frame, draws);
         auto seq = ++command_;
+        if (graph_) {
+            graph_->present(frame, number, command, planes, seq, nullptr, false,
+                            graph_->wantsFrame(frame) ? presenter_->offscreen() : nil);
+        }
         if (events_) {
             trackCompletion(events_, command, drawable, frame, traceCallbacks_, seq);
             events_->push({Event::submitted, frame, now(), 0, 0, uploads, Stage::submission, true,
@@ -15500,18 +15622,18 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         auto queued =
             jobs_.send(SubmitJobs::Kind::present, [this, owner = std::move(owner),
-                                                   sources = std::move(planes), frame]() mutable {
-                submitPresent(owner, sources, frame);
+                                                   sources = std::move(planes), frame, number] {
+                submitPresent(owner, sources, frame, number);
                 static const auto target = frameTarget();
                 paceFlights(target, std::chrono::milliseconds(2000));
             });
         return !queued || removed_ ? removed : 0;
     }
-    void submitPresent(const std::shared_ptr<Object>& owner, const PlaneKeys& keys,
-                       uint64_t frame) {
+    void submitPresent(const std::shared_ptr<Object>& owner, const PlaneKeys& keys, uint64_t frame,
+                       uint64_t number) {
         std::vector<Segment> pieces(1);
-        pieces.front().encode = [this, owner, keys, frame](WaitPoints waits) {
-            return preparePresent(owner.get(), keys, frame, waits);
+        pieces.front().encode = [this, owner, keys, frame, number](WaitPoints waits) {
+            return preparePresent(owner.get(), keys, frame, number, waits);
         };
         dependencies_.schedule(jobs_, ensureQueue(owner.get()), std::move(pieces),
                                owner->data().unmadeQueue);
@@ -15534,16 +15656,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         return obj;
     }
-    Encoded preparePresent(Object* queue, const PlaneKeys& keys, uint64_t frame, WaitPoints waits) {
-        forgetSpace();
-        drainViews();
+    Planes backedPlanes(const PlaneKeys& keys, std::shared_ptr<Object>& first) {
         // Presentation names resources, not the texture they contained when the guest called.
         // A preceding draw on the submit worker can create or replace the backing.
         Planes planes;
         planes.reserve(keys.size());
         // An untouched plane has no host backing. It must not hide a later
         // rendered plane, or become the target of that plane's diagnostics.
-        std::shared_ptr<Object> first;
         for (auto& key : keys) {
             auto obj = presentOwner(key);
             std::scoped_lock guard(obj->data().lock);
@@ -15554,16 +15673,30 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 planes.push_back(current);
             }
         }
+        return planes;
+    }
+    Encoded preparePresent(Object* queue, const PlaneKeys& keys, uint64_t frame, uint64_t number,
+                           WaitPoints waits) {
+        forgetSpace();
+        drainViews();
+        std::shared_ptr<Object> first;
+        auto planes = backedPlanes(keys, first);
         if (planes.empty() && inspectWork_ && host_.diagnostic()) {
             std::fprintf(stderr, "Metal no backed planes frame=%llu\n", frame);
         }
         if (planes.empty()) {
+            if (graph_) {
+                graph_->present(frame, number, nil, planes, 0, "no backed planes");
+            }
             return {};
         }
         std::scoped_lock lock(queue->data().lock);
         auto metal = ensureQueue(queue);
         auto command = [metal commandBuffer];
         if (!command) {
+            if (graph_) {
+                graph_->present(frame, number, nil, planes, 0, "command allocation");
+            }
             removed_ = true;
             return {};
         }
@@ -15576,8 +15709,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         if (writers_) {
             writers_->finish();
         }
-        Picture picture{command, std::move(planes), frame, draws,
-                        events_ ? events_->takeUploads() : 0};
+        Picture picture{
+            command, std::move(planes), frame, draws, events_ ? events_->takeUploads() : 0, number};
         return {.present = [this, work = std::move(picture)] { return tryPresent(work); }};
     }
     static uint32_t present(Object* queue, uint32_t count, const Plane* plane, uint64_t) {
@@ -15843,6 +15976,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         bool drained = dependencies_.finish();
         dispatch_group_wait(callbacks_, DISPATCH_TIME_FOREVER);
         dispatch_group_wait(traceCallbacks_, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
+        graph_.reset();
         if (drained) {
             diagnosticReadback();
         }

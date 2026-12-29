@@ -317,9 +317,13 @@ def candidate(label,start,diagnostic=False):
         failed=out/'failed.dxbc' if diagnostic and os.getenv('MARTINI_CAPTURE_FAILURE','1')=='1' else None
         batch=out/'failed.dxbc.batch' if failed else None
         snapshot=out/'final.ppm' if diagnostic and os.getenv('MARTINI_READBACK')=='1' else None
+        # Only a probe may write the fixed sidecar. Never grant a caller-provided path.
+        graph=out.resolve()/'graph.jsonl' if diagnostic and os.getenv('MARTINI_FRAME_GRAPH_FRAMES') else None
+        if graph and (graph.exists() or graph.is_symlink()):
+            raise SystemExit('Refusing to overwrite graph.jsonl')
         cache=pipeline_cache()
-        sandbox=['/usr/bin/sandbox-exec','-D','CACHE='+str(cache),'-D','METAL='+metal_libraries(),*seed_files(unit,units),'-D','SNAPSHOT='+str(snapshot or report),'-D','FAILED='+str(failed if failed else report),'-D','BATCH='+str(batch or report),'-D','PIXEL='+str(failed if failed else report)+('.ps' if failed else ''),'-D','SAVES='+str(Path(tmp).resolve()),'-D','REPORT='+str(report.resolve()),
-                 '-p','(version 1)(allow default)(deny network-outbound)(deny file-write*)(allow file-write* (subpath (param "CACHE")) (subpath (param "METAL")) (literal (param "MAINSEEDS")) (literal (param "DLLSEEDS")) (subpath (param "SAVES")) (literal (param "REPORT")) (literal (param "FAILED")) (literal (param "PIXEL")) (literal (param "BATCH")) (literal (param "SNAPSHOT")))']
+        sandbox=['/usr/bin/sandbox-exec','-D','CACHE='+str(cache),'-D','METAL='+metal_libraries(),*seed_files(unit,units),'-D','SNAPSHOT='+str(snapshot or report),'-D','FAILED='+str(failed if failed else report),'-D','BATCH='+str(batch or report),'-D','PIXEL='+str(failed if failed else report)+('.ps' if failed else ''),'-D','SAVES='+str(Path(tmp).resolve()),'-D','REPORT='+str(report.resolve()),'-D','GRAPH='+str(graph or report.resolve()),
+                 '-p','(version 1)(allow default)(deny network-outbound)(deny file-write*)(allow file-write* (subpath (param "CACHE")) (subpath (param "METAL")) (literal (param "MAINSEEDS")) (literal (param "DLLSEEDS")) (subpath (param "SAVES")) (literal (param "REPORT")) (literal (param "FAILED")) (literal (param "PIXEL")) (literal (param "BATCH")) (literal (param "SNAPSHOT")) (literal (param "GRAPH")))']
         cmd=sandbox+[build/'martini','probe-entry' if diagnostic else 'guest',exe,unit,units,
                      '--title-data',Path(tmp)/'7952987A','--seconds',str(seconds),
                      '--telemetry','light','--jsonl',report]
@@ -338,7 +342,9 @@ def candidate(label,start,diagnostic=False):
         if failed:
             env['MARTINI_FAILED_SHADER']=str(failed)
             env['MARTINI_FAILED_BATCH']=str(batch)
+        env.pop('MARTINI_FRAME_GRAPH',None)
         if '--window' in cmd: ensure_collection(build,unit,units,cache,env)
+        if graph:env['MARTINI_FRAME_GRAPH']=str(graph)
         log_path=out/(label+'.log')
         with log_path.open('xb') as log, log_path.open('rb') as progress, \
              subprocess.Popen(cmd,stdout=log,stderr=subprocess.STDOUT,env=env) as res:
@@ -370,6 +376,17 @@ def candidate(label,start,diagnostic=False):
         if batch:unpack_shader_batch(batch)
         if res.returncode==75:raise SystemExit(f'Incomplete AOT run; check {label}.log and retry with the updated cache')
         if res.returncode:raise SystemExit(f'Guest failed: {res.returncode}; see {label}.log')
+        if graph:
+            if graph.is_symlink() or not graph.is_file():
+                raise SystemExit(f'Guest graph missing; see {label}.log')
+            with graph.open('rb') as rows:
+                last = None
+                for last in rows: pass
+            summary = json.loads(last or b'{}')
+            if summary.get('event') != 'end' or not summary.get('passes'):
+                raise SystemExit(f'Guest graph unfinished or no matching frames; see {label}.log')
+            if summary.get('dropped'):
+                print(f"Warning: guest graph truncated ({summary['dropped']} drops)", file=sys.stderr)
         # Match the launcher policy for execution, but never certify a route
         # that relied on a fallback for an unimplemented host function.
         with (out/(label+'.log')).open('rb') as guest_log:

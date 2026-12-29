@@ -7,6 +7,29 @@ endif()
 if(CMAKE_BINARY_DIR MATCHES "^${PROJECT_SOURCE_DIR}(/|$)")
     message(FATAL_ERROR "Choose a build directory outside the checkout")
 endif()
+# Build the offline viewer independently. Don't configure the guest toolchain,
+# download BCPack tables or change the language set of normal Martini builds.
+option(MARTINI_FRAME_GRAPH_ONLY "Build only the native frame investigator and its offline checks" OFF)
+if(MARTINI_FRAME_GRAPH_ONLY)
+    enable_language(Swift)
+    set(CMAKE_Swift_LANGUAGE_VERSION 6)
+    set(investigation_sources
+        frame_graph/CaptureReader.swift frame_graph/ResourceFlow.swift
+        frame_graph/CaptureComparison.swift frame_graph/MetalTrace.swift
+        frame_graph/Investigation.swift frame_graph/DependencyMap.swift
+        frame_graph/PassInspector.swift frame_graph/ReportExport.swift)
+    add_executable(frame-graph MACOSX_BUNDLE frame_graph/FrameViewer.swift ${investigation_sources})
+    set_target_properties(frame-graph PROPERTIES
+        OUTPUT_NAME "Martini Frame Graph" Swift_MODULE_NAME MartiniFrameGraph
+        MACOSX_BUNDLE_BUNDLE_NAME "Martini Frame Graph"
+        MACOSX_BUNDLE_GUI_IDENTIFIER dev.martini.FrameGraph)
+    include(CTest)
+    if(BUILD_TESTING)
+        add_executable(frame-graph-tests frame_graph/InvestigationTests.swift ${investigation_sources})
+        add_test(NAME frame-investigation COMMAND frame-graph-tests)
+    endif()
+    return()
+endif()
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 foreach(lang C CXX OBJC OBJCXX)
     set(CMAKE_${lang}_EXTENSIONS OFF)
