@@ -362,6 +362,46 @@ class GuestRecording {
         std::vector<std::shared_ptr<Snapshot>> snapshots;
         const char* imageNote = nullptr;
         size_t runDraws = 0;
+        const char* imageStage(bool fragment) const {
+            if (!raster) {
+                return "compute";
+            }
+            if (fragment) {
+                return "fragment";
+            }
+            return mesh ? "mesh" : "vertex";
+        }
+        void finish(bool ok, bool deferred, uint64_t draws, bool batched) {
+            if (!outcome) {
+                if (!ok) {
+                    result("refused", "encoder rejected operation");
+                } else if (shaderWork && deferred) {
+                    result("deferred", "pipeline unavailable or held");
+                } else if (raster && draws == drawsBefore) {
+                    result("skipped", "no raster work issued (targets or scissor)");
+                }
+            }
+            if (!raster) {
+                return;
+            }
+            number("draws", draws - drawsBefore);
+            if (outcome) {
+                return;
+            }
+            tagAttachments(batched);
+        }
+        void tagAttachments(bool batched) {
+            const char* evidence = batched ? "render run attachment" : "render attachment";
+            const char* load = batched ? "run_load" : "load";
+            const char* store = batched ? "run_store" : "store";
+            for (auto& a : uses) {
+                if (a.target >= 0 && a.physical) {
+                    a.evidence = evidence;
+                    a.tag(load, "load");
+                    a.tag(store, "store");
+                }
+            }
+        }
         void result(const char* status, const char* why) {
             outcome = status;
             reason.assign(why, strnlen(why, 512));
@@ -374,6 +414,18 @@ class GuestRecording {
         const char* status = "unknown";
         uint64_t ts = 0, start = 0, end = 0;
         NSInteger error = 0;
+        void append(NSMutableDictionary* row) const {
+            if (error) {
+                row[@"command_error"] = @(error);
+            }
+            if (ts) {
+                row[@"command_retired_ns"] = @(ts);
+            }
+            if (end) {
+                row[@"command_gpu_start_ns"] = @(start);
+                row[@"command_gpu_end_ns"] = @(end);
+            }
+        }
         void retire(id<MTLCommandBuffer> work) {
             ts = now();
             if (work && work.status == MTLCommandBufferStatusCompleted) {
@@ -449,15 +501,8 @@ class GuestRecording {
             a.number("slices", view.count);
             a.number("guest_view_format", view.format);
         }
-        void describe(Pass& pass, const ShaderWork& work) {
-            pass.shaderWork = true;
-            pass.raster = work.kind != ShaderWork::dispatch;
-            pass.mesh = work.kind == ShaderWork::mesh;
-            pass.type = pass.raster ? "render" : "compute";
-            static constexpr const char* names[] = {"draw", "indexed", "dispatch", "mesh"};
-            pass.label = names[work.kind];
+        void arguments(Pass& pass, const ShaderWork& work) {
             auto& fields = pass.pipeline;
-            auto& bindings = *work.bindings.raster;
             auto& records = work.records;
             fields.number("indirect", bool(records.args));
             if (records.args) {
@@ -480,11 +525,20 @@ class GuestRecording {
                     fields.number(keys[i], work.args[i]);
                 }
             }
+        }
+        void describe(Pass& pass, const ShaderWork& work) {
+            pass.shaderWork = true;
+            pass.raster = work.kind != ShaderWork::dispatch;
+            pass.mesh = work.kind == ShaderWork::mesh;
+            pass.type = pass.raster ? "render" : "compute";
+            static constexpr const char* names[] = {"draw", "indexed", "dispatch", "mesh"};
+            pass.label = names[work.kind];
+            arguments(pass, work);
             if (!work.pipeline || !work.pipeline->data().program) {
                 return;
             }
             auto& program = *work.pipeline->data().program;
-            fields.number("guest_pipeline", owner.guestID(work.pipeline));
+            pass.pipeline.number("guest_pipeline", owner.guestID(work.pipeline));
             static constexpr const char* stages[] = {"vs", "ps", "ds", "hs",
                                                      "gs", "as", "ms", "cs"};
             for (auto& part : program.shaders) {
@@ -498,10 +552,14 @@ class GuestRecording {
                                              part->hash.substr(0, 128));
                 }
             }
-            if (!pass.raster) {
-                return; // the guest may still have graphics targets in this snapshot
+            // Compute dispatches can still have guest graphics targets in the snapshot.
+            if (pass.raster) {
+                rasterState(pass, work, program.settings);
             }
-            auto& settings = program.settings;
+        }
+        void rasterState(Pass& pass, const ShaderWork& work, const GraphicsSettings& settings) {
+            auto& fields = pass.pipeline;
+            const auto& bindings = *work.bindings.raster;
             fields.number("topology", bindings.topology);
             fields.number("rectangle", bindings.topology == 17);
             fields.number("depth_test", settings.depth[0]);
@@ -519,6 +577,10 @@ class GuestRecording {
                 fields.number("index_format", bindings.index.layout);
                 fields.number("index_bytes", bindings.index.size);
             }
+            attachments(pass, bindings, settings);
+        }
+        void attachments(Pass& pass, const RasterBindings& bindings,
+                         const GraphicsSettings& settings) {
             for (unsigned i = 0; i < bindings.colors.size(); ++i) {
                 auto& color = bindings.colors[i];
                 if (color.resource) {
@@ -631,6 +693,23 @@ class GuestRecording {
             pass.label = names[point.op];
             pass.number("bytes", point.bytes);
         }
+        void presentationPlanes(Pass& pass, const auto& planes, const char* why, bool skipped) {
+            pass.type = "present";
+            pass.label = "compose guest planes";
+            if (why) {
+                pass.result(skipped ? "skipped" : "refused", why);
+                if (owner.composites_) {
+                    pass.imageNote = "no composed output";
+                }
+            }
+            const char* mode = why ? "binding" : "read";
+            for (size_t i = 0; i < planes.size() && room(pass); ++i) {
+                auto& a = use(pass, mode, "selected presentation plane");
+                a.texture(owner, planes[i]);
+                a.number("slot", i);
+                a.tag("stage", "fragment");
+            }
+        }
         void start() noexcept {
             current = nullptr;
             ++attempted;
@@ -672,25 +751,7 @@ class GuestRecording {
                 if (pass.cpu && finish >= pass.cpu) {
                     pass.number("cpu_ns", finish - pass.cpu);
                 }
-                if (!pass.outcome) {
-                    if (!ok) {
-                        pass.result("refused", "encoder rejected operation");
-                    } else if (pass.shaderWork && deferred) {
-                        pass.result("deferred", "pipeline unavailable or held");
-                    } else if (pass.raster && draws == pass.drawsBefore) {
-                        pass.result("skipped", "no raster work issued (targets or scissor)");
-                    }
-                }
-                if (pass.raster) {
-                    pass.number("draws", draws - pass.drawsBefore);
-                    for (auto& a : pass.uses) {
-                        if (a.target >= 0 && a.physical && !pass.outcome) {
-                            a.evidence = batched ? "render run attachment" : "render attachment";
-                            a.tag(batched ? "run_load" : "load", "load");
-                            a.tag(batched ? "run_store" : "store", "store");
-                        }
-                    }
-                }
+                pass.finish(ok, deferred, draws, batched);
             });
             current = nullptr;
         }
@@ -706,6 +767,16 @@ class GuestRecording {
             id<MTLCommandBuffer> work;
             EncoderOrder* order;
             id<MTLBlitCommandEncoder> blit = nil;
+            bool begin() {
+                if (!blit) {
+                    blit = [work blitCommandEncoder];
+                    if (blit && order) {
+                        order->barrier();
+                        order->wait(blit);
+                    }
+                }
+                return blit != nil;
+            }
             ~Copies() {
                 if (blit && order) {
                     order->finish(blit);
@@ -715,29 +786,35 @@ class GuestRecording {
                 }
             }
         };
-        void snapshot(Pass& pass, Copies& copies, id<MTLTexture> tex, int slot) noexcept {
-            bool frameImage = slot < 0;
-            auto& pool = frameImage ? owner.composites_ : owner.attachments_;
-            if (!pool) {
-                return;
-            }
+        static size_t readbackPitch(id<MTLTexture> tex, Pass& pass) {
             if (!tex) {
                 pass.imageNote = "missing composed target";
-                return;
+                return 0;
             }
             auto step = Snapshot::pixelSize(tex.pixelFormat);
             if (!step || tex.framebufferOnly || tex.storageMode == MTLStorageModeMemoryless ||
                 tex.sampleCount != 1 ||
                 (tex.textureType != MTLTextureType2D && tex.textureType != MTLTextureType2DArray)) {
                 pass.imageNote = "unsupported texture format, type, samples or storage";
-                return;
+                return 0;
             }
             if (!tex.width || !tex.height || tex.width > 8192 || tex.height > 8192 ||
                 tex.width * tex.height > 16 * MiB) {
                 pass.imageNote = "image dimensions exceed limit";
+                return 0;
+            }
+            return (tex.width * step + 255) & ~size_t(255);
+        }
+        void snapshot(Pass& pass, Copies& copies, id<MTLTexture> tex, int slot) noexcept {
+            bool frameImage = slot < 0;
+            auto& pool = frameImage ? owner.composites_ : owner.attachments_;
+            if (!pool) {
                 return;
             }
-            size_t pitch = (tex.width * step + 255) & ~size_t(255);
+            size_t pitch = readbackPitch(tex, pass);
+            if (!pitch) {
+                return;
+            }
             size_t bytes = pitch * tex.height;
             if (bytes > 64 * MiB || pool->live.load() + bytes > (frameImage ? 256 : 96) * MiB ||
                 pool->count >= (frameImage ? 120 : 256) ||
@@ -755,17 +832,10 @@ class GuestRecording {
                     return;
                 }
                 pass.snapshots.push_back(shot);
-                if (!copies.blit) {
-                    copies.blit = [copies.work blitCommandEncoder];
-                    if (!copies.blit) {
-                        pass.snapshots.pop_back();
-                        pass.imageNote = "readback encoder failed";
-                        return;
-                    }
-                    if (copies.order) {
-                        copies.order->barrier();
-                        copies.order->wait(copies.blit);
-                    }
+                if (!copies.begin()) {
+                    pass.snapshots.pop_back();
+                    pass.imageNote = "readback encoder failed";
+                    return;
                 }
                 // Pin each independent staging allocation against real completion,
                 // even if retirement returns nil early or enqueue discards the batch.
@@ -804,6 +874,10 @@ class GuestRecording {
                 return;
             }
             pass.runDraws = run;
+            captureAttachments(pass, work, order, desc);
+        }
+        void captureAttachments(Pass& pass, id<MTLCommandBuffer> work, EncoderOrder& order,
+                                MTLRenderPassDescriptor* desc) noexcept {
             Copies copies{work, &order};
             for (const auto& a : pass.uses) {
                 if (a.target < 0 || !a.physical) {
@@ -926,10 +1000,7 @@ class GuestRecording {
                 if (room(pass)) {
                     auto& a = use(pass, "binding", "resolved shader texture");
                     a.texture(owner, tex);
-                    a.tag("stage", !pass.raster ? "compute"
-                                   : fragment   ? "fragment"
-                                   : pass.mesh  ? "mesh"
-                                                : "vertex");
+                    a.tag("stage", pass.imageStage(fragment));
                     if (pass.walks) {
                         a.number("walk", pass.walks);
                     }
@@ -1025,14 +1096,12 @@ class GuestRecording {
         auto& receipt = *batch->receipt;
         receipt.status = "abandoned";
         receipt.ready = true;
-        if (!batch->passes.empty()) {
+        if (!batch->passes.empty() && batch->passes.front().reason.empty()) {
             auto& first = batch->passes.front();
-            if (first.reason.empty()) {
-                try {
-                    first.reason.assign(reason, strnlen(reason, 512));
-                } catch (...) {
-                    ++dropped_;
-                }
+            try {
+                first.reason.assign(reason, strnlen(reason, 512));
+            } catch (...) {
+                ++dropped_;
             }
         }
         enqueue(std::move(batch));
@@ -1055,22 +1124,7 @@ class GuestRecording {
         }
         batch->presentation = number;
         batch->start();
-        batch->observe([&](Pass& pass) {
-            pass.type = "present";
-            pass.label = "compose guest planes";
-            if (why) {
-                pass.result(skipped ? "skipped" : "refused", why);
-                if (composites_) {
-                    pass.imageNote = "no composed output";
-                }
-            }
-            for (size_t i = 0; i < planes.size() && batch->room(pass); ++i) {
-                auto& a = batch->use(pass, why ? "binding" : "read", "selected presentation plane");
-                a.texture(*this, planes[i]);
-                a.number("slot", i);
-                a.tag("stage", "fragment");
-            }
-        });
+        batch->observe([&](Pass& pass) { batch->presentationPlanes(pass, planes, why, skipped); });
         if (why) {
             batch->receipt->status = "unsubmitted";
             batch->receipt->ready = true;
@@ -1135,27 +1189,30 @@ class GuestRecording {
                 throw std::runtime_error("write graph.jsonl");
             }
         }
+        void declareResource(const Access& a) const {
+            auto resource = [NSMutableDictionary dictionary];
+            resource[@"event"] = @"resource";
+            resource[@"id"] = @(a.resource);
+            resource[@"type"] = a.buffer ? @"buffer" : @"texture";
+            resource[@"width"] = @(a.width);
+            if (!a.buffer) {
+                resource[@"height"] = @(a.height);
+                resource[@"format"] = [NSString
+                    stringWithFormat:@"%@:%llu", a.physical ? @"MTL" : @"guest", a.format];
+            }
+            if (a.physical) {
+                resource[@"allocation"] = @(a.resource);
+            } else {
+                resource[@"identity"] = @"guest object only";
+            }
+            write(resource);
+        }
         void access(const Access& a, bool completed, NSString* after) {
             if (!a.resource) {
                 return;
             }
             if (declared.insert(a.resource).second) {
-                auto resource = [NSMutableDictionary dictionary];
-                resource[@"event"] = @"resource";
-                resource[@"id"] = @(a.resource);
-                resource[@"type"] = a.buffer ? @"buffer" : @"texture";
-                resource[@"width"] = @(a.width);
-                if (!a.buffer) {
-                    resource[@"height"] = @(a.height);
-                    resource[@"format"] = [NSString
-                        stringWithFormat:@"%@:%llu", a.physical ? @"MTL" : @"guest", a.format];
-                }
-                if (a.physical) {
-                    resource[@"allocation"] = @(a.resource);
-                } else {
-                    resource[@"identity"] = @"guest object only";
-                }
-                write(resource);
+                declareResource(a);
             }
             auto row = [NSMutableDictionary dictionary];
             row[@"event"] = @"access";
@@ -1174,8 +1231,8 @@ class GuestRecording {
             a.append(row);
             write(row);
         }
-        void emit(const Batch& batch, const Receipt& receipt, const Pass& pass, size_t index) {
-            ++serial;
+        NSMutableDictionary* passRow(const Batch& batch, const Receipt& receipt, const Pass& pass,
+                                     size_t index) const {
             auto row = [NSMutableDictionary dictionary];
             row[@"event"] = @"pass";
             row[@"pass"] = @(serial);
@@ -1211,67 +1268,71 @@ class GuestRecording {
             if (pass.truncated) {
                 row[@"truncated"] = @YES;
             }
-            if (receipt.error) {
-                row[@"command_error"] = @(receipt.error);
-            }
-            if (receipt.ts) {
-                row[@"command_retired_ns"] = @(receipt.ts);
-            }
-            if (receipt.end) {
-                row[@"command_gpu_start_ns"] = @(receipt.start);
-                row[@"command_gpu_end_ns"] = @(receipt.end);
-            }
+            receipt.append(row);
             pass.append(row);
-            bool complete = !pass.outcome && std::string_view(receipt.status) == "completed";
-            const char* note = pass.imageNote;
+            return row;
+        }
+        struct PassImages {
             std::array<NSString*, 9> after{};
             std::array<NSData*, 9> payloads{};
             size_t count = 0;
-            if (pass.runDraws) {
-                row[@"image_scope"] = @"end of render run";
-                row[@"image_run_draws"] = @(pass.runDraws);
-            }
-            for (const auto& shot : pass.snapshots) {
-                if (!complete) {
-                    note = "image requires successful command and pass";
-                    break;
-                }
-                if (count == payloads.size()) {
-                    note = "too many attachments";
-                    break;
-                }
+            bool encode(const Snapshot& shot, const char*& note) {
                 @autoreleasepool {
                     try {
-                        payloads[count] = [shot->png() base64EncodedDataWithOptions:0];
+                        payloads[count] = [shot.png() base64EncodedDataWithOptions:0];
                     } catch (...) {
                         note = "PNG allocation failed";
-                        continue;
+                        return false;
                     }
                 }
                 if (!payloads[count].length) {
                     note = "PNG encoding failed";
-                    continue;
+                    return false;
                 }
-                ++count;
-                auto ref = [NSString stringWithFormat:@"image:%llu", imageCount + uint64_t(count)];
-                if (shot->slot < 0) {
-                    row[@"frame_image"] = ref;
-                } else {
-                    after[shot->slot] = ref;
-                    if (!row[@"preview"]) {
-                        row[@"preview"] = ref;
+                return true;
+            }
+            bool append(NSMutableDictionary* row, const Pass& pass, bool complete,
+                        uint64_t firstID) {
+                const char* note = pass.imageNote;
+                if (pass.runDraws) {
+                    row[@"image_scope"] = @"end of render run";
+                    row[@"image_run_draws"] = @(pass.runDraws);
+                }
+                for (const auto& shot : pass.snapshots) {
+                    if (!complete) {
+                        note = "image requires successful command and pass";
+                        break;
+                    }
+                    if (count == payloads.size()) {
+                        note = "too many attachments";
+                        break;
+                    }
+                    if (!encode(*shot, note)) {
+                        continue;
+                    }
+                    ++count;
+                    auto ref = [NSString stringWithFormat:@"image:%llu", firstID + uint64_t(count)];
+                    if (shot->slot < 0) {
+                        row[@"frame_image"] = ref;
+                    } else {
+                        after[shot->slot] = ref;
+                        if (!row[@"preview"]) {
+                            row[@"preview"] = ref;
+                        }
                     }
                 }
+                if (note) {
+                    row[@"image_note"] = @(note);
+                    return true;
+                }
+                return false;
             }
-            if (note) {
-                row[@"image_note"] = @(note);
-                ++imageIssues;
-            }
-            write(row);
+        };
+        void writeImages(const PassImages& images) {
             // Base64 has no quotes, escapes or line breaks. Stream the ASCII payload
             // directly after its owner rather than serializing a second giant string.
-            for (size_t i = 0; i < count; ++i) {
-                auto bytes = payloads[i];
+            for (size_t i = 0; i < images.count; ++i) {
+                auto bytes = images.payloads[i];
                 if (std::fprintf(file, "{\"event\":\"image\",\"pass\":%llu,\"id\":%llu,\"png\":\"",
                                  serial, ++imageCount) < 0 ||
                     std::fwrite(bytes.bytes, 1, bytes.length, file) != bytes.length ||
@@ -1279,24 +1340,37 @@ class GuestRecording {
                     throw std::runtime_error("write inline image");
                 }
             }
-            if (pass.shaderWork) {
-                auto pipeline = [NSMutableDictionary dictionary];
-                pipeline[@"event"] = @"pipeline";
-                pipeline[@"pass"] = @(serial);
-                pass.pipeline.append(pipeline);
-                for (auto& [stage, hash] : pass.hashes) {
-                    NSString* key = @(stage);
-                    if (pipeline[key]) {
-                        pipeline[key] =
-                            [pipeline[key] stringByAppendingFormat:@",%s", hash.c_str()];
-                    } else {
-                        pipeline[key] = @(hash.c_str());
-                    }
+        }
+        void writePipeline(const Pass& pass) const {
+            auto pipeline = [NSMutableDictionary dictionary];
+            pipeline[@"event"] = @"pipeline";
+            pipeline[@"pass"] = @(serial);
+            pass.pipeline.append(pipeline);
+            for (auto& [stage, hash] : pass.hashes) {
+                NSString* key = @(stage);
+                if (pipeline[key]) {
+                    pipeline[key] = [pipeline[key] stringByAppendingFormat:@",%s", hash.c_str()];
+                } else {
+                    pipeline[key] = @(hash.c_str());
                 }
-                write(pipeline);
+            }
+            write(pipeline);
+        }
+        void emit(const Batch& batch, const Receipt& receipt, const Pass& pass, size_t index) {
+            ++serial;
+            auto row = passRow(batch, receipt, pass, index);
+            bool complete = !pass.outcome && std::string_view(receipt.status) == "completed";
+            PassImages images;
+            if (images.append(row, pass, complete, imageCount)) {
+                ++imageIssues;
+            }
+            write(row);
+            writeImages(images);
+            if (pass.shaderWork) {
+                writePipeline(pass);
             }
             for (const auto& a : pass.uses) {
-                access(a, complete, a.target >= 0 ? after[a.target] : nil);
+                access(a, complete, a.target >= 0 ? images.after[a.target] : nil);
             }
         }
         void flush() const {

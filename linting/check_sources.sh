@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 build=${1:?usage: check_sources.sh /absolute/build/path [--style]}
 clang-tidy --verify-config
-find . -path ./.git -prune -o -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.m' -o -name '*.mm' -o -name '*.c' -o -name '*.cpp' \) -print0 | xargs -0 clang-format --dry-run --Werror
+find . \( -path ./.git -o -path ./frame_graph/.build \) -prune -o -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.m' -o -name '*.mm' -o -name '*.c' -o -name '*.cpp' \) -print0 | xargs -0 clang-format --dry-run --Werror
 python3 - "$build" "${2:-}" <<'PY'
 import json, pathlib, shlex, subprocess, sys
 build = pathlib.Path(sys.argv[1]).resolve()

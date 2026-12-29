@@ -1328,7 +1328,8 @@ void testViewSlots() {
     views.erase(1);
     auto remaining = snap();
     check(remaining.size() == 1 && remaining.find(1024) && remaining.images() == 1 &&
-              remaining.pages[1] == spread.pages[1] && remaining.reusedSlots == heap.size() - 2048 &&
+              remaining.pages[1] == spread.pages[1] &&
+              remaining.reusedSlots == heap.size() - 2048 &&
               *spread.find(65535)->second == original,
           "retiring distant copies preserves intervening pages and in-flight views");
 }
@@ -2313,11 +2314,13 @@ void testAttachments() {
           "Depth32 SRV");
     desc.format = 53;
     check(xbox::imageViewFormat(desc, 56, true) == 55 &&
-              xbox::imageViewFormat(desc, 56, false) == 55, "Depth16 SRV");
+              xbox::imageViewFormat(desc, 56, false) == 55,
+          "Depth16 SRV");
     desc.format = 118;
     check(xbox::imageViewFormat(desc, 119, true) == 118 &&
               xbox::imageViewFormat(desc, 120, false) == 120 &&
-              !xbox::imageViewFormat(desc, 120, true), "depth/stencil SRV planes");
+              !xbox::imageViewFormat(desc, 120, true),
+          "depth/stencil SRV planes");
 }
 void verifyClear(const unsigned char* out) {
     constexpr unsigned char expected[]{255, 0, 128, 255};
@@ -2782,8 +2785,7 @@ void testFirstBindBudget() {
     check(budget.left(6, 12'000'000'000) == 10s, "next frame budget");
     budget.spend(6, 12'100'000'000);
     check(budget.crashed() && budget.left(6, 12'100'000'001) == 0s, "compiler crash budget");
-    check(budget.left(7, 13'000'000'000, 20ms) == 20ms && !budget.crashed(),
-          "compiler recovery");
+    check(budget.left(7, 13'000'000'000, 20ms) == 20ms && !budget.crashed(), "compiler recovery");
     xbox::FirstBinds entries;
     entries.parse(" abcdef0123456789 \nabcdef0123456789\nnone\nnot-a-short-hash\n");
     check(entries.size() == 1 && entries.contains("abcdef0123456789"), "first bind parse");
@@ -3734,9 +3736,8 @@ void testPhysicalPages() {
     testPageRelease(host, call, ptr, base, ids, dest, info, window);
     window.reset();
     auto allocation = xbox::gpuAllocation(tail);
-    check(allocation && allocation->size == 2 * page &&
-              ptr(allocation->backing.get()) == origin && !tail.owner_before(allocation->backing) &&
-              !allocation->backing.owner_before(tail),
+    check(allocation && allocation->size == 2 * page && ptr(allocation->backing.get()) == origin &&
+              !tail.owner_before(allocation->backing) && !allocation->backing.owner_before(tail),
           "retained slice recovers the full physical allocation after unmap and ID reuse");
     check(!xbox::gpuAllocation({tail, tail.get() + 1}) &&
               !xbox::gpuAllocation({tail, reinterpret_cast<uint8_t*>(origin - 1)}) &&
