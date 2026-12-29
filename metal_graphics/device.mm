@@ -6603,23 +6603,48 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return true;
         }
         struct Pass {
-            MTLRenderPassDescriptor* desc = [MTLRenderPassDescriptor renderPassDescriptor];
+            // Resolve the live views for every draw, but materialize Metal's
+            // descriptor only when a serial or parallel pass actually opens.
+            std::array<id<MTLTexture>, 8> colors{};
+            id<MTLTexture> depth = nil;
             RenderVariant key;
-            NSUInteger width = NSUIntegerMax, height = NSUIntegerMax;
-            void add(MTLRenderPassAttachmentDescriptor* slot, const Attachment& target,
-                     id<MTLTexture> tex) {
-                if (!tex || !target.count ||
-                    (desc.renderTargetArrayLength > 1 &&
-                     desc.renderTargetArrayLength != target.count)) {
+            NSUInteger width = NSUIntegerMax, height = NSUIntegerMax, layers = 1;
+            void add(const Attachment& target, id<MTLTexture> tex) {
+                if (!tex || !target.count || (layers > 1 && layers != target.count)) {
                     throw shader::Error("invalid raster target");
                 }
-                slot.texture = tex;
-                desc.renderTargetArrayLength = target.count;
-                slot.loadAction = MTLLoadActionLoad;
-                slot.storeAction = MTLStoreActionStore;
+                layers = target.count;
                 width = std::min(width, tex.width);
                 height = std::min(height, tex.height);
                 key.samples = tex.sampleCount;
+            }
+            bool operator==(const Pass&) const = default;
+            MTLRenderPassDescriptor* descriptor() const {
+                auto* desc = [MTLRenderPassDescriptor renderPassDescriptor];
+                desc.renderTargetArrayLength = layers;
+                auto attach = [](MTLRenderPassAttachmentDescriptor* slot, id<MTLTexture> tex) {
+                    slot.texture = tex;
+                    slot.loadAction = MTLLoadActionLoad;
+                    slot.storeAction = MTLStoreActionStore;
+                };
+                bool attached = false;
+                for (unsigned i = 0; i < colors.size(); ++i) {
+                    if (colors[i]) {
+                        attach(desc.colorAttachments[i], colors[i]);
+                        attached = true;
+                    }
+                }
+                if (depth) {
+                    attach(desc.depthAttachment, depth);
+                    if (key.stencil != MTLPixelFormatInvalid) {
+                        attach(desc.stencilAttachment, depth);
+                    }
+                } else if (!attached) {
+                    desc.renderTargetWidth = width;
+                    desc.renderTargetHeight = height;
+                    desc.defaultRasterSampleCount = key.samples;
+                }
+                return desc;
             }
             // parallel_submit.rs::prepare_render_pass_desc: the light masks are
             // UAVs. With no attachments the viewport defines the raster extent.
@@ -6637,12 +6662,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
                 width = NSUInteger(std::ceil(std::min(v[0] + v[2], 16384.f)));
                 height = NSUInteger(std::ceil(std::min(v[1] + v[3], 16384.f)));
-                desc.renderTargetWidth = width;
-                desc.renderTargetHeight = height;
                 // gfx.rs::targetless_samples approximates conservative coverage
                 // with four sample positions. The pass and PSO must agree.
                 key.samples = [metal supportsTextureSampleCount:4] ? 4 : 1;
-                desc.defaultRasterSampleCount = key.samples;
                 return true;
             }
         };
@@ -6656,17 +6678,18 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
                 auto tex = device.target(a);
                 usePrimary(a.resource->data(), true);
-                p.add(p.desc.colorAttachments[i], a, tex);
+                p.add(a, tex);
+                p.colors[i] = tex;
                 p.key.colors[i] = tex.pixelFormat;
             }
             auto& depth = b.raster->depth;
             if (depth.resource) {
                 auto tex = device.target(depth);
                 usePrimary(depth.resource->data(), true);
-                p.add(p.desc.depthAttachment, depth, tex);
+                p.add(depth, tex);
+                p.depth = tex;
                 p.key.depth = tex.pixelFormat;
                 if (tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
-                    p.add(p.desc.stencilAttachment, depth, tex);
                     p.key.stencil = tex.pixelFormat;
                 }
             }
@@ -8204,7 +8227,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                                        [](const auto& a) { return bool(a.resource); });
         }
         // Reject a change of attachment before capturing a new batch. This
-        // only inspects the recording; sameTargets still checks the Metal views.
+        // only inspects the recording; pass equality checks the Metal views.
         static bool sameAttachments(const Bindings& a, const Bindings& b) {
             auto same = [](const Attachment& x, const Attachment& y) {
                 return x.resource == y.resource && x.format == y.format && x.level == y.level &&
@@ -8232,21 +8255,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                    !device.tracePasses_ && !device.backend_.tracesFills() &&
                    !device.backend_.reportsPasses();
         }
-        static bool sameTargets(const Pass& a, const Pass& b) {
-            if (a.desc.renderTargetArrayLength != b.desc.renderTargetArrayLength ||
-                a.key != b.key ||
-                a.desc.depthAttachment.texture != b.desc.depthAttachment.texture ||
-                a.desc.stencilAttachment.texture != b.desc.stencilAttachment.texture) {
-                return false;
-            }
-            for (unsigned i = 0; i < 8; ++i) {
-                if (a.key.colors[i] != MTLPixelFormatInvalid &&
-                    a.desc.colorAttachments[i].texture != b.desc.colorAttachments[i].texture) {
-                    return false;
-                }
-            }
-            return true;
-        }
         static bool noFeedback(const Pass& pass, const auto& textures, const auto& geometry,
                                const HeapMirror* heap, const HeapMirror* pixel) {
             auto safe = [&](id<MTLTexture> view) {
@@ -8262,14 +8270,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                        !(heap && [heap->textures.retained containsObject:root]) &&
                        !(pixel && [pixel->textures.retained containsObject:root]);
             };
-            for (unsigned i = 0; i < 8; ++i) {
-                if (pass.key.colors[i] != MTLPixelFormatInvalid &&
-                    !safe(pass.desc.colorAttachments[i].texture)) {
-                    return false;
-                }
-            }
-            return safe(pass.desc.depthAttachment.texture) &&
-                   safe(pass.desc.stencilAttachment.texture);
+            return std::ranges::all_of(pass.colors, safe) && safe(pass.depth);
         }
         void queueMesh(const ShaderWork& work, const Pass& pass, CompiledWork pipeline,
                        std::vector<id<MTLTexture>> textures, std::vector<id<MTLTexture>> geometry,
@@ -8437,21 +8438,20 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 parallelMeshes += pending.draws.size();
             }
         }
-        void encodeMeshPass(const MeshPass& pending) {
+        void encodeMeshPass(const MeshPass& pending, MTLRenderPassDescriptor* descriptor) {
             // Keep short runs, direct raster and ordered diagnostic labels serial.
             constexpr size_t minDraws = 24, maxChildren = 4;
             auto count = std::min(maxChildren, pending.draws.size() / minDraws);
             if (pending.mesh() && count > 1 && !device.inspectWork_ &&
                 !device.backend_.tracesFills() &&
                 !device.backend_.traceFails(device.frame_.load(), false)) {
-                auto parent =
-                    [command parallelRenderCommandEncoderWithDescriptor:pending.pass->desc];
+                auto parent = [command parallelRenderCommandEncoderWithDescriptor:descriptor];
                 if (parent) {
                     std::array<MeshChild, maxChildren> children;
                     return replayChildren(parent, pending, std::span(children).first(count));
                 }
             }
-            auto draw = [command renderCommandEncoderWithDescriptor:pending.pass->desc];
+            auto draw = [command renderCommandEncoderWithDescriptor:descriptor];
             if (!draw) {
                 throw shader::Error("mesh render encoder");
             }
@@ -8481,9 +8481,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 endCompute();
             }
             order.barrier();
-            encodeMeshPass(pending);
+            auto* descriptor = pending.pass->descriptor();
+            encodeMeshPass(pending, descriptor);
             if (graph) {
-                graph->rendered(command, order, pending.pass->desc, pending.draws.size());
+                graph->rendered(command, order, descriptor, pending.draws.size());
             }
             if (pending.mesh()) {
                 batchedMeshes += pending.draws.size();
@@ -8520,7 +8521,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             // Flush preceding draws before preparing views for a writer or
             // different Metal target, even if its bindings later fail.
             bool safe = readOnly(render.stage(false)) && readOnly(render.stage(true));
-            if (meshes.pass && (!safe || !sameTargets(*meshes.pass, pass))) {
+            if (meshes.pass && (!safe || *meshes.pass != pass)) {
                 finishMeshes();
             }
             return safe;
@@ -8535,7 +8536,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return;
             }
             if (graph) {
-                graph->targets(p.desc);
+                graph->targets(p.colors, p.depth);
             }
             endBlit();
             auto prepared = compiled(work, p.key);
@@ -8570,7 +8571,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             finishMeshes();
             auto batch = records(work);
             order.barrier();
-            auto draw = [command renderCommandEncoderWithDescriptor:p.desc];
+            auto* descriptor = p.descriptor();
+            auto draw = [command renderCommandEncoderWithDescriptor:descriptor];
             if (!draw) {
                 throw shader::Error("failed to create encoder");
             }
@@ -8608,7 +8610,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 issueDraw(draw, work, batch, render, p.key);
             }
             if (graph) {
-                graph->rendered(command, order, p.desc);
+                graph->rendered(command, order, descriptor);
             }
             finishByteOr();
             ++drawCount;

@@ -839,12 +839,11 @@ class GuestRecording {
             Copies copies{work, &order};
             snapshot(*current, copies, tex, action.flags ? 8 : 0);
         }
-        void targets(MTLRenderPassDescriptor* desc) noexcept {
+        void targets(const std::array<id<MTLTexture>, 8>& colors, id<MTLTexture> depth) noexcept {
             observe([&](Pass& pass) {
                 for (auto& a : pass.uses) {
                     if (a.target >= 0) {
-                        auto texture = a.target == 8 ? desc.depthAttachment.texture
-                                                     : desc.colorAttachments[a.target].texture;
+                        auto texture = a.target == 8 ? depth : colors[a.target];
                         a.texture(owner, texture);
                     }
                 }
