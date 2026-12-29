@@ -5611,8 +5611,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         std::vector<MetalBackend::Buffer> allocations;
     };
     struct MappingSnapshot {
-        uint64_t generation;
-        MappingList ranges;
+        std::shared_ptr<const Host::GpuAddressMap> map;
+        const MappingList& ranges;
         mutable std::weak_ptr<const AddressSpace> active;
         // A descriptor names a guest VA, but Metal registers a physical allocation.
         // Build this union once per mapping version, independent of which alias or
@@ -5677,8 +5677,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // A guest span can cover thousands of non-adjacent physical pages.
         // Precompute the next hole once per mapping generation, not per root.
         std::vector<uint64_t> limits;
-        MappingSnapshot(uint64_t revision, MappingList list)
-            : generation(revision), ranges(std::move(list)), limits(ranges.size()) {
+        explicit MappingSnapshot(std::shared_ptr<const Host::GpuAddressMap> snapshot)
+            : map(std::move(snapshot)), ranges(map->ranges), limits(ranges.size()) {
             for (size_t i = ranges.size(); i-- > 0;) {
                 auto end = ranges[i].address + ranges[i].size;
                 limits[i] =
@@ -5860,7 +5860,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto pieces = gather();
             if (traceSpans && joinedMisses <= 4096) {
                 std::fprintf(stderr, "Metal span: gen=%llu start=%llx bytes=%zu pieces=%zu\n",
-                             generation, start, size, pieces.size());
+                             map->generation, start, size, pieces.size());
             }
             if (pieces.empty()) {
                 return {};
@@ -5881,12 +5881,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (trace && (joinedHits || joinedMisses)) {
                 std::fprintf(stderr,
                              "Metal stitched: generation=%llu bytes=%llu hits=%llu misses=%llu\n",
-                             generation, joinedBytes, joinedHits, joinedMisses);
+                             map->generation, joinedBytes, joinedHits, joinedMisses);
             }
             if (trace && (hits || misses)) {
                 std::fprintf(stderr,
                              "Metal mappings: generation=%llu bytes=%llu hits=%llu misses=%llu\n",
-                             generation, bytes, hits, misses);
+                             map->generation, bytes, hits, misses);
             }
         }
     };
@@ -5921,9 +5921,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         std::shared_ptr<const MappingSnapshot> retired;
         std::shared_ptr<const AddressSpace> oldSpace;
         std::scoped_lock guard(mappingLock_);
-        auto generation = host_.gpuMappingGeneration();
-        if (!mappings_ || mappings_->generation != generation) {
-            auto updated = std::make_shared<MappingSnapshot>(generation, host_.gpuMappings());
+        if (!mappings_ || mappings_->map->generation != host_.gpuMappingGeneration()) {
+            auto updated = std::make_shared<MappingSnapshot>(host_.gpuMappings());
             updated->planPools();
             if (mappings_) {
                 updated->takeRegistrations(*mappings_);
@@ -6896,7 +6895,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 run = poolMaps->find(at);
             }
             if (run && bytes <= run->size - (at - run->address) &&
-                poolMaps->generation == device.host_.gpuMappingGeneration()) {
+                poolMaps->map->generation == device.host_.gpuMappingGeneration()) {
                 return run;
             }
             return nullptr;
@@ -6906,7 +6905,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (auto* run = descriptorMapping(at, sizeof(T))) {
                 std::memcpy(&record, run->backing.get() + (at - run->address), sizeof(T));
                 std::atomic_thread_fence(std::memory_order_acquire);
-                if (poolMaps->generation == device.host_.gpuMappingGeneration()) {
+                if (poolMaps->map->generation == device.host_.gpuMappingGeneration()) {
                     ++heapTimes.live;
                     return true;
                 }
@@ -10296,21 +10295,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                        desc.height != 256 || desc.format != 41 || info.levels != 1 ||
                        info.planes[0].levels[0].swizzle != 27 || !(address % 65536);
             }
-            static std::shared_ptr<uint8_t> mapping(std::span<const Host::GpuMapping> mappings,
-                                                    uint64_t at, size_t size) {
-                auto entry = std::ranges::upper_bound(mappings, at, {}, &Host::GpuMapping::address);
-                if (entry == mappings.begin()) {
-                    return {};
-                }
-                const auto& range = *std::prev(entry);
-                auto offset = at - range.address;
-                if (offset >= range.size || size > range.size - offset) {
-                    return {};
-                }
-                return {range.backing, range.backing.get() + offset};
-            }
-            bool current(std::span<const Host::GpuMapping> mappings) const {
-                auto now = mapping(mappings, address, layout.size);
+            bool current(Host& host) const {
+                auto now = host.gpuBacking(address, layout.size);
                 return now.get() == bytes.get() && !now.owner_before(bytes) &&
                        !bytes.owner_before(now);
             }
@@ -10368,9 +10354,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             // A remap cannot turn a reference into an unsafe guest pointer:
             // bytes aliases the retained physical allocation, never the VA.
-            void write(Host& host, std::span<const Host::GpuMapping> mappings) const {
+            void write(Host& host) const {
                 auto obj = owner.lock();
-                if (!obj || !current(mappings)) {
+                if (!obj || !current(host)) {
                     return;
                 }
                 auto& data = obj->data();
@@ -10386,7 +10372,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     return;
                 }
                 auto hash = textureHash(tiled);
-                if (hash == before || !current(host.gpuMappings()) || textureHash(live) != before) {
+                if (hash == before || !current(host) || textureHash(live) != before) {
                     return;
                 }
                 std::memcpy(live.data(), tiled.data(), tiled.size());
@@ -10401,7 +10387,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (textureWrites.empty()) {
                 return targets;
             }
-            auto mappings = device.host_.gpuMappings();
+            // The destination is the command's backing. A new VM snapshot
+            // taken here could name a different allocation at the same VA.
             auto seriesX = device.host_.runtime().console() == GameRuntime::Console::seriesX;
             for (auto& [key, weak] : textureWrites) {
                 auto obj = weak.lock();
@@ -10416,7 +10403,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     !BackTarget::accepts(data.resource, data.address, layout)) {
                     continue;
                 }
-                if (auto bytes = BackTarget::mapping(mappings, data.address, layout.size)) {
+                if (auto bytes = poolMaps->linearBacking(data.address, layout.size)) {
                     targets.push_back({weak, data.texture, bytes, data.address, ++data.backRevision,
                                        layout, seriesX});
                 }
@@ -10441,11 +10428,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     for (auto& view : writes) {
                         noteTextureWrite(view.address, view.size);
                     }
-                    if (!back.empty()) {
-                        auto mappings = host->gpuMappings();
-                        for (const auto& target : back) {
-                            target.write(*host, mappings);
-                        }
+                    for (const auto& target : back) {
+                        target.write(*host);
                     }
                 }
             };
@@ -11315,14 +11299,14 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     if (plan.bases[i]) {
                         continue;
                     }
-                } else if (plan.generation == poolMaps->generation ||
+                } else if (plan.generation == poolMaps->map->generation ||
                            poolMaps->matches(region.backing.data(), region.base, region.bytes)) {
                     continue;
                 }
                 region.invalid = true;
                 lostRegion = true;
             }
-            plan.generation = poolMaps->generation;
+            plan.generation = poolMaps->map->generation;
             if (!lostRegion) {
                 return;
             }
@@ -13944,7 +13928,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         for (size_t i = 0; i < root.args.size(); ++i) {
             const auto& arg = root.args[i];
-            auto word = describeArgument(arg, maps, compute, 256);
+            auto word = describeArgument(arg, maps->ranges, compute, 256);
             if (!word.empty()) {
                 std::format_to(std::back_inserter(log), "\n slot={} address={:#x} {}", i,
                                arg.address, word);
@@ -14406,7 +14390,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         auto maps = host_.gpuMappings();
         unsigned slot = 0;
         for (auto& arg : work.bindings.stage->args) {
-            auto text = describeArgument(arg, maps, true, 384);
+            auto text = describeArgument(arg, maps->ranges, true, 384);
             if (!text.empty()) {
                 std::format_to(std::back_inserter(note), " s{}={}", slot, text);
             }

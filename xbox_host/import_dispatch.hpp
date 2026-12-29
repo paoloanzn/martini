@@ -188,7 +188,11 @@ class Host {
     };
     std::optional<GpuMapping> gpuMappingAt(uint64_t address) const;
     uint64_t gpuMappingGeneration() const;
-    std::vector<GpuMapping> gpuMappings() const;
+    struct GpuAddressMap {
+        uint64_t generation;
+        std::vector<GpuMapping> ranges;
+    };
+    std::shared_ptr<const GpuAddressMap> gpuMappings() const;
     std::shared_ptr<uint8_t> gpuBacking(uint64_t address, size_t bytes) const;
     std::shared_ptr<uint8_t> pageWindow(const uint64_t* pages, size_t offset, size_t length);
     bool writePhysical(const uint64_t* pages, size_t offset, Bytes data);
