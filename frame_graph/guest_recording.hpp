@@ -455,7 +455,7 @@ class GuestRecording {
             static constexpr const char* names[] = {"draw", "indexed", "dispatch", "mesh"};
             pass.label = names[work.kind];
             auto& fields = pass.pipeline;
-            auto& bindings = work.bindings;
+            auto& bindings = *work.bindings.raster;
             auto& records = work.records;
             fields.number("indirect", bool(records.args));
             if (records.args) {

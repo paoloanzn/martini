@@ -961,7 +961,7 @@ struct BufferView {
     uint64_t address = 0;
     uint32_t size = 0, layout = 0;
 };
-struct Bindings {
+struct RasterBindings {
     uint32_t rate = 0, depthOrder = 0;
     std::array<uint32_t, 2> combiners{};
     std::array<float, 2> bounds{0, 1};
@@ -972,11 +972,49 @@ struct Bindings {
     BufferView index;
     std::array<BufferView, 32> vertex;
 
-    std::array<std::shared_ptr<GraphicsObject>, 2> heaps;
-    StageArguments stages[2];
     std::array<Attachment, 8> colors{};
     Attachment depth;
     uint64_t sampleMask = UINT64_MAX;
+};
+using RootWords = std::array<uint32_t, 128>;
+struct Bindings {
+    std::shared_ptr<const RasterBindings> raster;
+    std::array<std::shared_ptr<GraphicsObject>, 2> heaps;
+    std::shared_ptr<const StageArguments> stage;
+    std::shared_ptr<const RootWords> inlineRoot;
+};
+// List setters and issue share the list lock. A setter detaches only the
+// portion already referenced by a draw. Captured state owns its resources;
+// guest descriptors and the memory behind root addresses are still read late.
+struct ListBindings {
+    std::array<std::shared_ptr<GraphicsObject>, 2> heaps;
+    RasterBindings& raster() {
+        return edit(raster_);
+    }
+    StageArguments& stage(bool compute) {
+        return edit(stages_[compute]);
+    }
+    Bindings capture(bool compute, const ListBytes& commands) {
+        // Unlike the setters, writes to these guest registers bypass the host.
+        const auto& words = compute ? commands.compute : commands.graphics;
+        auto& root = words_[compute];
+        if (!root || std::memcmp(root->data(), words, sizeof(RootWords))) {
+            root = std::make_shared<const RootWords>(std::to_array(words));
+        }
+        return {raster_, heaps, stages_[compute], root};
+    }
+
+  private:
+    template <class T> static T& edit(std::shared_ptr<T>& state) {
+        if (state.use_count() != 1) {
+            state = std::make_shared<T>(*state);
+        }
+        return *state;
+    }
+    std::shared_ptr<RasterBindings> raster_ = std::make_shared<RasterBindings>();
+    std::array<std::shared_ptr<StageArguments>, 2> stages_{std::make_shared<StageArguments>(),
+                                                           std::make_shared<StageArguments>()};
+    std::array<std::shared_ptr<const RootWords>, 2> words_{};
 };
 struct IndirectRecords {
     std::shared_ptr<GraphicsObject> args, counter;
@@ -988,7 +1026,6 @@ struct ShaderWork {
     std::array<uint32_t, 5> args;
     std::shared_ptr<GraphicsObject> pipeline;
     Bindings bindings;
-    std::array<uint32_t, 128> inlineRoot;
     IndirectRecords records;
 };
 // signature.rs::command. Flags after a plain dispatch are padding. For
@@ -1097,7 +1134,7 @@ using ClosedList = std::shared_ptr<const Recording>;
 struct ListRecord : Record {
 
     ListBytes commands{};
-    Bindings bindings;
+    ListBindings bindings;
     Recording operations;
     ClosedList submitted;
     const Recording& commandsToSave() const {
@@ -1932,7 +1969,7 @@ class GraphicsDevice {
         auto obj = p.device->keep(root);
         auto order = orderedList(p, RecordPath::binding);
         std::scoped_lock lock(p.lock);
-        auto& stage = static_cast<ListRecord*>(list)->bindings.stages[Compute];
+        auto& stage = static_cast<ListRecord*>(list)->bindings.stage(Compute);
         if (root && (!obj || obj->methods != p.device->roots_.data())) {
             p.invalidCommands = true;
             return;
@@ -1947,7 +1984,7 @@ class GraphicsDevice {
         auto& p = list->data();
         auto order = orderedList(p, RecordPath::binding);
         std::scoped_lock lock(p.lock);
-        auto& args = static_cast<ListRecord*>(list)->bindings.stages[Compute].args;
+        auto& args = static_cast<ListRecord*>(list)->bindings.stage(Compute).args;
         if (slot >= 128) {
             p.invalidCommands = true;
             return;
@@ -1963,7 +2000,7 @@ class GraphicsDevice {
         auto& p = list->data();
         auto order = orderedList(p, RecordPath::binding);
         std::scoped_lock lock(p.lock);
-        auto& args = static_cast<ListRecord*>(list)->bindings.stages[Compute].args;
+        auto& args = static_cast<ListRecord*>(list)->bindings.stage(Compute).args;
         if (slot >= 128 || count > 128 || offset > 128 - count || (count && !values)) {
             p.invalidCommands = true;
             return;
@@ -2230,9 +2267,9 @@ class GraphicsDevice {
         auto dsv = target(list, depth ? *depth : 0, true);
         auto& p = recording(list);
         std::scoped_lock lock(p.lock);
-        p.bindings.colors = std::move(colors);
+        p.bindings.raster().colors = std::move(colors);
         static const bool noDepth = std::getenv("BAREMETAL_DEBUG_NO_DEPTH_ATTACH") != nullptr;
-        p.bindings.depth = noDepth ? decltype(dsv){} : std::move(dsv);
+        p.bindings.raster().depth = noDepth ? decltype(dsv){} : std::move(dsv);
     }
     static void clear(Object* list, ClearTarget action, uint32_t count, const TargetRect* rects) {
         if (!action.view.resource || count > 65536 || (count && !rects)) {
@@ -2398,26 +2435,26 @@ class GraphicsDevice {
     static void topology(Object* list, uint32_t kind) {
         auto& p = recording(list);
         std::scoped_lock lock(p.lock);
-        p.bindings.topology = kind;
+        p.bindings.raster().topology = kind;
     }
     static void stencil(Object* list, uint32_t ref) {
         auto& p = recording(list);
         std::scoped_lock lock(p.lock);
-        p.bindings.stencil = ref;
+        p.bindings.raster().stencil = ref;
     }
     static void blend(Object* list, const float* factor) {
         auto& p = recording(list);
         std::scoped_lock lock(p.lock);
         if (factor) {
-            std::copy_n(factor, 4, p.bindings.factor.begin());
+            std::copy_n(factor, 4, p.bindings.raster().factor.begin());
         } else {
-            p.bindings.factor.fill(1);
+            p.bindings.raster().factor.fill(1);
         }
     }
     static void indexBuffer(Object* list, const BufferView* buffer) {
         auto& p = recording(list);
         std::scoped_lock lock(p.lock);
-        p.bindings.index = buffer ? *buffer : BufferView{};
+        p.bindings.raster().index = buffer ? *buffer : BufferView{};
     }
     static void vertexBuffers(Object* list, uint32_t start, uint32_t count,
                               const BufferView* buffers) {
@@ -2427,7 +2464,7 @@ class GraphicsDevice {
         auto& p = recording(list);
         std::scoped_lock lock(p.lock);
         if (count) {
-            std::copy_n(buffers, count, p.bindings.vertex.begin() + start);
+            std::copy_n(buffers, count, p.bindings.raster().vertex.begin() + start);
         }
     }
     template <typename T> static void regions(Object* list, uint32_t count, const T* values) {
@@ -2441,9 +2478,9 @@ class GraphicsDevice {
             range.assign(values, values + count);
         }
         if constexpr (std::is_same_v<T, Viewport>) {
-            p.bindings.viewports = std::move(range);
+            p.bindings.raster().viewports = std::move(range);
         } else {
-            p.bindings.scissors = std::move(range);
+            p.bindings.raster().scissors = std::move(range);
         }
     }
     void rasterMethods(std::span<uint64_t> slots) {
@@ -2596,9 +2633,8 @@ class GraphicsDevice {
             p.invalidCommands = true;
             return;
         }
-        ShaderWork work{kind, args, p.pipeline, p.bindings, {}, std::move(records)};
-        auto* base = program.compute ? p.commands.compute : p.commands.graphics;
-        std::copy_n(base, work.inlineRoot.size(), work.inlineRoot.begin());
+        ShaderWork work{kind, args, p.pipeline, p.bindings.capture(program.compute, p.commands),
+                        std::move(records)};
         static const bool counts = std::getenv("BAREMETAL_TRACE_MESH_COUNTS") != nullptr;
         if (counts && kind == ShaderWork::mesh) {
             static MeshCounts tally;
@@ -2694,8 +2730,8 @@ class GraphicsDevice {
             "iwi>v", +[](Object* l, uint32_t rate, uint64_t combiners) {
                 auto& p = recording(l);
                 std::scoped_lock lock(p.lock);
-                p.bindings.rate = rate;
-                if (combiners && !readGuest(combiners, p.bindings.combiners)) {
+                p.bindings.raster().rate = rate;
+                if (combiners && !readGuest(combiners, p.bindings.raster().combiners)) {
                     p.invalidCommands = true;
                 }
             });
@@ -2703,13 +2739,13 @@ class GraphicsDevice {
             "iff>v", +[](Object* l, float low, float high) {
                 auto& p = recording(l);
                 std::scoped_lock lock(p.lock);
-                p.bindings.bounds = {low, high};
+                p.bindings.raster().bounds = {low, high};
             });
         slots[73 + offset] = host_.method(
             "iw>v", +[](Object* l, uint32_t order) {
                 auto& p = recording(l);
                 std::scoped_lock lock(p.lock);
-                p.bindings.depthOrder = order;
+                p.bindings.raster().depthOrder = order;
             });
     }
     static void copyMemory(Object* list, uint64_t dest, uint64_t src, uint64_t count, uint32_t) {
@@ -2784,7 +2820,7 @@ class GraphicsDevice {
                 "ii>v", +[](Object* list, uint64_t mask) {
                     auto& p = recording(list);
                     std::scoped_lock lock(p.lock);
-                    p.bindings.sampleMask = mask;
+                    p.bindings.raster().sampleMask = mask;
                 });
             slots[146] = host_.method("iwi>v", enhancedBarrier);
             slots[148] = host_.method("iii>i", allocateUpload);
@@ -6258,15 +6294,16 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         void twinTables(const Bindings& bindings, const shader::MetalProgram& program,
                         const shader::MetalProgram* pixel) {
             CpuProfile::Scope timed(profile, CpuProfile::images);
-            boundDepth =
-                pixel && bindings.depth.resource ? &bindings.depth.resource->data() : nullptr;
+            boundDepth = pixel && bindings.raster->depth.resource
+                             ? &bindings.raster->depth.resource->data()
+                             : nullptr;
             auto* heap = bindings.heaps[0].get();
             if (!heap) {
                 return;
             }
             auto& cache = twinHeaps[heap];
             auto& h = heap->data();
-            auto& args = bindings.stages[!pixel].args;
+            auto& args = bindings.stage->args;
             std::vector<TwinRange> ranges;
             for (unsigned slot = 0; slot < args.size(); ++slot) {
                 auto offset = args[slot].address - h.address;
@@ -6567,10 +6604,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 if (work.kind == ShaderWork::mesh || settings.colorCount || settings.depthFormat) {
                     throw shader::Error("raster without targets");
                 }
-                if (work.bindings.viewports.empty()) {
+                if (work.bindings.raster->viewports.empty()) {
                     return false;
                 }
-                auto& v = work.bindings.viewports.front();
+                auto& v = work.bindings.raster->viewports.front();
                 if (!(v[0] >= 0 && v[1] >= 0 && v[2] > 0 && v[3] > 0)) {
                     return false;
                 }
@@ -6587,9 +6624,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         };
         bool targets(const ShaderWork& work, Pass& p) {
             auto& b = work.bindings;
-            p.key.rectangle = b.topology == 17;
+            p.key.rectangle = b.raster->topology == 17;
             for (unsigned i = 0; i < 8; i++) {
-                auto& a = b.colors[i];
+                auto& a = b.raster->colors[i];
                 if (!a.resource) {
                     continue;
                 }
@@ -6598,7 +6635,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 p.add(p.desc.colorAttachments[i], a, tex);
                 p.key.colors[i] = tex.pixelFormat;
             }
-            auto& depth = b.depth;
+            auto& depth = b.raster->depth;
             if (depth.resource) {
                 auto tex = device.target(depth);
                 usePrimary(depth.resource->data(), true);
@@ -6627,16 +6664,16 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
         };
         static std::optional<RasterState> rasterState(const Bindings& b, const Pass& p) {
-            if (b.viewports.size() != 1 || b.scissors.size() > 1) {
+            if (b.raster->viewports.size() != 1 || b.raster->scissors.size() > 1) {
                 throw shader::Error("viewport count");
             }
             RasterState state{};
-            auto& v = b.viewports[0];
+            auto& v = b.raster->viewports[0];
             state.viewport = {v[0], v[1], v[2], v[3], v[4], v[5]};
             // An earlier draw of the same pass may have left a smaller one.
             state.scissor = {0, 0, p.width, p.height};
-            if (!b.scissors.empty()) {
-                auto r = b.scissors[0];
+            if (!b.raster->scissors.empty()) {
+                auto r = b.raster->scissors[0];
                 auto x = std::max(0, r.left), y = std::max(0, r.top);
                 auto endX = std::min(int(p.width), r.right),
                      endY = std::min(int(p.height), r.bottom);
@@ -6646,8 +6683,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 state.scissor = {NSUInteger(x), NSUInteger(y), NSUInteger(endX - x),
                                  NSUInteger(endY - y)};
             }
-            std::copy_n(b.factor.begin(), 4, state.factor.begin());
-            state.stencil = b.stencil;
+            std::copy_n(b.raster->factor.begin(), 4, state.factor.begin());
+            state.stencil = b.raster->stencil;
             return state;
         }
         struct ResolvedBuffer : BufferView {
@@ -6715,26 +6752,23 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return 0;
         }
-        uint32_t descriptorValue(const Bindings& bindings, bool compute,
-                                 const shader::MetalProgram& program,
+        uint32_t descriptorValue(const Bindings& bindings, const shader::MetalProgram& program,
                                  const shader::DescriptorPath& expression,
                                  Prefetch* prefetch = nullptr) {
             uint32_t initial = prefetch ? prefetch->counter : 0;
             if (!prefetch && expression.user < 128) {
-                initial = inlineValues(bindings, compute, program)[expression.user];
+                initial = inlineValues(bindings, program)[expression.user];
             }
             auto readWord = [&](unsigned source, unsigned at) {
                 auto& input = program.buffers.at(source);
-                auto view = resolveBuffer(bindings, compute, program, input);
+                auto view = resolveBuffer(bindings, program, input);
                 return indexWord(view, input, source, at, prefetch);
             };
             return expression.evaluate(initial, readWord);
         }
-        uint32_t descriptorOffset(const Bindings& bindings, bool compute,
-                                  const shader::MetalProgram& program, const auto& index,
-                                  Prefetch* prefetch = nullptr) {
-            return index.offset +
-                   descriptorValue(bindings, compute, program, index.index, prefetch);
+        uint32_t descriptorOffset(const Bindings& bindings, const shader::MetalProgram& program,
+                                  const auto& index, Prefetch* prefetch = nullptr) {
+            return index.offset + descriptorValue(bindings, program, index.index, prefetch);
         }
         static uint64_t heapEntry(const Bindings& b, bool sampler, uint32_t offset) {
             if (!b.heaps[sampler]) {
@@ -6749,13 +6783,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return heap.address + offset;
         }
-        uint64_t bindingAddress(const Bindings& bindings, bool compute,
-                                const shader::MetalProgram& program,
+        uint64_t bindingAddress(const Bindings& bindings, const shader::MetalProgram& program,
                                 const shader::BufferBinding& binding) {
-            auto& root = bindings.stages[compute];
+            auto& root = *bindings.stage;
             if (binding.heap) {
-                return heapEntry(bindings, false,
-                                 descriptorOffset(bindings, compute, program, binding));
+                return heapEntry(bindings, false, descriptorOffset(bindings, program, binding));
             }
             if (binding.direct || binding.slot >= root.args.size()) {
                 throw shader::Error("missing descriptor table");
@@ -6881,13 +6913,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return {address, uint32_t(size), 0, constant ? 0x2403cu : 0u};
         }
-        ResolvedBuffer resolveBuffer(const Bindings& bindings, bool compute,
-                                     const shader::MetalProgram& program,
+        ResolvedBuffer resolveBuffer(const Bindings& bindings, const shader::MetalProgram& program,
                                      const shader::BufferBinding& binding) {
             if (binding.direct) {
-                return directBuffer(bindings.stages[compute], binding.slot);
+                return directBuffer(*bindings.stage, binding.slot);
             }
-            auto at = bindingAddress(bindings, compute, program, binding);
+            auto at = bindingAddress(bindings, program, binding);
             // Decode inline bytes and heap tags from one snapshot. A 12-byte
             // heap tag can still be valid at the very end of a mapping.
             DescriptorViews::Words words{};
@@ -6953,12 +6984,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         ResolvedBuffer resolve(const Bindings& b, const shader::MetalProgram& program,
                                const shader::BufferBinding& binding) {
             if (binding.vertex) {
-                if (binding.offset % 16 || binding.offset / 16 >= b.vertex.size()) {
+                if (binding.offset % 16 || binding.offset / 16 >= b.raster->vertex.size()) {
                     throw shader::Error("invalid vertex slot");
                 }
-                return b.vertex[binding.offset / 16];
+                return b.raster->vertex[binding.offset / 16];
             }
-            return resolveBuffer(b, false, program, binding);
+            return resolveBuffer(b, program, binding);
         }
         using AliasKey = UploadKey;
         std::map<AliasKey, id<MTLBuffer>> aliases{};
@@ -7279,7 +7310,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return slice;
         }
-        using InlineValues = std::array<uint32_t, 128>;
         static uint32_t tableBytes(const Bindings& bindings, const Argument& arg) {
             for (const auto& heap : bindings.heaps) {
                 if (!arg.table || !heap) {
@@ -7314,9 +7344,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::copy_n(arg.values.begin(), std::min(words.size(), arg.values.size()),
                         words.begin());
         }
-        static InlineValues rawRoots(const shader::MetalProgram& program,
-                                     const InlineValues& root) {
-            InlineValues words{};
+        static RootWords rawRoots(const shader::MetalProgram& program, const RootWords& root) {
+            RootWords words{};
             for (unsigned n : program.memoryInputs) {
                 if (n + 1 >= words.size()) {
                     throw shader::Error("invalid memory input pair");
@@ -7336,11 +7365,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return root.words;
             }
         }
-        static InlineValues inlineValues(const Bindings& bindings, bool compute,
-                                         const shader::MetalProgram& program,
-                                         const InlineValues* root = nullptr) {
-            InlineValues words = root ? rawRoots(program, *root) : InlineValues{};
-            const auto& args = bindings.stages[compute].args;
+        static RootWords inlineValues(const Bindings& bindings, const shader::MetalProgram& program,
+                                      const RootWords* root = nullptr) {
+            RootWords words = root ? rawRoots(program, *root) : RootWords{};
+            const auto& args = bindings.stage->args;
             for (auto& c : program.constants) {
                 auto count = registerCount(c);
                 if (c.user >= words.size() || count > words.size() - c.user) {
@@ -7440,7 +7468,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!program.needsRoots()) {
                 return;
             }
-            auto values = inlineValues(work.bindings, false, program, &work.inlineRoot);
+            auto values = inlineValues(work.bindings, program, work.bindings.inlineRoot.get());
             if (program.frameSeconds) {
                 values[127] = shaderFrameStep();
             }
@@ -7470,10 +7498,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         static ResolvedBuffer attributeBuffer(const Bindings& b,
                                               const GraphicsSettings::Input& attr) {
-            if (attr.slot >= b.vertex.size() || attr.instance > 1) {
+            if (attr.slot >= b.raster->vertex.size() || attr.instance > 1) {
                 throw shader::Error("invalid vertex element slot");
             }
-            auto v = b.vertex[attr.slot];
+            auto v = b.raster->vertex[attr.slot];
             if (attr.offset >= v.size || v.address > UINT64_MAX - attr.offset) {
                 throw shader::Error("invalid vertex element offset");
             }
@@ -7659,8 +7687,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             unsigned flags =
                 unsigned(bool(r.counter)) | (unsigned(work.kind == ShaderWork::mesh) << 1) |
-                (unsigned(work.kind == ShaderWork::draw && work.bindings.topology == 17) << 2);
-            if (work.kind == ShaderWork::indexed && work.bindings.topology == 17) {
+                (unsigned(work.kind == ShaderWork::draw && work.bindings.raster->topology == 17)
+                 << 2);
+            if (work.kind == ShaderWork::indexed && work.bindings.raster->topology == 17) {
                 flags |= 8u;
             }
             return {input,
@@ -7685,12 +7714,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         static MTLPrimitiveType indirectTopology(id<MTLRenderCommandEncoder> enc,
                                                  const ShaderWork& work) {
-            auto topology = work.bindings.topology;
+            auto topology = work.bindings.raster->topology;
             if (work.kind == ShaderWork::mesh) {
                 return MTLPrimitiveTypeTriangle;
             }
             if (topology == 17) {
-                if (work.kind == ShaderWork::indexed && !oneRectangle(work.bindings.index)) {
+                if (work.kind == ShaderWork::indexed &&
+                    !oneRectangle(work.bindings.raster->index)) {
                     traceRectangle(work, true);
                     throw shader::Error("indirect indexed rectangle list");
                 }
@@ -7706,13 +7736,14 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         void drawBatch(id<MTLRenderCommandEncoder> enc, const ShaderWork& work, Batch batch,
                        unsigned lanes) {
             const auto& b = work.bindings;
-            auto kind =
-                b.topology == 17 && work.kind == ShaderWork::indexed ? ShaderWork::draw : work.kind;
+            auto kind = b.raster->topology == 17 && work.kind == ShaderWork::indexed
+                            ? ShaderWork::draw
+                            : work.kind;
             auto type = indirectTopology(enc, work);
             BufferSlice index;
             if (kind == ShaderWork::indexed) {
-                index = indexSpan(b.index);
-                if (b.index.layout != 57 && b.index.layout != 42) {
+                index = indexSpan(b.raster->index);
+                if (b.raster->index.layout != 57 && b.raster->index.layout != 42) {
                     throw shader::Error("indirect index format");
                 }
             }
@@ -7729,8 +7760,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                         indirectBufferOffset:offset];
                 } else {
                     [enc drawIndexedPrimitives:type
-                                     indexType:b.index.layout == 57 ? MTLIndexTypeUInt16
-                                                                    : MTLIndexTypeUInt32
+                                     indexType:b.raster->index.layout == 57 ? MTLIndexTypeUInt16
+                                                                            : MTLIndexTypeUInt32
                                    indexBuffer:index.buffer
                              indexBufferOffset:index.offset
                                 indirectBuffer:batch.args.buffer
@@ -7796,7 +7827,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return;
             }
             auto key = reinterpret_cast<uintptr_t>(work.pipeline.get());
-            auto view = dropped ? work.bindings.index : work.bindings.vertex[0];
+            auto view = dropped ? work.bindings.raster->index : work.bindings.raster->vertex[0];
             uint64_t stride = dropped ? (view.layout == 57 ? 2u : 4u) : view.layout;
             auto offset = stride * work.args[2];
             std::array<uint8_t, 192> bytes{};
@@ -7818,7 +7849,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         static void indexedRectangle(id<MTLRenderCommandEncoder> enc, const ShaderWork& work) {
             auto [count, instances, first, base, start] = work.args;
             if (count < 3 || count > 5 || int64_t(first) + int32_t(base) != 0 ||
-                !oneRectangle(work.bindings.index)) {
+                !oneRectangle(work.bindings.raster->index)) {
                 traceRectangle(work, true);
                 throw shader::Error("indexed rectangle list");
             }
@@ -7833,10 +7864,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         BufferSlice directIndices(const ShaderWork& work) {
             auto& b = work.bindings;
             auto count = work.args[0], first = work.args[2];
-            auto size = b.index.layout == 57 ? 2u : 4u;
-            auto indices = b.index;
+            auto size = b.raster->index.layout == 57 ? 2u : 4u;
+            auto indices = b.raster->index;
             indices.size = mappedPrefix(indices);
-            if ((size == 4 && b.index.layout != 42) ||
+            if ((size == 4 && b.raster->index.layout != 42) ||
                 uint64_t(first) + count > indices.size / size) {
                 throw shader::Error("invalid index range");
             }
@@ -7846,10 +7877,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     const BufferSlice* captured) {
             auto [count, instances, first, base, instance] = work.args;
             const auto& b = work.bindings;
-            if (b.topology == 17 && work.kind == ShaderWork::indexed) {
+            if (b.raster->topology == 17 && work.kind == ShaderWork::indexed) {
                 return indexedRectangle(enc, work);
             }
-            if (b.topology == 17 && work.kind == ShaderWork::draw) {
+            if (b.raster->topology == 17 && work.kind == ShaderWork::draw) {
                 traceRectangle(work, false);
                 if (count % 3) {
                     throw shader::Error("incomplete rectangle");
@@ -7862,10 +7893,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                        baseInstance:base];
                 return;
             }
-            if (!b.topology || b.topology > 5) {
+            if (!b.raster->topology || b.raster->topology > 5) {
                 throw shader::Error("unsupported topology");
             }
-            auto type = MTLPrimitiveType(b.topology - 1);
+            auto type = MTLPrimitiveType(b.raster->topology - 1);
             if (work.kind == ShaderWork::draw) {
                 [enc drawPrimitives:type
                         vertexStart:first
@@ -7875,7 +7906,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return;
             }
             auto index = captured ? *captured : directIndices(work);
-            auto size = b.index.layout == 57 ? 2u : 4u;
+            auto size = b.raster->index.layout == 57 ? 2u : 4u;
             [enc drawIndexedPrimitives:type
                             indexCount:count
                              indexType:size == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32
@@ -7906,11 +7937,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return state;
         }
-        void samplerHeap(const Bindings& b, const shader::MetalProgram& program, bool compute,
-                         const auto& bind) {
+        void samplerHeap(const Bindings& b, const shader::MetalProgram& program, const auto& bind) {
             unsigned slot = 15;
             for (auto& index : program.samplerIndices) {
-                auto offset = descriptorOffset(b, compute, program, index);
+                auto offset = descriptorOffset(b, program, index);
                 auto address = heapEntry(b, true, offset);
                 bool comparison = (program.comparisonSamplers >> slot) & 1u;
                 bind(dynamicSampler(address, comparison, false), slot--);
@@ -7963,7 +7993,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                                    const shader::LoopBinding& loop, uint32_t i,
                                    FragmentTable& table) {
             Prefetch prefetch{i, loop.buffer};
-            auto offset = descriptorOffset(b, false, program, loop.image.origin, &prefetch);
+            auto offset = descriptorOffset(b, program, loop.image.origin, &prefetch);
             if (prefetch.outside) {
                 return {};
             }
@@ -7990,8 +8020,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::vector<FragmentTable> tables;
             tables.reserve(program.loopBindings.size());
             for (auto& loop : program.loopBindings) {
-                auto first = descriptorValue(b, false, program, loop.first);
-                auto stop = descriptorValue(b, false, program, loop.end);
+                auto first = descriptorValue(b, program, loop.first);
+                auto stop = descriptorValue(b, program, loop.end);
                 auto count = stop > first ? stop - first : 0u;
                 auto storage = tableSpace(count);
                 auto& table =
@@ -8001,9 +8031,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 ids[0] = {};
                 // The shader only follows the i+1 prefetch when i+1 < limit.
                 // Keep the table dense without evaluating the dead heap index.
-                auto limit = loop.nextLimit && count
-                                 ? descriptorValue(b, false, program, *loop.nextLimit)
-                                 : UINT32_MAX;
+                auto limit = loop.nextLimit && count ? descriptorValue(b, program, *loop.nextLimit)
+                                                     : UINT32_MAX;
                 for (auto i = first; i < stop; ++i) {
                     if (loop.nextLimit && i + 1 >= limit) {
                         ids[i - first] = {};
@@ -8028,13 +8057,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         void rasterResources(id<MTLRenderCommandEncoder> draw, const Bindings& b,
                              const RenderPipeline& render, bool mesh) {
             if (render.stage(true).quadSampleMask) {
-                uint32_t mask = shader::quadMask(b.sampleMask);
+                uint32_t mask = shader::quadMask(b.raster->sampleMask);
                 [draw setFragmentBytes:&mask length:sizeof(mask) atIndex:29];
             }
-            samplerHeap(b, render.stage(true), false, [&](id<MTLSamplerState> state, unsigned i) {
+            samplerHeap(b, render.stage(true), [&](id<MTLSamplerState> state, unsigned i) {
                 [draw setFragmentSamplerState:state atIndex:i];
             });
-            samplerHeap(b, render.stage(false), false, [&](id<MTLSamplerState> state, unsigned i) {
+            samplerHeap(b, render.stage(false), [&](id<MTLSamplerState> state, unsigned i) {
                 if (mesh) {
                     [draw setMeshSamplerState:state atIndex:i];
                 } else {
@@ -8175,11 +8204,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             // the immediate path. Only ordinary primitive lists/strips can join.
             const auto& b = work.bindings;
             if (!raster || (work.kind != ShaderWork::draw && work.kind != ShaderWork::indexed) ||
-                work.records.args || b.topology < 1 || b.topology > 5) {
+                work.records.args || b.raster->topology < 1 || b.raster->topology > 5) {
                 return false;
             }
-            return b.depth.resource ||
-                   std::ranges::any_of(b.colors, [](const auto& a) { return bool(a.resource); });
+            return b.raster->depth.resource ||
+                   std::ranges::any_of(b.raster->colors,
+                                       [](const auto& a) { return bool(a.resource); });
         }
         // Reject a change of attachment before capturing a new batch. This
         // only inspects the recording; sameTargets still checks the Metal views.
@@ -8188,7 +8218,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return x.resource == y.resource && x.format == y.format && x.level == y.level &&
                        x.first == y.first && x.count == y.count;
             };
-            return same(a.depth, b.depth) && std::ranges::equal(a.colors, b.colors, same);
+            return a.raster == b.raster ||
+                   (same(a.raster->depth, b.raster->depth) &&
+                    std::ranges::equal(a.raster->colors, b.raster->colors, same));
         }
         const Operation* following = nullptr;
         bool hasBatchNeighbor(const ShaderWork& work) const {
@@ -8260,9 +8292,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto& render = *pipeline.render;
             MeshDraw item{&work, std::move(pipeline), *state, std::move(textures),
                           std::move(geometry)};
-            samplerHeap(b, render.stage(true), false,
+            samplerHeap(b, render.stage(true),
                         [&](id<MTLSamplerState> s, unsigned) { item.pixelSamplers.push_back(s); });
-            samplerHeap(b, render.stage(false), false, [&](id<MTLSamplerState> s, unsigned) {
+            samplerHeap(b, render.stage(false), [&](id<MTLSamplerState> s, unsigned) {
                 item.geometrySamplers.push_back(s);
             });
             auto& list = meshes.bindings;
@@ -8308,7 +8340,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             [draw setRenderPipelineState:item.pipeline.variant];
             render.bind(draw, pipeline.settings);
             if (render.stage(true).quadSampleMask) {
-                uint32_t mask = shader::quadMask(work.bindings.sampleMask);
+                uint32_t mask = shader::quadMask(work.bindings.raster->sampleMask);
                 [draw setFragmentBytes:&mask length:sizeof(mask) atIndex:29];
             }
             for (size_t i = 0; i < item.pixelSamplers.size(); ++i) {
@@ -8529,14 +8561,14 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             auto compatible = batchCompatible(work, p, render);
             twinTables(b, render.stage(false), &render.stage(true));
-            auto textures = sampledImages(b, false, render.stage(true), fragmentRecords);
-            auto geometry = sampledImages(b, false, render.stage(false), stageRecords);
+            auto textures = sampledImages(b, render.stage(true), fragmentRecords);
+            auto geometry = sampledImages(b, render.stage(false), stageRecords);
             if (device.traceInputs_) {
                 device.traceInputs(*this, work, textures, true);
                 device.traceInputs(*this, work, geometry, false);
             }
-            auto heap = prepareHeap(b, render.stage(false), false);
-            auto fragmentHeap = prepareHeap(b, render.stage(true), false, true);
+            auto heap = prepareHeap(b, render.stage(false));
+            auto fragmentHeap = prepareHeap(b, render.stage(true), true);
             auto tables = fragmentTables(b, render.stage(true));
             if (compatible && canBatch(work) &&
                 noFeedback(p, textures, geometry, heap, fragmentHeap)) {
@@ -8564,7 +8596,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 if (!viewport) {
                     return;
                 }
-                viewport->bind(draw, !b.scissors.empty());
+                viewport->bind(draw, !b.raster->scissors.empty());
                 [draw setRenderPipelineState:state];
                 render.bind(draw, settings);
                 rasterResources(draw, b, render, mesh);
@@ -8592,13 +8624,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             markAttachments(b, settings);
         }
         static void markAttachments(const Bindings& b, const GraphicsSettings& settings) {
-            for (auto& color : b.colors) {
+            for (auto& color : b.raster->colors) {
                 if (color.resource) {
                     gpuWritten(color.resource->data());
                 }
             }
-            if (b.depth.resource && (settings.depth[1] || settings.depth[3])) {
-                gpuWritten(b.depth.resource->data());
+            if (b.raster->depth.resource && (settings.depth[1] || settings.depth[3])) {
+                gpuWritten(b.raster->depth.resource->data());
             }
         }
         DescriptorViews::View descriptor(uint64_t at, const shader::BufferBinding& ref) {
@@ -11411,7 +11443,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     ((program.writableBuffers >> i) & 1u)) {
                     continue;
                 }
-                auto at = bindingAddress(bindings, false, program, b);
+                auto at = bindingAddress(bindings, program, b);
                 auto v = entryView(at);
                 if (v && !v->isUav() && v->described && v->descriptor()[1] == 1) {
                     auto view = heapBuffer(*v);
@@ -11442,8 +11474,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
         }
         void heapDrawScan(TextureSlots& slots, const HeapMirror& mirror, const Bindings& bindings,
-                          const shader::MetalProgram& program, bool compute) {
-            auto& args = bindings.stages[compute].args;
+                          const shader::MetalProgram& program) {
+            auto& args = bindings.stage->args;
             auto& heap = bindings.heaps[0]->data();
             for (unsigned slot = 0; slot < args.size(); ++slot) {
                 auto& arg = args[slot];
@@ -11476,17 +11508,17 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return 0;
         }
         void countedTextures(TextureSlots& slots, const Bindings& bindings,
-                             const shader::MetalProgram& program, bool compute) {
+                             const shader::MetalProgram& program) {
             auto& reach = *program.textureReach;
-            if (!reachEnabled(bindings.stages[compute], reach)) {
+            if (!reachEnabled(*bindings.stage, reach)) {
                 return;
             }
-            auto count = resolveBuffer(bindings, compute, program, reach.count);
+            auto count = resolveBuffer(bindings, program, reach.count);
             auto n = readIndex(count, 0);
             if (!n) {
                 return;
             }
-            auto records = resolveBuffer(bindings, compute, program, reach.records);
+            auto records = resolveBuffer(bindings, program, reach.records);
             for (uint64_t i = 0; i < n; ++i) {
                 uint64_t at = i * reach.stride + reach.offset;
                 if (at + 4 > records.size) {
@@ -11499,10 +11531,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // A lane-selected list record has two byte pointers into a second
         // buffer. Take the union of reachable entries, keeping GPU slot numbers.
         void listTextures(TextureSlots& slots, const Bindings& bindings,
-                          const shader::MetalProgram& program, bool compute) {
+                          const shader::MetalProgram& program) {
             auto& list = *program.textureList;
-            auto indices = resolveBuffer(bindings, compute, program, list.indices);
-            auto records = resolveBuffer(bindings, compute, program, list.records);
+            auto indices = resolveBuffer(bindings, program, list.indices);
+            auto records = resolveBuffer(bindings, program, list.records);
             if (!list.stride) {
                 throw shader::Error("zero texture list stride");
             }
@@ -11531,19 +11563,18 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (loop.sampler) {
                 return;
             }
-            auto first = descriptorValue(bindings, false, program, loop.first);
-            auto stop = descriptorValue(bindings, false, program, loop.end);
+            auto first = descriptorValue(bindings, program, loop.first);
+            auto stop = descriptorValue(bindings, program, loop.end);
             if (first >= stop || stop - first > slots.count) {
                 return;
             }
             if (loop.nextLimit) {
-                auto limit = descriptorValue(bindings, false, program, *loop.nextLimit);
+                auto limit = descriptorValue(bindings, program, *loop.nextLimit);
                 stop = std::min(stop, limit ? limit - 1 : 0);
             }
             for (auto i = first; i < stop; ++i) {
                 Prefetch prefetch{i, loop.buffer};
-                auto offset =
-                    descriptorOffset(bindings, false, program, loop.image.origin, &prefetch);
+                auto offset = descriptorOffset(bindings, program, loop.image.origin, &prefetch);
                 if (!prefetch.outside && !(offset % 32)) {
                     slots.add(offset / 32);
                 }
@@ -11567,7 +11598,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             const auto& b = work.bindings;
             bool compute = work.kind == ShaderWork::dispatch;
             for (auto i : plan.indexed) {
-                auto offset = descriptorOffset(b, compute, program, program.images[i].origin);
+                auto offset = descriptorOffset(b, program, program.images[i].origin);
                 if (!(offset % 32)) {
                     slots.add(offset / 32);
                 }
@@ -11576,10 +11607,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 collectLoopTextures(slots, b, program, loop);
             }
             if (program.textureReach) {
-                countedTextures(slots, b, program, compute);
+                countedTextures(slots, b, program);
             }
             if (program.textureList && compute && !work.records.args && !(work.args[3] & 0x20)) {
-                listTextures(slots, b, program, true);
+                listTextures(slots, b, program);
             }
         }
         // Pin a page only for one shader's preparation scan, not through
@@ -11620,13 +11651,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         void referencedTextures(TextureSlots& slots, const HeapMirror& mirror,
                                 const Bindings& bindings, const shader::MetalProgram& program,
-                                bool compute, bool fragment) {
+                                bool fragment) {
             if (program.textureReach) {
-                countedTextures(slots, bindings, program, compute);
+                countedTextures(slots, bindings, program);
             } else if (program.textureList) {
-                listTextures(slots, bindings, program, compute);
+                listTextures(slots, bindings, program);
             } else {
-                heapDrawScan(slots, mirror, bindings, program, compute);
+                heapDrawScan(slots, mirror, bindings, program);
                 if (fragment) {
                     scanPixelParameters(slots, bindings, program);
                 }
@@ -11771,17 +11802,16 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return {v.imageWord(trim ? device.trimmedLevels(v) : 0, volume), v.strideWord(false, 0),
                     0, 0};
         }
-        std::optional<uint64_t> imageAddress(const Bindings& b, bool compute,
-                                             const shader::MetalProgram& program,
+        std::optional<uint64_t> imageAddress(const Bindings& b, const shader::MetalProgram& program,
                                              const shader::ImageBinding& image) {
             const auto& ref = image.origin;
             if (!ref.heap) {
-                return bindingAddress(b, compute, program, ref);
+                return bindingAddress(b, program, ref);
             }
             if (!b.heaps[0]) {
                 return {};
             }
-            auto offset = descriptorOffset(b, compute, program, ref);
+            auto offset = descriptorOffset(b, program, ref);
             // Dynamic reads may be speculatively bound even if their branch is
             // never entered. Use the same null slot as the GPU heap lookup.
             if (!image.writable && !image.atomic && offset % 32 == 0 &&
@@ -12071,7 +12101,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return it->second;
         }
         HeapMirror* prepareHeap(const Bindings& bindings, const shader::MetalProgram& program,
-                                bool compute, bool fragment = false, unsigned groups = UINT32_MAX) {
+                                bool fragment = false, unsigned groups = UINT32_MAX) {
             CpuProfile::Scope timed(profile, CpuProfile::heap);
             if (!program.heapBuffers && program.heapTextures.empty()) {
                 return nullptr;
@@ -12086,7 +12116,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!program.heapTextures.empty()) {
                 {
                     CpuProfile::Scope scan(profile, CpuProfile::discovery);
-                    referencedTextures(slots, mirror, bindings, program, compute, fragment);
+                    referencedTextures(slots, mirror, bindings, program, fragment);
                 }
                 textureTable(mirror, slots, program.heapTextures);
                 endBlit();
@@ -12231,7 +12261,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto storage = compactViews(
                 program,
                 [&](unsigned i, auto& range) {
-                    auto view = resolveBuffer(bindings, true, program, program.buffers[i]);
+                    auto view = resolveBuffer(bindings, program, program.buffers[i]);
                     auto src = shaderSlice(view);
                     range = shaderRange(program, i, view, src);
                     return src;
@@ -12253,7 +12283,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 [enc setBuffer:indexedSamplers(bindings, program.samplerWords) offset:0 atIndex:25];
             }
             if (program.needsRoots()) {
-                auto values = inlineValues(bindings, true, program, &work.inlineRoot);
+                auto values = inlineValues(bindings, program, work.bindings.inlineRoot.get());
                 if (heldCompute.changed(values)) {
                     [enc setBytes:values.data() length:sizeof(values) atIndex:28];
                 }
@@ -12267,7 +12297,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::array<std::array<uint32_t, 8>, 29> ranges{};
             unsigned i = 0;
             for (auto& binding : program.buffers) {
-                auto view = resolveBuffer(bindings, true, program, binding);
+                auto view = resolveBuffer(bindings, program, binding);
                 auto src = shaderSlice(view);
                 ranges.at(i) = shaderRange(program, i, view, src);
                 [enc setBuffer:src.buffer offset:0 atIndex:i];
@@ -12293,7 +12323,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return texture;
         }
-        std::vector<id<MTLTexture>> sampledImages(const Bindings& b, bool compute,
+        std::vector<id<MTLTexture>> sampledImages(const Bindings& b,
                                                   const shader::MetalProgram& program,
                                                   ImageRecords& records) {
             CpuProfile::Scope timed(profile, CpuProfile::images);
@@ -12313,7 +12343,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     if (image.atomic != atomic || (image.metadataOnly && !program.imageWords)) {
                         continue;
                     }
-                    if (auto at = imageAddress(b, compute, program, image)) {
+                    if (auto at = imageAddress(b, program, image)) {
                         images[i] = sampleImage(*at, image, records, i);
                     }
                 }
@@ -12325,13 +12355,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         uint64_t queryTitle(const Bindings& bindings, const shader::MetalProgram& program,
                             const shader::BufferBinding& source) {
             if (!source.direct) {
-                auto location = bindingAddress(bindings, true, program, source);
+                auto location = bindingAddress(bindings, program, source);
                 auto v = entryView(location);
                 if (v && v->structureLocation()) {
                     return v->structureLocation();
                 }
             }
-            return resolveBuffer(bindings, true, program, source).address;
+            return resolveBuffer(bindings, program, source).address;
         }
         void bindStructures(id<MTLComputeCommandEncoder> enc, const Bindings& bindings,
                             const shader::MetalProgram& program) {
@@ -12393,7 +12423,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!request || !namedStage(work, request->hash)) {
                 return;
             }
-            auto& args = work.bindings.stages[1].args;
+            auto& args = work.bindings.stage->args;
             if (request->slot >= args.size()) {
                 return;
             }
@@ -12429,7 +12459,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                  bytesPerImage:bytes.size()];
         }
         std::optional<FixedView> fixedView(const Bindings& bindings, const shader::FixedRead& r) {
-            auto& args = bindings.stages[1].args;
+            auto& args = bindings.stage->args;
             if (r.slot >= args.size() || !args[r.slot].table) {
                 return {};
             }
@@ -12478,7 +12508,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto& data = work.pipeline->data();
             const auto& program = *pipeline.translated;
             twinTables(work.bindings, program, nullptr);
-            auto images = sampledImages(work.bindings, true, program, stageRecords);
+            auto images = sampledImages(work.bindings, program, stageRecords);
             if (device.traceInputs_) {
                 device.traceInputs(*this, work, images, false);
             }
@@ -12494,7 +12524,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                              unsigned(program.globalWrites), groups, work.args[1], work.args[2],
                              unsigned(bool(work.records.args)));
             }
-            auto heap = prepareHeap(work.bindings, program, true, false, groups);
+            auto heap = prepareHeap(work.bindings, program, false, groups);
             auto batch = records(work, program.groupsPerDispatch);
             auto enc = computeEncoder(!images.empty() || !program.heapTextures.empty());
             device.labelWork(enc, *data.program, pipelineLabels);
@@ -12502,7 +12532,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             for (size_t i = 0; i < pipeline.samplers.size(); ++i) {
                 [enc setSamplerState:pipeline.samplers[i] atIndex:i];
             }
-            samplerHeap(work.bindings, program, true, [&](id<MTLSamplerState> state, unsigned i) {
+            samplerHeap(work.bindings, program, [&](id<MTLSamplerState> state, unsigned i) {
                 [enc setSamplerState:state atIndex:i];
             });
             computeResources(enc, work, program);
@@ -12669,7 +12699,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             device.refused_.add(work);
             if (device.host_.diagnostic() && !data.reportedRefusal.test_and_set()) {
                 std::fprintf(stderr, "shader work kind=%u topology=%u error=%.230s\n",
-                             unsigned(work.kind), work.bindings.topology, e.what());
+                             unsigned(work.kind), work.bindings.raster->topology, e.what());
                 reportBindings(work);
                 for (const auto& part : work.pipeline->data().program->shaders) {
                     if (part) {
@@ -12682,8 +12712,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             {
                 std::fprintf(stderr, "dispatch dimensions=%ux%ux%u threads=%u roots:", work.args[0],
                              work.args[1], work.args[2], work.args[3]);
-                for (auto& argument :
-                     work.bindings.stages[work.kind == ShaderWork::dispatch].args) {
+                for (auto& argument : work.bindings.stage->args) {
                     std::fprintf(stderr, " %s:%zu",
                                  argument.table     ? "table"
                                  : argument.address ? "address"
@@ -13417,10 +13446,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             refused += !ok;
             if (auto work = std::get_if<ShaderWork>(&op)) {
                 dispatches += work->kind == ShaderWork::dispatch;
-                for (const auto& item : work->bindings.colors) {
+                for (const auto& item : work->bindings.raster->colors) {
                     record(item.resource, false, ok);
                 }
-                record(work->bindings.depth.resource, false, ok);
+                record(work->bindings.raster->depth.resource, false, ok);
             }
             if (auto clear = std::get_if<ClearTarget>(&op)) {
                 record(clear->view.resource, true, ok);
@@ -13622,9 +13651,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!bindings.heaps[0]) {
                 return;
             }
-            bool compute = work.kind == ShaderWork::dispatch;
             auto& heap = bindings.heaps[0]->data();
-            auto& args = bindings.stages[compute].args;
+            auto& args = bindings.stage->args;
             Encoder::TextureSlots found{heap.descriptors.count};
             for (unsigned i = 0; i < args.size(); ++i) {
                 constants(found, encoder, heap, args[i], Encoder::tableDeclared(*plan.stage, i));
@@ -13704,7 +13732,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             Encoder::DescriptorPage page;
             auto& bindings = work.bindings;
-            auto& args = bindings.stages[work.kind == ShaderWork::dispatch].args;
+            auto& args = bindings.stage->args;
             for (auto b : plan.direct) {
                 if (b.slot >= args.size()) {
                     continue;
@@ -13899,7 +13927,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return;
         }
         auto maps = host_.gpuMappings();
-        auto& root = work.bindings.stages[compute];
+        auto& root = *work.bindings.stage;
         std::string log = std::format("ROOT present={} kind={} index={}", presents_.load(),
                                       unsigned(work.kind), n);
         for (auto arg : work.args) {
@@ -13933,16 +13961,16 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     void passShader(std::string& note, Encoder& encoder, const ShaderWork& work) {
         static constexpr std::array names = {"draw", "indexed", "dispatch", "mesh"};
         std::format_to(std::back_inserter(note), " kind={} n={} topo={}", names[work.kind],
-                       work.args[0], work.bindings.topology);
+                       work.args[0], work.bindings.raster->topology);
         if (work.pipeline && work.pipeline->data().program) {
             for (const auto& part : work.pipeline->data().program->shaders) {
                 std::format_to(std::back_inserter(note), " sh={}", part->hash);
             }
         }
-        for (const auto& color : work.bindings.colors) {
+        for (const auto& color : work.bindings.raster->colors) {
             passResource(note, "tg", color.resource);
         }
-        passResource(note, "depth", work.bindings.depth.resource);
+        passResource(note, "depth", work.bindings.raster->depth.resource);
         passViews(note, encoder, work);
     }
     struct PassTables {
@@ -14062,7 +14090,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         auto& heap = b.heaps[0]->data();
         bool compute = work.kind == ShaderWork::dispatch;
-        auto& args = b.stages[compute].args;
+        auto& args = b.stage->args;
         for (unsigned slot = 0; slot < args.size(); ++slot) {
             auto delta = args[slot].address - heap.address;
             if (!args[slot].table || delta % 32 || delta / 32 >= heap.descriptors.count) {
@@ -14161,7 +14189,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             auto& out = dispatches[part->hash + (ran ? " ran" : " refused")];
             auto& heap = b.heaps[0]->data();
-            auto& args = b.stages[1].args;
+            auto& args = b.stage->args;
             PassTables limits;
             if (part->nativeInMemory()) {
                 limits.collect(*part->native());
@@ -14328,8 +14356,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         const auto& b = work.bindings;
         auto first = int64_t(work.args[2]);
         if (work.kind == ShaderWork::indexed) {
-            auto size = b.index.layout == 57 ? 2u : 4u;
-            auto at = b.index.address + first * size;
+            auto size = b.raster->index.layout == 57 ? 2u : 4u;
+            auto at = b.raster->index.address + first * size;
             uint32_t index = 0;
             if (!TextureProbe::tryRead(at, {reinterpret_cast<uint8_t*>(&index), size})) {
                 return;
@@ -14339,10 +14367,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                            traceWords(at, 32));
         }
         for (const auto& a : work.pipeline->data().program->settings.inputs) {
-            if (a.slot >= b.vertex.size() || first < 0) {
+            if (a.slot >= b.raster->vertex.size() || first < 0) {
                 continue;
             }
-            auto view = b.vertex[a.slot];
+            auto view = b.raster->vertex[a.slot];
             auto offset = a.offset + uint64_t(a.instance ? 0 : first) * view.layout;
             std::format_to(std::back_inserter(note), " {}{}:f{} stride={} at={:#x} data={}", a.name,
                            a.index, a.format, view.layout, view.address + offset,
@@ -14352,7 +14380,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     void flowArguments(std::string& note, const ShaderWork& work) {
         auto& flow = *flow_;
         auto& records = work.records;
-        auto compute = work.kind == ShaderWork::dispatch;
         if (records.args) {
             auto at = records.args->data().address + records.offset;
             for (unsigned i = 0; i < records.limit; ++i, at += records.stride) {
@@ -14368,7 +14395,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         auto maps = host_.gpuMappings();
         unsigned slot = 0;
-        for (auto& arg : work.bindings.stages[compute].args) {
+        for (auto& arg : work.bindings.stage->args) {
             auto text = describeArgument(arg, maps, true, 384);
             if (!text.empty()) {
                 std::format_to(std::back_inserter(note), " s{}={}", slot, text);
@@ -14470,7 +14497,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return;
         }
         encoder.end();
-        for (auto& color : work.bindings.colors) {
+        for (auto& color : work.bindings.raster->colors) {
             if (color.resource) {
                 captureTarget(*color.resource, encoder.command, flow.sequence,
                               flow.images ? flow.images : "");
@@ -14598,7 +14625,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         encoder.end();
         auto frame = presents_.load(std::memory_order_relaxed) + 1;
-        for (auto& color : work->bindings.colors) {
+        for (auto& color : work->bindings.raster->colors) {
             if (color.resource) {
                 captureTarget(*color.resource, encoder.command, frame, {});
             }
@@ -14671,7 +14698,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             void shader(const ShaderWork& work) {
                 auto& bindings = work.bindings;
                 auto& heap = bindings.heaps[0];
-                auto& stage = bindings.stages[work.kind == ShaderWork::dispatch];
+                auto& stage = *bindings.stage;
                 for (auto& arg : stage.args) {
                     if (arg.table && heap) {
                         table(heap->data(), arg.address);
@@ -14679,10 +14706,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                         address(arg.address);
                     }
                 }
-                for (auto& vertex : bindings.vertex) {
+                for (auto& vertex : bindings.raster->vertex) {
                     address(vertex.address);
                 }
-                address(bindings.index.address);
+                address(bindings.raster->index.address);
                 if (work.pipeline && work.pipeline->data().program) {
                     lookupLocks(*work.pipeline->data().program);
                 }
