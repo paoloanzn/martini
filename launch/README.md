@@ -175,15 +175,25 @@ Use the reset arrow beside an override, or Control-click a row and choose **Rese
 
 In **Scheduling → Compute**, set **Skip empty dispatches** to `verify` and capture a few gameplay frames. The GPU checks the arguments at the start of long indirect compute runs. Verification keeps the original dispatches and tags predicted empty passes with `gpu_empty_prefix` in the graph JSONL. Open **Timeline → Insights → Dispatch checks** in Martini Frame Graph. Check for unexpected live grids or unavailable measurements. Use `1` to skip that work, or reset the setting to disable the experiment. Measure frame times with **Light** telemetry and graph capture off. Waiting for the GPU result can cost more than the work it saves.
 
+With **Compute batch gates** enabled, set **Batch indirect grids** (`MARTINI_COMPUTE_GRID_BATCH`) to **Verify** to compare eligible batches against individually prepared grids. Dispatches use the individual grids during verification. Look for `Metal grid batch` in the console. Every line should report `mismatches=0`. Confirm that the run checked both live and empty grids. A single batch can legitimately have `live=0`. Choose `1` to use batched grids, `0` to disable batching or **Default** to let the runtime decide.
+
+**Split material grid commands** (`MARTINI_COMPUTE_GRID_SPLIT`) puts eligible material grid producers and consumers in separate Metal command buffers linked by an event. In **Memory → Residency**, **Keep heap tables** (`MARTINI_KEEP_HEAP_TABLES`) lets the runtime release spare allocations under memory pressure before discarding the cached tables. Reset either switch to inherit the runtime setting.
+
 Environment names accept uppercase letters, digits, and underscores after the prefix. Duplicate and reserved names block launch. Values are literal, saved with the scheme, and visible in commands. Keep secrets out of these fields. Runtime overrides do not change the CMake build. Translation receives its own display, job, and seed settings.
 
 ### Compare material shaders and resource bindings
+
+In **Shaders → Optimization**, **Reduce wave vote barriers** (`MARTINI_WAVE_VOTES`) accepts comma-separated compute shader IDs such as `191ecaed66eea3b1,65de113e23fa4fdd`. Each ID must have exactly 16 hexadecimal digits. Eligible wave64 kernels can keep per-lane comparisons local and alternate shared storage for whole-wave votes. Leave the field blank to inherit the runtime setting.
 
 In **Shaders → Optimization**, leave **Reduce pixel shader guards** blank to use **Verified materials**, the renderer’s default set. Enter `0` to disable the reduction, `1` to try every eligible shader, or a comma-separated list such as `1cd9bc634417a981,01999631eaafe981` to select specific shaders. Each ID must contain exactly 16 hexadecimal digits. Existing schemes keep their explicit values.
 
 Enter shader IDs in **Verify fragment shaders** to compare the original and reduced shaders on separate scratch targets. The original handles the live draw for those IDs. **Comparisons per shader** accepts a positive whole number when a list is present and defaults to one. In the console, look for `MRTVERIFY` with `status=equal` and nonzero coverage. This confirms agreement on the sampled inputs. Reset both fields before measuring performance.
 
 In **Memory → Resources**, **Descriptor reuse** defaults to `1`. Select **Verify** to compare repeated buffer lookups with fresh bindings, or `0` to disable reuse.
+
+**Reuse in-flight uploads** (`MARTINI_INFLIGHT_UPLOADS`) is off by default. After **Cache uploads** evicts a registration, this option lets another command reuse its Metal buffer if the page range matches exactly, the guest reservation is still current and a command still holds the buffer. The upload cache budget stays unchanged.
+
+**Bimodal cache insertion** (`MARTINI_UPLOAD_BIP`) is optional and requires **Reuse in-flight uploads**. If reuse is off, the runtime ignores this setting and the game can still launch. When the cache needs space, most new registrations start near the eviction end of the list. A cache hit promotes a registration so frequently reused ranges can survive a long scan.
 
 In **Shaders → Ray queries**, **Probe native ray intersections** checks one sample of guest geometry against a CPU reference. Look for `Metal RT probe` in the console. This opt-in diagnostic leaves game lighting and traversal unchanged and runs independently of **Metal ray query selection**.
 
@@ -200,6 +210,8 @@ Select **Run Game**, **Probe Entry**, or **Render Test**. Choose a **Capture fol
 | Investigate a stall | **Deep** | `frames.jsonl` with additional command and CPU detail |
 | Inspect guest passes and resources | **Record frame graph** on | `graph.jsonl` for the selected frames |
 | Inspect the Metal test in Xcode | **Render Test**, **Deep**, **Record Metal GPU trace** | `render.gputrace` on supported devices |
+
+For command timeouts, turn on **Telemetry → Timing → Trace command scheduling** (`MARTINI_TRACE_COMMAND_SCHEDULE`). Look for `Metal unreported` lines with `trace_schedule=1`. A positive `scheduled_ns` shows when the scheduling callback ran. A zero means the callback had not been observed when the report was written. Turn this option off for performance comparisons because it adds a native callback to each tracked command buffer.
 
 ### Capture a specific moment
 

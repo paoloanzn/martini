@@ -8106,6 +8106,49 @@ struct Compute : DescriptorIndices {
         }
         lines += "}\n";
     }
+    bool alternateVotes = false;
+    std::unordered_set<Value> laneMasks;
+    // Both producer and selector must agree on which half a word belongs to.
+    // An odd VOP3 pair can read the low word of VCC as its high word.
+    static bool alignedMask(Operand x) {
+        return x.kind == Operand::scalar && x.words == 2 && !(x.value & 1u);
+    }
+    // A selector reads only its own bit. The same SGPR may also be a data
+    // operand of that instruction, even though SSA lists each register once.
+    static bool readsLaneBit(const Operation& op, Register r) {
+        if (op.machine.name() != "v_cndmask_b32") {
+            return false;
+        }
+        auto& src = std::get<VectorAlu>(op.fields).src;
+        auto contains = [r](Operand x) {
+            return x.kind == Operand::scalar && r >= x.value && r - x.value < x.words;
+        };
+        auto data = [&](Operand x) {
+            return contains(x) || (x.kind == Operand::constant && x.value >= 251);
+        };
+        return alignedMask(src[2]) && contains(src[2]) && !data(src[0]) && !data(src[1]);
+    }
+    void classifyMaskReads(const Operation& op, std::unordered_set<Value>& whole) {
+        for (auto read : op.reads) {
+            if (read.reg < 126) {
+                (readsLaneBit(op, read.reg) ? laneMasks : whole).insert(read.value);
+            }
+        }
+    }
+    void findLaneMasks() {
+        std::unordered_set<Value> whole;
+        for (auto& block : values.bodies) {
+            for (auto& merge : block.merges) {
+                whole.insert(merge.arguments.begin(), merge.arguments.end());
+            }
+            for (auto& op : block.operations) {
+                classifyMaskReads(op, whole);
+            }
+        }
+        for (auto value : whole) {
+            laneMasks.erase(value);
+        }
+    }
     void vote(const VectorAlu& f) {
         lastLds = {};
         if (scheduled) {
@@ -8115,6 +8158,15 @@ struct Compute : DescriptorIndices {
             lines += "{\n";
             store(f.dst, borrowShared ? "voteLo" : "votes[2u*wave]");
             store(f.dst, borrowShared ? "voteHi" : "valid>32u?votes[2u*wave+1u]:0u", 1);
+        } else if (alternateVotes) {
+            // Both halves execute the same sequence of whole-wave votes.
+            // The next vote's barrier retires every read of this pair before
+            // its reuse, including on loop back edges and compacted blocks.
+            lines += "if((tid&31u)==0u)votes[voteBase+(tid>>5u)]=vote;"
+                     "threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+            store(f.dst, "votes[voteBase]");
+            store(f.dst, "count>32u?votes[voteBase+1u]:0u", 1);
+            lines += "voteBase^=2u;\n";
         } else {
             lines += "threadgroup_barrier(mem_flags::mem_threadgroup);if((tid&31u)==0u)votes[tid>>"
                      "5]=vote;threadgroup_barrier(mem_flags::mem_threadgroup);\n";
@@ -8287,8 +8339,15 @@ struct Compute : DescriptorIndices {
                    ? widePredicate(op, f, [](Operand a) { return operand(a); })
                    : predicate(op, [&](unsigned k, bool fp) { return vArg(f, k, fp); });
     }
-    void compare(const VectorAlu& f, Name op) {
+    void compare(const VectorAlu& f, Name op, bool laneOnly = false) {
         lines += format("{{bool test=active&&({});\n", computePredicate(f, op));
+        if (laneOnly) {
+            // Every consumer extracts its own bit from its own private copy.
+            store(f.dst, "test?~0u:0u");
+            store(f.dst, "test?~0u:0u", 1);
+            lines += "}\n";
+            return;
+        }
         finishVote(f, "test");
     }
     void finishVote(const VectorAlu& f, const string& condition) {
@@ -9112,7 +9171,10 @@ struct Compute : DescriptorIndices {
             return singleLane(op, f, n == "v_writelane_b32");
         }
         if (n.starts_with("v_cmp")) {
-            return compare(f, n);
+            bool local = alternateVotes && alignedMask(f.dst) && op.writes.size() == 2 &&
+                         laneMasks.contains(op.writes[0].value) &&
+                         laneMasks.contains(op.writes[1].value);
+            return compare(f, n, local);
         }
         if (n == "v_cndmask_b32") {
             auto alt = [&](unsigned i) {
@@ -11437,7 +11499,14 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         resume = values.bodies.size();
         waves = result.groupsPerDispatch == 1 ? (lanes + stage.waveSize - 1) / stage.waveSize : 1;
         scheduled = waves > 1 && !independentWaves();
-        allocateShared();
+        alternateVotes = options.waveVotes && stage.stage == Program::cs && stage.waveSize == 64 &&
+                         waves == 1 && !sharedBytes();
+        if (alternateVotes) {
+            findLaneMasks();
+            lines += "threadgroup uint votes[4],broadcasts[1];uint voteBase=0u;\n";
+        } else {
+            allocateShared();
+        }
         lines += format("const uint waveSize={}u,waveCount={}u,wave=(tid/waveSize)%waveCount;",
                         stage.waveSize, waves);
         if (scheduled) {

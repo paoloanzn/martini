@@ -410,6 +410,52 @@ void testSplitTileReduction() {
         check(!translate(32, 4, wait, op).contains(fence));
     }
 }
+void testWaveVotes() {
+    // v_cmp_gt_u32 32, v0 and v_cndmask_b32 v1, 0, v0, vcc.
+    constexpr uint32_t cmp = 0x7d8800a0, select = 0x02020080, end = 0xbf810000;
+    auto source = [](std::initializer_list<uint32_t> words, bool enabled = true, unsigned wave = 64,
+                     unsigned lanes = 64, unsigned lds = 0) {
+        Program p{};
+        p.stage = Program::cs;
+        p.waveSize = wave;
+        p.vectorRegisters = 8;
+        p.threads = {lanes, 1, 1};
+        p.configuration = lds << 15;
+        p.code.resize(words.size() * 4);
+        std::memcpy(p.code.data(), words.begin(), p.code.size());
+        ComputeOptions options;
+        options.waveVotes = enabled;
+        return computeProgram(p, buildValues(p.code, wave == 64, 8), nullptr, options).source;
+    };
+    auto local = source({cmp, select, end});
+    check(local.contains("s[106]=test?~0u:0u;") && local.contains("s[107]=test?~0u:0u;"));
+    check(!local.contains("threadgroup_barrier(") && !local.contains("simd_or("));
+    auto original = source({cmp, select, end}, false);
+    check(original.contains("votes[0]") && !original.contains("voteBase"));
+    // Reusing VCC as selector and as data in the same instruction requires
+    // the whole ballot. A partial second half must still contribute its bits.
+    auto both = source({cmp, 0x0202006a, end}, true, 64, 37);
+    auto barrier = both.find("threadgroup_barrier(");
+    auto upper = both.find("s[107]=count>32u?votes[voteBase+1u]:0u;");
+    auto toggle = both.find("voteBase^=2u;");
+    check(both.find("votes[voteBase+(tid>>5u)]=vote") < barrier &&
+          barrier == both.rfind("threadgroup_barrier(") && barrier < upper && upper < toggle &&
+          toggle != std::string::npos);
+    // A selector at s[105:106] reads VCC_LO from upper lanes. Conversely
+    // a compare into s[105:106] can feed two aligned but shifted selectors.
+    auto oddUse = source({cmp, select, 0xd5010002, 0x01a60080, end});
+    auto oddDef = source({0xd4c40069, 0x000200a0, 0xd5010002, 0x01a20080, select, end});
+    check(oddUse.contains("s[106]=votes[voteBase];") && oddUse.contains("?s[106]:s[105]"));
+    check(oddDef.contains("s[105]=votes[voteBase];") && oddDef.contains("?s[105]:s[104]"));
+    // A branch or a join on another path must reject the lane-only rewrite.
+    auto branch = source({cmp, select, 0xbf860001, select, end});
+    auto join = source({cmp, select, 0xbf880001, cmp, select, end});
+    check(branch.contains("simd_or(") && !join.contains("test?~0u:0u"));
+    check(source({cmp, select, end}, true, 64, 128).contains("s[107]=test?~0u:0u;"));
+    check(source({cmp, select, end}, true, 32, 32) == source({cmp, select, end}, false, 32, 32));
+    check(source({cmp, select, end}, true, 64, 128, 1) ==
+          source({cmp, select, end}, false, 64, 128, 1));
+}
 void testFullShared() {
     uint32_t words[] = {0xbf8a0000, 0xbf810000};
     Program p{};
@@ -1452,6 +1498,7 @@ int main() {
         }
         testScaledIndex();
         testSplitTileReduction();
+        testWaveVotes();
         testFullShared();
         testAtomicResults();
         testByteOrBinding();

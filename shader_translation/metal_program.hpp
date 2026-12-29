@@ -223,6 +223,7 @@ struct ComputeOptions {
     std::optional<unsigned> rayCounters;
     bool builder = false;
     bool secondUnchecked = false;
+    bool waveVotes = false;
 };
 MetalProgram computeProgram(const Program& stage, const RegisterValues& values,
                             const RasterWidths* link, ComputeOptions options);

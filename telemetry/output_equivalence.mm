@@ -435,6 +435,52 @@ void testNativeRays(id<MTLDevice> device) {
                "hit IDs and instance contribution");
     }
 }
+void testDispatchGates() {
+    using Backend = xbox::MetalBackend;
+    auto device = MTLCreateSystemDefaultDevice();
+    auto pipeline = Backend::recordFilter(device, false);
+    expect(pipeline != nil, "compile the indirect record filter");
+    auto queue = [device newCommandQueue];
+    // Unrelated padding, an empty grid, one producer, an oversized grid and
+    // a compute grid that must not receive the mesh-specific Y/Z repair.
+    constexpr uint32_t data[] = {99, 0, 1, 1, 1, 1, 1, 4194305, 1, 1, 4, 0, 0};
+    auto input = [device newBufferWithBytes:data
+                                     length:sizeof(data)
+                                    options:MTLResourceStorageModeShared];
+    auto output = [device newBufferWithLength:200 options:MTLResourceStorageModeShared];
+    auto command = [queue commandBuffer];
+    auto enc = [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    [enc setComputePipelineState:pipeline];
+    Backend::GateParams first[] = {{3, 3, 1, 0}, {4, 0}, {1, 10}, {7, 20}, {10, 30}};
+    Backend::gatherGates(enc, input, output, first, 4);
+    [enc dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    // Execute the first grid. Reuse the filter as the payload to write a
+    // newly live {7,1,1} into the previously empty slot in the source.
+    constexpr uint32_t source[] = {7, 1, 1};
+    constexpr Backend::GateParams spec = {3, 3, 1, 0};
+    [enc setBytes:source length:sizeof(source) atIndex:0];
+    [enc setBytes:source length:sizeof(source) atIndex:1];
+    [enc setBuffer:input offset:4 atIndex:2];
+    [enc setBytes:spec.data() length:sizeof(spec) atIndex:3];
+    [enc dispatchThreadgroupsWithIndirectBuffer:output
+                           indirectBufferOffset:0
+                          threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    Backend::GateParams after[] = {{3, 3, 2, 0}, {1, 40}};
+    Backend::gatherGates(enc, input, output, after, 1);
+    [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [enc endEncoding];
+    [command commit];
+    [command waitUntilCompleted];
+    expect(command.status == MTLCommandBufferStatusCompleted, "execute an indirect grid producer");
+    auto* words = static_cast<const uint32_t*>(output.contents);
+    constexpr uint32_t expected[][3] = {{1, 1, 1}, {0, 1, 1}, {0, 0, 0}, {4, 0, 0}, {14, 1, 1}};
+    for (size_t i = 0; i < std::size(expected); ++i) {
+        expect(!std::memcmp(words + i * 10, expected[i], sizeof(expected[i])),
+               "gather irregular grids and revalidate after a producer");
+    }
+}
 void testDispatchPrefix() {
     auto device = MTLCreateSystemDefaultDevice();
     auto pipeline = xbox::MetalBackend::dispatchScanner(device);
@@ -1565,6 +1611,7 @@ int main(int argc, char** argv) {
             testFrameLookahead();
             testRemovalDuringEncoding();
             testDeferredSegment();
+            testDispatchGates();
             testDispatchPrefix();
             testNativeRays(device);
             testOrderedPacing();

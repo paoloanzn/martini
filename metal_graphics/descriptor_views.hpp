@@ -206,6 +206,9 @@ class DescriptorViews {
             }
             return (kind == shader || kind == unordered) && (!described || descriptor()[1] == 1);
         }
+        constexpr bool inBufferTable() const {
+            return kind == constant || isBuffer() || structureLocation();
+        }
         // A placed buffer has no image words. A deliberately different view
         // dimension can still carry image controls, so keep those candidates.
         constexpr bool needsImageMetadata() const {
@@ -365,6 +368,15 @@ class DescriptorViews {
         }
         // Only erase can retire a successful tag/index/generation decode.
         // Publish invalidation before changing slots, under the resolver lock.
+        // The large paged buffer table never consumes image-only views or
+        // handles that have never occurred in a paged snapshot. firstPage is
+        // set on resolution and stays set until this generation is retired.
+        if (std::ranges::any_of(it->second, [&](auto index) {
+                const auto& entry = slots_[index];
+                return entry.firstPage != UINT16_MAX && entry.view->inBufferTable();
+            })) {
+            ++bufferEpoch_;
+        }
         ++decodeEpoch_;
         auto stale = std::move(it->second);
         byObject_.erase(it);
@@ -523,6 +535,9 @@ class DescriptorViews {
     uint64_t objectEpoch() const {
         return decodeEpoch_.load(std::memory_order_acquire);
     }
+    uint64_t bufferEpoch() const {
+        return bufferEpoch_.load(std::memory_order_acquire);
+    }
     // Guest ranges only. The identity belongs to an immutable descriptor, while
     // the epoch covers the lifetime of the resource used to decode its range.
     // Neither proves that the range still has the same physical backing.
@@ -550,7 +565,7 @@ class DescriptorViews {
         std::deque<View> copies;
         std::shared_ptr<Retired> retired;
         Pages pages;
-        uint64_t objectEpoch = 0;
+        uint64_t objectEpoch = 0, bufferEpoch = 0;
         size_t reusedSlots = 0;
         Mirror() = default;
         Mirror(Mirror&&) = default;
@@ -791,6 +806,7 @@ class DescriptorViews {
         }
         result.retired = readLease();
         if (aligned && count >= 65536 && count <= (2u << 20)) {
+            result.bufferEpoch = bufferEpoch();
             scanBlocks(result, runs, count);
             return true;
         }
@@ -870,7 +886,9 @@ class DescriptorViews {
         for (unsigned i = 0; i < N; ++i) {
             incoming[i] = Handle::read(at + 32 * i);
             if (!extending) {
-                different |= old[i] != incoming[i];
+                // Compare both 32-bit words together, including the generation.
+                different |=
+                    std::bit_cast<uint64_t>(old[i]) != std::bit_cast<uint64_t>(incoming[i]);
             }
         }
         auto& live = block.live[offset / 64];
@@ -1025,7 +1043,7 @@ class DescriptorViews {
     // Distinguish re-interned handles even when the allocator reuses a View's
     // address. After exhaustion new handles are simply ineligible for reuse.
     uint32_t nextIdentity_ = 1;
-    std::atomic<uint64_t> decodeEpoch_{1};
+    std::atomic<uint64_t> decodeEpoch_{1}, bufferEpoch_{1};
     std::weak_ptr<Retired> readers_;
     std::unordered_map<ViewKey, uint32_t, ViewHash> indices_;
     std::vector<Entry> slots_;

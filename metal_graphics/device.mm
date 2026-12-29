@@ -5399,90 +5399,7 @@ fragment Result copy_red(float4 position [[position]],
         if (filter_) {
             return filter_;
         }
-        static constexpr auto code = R"metal(
-#include <metal_stdlib>
-using namespace metal;
-// gfx.rs::GATE: unfinished indirect records must not launch unbounded
-// work. Counts and record data can both be produced earlier on the GPU.
-kernel void selectRecords(device const uint* source [[buffer(0)]],
-                          device const uint* count [[buffer(1)]],
-                          device uint* result [[buffer(2)]],
-                          constant uint4* params [[buffer(3)]],
-#if TRACE_GATE
-                          device atomic_uint* stats [[buffer(4)]],
-                          constant uint& tag [[buffer(5)]],
-#endif
-                          uint i [[thread_position_in_grid]]) {
-    uint4 spec = params[0];
-    if (spec.w & 16u) {
-        // Independent, uncounted mesh draws. Each has its own record zero.
-        uint4 offsets = params[i + 1];
-        source += offsets.x;
-        result += offsets.y;
-        i = 0;
-    }
-    bool active = !(spec.w & 1u) || i < *count;
-    uint r[5] = {};
-    for (uint w = 0; w < spec.y; ++w) {
-        r[w] = source[ulong(i) * spec.x + w];
-    }
-    if (spec.y == 3) {
-        if ((spec.w & 2u) && r[0] && !r[1] && !r[2]) {
-            r[1] = r[2] = 1u;
-        }
-        ulong plane = ulong(r[0]) * r[1];
-        active = active && plane <= 4194304ul && plane * r[2] <= 4194304ul &&
-                 ulong(r[0]) * spec.z <= 0xfffffffful;
-#if TRACE_GATE
-        // The largest indirect dispatch can be compute even when every mesh is empty.
-        if (spec.w & 2u) {
-            bool masked = (spec.w & 1u) && i >= *count;
-            uint bucket = masked ? 3u : !active ? 2u : (!plane || !r[2]) ? 1u : 0u;
-            atomic_fetch_add_explicit(stats + 10u + bucket, 1u, memory_order_relaxed);
-        }
-        if (!(spec.w & 1u) || i < *count) {
-            uint base = active ? 0u : 5u;
-            uint groups = uint(min(min(plane, 0xfffffffful) * r[2], 0xfffffffful));
-            if (atomic_fetch_max_explicit(stats + base, groups, memory_order_relaxed) < groups) {
-                atomic_store_explicit(stats + base + 1u, tag, memory_order_relaxed);
-                for (uint w = 0; w < 3; ++w) {
-                    atomic_store_explicit(stats + base + 2u + w, r[w], memory_order_relaxed);
-                }
-            }
-        }
-#endif
-        r[0] *= spec.z;
-    } else {
-        active = active && r[1] <= (1u << 20) && ulong(r[0]) * r[1] <= (1ul << 26);
-    }
-    if (spec.w & 8u) {
-        active = active && r[0] >= 3 && r[0] <= 5 && long(r[2]) + int(r[3]) == 0;
-        r[0] = 6;
-        r[2] = 0;
-        r[3] = r[4];
-    } else if (spec.w & 4u) {
-        // Each rectangle is three guest vertices expanded to two triangles.
-        ulong vertices = ulong(r[0] / 3u) * 6u;
-        ulong first = ulong(r[2]) * 2u;
-        active = active && r[2] % 3u == 0 && first + vertices <= 0xfffffffful;
-        r[0] = uint(vertices);
-        r[2] = uint(first);
-    }
-    for (uint w = 0; w < spec.y; ++w) {
-        result[ulong(i) * 10u + w] = active ? r[w] : 0u;
-    }
-}
-)metal";
-        NSError* error = nil;
-        auto options = [MTLCompileOptions new];
-        options.preprocessorMacros = @{@"TRACE_GATE" : @(int(backend_.tracesFills()))};
-        auto lib = [metal_ newLibraryWithSource:[NSString stringWithUTF8String:code]
-                                        options:options
-                                          error:&error];
-        auto fn = [lib newFunctionWithName:@"selectRecords"];
-        if (fn) {
-            filter_ = [metal_ newComputePipelineStateWithFunction:fn error:&error];
-        }
+        filter_ = MetalBackend::recordFilter(metal_, backend_.tracesFills());
         if (!filter_) {
             throw shader::Error("indirect count filter");
         }
@@ -5577,6 +5494,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         size_t reused = 0, cached = 0, hostViews = 0, rebased = 0;
         size_t decodedHits = 0, spanHits = 0, checkedBindings = 0;
         size_t splitHits = 0, checkedSplits = 0;
+        size_t uploadHits = 0, uploadExpired = 0, uploadEvictions = 0;
+        size_t evictedBytes = 0, uploadBytes = 0, inFlightHits = 0;
     };
     static std::string submitTimingLine(size_t lists, size_t commands, uint64_t prepNs,
                                         uint64_t submitNs, const HeapTimes& heap) {
@@ -5589,7 +5508,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             "scanned_slots={} unchanged_slots={} slot_pages={} copied_pages={} "
             "recycled_buffers={} static_slots={} validate={:.3f}ms map={:.3f}ms bind={:.3f}ms "
             "publish={:.3f}ms space_hits={} space_builds={} space_bytes={} fast_reads={} reads={}"
-            " decoded_hits={} span_hits={} checked_bindings={} split_hits={} checked_splits={}",
+            " decoded_hits={} span_hits={} checked_bindings={} split_hits={} checked_splits={}"
+            " upload_hits={} upload_expired={} upload_evictions={} evicted_bytes={} "
+            "registered_bytes={} in_flight_hits={}",
             lists, commands, prepNs / 1e6, submitNs / 1e6, (prepNs + submitNs) / 1e6,
             heap.scan.count() / 1e6, heap.snapshots, heap.buffers.count() / 1e6, heap.tables,
             heap.grouped, heap.candidates, heap.runs, heap.reused, heap.cached, heap.hostViews,
@@ -5599,7 +5520,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             heap.validate.count() / 1e6, heap.map.count() / 1e6, heap.bind.count() / 1e6,
             heap.publish.count() / 1e6, heap.spaceHits, heap.spaceBuilds, heap.spaceBytes,
             heap.live, heap.reads, heap.decodedHits, heap.spanHits, heap.checkedBindings,
-            heap.splitHits, heap.checkedSplits);
+            heap.splitHits, heap.checkedSplits, heap.uploadHits, heap.uploadExpired,
+            heap.uploadEvictions, heap.evictedBytes, heap.uploadBytes, heap.inFlightHits);
     }
     struct PoolSpan {
         MetalBackend::Buffer allocation;
@@ -5998,10 +5920,67 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         std::list<Entry> recent;
         std::map<UploadKey, std::list<Entry>::iterator> index;
         size_t bytes = 0;
+        // A command may still own an evicted registration. Preserve its Metal
+        // identity on an exact hit without extending either lifetime. Revocation
+        // of the guest reservation always wins, even at the same address.
+        struct Evicted {
+            std::weak_ptr<const uint8_t> current;
+            __weak id<MTLBuffer> buffer = nil;
+        };
+        std::map<UploadKey, Evicted> evicted;
+        unsigned removals = 0, admissions = 0;
+        void remember(const Entry& entry) {
+            static const bool enabled = ProbeRound::enabled("MARTINI_INFLIGHT_UPLOADS");
+            if (!enabled) {
+                return;
+            }
+            if (++removals % 512 == 0) {
+                std::erase_if(evicted, [](const auto& pair) {
+                    return pair.second.current.expired() || !pair.second.buffer;
+                });
+            }
+            evicted[entry.key] = {entry.upload.current, entry.upload.buffer};
+        }
+        std::optional<RegisteredUpload> borrow(UploadKey key) {
+            auto it = evicted.find(key);
+            if (it == evicted.end()) {
+                return {};
+            }
+            auto& pin = it->second;
+            id<MTLBuffer> buffer = pin.buffer;
+            if (!buffer || pin.current.expired()) {
+                evicted.erase(it);
+                return {};
+            }
+            return RegisteredUpload{pin.current, buffer};
+        }
         void drop(std::list<Entry>::iterator it) {
             bytes -= it->key.second;
             index.erase(it->key);
             recent.erase(it);
+        }
+        void insert(UploadKey key, const RegisteredUpload& upload, HeapTimes& times) {
+            constexpr size_t budget = 512ull << 20;
+            auto size = key.second;
+            times.uploadBytes += size;
+            if (size > budget || upload.current.expired()) {
+                return;
+            }
+            bool full = bytes > budget - size;
+            while (bytes > budget - size) {
+                times.evictedBytes += recent.back().key.second;
+                remember(recent.back());
+                drop(std::prev(recent.end()));
+                ++times.uploadEvictions;
+            }
+            // Bimodal insertion protects frequently reused exact ranges when
+            // one sequential scan exceeds the cache. A hit always promotes.
+            static const bool bimodal = ProbeRound::enabled("MARTINI_INFLIGHT_UPLOADS") &&
+                                        ProbeRound::enabled("MARTINI_UPLOAD_BIP");
+            auto cold = bimodal && full && (++admissions % 32);
+            auto it = recent.insert(cold ? recent.end() : recent.begin(), Entry{key, upload});
+            index.emplace(key, it);
+            bytes += size;
         }
     } uploadCache_;
     static bool cacheUploads(bool grouped) {
@@ -6072,7 +6051,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         return pin;
     }
-    std::optional<RegisteredUpload> registeredUpload(UploadKey key, bool grouped = false,
+    std::optional<RegisteredUpload> registeredUpload(UploadKey key, HeapTimes& times,
+                                                     bool grouped = false,
                                                      SplitUpload* split = nullptr) {
         if (!cacheUploads(grouped)) {
             return std::nullopt;
@@ -6082,10 +6062,16 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         if (auto match = cache.index.find(key); match != cache.index.end()) {
             auto it = match->second;
             if (!it->upload.current.expired()) {
+                ++times.uploadHits;
                 cache.recent.splice(cache.recent.begin(), cache.recent, it);
                 return it->upload;
             }
+            ++times.uploadExpired;
             cache.drop(it);
+        }
+        if (auto active = cache.borrow(key)) {
+            ++times.inFlightHits;
+            return active;
         }
         auto bytes = key.second;
         auto pin = pinUpload(key, split);
@@ -6097,14 +6083,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         auto buffer = backend_.alias(pin->backing.get(), bytes, {}, pin->backing);
         RegisteredUpload result{pin->current, buffer};
-        constexpr size_t budget = 512ull << 20;
-        if (buffer && bytes <= budget && !result.current.expired()) {
-            while (cache.bytes > budget - bytes) {
-                cache.drop(std::prev(cache.recent.end()));
-            }
-            cache.recent.push_front({key, result});
-            cache.index.emplace(key, cache.recent.begin());
-            cache.bytes += bytes;
+        if (buffer) {
+            cache.insert(key, result, times);
         }
         return result;
     }
@@ -6175,6 +6155,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return flag ? std::string_view(flag) : std::string_view{};
             }
             std::string_view mode = narrow();
+            std::string_view grids = std::getenv("MARTINI_COMPUTE_GRID_BATCH") ?: "0";
+            bool verifyGrids = grids == "verify";
+            bool batchGrids = batchGates && (verifyGrids || grids == "1");
         };
         static const ComputePolicy& computePolicy() {
             static const ComputePolicy p;
@@ -6252,6 +6235,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         void endCompute() {
             if (activeCompute) {
+                grids.clear();
                 order.finish(activeCompute);
                 activeCompute = nil;
                 heldCompute = {};
@@ -7234,6 +7218,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 if (after != cache.index.begin()) {
                     auto it = std::prev(after)->second;
                     if (covers(it->key, it->upload)) {
+                        ++heapTimes.uploadHits;
                         cache.recent.splice(cache.recent.begin(), cache.recent, it);
                         key = it->key;
                         return it->upload;
@@ -7248,13 +7233,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 chunk.first <= UINT64_MAX - guestPage &&
                 guestPage <= device.metal_.maxBufferLength &&
                 !device.overlapsBuffer(chunk.first, chunk.first + guestPage)) {
-                auto pin = device.registeredUpload(chunk);
+                auto pin = device.registeredUpload(chunk, heapTimes);
                 if (pin && pin->buffer) {
                     key = chunk;
                     return pin;
                 }
             }
-            return device.registeredUpload(key, false, split);
+            return device.registeredUpload(key, heapTimes, false, split);
         }
         BufferSlice hostAlias(uint64_t address, uint64_t length, bool singleRegion = false,
                               SplitUpload* split = nullptr) {
@@ -7279,7 +7264,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 ProbeRound::enabled("MARTINI_UPLOAD_CHUNKS", shader::builderRuns());
             auto pinned = chunks && !singleRegion
                               ? directUpload(key, split)
-                              : device.registeredUpload(key, singleRegion, split);
+                              : device.registeredUpload(key, heapTimes, singleRegion, split);
             if (pinned) {
                 if (!pinned->buffer) {
                     return {};
@@ -7803,7 +7788,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
         }
         // Counts and sizes come from the GPU, so every indirect record passes
-        // through a small filter. Only independent mesh gates run together.
+        // through a small filter. Only independent gates run together.
         struct Filter {
             BufferSlice input, count, output;
             unsigned records;
@@ -7812,6 +7797,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         };
         id<MTLComputePipelineState> filterPipeline = nil;
         size_t gateDispatches = 0;
+        using GateParams = MetalBackend::GateParams;
         // A mesh pass already validates all its arguments before the first draw.
         // Gather arbitrary offsets in the same pair of buffers without reading
         // GPU-produced counts or moving a check across a pass boundary.
@@ -7821,9 +7807,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return 0;
             }
             // One header plus up to 255 pairs of word offsets fits in setBytes.
-            std::array<uint32_t, 4> params[256];
+            GateParams params[256];
             params[0] = first.info;
-            params[0][3] |= 16u;
             size_t count = 0;
             for (const auto& f : filters) {
                 if (count == std::size(params) - 1 || f.records != 1 || f.info != first.info ||
@@ -7838,10 +7823,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (count < 2) {
                 return 0;
             }
-            [enc setBuffer:first.input.buffer offset:0 atIndex:0];
-            [enc setBuffer:first.input.buffer offset:0 atIndex:1];
-            [enc setBuffer:first.output.buffer offset:0 atIndex:2];
-            [enc setBytes:params length:(count + 1) * sizeof(params[0]) atIndex:3];
+            MetalBackend::gatherGates(enc, first.input.buffer, first.output.buffer, params, count);
             return count;
         }
         void encodeFilters(id<MTLComputeCommandEncoder> enc, std::span<const Filter> filters) {
@@ -7910,20 +7892,22 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // A captured single dispatch has a fixed three-word Metal grid. Give its
         // regular GPU filter a unique shared slot, with no extra commands or waits.
         // Pooled private pages could be reused before graph output.
-        BufferSlice captureGrid() {
-            constexpr size_t stride = 256;
-            if (capturePage.offset == capturePage.buffer.length) {
+        BufferSlice captureGrid(unsigned count = 1) {
+            auto stride = (size_t(count) * gateStride + 255) & ~size_t(255);
+            if (stride > capturePage.buffer.length - capturePage.offset) {
                 capturePage = {[device.metal_ newBufferWithLength:65536
                                                           options:MTLResourceStorageModeShared],
                                0};
                 if (!capturePage.buffer) {
-                    return gateBuffer(1);
+                    return gateBuffer(count);
                 }
                 countScratch(capturePage.buffer);
             }
             auto output = capturePage;
             capturePage.offset += stride;
-            graph->grid(output.buffer, output.offset);
+            if (graph && count == 1) {
+                graph->grid(output.buffer, output.offset);
+            }
             return output;
         }
         struct ArgumentWriter {
@@ -7969,7 +7953,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return input;
         }
-        Filter prepareFilter(const ShaderWork& work, unsigned multiplier) {
+        Filter filterArguments(const ShaderWork& work, unsigned multiplier) {
             const auto& r = work.records;
             auto input = resourceSlice(r.args->data(), r.offset,
                                        uint64_t(r.limit - 1) * r.stride + r.words * 4);
@@ -7990,8 +7974,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     graph->buffer(1, count, 4);
                 }
             }
-            auto output =
-                graph && r.limit == 1 && r.words == 3 ? captureGrid() : gateBuffer(r.limit);
             if (!filterPipeline) {
                 filterPipeline = device.recordFilter();
             }
@@ -8004,10 +7986,208 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return {input,
                     count,
-                    output,
+                    {},
                     r.limit,
                     {r.stride / 4, r.words, multiplier, flags},
                     uint32_t(uintptr_t(work.pipeline->data().program.get()))};
+        }
+        Filter prepareFilter(const ShaderWork& work, unsigned multiplier) {
+            auto filter = filterArguments(work, multiplier);
+            const auto& r = work.records;
+            filter.output =
+                graph && r.limit == 1 && r.words == 3 ? captureGrid() : gateBuffer(r.limit);
+            return filter;
+        }
+        // The output slots are speculative until the corresponding payload is
+        // encoded. Never reuse one across an unproven writer, encoder boundary,
+        // new walk, remap or change to the translated dispatch multiplier.
+        struct GridRun {
+            struct Entry {
+                const ShaderWork* work;
+                uint32_t word;
+            };
+            std::vector<Entry> entries;
+            size_t next = 0;
+            id<MTLBuffer> source = nil;
+            unsigned multiplier = 0;
+            BufferSlice output{};
+            void clear() {
+                entries.clear();
+                next = 0;
+            }
+            BufferSlice consume(const ShaderWork& work, const Filter& filter) {
+                if (next == entries.size()) {
+                    return {};
+                }
+                auto& e = entries[next];
+                if (e.work != &work || source != filter.input.buffer ||
+                    size_t(e.word) * 4 != filter.input.offset || multiplier != filter.info[2]) {
+                    clear();
+                    return {};
+                }
+                return {output.buffer, output.offset + next++ * gateStride};
+            }
+        } grids{};
+        std::span<const Operation> upcoming{};
+        struct GridCheck {
+            BufferSlice batched, original;
+        };
+        std::vector<GridCheck> gridChecks{};
+        size_t gridBatches = 0, gridsUsed = 0;
+        static bool preservesGrids(const shader::MetalProgram& program,
+                                   const std::vector<id<MTLTexture>>& images) {
+            if (program.writableBuffers || program.heapBufferWrites || program.globalWrites ||
+                program.atomicLocks || !program.loopBindings.empty() ||
+                images.size() != program.images.size()) {
+                return false;
+            }
+            auto writes = [](const auto& image) {
+                return image.writable || image.atomic || image.wideAtomic || image.byteOr;
+            };
+            if (std::ranges::any_of(program.heapTextures, writes)) {
+                return false;
+            }
+            for (size_t i = 0; i < images.size(); ++i) {
+                if (writes(program.images[i])) {
+                    auto root = rootTexture(images[i]);
+                    if (!root || root.buffer || root.heap || root.iosurface) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        static bool gridCandidate(const ShaderWork& work) {
+            auto& r = work.records;
+            return work.kind == ShaderWork::dispatch && r.args && !r.counter && r.limit == 1 &&
+                   r.words == 3;
+        }
+        // Don't resolve future guest resources or acquire new mappings. Restrict
+        // the gather to this validated Metal allocation and a single guest page.
+        // Each eventual consumer still takes its ordinary resourceSlice path.
+        void planGrids(const ShaderWork& work, const BufferSlice& input) {
+            grids.clear();
+            auto& first = work.records;
+            auto& data = first.args->data();
+            auto length = input.buffer.length;
+            if (input.offset % 4 || input.offset / 4 > UINT32_MAX || input.offset + 12 > length) {
+                return;
+            }
+            auto available =
+                std::min<uint64_t>(length - input.offset, data.resource.width - first.offset);
+            if (!data.buffer) {
+                auto within = (data.address + first.offset) % guestPage;
+                available = std::min<uint64_t>(available, guestPage - within);
+            }
+            grids.entries.push_back({&work, uint32_t(input.offset / 4)});
+            for (const auto& op : upcoming.first(std::min<size_t>(upcoming.size(), 254))) {
+                auto next = std::get_if<ShaderWork>(&op);
+                if (!next || !gridCandidate(*next) || next->records.args != first.args) {
+                    break;
+                }
+                auto delta = next->records.offset - first.offset;
+                if (delta > available || available - delta < 12 || delta % 4 ||
+                    (input.offset + delta) / 4 > UINT32_MAX) {
+                    break;
+                }
+                grids.entries.push_back({next, uint32_t((input.offset + delta) / 4)});
+            }
+        }
+        BufferSlice beginGrids(const ShaderWork& work, const Filter& filter) {
+            planGrids(work, filter.input);
+            auto count = grids.entries.size();
+            if (count < 2) {
+                grids.clear();
+                return {};
+            }
+            grids.source = filter.input.buffer;
+            grids.multiplier = filter.info[2];
+            grids.output =
+                graph || computePolicy().verifyGrids ? captureGrid(count) : gateBuffer(count);
+            GateParams params[256];
+            params[0] = filter.info;
+            for (size_t i = 0; i < count; ++i) {
+                auto word = (grids.output.offset + gateStride * i) / 4;
+                params[i + 1] = {grids.entries[i].word, uint32_t(word)};
+            }
+            auto enc = computeEncoder(false);
+            [enc setComputePipelineState:filterPipeline];
+            MetalBackend::gatherGates(enc, grids.source, grids.output.buffer, params, count);
+            device.backend_.encodeGate(enc, filter.tag);
+            [enc dispatchThreads:MTLSizeMake(count, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            ++gateDispatches;
+            ++gridBatches;
+            return grids.consume(work, filter);
+        }
+        Batch computeRecords(const ShaderWork& work, const shader::MetalProgram& program,
+                             const std::vector<id<MTLTexture>>& images) {
+            auto& policy = computePolicy();
+            if (!policy.batchGrids || !gridCandidate(work) || device.backend_.tracesFills() ||
+                device.firstLive_) {
+                return records(work, program.groupsPerDispatch);
+            }
+            auto filter = filterArguments(work, program.groupsPerDispatch);
+            auto output = grids.consume(work, filter);
+            if (!preservesGrids(program, images)) {
+                // This dispatch may generate the next grid. Keep its own
+                // sanitized input but force the following check behind it.
+                grids.clear();
+            } else if (!output.buffer && !upcoming.empty()) {
+                output = beginGrids(work, filter);
+            }
+            if (output.buffer) {
+                ++gridsUsed;
+                if (!policy.verifyGrids) {
+                    if (graph && output.buffer.storageMode == MTLStorageModeShared) {
+                        graph->grid(output.buffer, output.offset);
+                    }
+                    return {output, 1, gateStride};
+                }
+            }
+            filter.output = graph || output.buffer ? captureGrid() : gateBuffer(1);
+            encodeFilters(computeEncoder(false), {&filter, 1});
+            if (output.buffer) {
+                gridChecks.push_back({output, filter.output});
+            }
+            return {filter.output, 1, gateStride};
+        }
+        void reportGrids() {
+            if (!gridBatches) {
+                return;
+            }
+            if (gridChecks.empty()) {
+                if (ProbeRound::enabled("MARTINI_SUBMIT_TIMING")) {
+                    std::fprintf(stderr, "Metal grid batch: command=%s batches=%zu used=%zu\n",
+                                 command.label.UTF8String ?: "-", gridBatches, gridsUsed);
+                }
+                return;
+            }
+            auto checks = std::make_shared<std::vector<GridCheck>>(std::move(gridChecks));
+            auto batches = gridBatches;
+            [command addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                size_t live = 0, errors = 0;
+                for (auto& pair : *checks) {
+                    if (done.status != MTLCommandBufferStatusCompleted ||
+                        pair.batched.buffer.storageMode != MTLStorageModeShared ||
+                        pair.original.buffer.storageMode != MTLStorageModeShared) {
+                        ++errors;
+                        continue;
+                    }
+                    auto read = [](BufferSlice slice) {
+                        return static_cast<const uint32_t*>(slice.buffer.contents) +
+                               slice.offset / 4;
+                    };
+                    auto actual = read(pair.batched);
+                    auto expected = read(pair.original);
+                    errors += std::memcmp(actual, expected, 12) != 0;
+                    live += expected[0] && expected[1] && expected[2];
+                }
+                std::fprintf(stderr,
+                             "Metal grid batch: command=%s batches=%zu checked=%zu "
+                             "live=%zu mismatches=%zu\n",
+                             done.label.UTF8String ?: "-", batches, checks->size(), live, errors);
+            }];
         }
         Batch records(const ShaderWork& work, unsigned multiplier = 1) {
             if (!work.records.args) {
@@ -10910,6 +11090,26 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::list<Idle> idle;
             size_t bytes = 0;
             const size_t limit;
+            // Only completed commands can be in this list. Prefer its oldest
+            // spare replicas to dropping the entire guest VA registration.
+            void releaseSpare(size_t needed, const std::shared_ptr<BoundPages>& published) {
+                std::list<Idle> retired;
+                std::scoped_lock guard(lock);
+                if (bytes < needed) {
+                    return;
+                }
+                auto it = idle.end();
+                while (needed && it != idle.begin()) {
+                    --it;
+                    auto* slot = std::get_if<std::shared_ptr<BoundPages>>(&it->storage);
+                    if (slot && *slot == published) {
+                        continue;
+                    }
+                    bytes -= it->bytes;
+                    needed -= std::min(needed, it->bytes);
+                    retired.splice(retired.end(), idle, it++);
+                }
+            }
             template <class T> std::shared_ptr<T> take(uint32_t count) {
                 std::scoped_lock guard(lock);
                 for (auto it = idle.begin(); it != idle.end(); ++it) {
@@ -10932,6 +11132,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
                 std::list<Idle> retired;
                 std::scoped_lock guard(lock);
+                if (bytes > limit - size && SubmissionTimes::enabled()) {
+                    std::fprintf(stderr, "table eviction: idle=%zu incoming=%zu limit=%zu\n", bytes,
+                                 size_t(size), limit);
+                }
                 while (bytes > limit - size) {
                     bytes -= idle.back().bytes;
                     retired.splice(retired.end(), idle, std::prev(idle.end()));
@@ -11779,6 +11983,22 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto slice = hostRun(base, end, 1).slice;
             return slice.buffer ? mirror.addBuffer(slice.buffer) : 0;
         }
+        bool canRecycle(const HeapMirror& mirror, uint32_t count) const {
+            if (mirror.records.pages.empty() || count > (2u << 20)) {
+                return false;
+            }
+            // A registry change after snapshot forces an uncached walk. Give
+            // that walk its own zeroed destination, or it can overwrite the
+            // last published replica and force another full walk immediately.
+            if (keepHeapTables() && mirror.records.bufferEpoch != device.views_.bufferEpoch()) {
+                if (SubmissionTimes::enabled()) {
+                    std::fprintf(stderr, "table bypass: frame=%llu command=%llu cause=retired\n",
+                                 profile.frame, profile.sequence);
+                }
+                return false;
+            }
+            return true;
+        }
         // The replica's stamps describe bytes only. All live registrations, writes
         // and retry decisions belong to the directory, not a particular GPU copy.
         std::shared_ptr<BoundPages> beginBuffers(HeapMirror& mirror, uint32_t count) {
@@ -11787,7 +12007,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return {};
             }
             std::shared_ptr<BoundPages> storage;
-            if (!mirror.records.pages.empty() && count <= (2u << 20)) {
+            if (canRecycle(mirror, count)) {
                 storage = takeReplica<BoundPages>(count);
             }
             if (storage) {
@@ -11877,8 +12097,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::memset(entries + first, 0, bytes);
             for (uint32_t j = 0; j < index.slots.size(); ++j) {
                 auto [slot, identity, view] = index.slots[j];
-                if (view->kind != DescriptorViews::constant && !view->isBuffer() &&
-                    !view->structureLocation()) {
+                if (!view->inBufferTable()) {
                     continue;
                 }
                 if (plan.transfer(previous, slot, identity, mirror, source, entries)) {
@@ -11986,14 +12205,34 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
             });
         }
+        void traceRebuild(const BindingDirectory* directory, const BoundPages* previous,
+                          uint32_t count) const {
+            if (SubmissionTimes::enabled()) {
+                auto* reason = !directory ? "cold" : previous ? "resized" : "expired";
+                std::fprintf(stderr, "table rebuild: frame=%llu command=%llu cause=%s slots=%u\n",
+                             profile.frame, profile.sequence, reason, count);
+            }
+        }
+        bool currentBufferTable(const DescriptorViews::Mirror& records) const {
+            if (!keepHeapTables()) {
+                return records.objectEpoch == device.views_.objectEpoch();
+            }
+            if (!records.bufferEpoch || records.bufferEpoch != device.views_.bufferEpoch()) {
+                return false;
+            }
+            if (SubmissionTimes::enabled() && records.objectEpoch != device.views_.objectEpoch()) {
+                std::fprintf(stderr, "table retained: frame=%llu command=%llu cause=unrelated\n",
+                             profile.frame, profile.sequence);
+            }
+            return true;
+        }
         std::unique_ptr<BindingDirectory>
         acquireDirectory(HeapMirror& mirror, const std::shared_ptr<BoundPages>& reusable,
                          bool coalesce, std::shared_ptr<BoundPages>& previous) {
             static const bool cache = !std::getenv("MARTINI_NO_POOL_BINDINGS");
             previous = device.bindings_ ? device.bindings_->published.lock() : nullptr;
             if (!reusable || !coalesce || !cache || tracingFormats() || keepPlacedSrv() ||
-                mirror.records.size() < 16384 ||
-                mirror.records.objectEpoch != device.views_.objectEpoch()) {
+                mirror.records.size() < 16384 || !currentBufferTable(mirror.records)) {
                 // An uncached build overwrites the bytes of its destination, too.
                 if (previous && previous == reusable) {
                     device.bindings_.reset();
@@ -12002,6 +12241,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             auto directory = std::move(device.bindings_);
             if (!previous || directory->count != reusable->count) {
+                traceRebuild(directory.get(), previous.get(), reusable->count);
                 previous.reset();
                 directory = std::make_unique<BindingDirectory>(reusable->count);
             }
@@ -13143,7 +13383,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                              unsigned(bool(work.records.args)));
             }
             auto heap = prepareHeap(work.bindings, program, false, groups);
-            auto batch = records(work, program.groupsPerDispatch);
+            auto batch = computeRecords(work, program, images);
             auto enc = computeEncoder(!images.empty() || !program.heapTextures.empty());
             device.labelWork(enc, *data.program, pipelineLabels);
             [enc setComputePipelineState:pipeline.state];
@@ -13296,6 +13536,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::fprintf(stderr, "%s\n", line.c_str());
         }
         void reportSubmission() {
+            reportGrids();
             if (!pipelineLabels.empty()) {
                 std::fprintf(stderr, "Metal pipelines: %s %s\n", command.label.UTF8String ?: "-",
                              pipelineLabels.c_str());
@@ -15322,8 +15563,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         explicit DispatchPrefix(ListSlice slice) : span(std::move(slice)) {}
         static bool candidate(const Operation& op) {
             auto* work = std::get_if<ShaderWork>(&op);
-            return work && work->kind == ShaderWork::dispatch && work->records.args &&
-                   !work->records.counter && work->records.limit == 1 && work->records.words == 3;
+            return work && Encoder::gridCandidate(*work);
         }
         static size_t length(const Recording& list, size_t i, size_t limit) {
             constexpr size_t minimum = 128, maximum = 256;
@@ -15483,15 +15723,96 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             encoder.passCount += omit;
         }
     };
+    // The late material list places a barrier immediately after the grid
+    // producer. Keep that dependency explicit across native command buffers:
+    // residency alone does not track aliases of the guest argument bytes.
+    struct MaterialSplit {
+        size_t first;
+        id<MTLSharedEvent> event;
+        bool armed = false;
+        static bool stage(const Operation& op, std::string_view hash) {
+            if (!DispatchPrefix::candidate(op)) {
+                return false;
+            }
+            auto& pipeline = std::get<ShaderWork>(op).pipeline;
+            if (!pipeline || !pipeline->data().program) {
+                return false;
+            }
+            auto shader = pipeline->data().program->computeShader();
+            return shader && shader->hash == hash;
+        }
+        static size_t boundary(const Recording& list, size_t limit) {
+            // The number of material PSOs varies with the scene. The run
+            // alternates argument resources, which remain individually bound.
+            constexpr size_t minimum = 128, maximum = 255;
+            if (list.size() < minimum + 2 || !stage(list.back(), "130d3d04172e5456")) {
+                return 0;
+            }
+            auto first = list.size();
+            while (first && DispatchPrefix::candidate(list[first - 1])) {
+                --first;
+            }
+            auto count = list.size() - first;
+            if (first < 2 || count < minimum || count > maximum || (limit && limit < count)) {
+                return 0;
+            }
+            if (!std::holds_alternative<Barrier>(list[first - 1]) ||
+                !stage(list[first - 2], "f41afb810c1e29c6") ||
+                !stage(list[first], "2bf91065944bcff4")) {
+                return 0;
+            }
+            return first;
+        }
+        void signal(id<MTLCommandBuffer> command) {
+            [command encodeSignalEvent:event value:1];
+            MetalQueue::owe(command, event, 1);
+            armed = true;
+        }
+        void wait(id<MTLCommandBuffer> command) const {
+            // The submission thread encodes each queue in FIFO order. If a
+            // predecessor was refused, there is no GPU signal to wait for.
+            if (!armed) {
+                throw shader::Error("missing material grid producer");
+            }
+            [command encodeWaitForEvent:event value:1];
+        }
+    };
+    std::shared_ptr<MaterialSplit> materialSplit(const Recording& list, size_t limit) {
+        static const bool enabled = ProbeRound::enabled("MARTINI_COMPUTE_GRID_SPLIT");
+        if (!enabled || firstLive_) {
+            return {};
+        }
+        auto first = MaterialSplit::boundary(list, limit);
+        if (!first) {
+            return {};
+        }
+        auto event = [metal_ newSharedEvent];
+        return event ? std::make_shared<MaterialSplit>(MaterialSplit{first, event}) : nullptr;
+    }
     struct ListPiece {
         std::shared_ptr<SubmissionResources> submission;
+        std::shared_ptr<MaterialSplit> gridProducer, gridConsumer;
         std::shared_ptr<DispatchPrefix> incoming, outgoing;
         size_t ordinal = 0, comparisons = 0, destinations = 0;
         size_t passes = 0;
         std::vector<ListSlice> lists;
         std::vector<MemoryPoint> waits;
         std::vector<QueueDependencies::WriteRange> writes;
+        void publish(id<MTLCommandBuffer> command, id<MTLBuffer> prefix, uint64_t frame,
+                     uint64_t sequence) const {
+            DispatchPrefix::publish(command, prefix, outgoing);
+            if (gridProducer) {
+                gridProducer->signal(command);
+                if (SubmissionTimes::enabled()) {
+                    std::fprintf(stderr, "Metal grid split: frame=%llu producer=%llu first=%zu\n",
+                                 frame, sequence, gridProducer->first);
+                }
+            }
+        }
         void prepare(Encoder& encoder, uint64_t frame) {
+            if (gridConsumer) {
+                gridConsumer->wait(encoder.command);
+            }
             // Keep the same residency decisions as an unfiltered submission.
             // Even an unused binding can keep a shared texture from eviction.
             NamedImages{}.prepare(encoder, lists);
@@ -15535,7 +15856,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
     };
     static void nextPiece(std::vector<ListPiece>& pieces, const ClosedList& list, size_t first,
-                          size_t end, size_t prefix = 0) {
+                          size_t end, size_t prefix = 0,
+                          const std::shared_ptr<MaterialSplit>& split = {}) {
         auto& current = pieces.back();
         current.append(list, first, end);
         if (!current.lists.empty()) {
@@ -15544,7 +15866,12 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     std::make_shared<DispatchPrefix>(ListSlice{list, end, end + prefix});
             }
             pieces.emplace_back();
-            pieces.back().incoming = pieces[pieces.size() - 2].outgoing;
+            auto& previous = pieces[pieces.size() - 2];
+            pieces.back().incoming = previous.outgoing;
+            if (split && split->first == end) {
+                previous.gridProducer = split;
+                pieces.back().gridConsumer = split;
+            }
         }
     }
     static bool isPass(const Operation& op) {
@@ -15561,6 +15888,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         constexpr size_t commandLimit = 384;
         auto limit = backend_.passesPerBuffer(std::ranges::count_if(*list, isPass));
         bool scan = scanDispatches();
+        auto split = materialSplit(*list, limit);
+        auto boundary = split ? split->first : list->size();
         size_t first = 0, used = 0;
         for (size_t i = 0; i < list->size(); ++i) {
             auto& op = (*list)[i];
@@ -15574,9 +15903,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             bool pass = isPass(op);
             auto prefix = scan && pass ? DispatchPrefix::length(*list, i, limit) : 0;
-            if (prefix ||
+            if (i == boundary || prefix ||
                 (pass && (pieces.back().passes >= commandLimit || (limit && used == limit)))) {
-                nextPiece(pieces, list, first, i, prefix);
+                nextPiece(pieces, list, first, i, prefix, split);
                 first = i;
                 used = 0;
             }
@@ -15589,6 +15918,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
     bool encodeList(const ListSlice& slice, Encoder& encoder) {
         for (size_t i = slice.first; i < slice.end; ++i) {
             encoder.following = i + 1 < slice.end ? &(*slice.list)[i + 1] : nullptr;
+            if (Encoder::computePolicy().batchGrids) {
+                encoder.upcoming = std::span(*slice.list).subspan(i + 1, slice.end - i - 1);
+            }
             if (!tracePass(encoder, *slice.list, i) || encoder.meshFailure) {
                 return false;
             }
@@ -15613,10 +15945,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         return list.submitted;
     }
     struct SubmissionTimes {
+        static bool enabled() {
+            static const bool timing = ProbeRound::enabled("MARTINI_SUBMIT_TIMING");
+            return timing;
+        }
         using Clock = std::chrono::steady_clock;
         static Clock::time_point stamp() {
-            static const bool enabled = ProbeRound::enabled("MARTINI_SUBMIT_TIMING");
-            return enabled ? Clock::now() : Clock::time_point{};
+            return enabled() ? Clock::now() : Clock::time_point{};
         }
         Clock::time_point start = stamp(), ready{};
         uint64_t cpu =
@@ -15720,6 +16055,40 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return before.compare(*this, snapshot(), complete);
         };
     }
+    static bool keepHeapTables() {
+        static const bool enabled = ProbeRound::enabled("MARTINI_KEEP_HEAP_TABLES");
+        return enabled;
+    }
+    // Dropping the pool revokes in-flight returns as well as idle storage.
+    // Test actual Metal allocations at each step. An in-flight command can
+    // still hold a registration or a table after the cache lets go.
+    void trimForAdmission(uint64_t frame, uint64_t heapBytes, uint64_t additional,
+                          uint64_t allocated, uint64_t high) {
+        auto limit =
+            keepHeapTables() && heapBytes < high && additional < high ? high - additional : 0;
+        if (limit && allocated >= limit && replicas_) {
+            replicas_->releaseSpare(allocated - limit + 1,
+                                    bindings_ ? bindings_->published.lock() : nullptr);
+        }
+        auto trimmed = backend_.allocatedBytes();
+        auto after = trimmed;
+        if (trimmed >= limit) {
+            forgetSpace();
+            after = backend_.allocatedBytes();
+        }
+        bool reset = after >= limit;
+        if (reset) {
+            replicas_.reset();
+        }
+        if (SubmissionTimes::enabled()) {
+            auto line = std::format(
+                "memory admission: frame={} command={} used={} heap={} additional={} high={} "
+                "after_spares={} after_space={} after_tables={} reset={}\n",
+                frame, command_.load(), allocated, heapBytes, additional, high, trimmed, after,
+                backend_.allocatedBytes(), int(reset));
+            std::fputs(line.c_str(), stderr);
+        }
+    }
     // Current allocations include other in-flight command buffers. Let those
     // retire under pressure before handing another large resource list to
     // Metal. A command over budget can reset the whole GPU without a callback.
@@ -15737,11 +16106,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         auto fits = [&](uint64_t used, uint64_t limit) {
             return additional < limit && used < limit - additional;
         };
-        if (heapBytes < high && fits(backend_.allocatedBytes(), high)) {
+        auto initial = backend_.allocatedBytes();
+        if (heapBytes < high && fits(initial, high)) {
             return true;
         }
-        replicas_.reset();
-        forgetSpace();
+        trimForAdmission(frame, heapBytes, additional, initial, high);
         if (heapBytes < high && !fits(backend_.allocatedBytes(), high)) {
             paceFlights(0, std::chrono::milliseconds(500));
         }
@@ -15848,7 +16217,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         backend_.bindHeaps(command, encoder.heaps);
         residency.end();
-        DispatchPrefix::publish(command, prefix, piece->outgoing);
+        piece->publish(command, prefix, frame, profile.sequence);
         auto result = submitSegment(encoder, frame);
         if (dependencies_.verifyHeld(queue, waits)) {
             result.verify = inspectHeld(piece->lists);

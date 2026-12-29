@@ -1299,6 +1299,10 @@ FragmentMode fragmentMode(const PipelineShader& stage) {
     return std::ranges::contains(reduced, stage.hash) ? FragmentMode::reduced
                                                       : FragmentMode::configured;
 }
+bool waveVotes(const PipelineShader& stage) {
+    static const auto selected = optionList(option("MARTINI_WAVE_VOTES"));
+    return stage.stage == ShaderStage::compute && std::ranges::contains(selected, stage.hash);
+}
 fs::path cacheFile(const RetainedShaders& files, const PipelineShader& stage, std::string_view form,
                    const PipelineShader* pixel = nullptr) {
     auto mode = fragmentMode(pixel ? *pixel : stage);
@@ -1316,6 +1320,9 @@ fs::path cacheFile(const RetainedShaders& files, const PipelineShader& stage, st
                    option("MARTINI_SHADER_OPT_B"));
     if (mode == FragmentMode::reduced) {
         settings += ":reduced-ps";
+    }
+    if (waveVotes(stage)) {
+        settings += ":wave-votes";
     }
     if (frameSecondsAt(pixel ? *pixel : stage)) {
         settings += ":frame-seconds";
@@ -1427,6 +1434,7 @@ shader::MetalProgram emitStage(const PipelineShader& owner, shader::RasterWidths
     const auto& stage = owner.program();
     auto values = shader::buildValues(stage.code, stage.waveSize == 64, stage.vectorRegisters);
     if (stage.stage == shader::Program::cs || stage.stage == shader::Program::ms) {
+        options.waveVotes = waveVotes(owner);
         return shader::computeProgram(stage, values, link, options);
     }
     if (stage.stage != shader::Program::vs && stage.stage != shader::Program::ps) {

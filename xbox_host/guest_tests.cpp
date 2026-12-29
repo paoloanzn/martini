@@ -1289,6 +1289,57 @@ void testBufferDecodes() {
     decodes.remember(0, epoch, range);
     check(!decodes.find(0, epoch), "identity exhaustion disables range reuse");
 }
+void testBufferRetirement() {
+    using Views = xbox::DescriptorViews;
+    Views views;
+    std::vector<std::array<uint32_t, 8>> heap(65536);
+    auto snap = [&] {
+        return views.snapshot<Views::Mirror>(pointer(heap.data()), uint32_t(heap.size()));
+    };
+    auto at = pointer(heap.data());
+    Views::View texture{Views::shader, true, 1};
+    texture.words[1] = 4;
+    views.record(at, texture);
+    views.record(at + 32, {Views::unordered, false, 2, 3});
+    auto before = snap();
+    views.erase(1);
+    check(before.objectEpoch != views.objectEpoch() && before.bufferEpoch == views.bufferEpoch(),
+          "image retirement invalidates decodes independently of buffer bindings");
+    views.record(at + 64, {Views::shader, false, 4});
+    views.erase(4);
+    check(before.bufferEpoch == views.bufferEpoch(), "unpublished view cannot invalidate a page");
+    views.erase(3);
+    check(before.bufferEpoch != views.bufferEpoch() && !snap().size() && before.find(1),
+          "retiring a published counter invalidates the paged buffer snapshot");
+    views.record(at + 64, {Views::shader, false, 5});
+    auto reused = snap();
+    views.erase(5);
+    check(reused.bufferEpoch != views.bufferEpoch() && reused.find(2),
+          "a reused slot tracks the lifetime of its new generation");
+}
+void testHandleWords() {
+    using Views = xbox::DescriptorViews;
+    Views views;
+    std::vector<std::array<uint32_t, 8>> heap(65537);
+    auto snap = [&] {
+        return views.snapshot<Views::Mirror>(pointer(heap.data()), uint32_t(heap.size()));
+    };
+    views.record(pointer(heap[7].data()), {Views::shader, false, 1});
+    heap[8] = heap.back() = heap[7];
+    auto before = snap();
+    // Unmarked guest stores at both ends of a scan group and in the scalar tail.
+    heap[7][1] ^= 0x80000000u;
+    heap[8][2] ^= 0x80000000u;
+    heap.back()[0] = 0;
+    auto cleared = snap();
+    check(before.size() == 3 && !cleared.size() && before.find(7) && before.find(8) &&
+              before.find(65536),
+          "tag, index and generation independently invalidate a view");
+    heap[7][1] ^= 0x80000000u;
+    heap[8] = heap.back() = heap[7];
+    check(snap().size() == 3 && snap().reusedSlots == heap.size(),
+          "restored handles are live and reusable on the next scan");
+}
 void testViewSlots() {
     xbox::DescriptorViews views;
     uint64_t slots[3][4]{};
@@ -4732,6 +4783,8 @@ int main(int argc, char** argv) {
         testExit();
         testDescriptorHandoff();
         testBufferDecodes();
+        testBufferRetirement();
+        testHandleWords();
         testViewSlots();
         testTexture(false);
         testTexture(true);

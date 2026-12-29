@@ -80,6 +80,25 @@ struct MetalFlights {
     struct Flight {
         uint64_t queue, since;
         MartiniCommandOwed* owed;
+        uintptr_t identity;
+        __weak id<MTLCommandBuffer> native;
+        NSString* label;
+        std::shared_ptr<std::atomic_uint64_t> scheduled;
+        // A timeout supplies nil to the host callbacks. Capture the driver's
+        // actual state separately, without retaining a command until recovery.
+        void report(uint64_t serial, uint64_t stamp) const {
+            id<MTLCommandBuffer> command = native;
+            auto status = command ? long(command.status) : -1L;
+            auto error = status == MTLCommandBufferStatusError ? command.error : nil;
+            auto observed = scheduled ? scheduled->load(std::memory_order_relaxed) : 0;
+            std::fprintf(stderr,
+                         "Metal unreported: serial=%llu queue=%#llx buffer=%#lx "
+                         "begin_ns=%llu elapsed_ns=%llu trace_schedule=%d scheduled_ns=%llu "
+                         "native_status=%ld error=%ld label=%s detail=%s\n",
+                         serial, queue, identity, since, stamp - since, int(bool(scheduled)),
+                         observed, status, long(error.code), label.UTF8String ?: "-",
+                         error.localizedDescription.UTF8String ?: "-");
+        }
         void pay(id<MTLCommandBuffer> command) const {
             // Only a terminal driver report can authorize recovery writes.
             // A missing callback does not mean the GPU stopped reading.
@@ -155,13 +174,25 @@ struct MetalFlights {
         }
     }
     uint64_t begin(id<MTLCommandBuffer> command) {
+        static const bool trace =
+            std::string_view(std::getenv("MARTINI_TRACE_COMMAND_SCHEDULE") ?: "") == "1";
+        std::shared_ptr<std::atomic_uint64_t> scheduled;
+        if (trace) {
+            scheduled = std::make_shared<std::atomic_uint64_t>(0);
+            [command addScheduledHandler:^(id<MTLCommandBuffer>) {
+                scheduled->store(now(), std::memory_order_relaxed);
+            }];
+        }
+        NSString* label = [command.label copy];
+        auto identity = reinterpret_cast<uintptr_t>((__bridge void*)command);
         std::scoped_lock guard(lock);
         auto queue = reinterpret_cast<uint64_t>((__bridge void*)command.commandQueue);
         auto owed = owedBy(command);
         if (!watch.joinable()) {
             watch = std::jthread([this](std::stop_token token) { run(token); });
         }
-        active.emplace(next, Flight{queue, now(), owed});
+        active.emplace(next,
+                       Flight{queue, now(), owed, identity, command, label, std::move(scheduled)});
         if (active.size() == 1) {
             changed.notify_all();
         }
@@ -206,7 +237,7 @@ struct MetalFlights {
         });
     }
     size_t recover(bool all) {
-        std::vector<Flight> lost;
+        std::vector<std::pair<uint64_t, Flight>> lost;
         std::unique_lock guard(lock);
         auto stamp = now();
         for (auto it = active.begin(); it != active.end();) {
@@ -215,7 +246,7 @@ struct MetalFlights {
                 continue;
             }
             // Keep the command in unfinished until the native callback.
-            lost.push_back(std::move(it->second));
+            lost.emplace_back(it->first, std::move(it->second));
             it = active.erase(it);
         }
         while (!failures.empty() &&
@@ -227,7 +258,8 @@ struct MetalFlights {
             std::fprintf(stderr,
                          "Metal: recovering %zu unreported command buffers; their draws are lost\n",
                          lost.size());
-            for (auto& item : lost) {
+            for (auto& [serial, item] : lost) {
+                item.report(serial, stamp);
                 item.pay(nil);
             }
             changed.notify_all();
@@ -1523,6 +1555,98 @@ void MetalBackend::encodedFill(id<MTLCommandBuffer> command, uint64_t address) {
             }
         }];
     }
+}
+id<MTLComputePipelineState> MetalBackend::recordFilter(id<MTLDevice> device, bool trace) {
+    static constexpr auto code = R"metal(
+#include <metal_stdlib>
+using namespace metal;
+// gfx.rs::GATE: unfinished indirect records must not launch unbounded
+// work. Counts and record data can both be produced earlier on the GPU.
+kernel void selectRecords(device const uint* source [[buffer(0)]],
+                          device const uint* count [[buffer(1)]],
+                          device uint* result [[buffer(2)]],
+                          constant uint4* params [[buffer(3)]],
+#if TRACE_GATE
+                          device atomic_uint* stats [[buffer(4)]],
+                          constant uint& tag [[buffer(5)]],
+#endif
+                          uint i [[thread_position_in_grid]]) {
+    uint4 spec = params[0];
+    if (spec.w & 16u) {
+        // Independent, uncounted records. Each has its own record zero.
+        uint4 offsets = params[i + 1];
+        source += offsets.x;
+        result += offsets.y;
+        i = 0;
+    }
+    bool active = !(spec.w & 1u) || i < *count;
+    uint r[5] = {};
+    for (uint w = 0; w < spec.y; ++w) {
+        r[w] = source[ulong(i) * spec.x + w];
+    }
+    if (spec.y == 3) {
+        if ((spec.w & 2u) && r[0] && !r[1] && !r[2]) {
+            r[1] = r[2] = 1u;
+        }
+        ulong plane = ulong(r[0]) * r[1];
+        active = active && plane <= 4194304ul && plane * r[2] <= 4194304ul &&
+                 ulong(r[0]) * spec.z <= 0xfffffffful;
+#if TRACE_GATE
+        // The largest indirect dispatch can be compute even when every mesh is empty.
+        if (spec.w & 2u) {
+            bool masked = (spec.w & 1u) && i >= *count;
+            uint bucket = masked ? 3u : !active ? 2u : (!plane || !r[2]) ? 1u : 0u;
+            atomic_fetch_add_explicit(stats + 10u + bucket, 1u, memory_order_relaxed);
+        }
+        if (!(spec.w & 1u) || i < *count) {
+            uint base = active ? 0u : 5u;
+            uint groups = uint(min(min(plane, 0xfffffffful) * r[2], 0xfffffffful));
+            if (atomic_fetch_max_explicit(stats + base, groups, memory_order_relaxed) < groups) {
+                atomic_store_explicit(stats + base + 1u, tag, memory_order_relaxed);
+                for (uint w = 0; w < 3; ++w) {
+                    atomic_store_explicit(stats + base + 2u + w, r[w], memory_order_relaxed);
+                }
+            }
+        }
+#endif
+        r[0] *= spec.z;
+    } else {
+        active = active && r[1] <= (1u << 20) && ulong(r[0]) * r[1] <= (1ul << 26);
+    }
+    if (spec.w & 8u) {
+        active = active && r[0] >= 3 && r[0] <= 5 && long(r[2]) + int(r[3]) == 0;
+        r[0] = 6;
+        r[2] = 0;
+        r[3] = r[4];
+    } else if (spec.w & 4u) {
+        // Each rectangle is three guest vertices expanded to two triangles.
+        ulong vertices = ulong(r[0] / 3u) * 6u;
+        ulong first = ulong(r[2]) * 2u;
+        active = active && r[2] % 3u == 0 && first + vertices <= 0xfffffffful;
+        r[0] = uint(vertices);
+        r[2] = uint(first);
+    }
+    for (uint w = 0; w < spec.y; ++w) {
+        result[ulong(i) * 10u + w] = active ? r[w] : 0u;
+    }
+}
+)metal";
+    NSError* error = nil;
+    auto options = [MTLCompileOptions new];
+    options.preprocessorMacros = @{@"TRACE_GATE" : @(int(trace))};
+    auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:code]
+                                    options:options
+                                      error:&error];
+    auto fn = [lib newFunctionWithName:@"selectRecords"];
+    return fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+}
+void MetalBackend::gatherGates(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> input,
+                               id<MTLBuffer> output, GateParams* params, size_t count) {
+    params[0][3] |= 16u;
+    [enc setBuffer:input offset:0 atIndex:0];
+    [enc setBuffer:input offset:0 atIndex:1];
+    [enc setBuffer:output offset:0 atIndex:2];
+    [enc setBytes:params length:(count + 1) * sizeof(params[0]) atIndex:3];
 }
 id<MTLComputePipelineState> MetalBackend::dispatchScanner(id<MTLDevice> device) {
     static constexpr auto code = R"metal(
@@ -3331,6 +3455,25 @@ void QueueDependencies::abandon(id<MTLCommandBuffer> command) {
     TimerGuard guard(*this);
     std::erase_if(pending_, [command](const Pending& item) { return item.command == command; });
 }
+// A zero event value means Metal has not reported reaching this point.
+// The queue may still be submitting an earlier command.
+static void reportDrain(bool drained, const auto& pending) {
+    if (drained) {
+        return;
+    }
+    constexpr const char* names[] = {"compare", "write", "gpuTime", "systemTime"};
+    std::fprintf(stderr, "Metal drain: pending=%zu\n", pending.size());
+    for (const auto& item : std::span(pending).first(std::min<size_t>(8, pending.size()))) {
+        id<MTLCommandBuffer> command = item.command;
+        const auto& point = item.point;
+        auto op = item.action ? "action" : names[point.op];
+        std::fprintf(stderr,
+                     "Metal pending: buffer=%p event=%p observed=%llu wait=2 op=%s "
+                     "address=%#llx value=%llu\n",
+                     (__bridge void*)command, (__bridge void*)item.event, item.event.signaledValue,
+                     op, point.address, point.value);
+    }
+}
 bool QueueDependencies::finish() {
     std::vector<Held> cancelled;
     {
@@ -3364,9 +3507,12 @@ bool QueueDependencies::finish() {
     // Submitted commands may still need a query or timestamp written by
     // the CPU. Service only those requests, never advance a guest fence.
     if (pending_.empty()) {
-        return MetalQueue::drain();
+        auto drained = MetalQueue::drain();
+        reportDrain(drained, pending_);
+        return drained;
     }
     auto drained = MetalQueue::drain([this] { servicePending(); });
+    reportDrain(drained, pending_);
     pending_.clear();
     return drained;
 }

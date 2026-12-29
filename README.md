@@ -99,11 +99,18 @@ These switches change shader translation or command scheduling. They are not a r
 | `MARTINI_REDUCE_PC_GUARDS=1` | Apply guard reduction to eligible non-pixel shaders. |
 | `MARTINI_FRAME_OVERLAP=1` | Allow eligible lists of 16 or more passes to split into smaller command buffers. |
 | `MARTINI_EMPTY_DISPATCH` | Experimental. Use `verify` to check a GPU prediction against the original indirect compute grids, `1` to skip confirmed empty work, or `0` to disable (default). |
+| `MARTINI_COMPUTE_GRID_BATCH` | Use `verify` to compare grouped indirect argument checks with the original GPU filters, or `1` to consume the grouped results. Each payload retains its own pipeline and dispatch. Defaults to `0`. |
+| `MARTINI_COMPUTE_GRID_SPLIT=1` | Put the recognized late material dispatch chain in a separate command buffer. A Metal event orders the two pieces. Off by default. |
+| `MARTINI_WAVE_VOTES` | Comma-separated 16-digit compute shader IDs. Test fewer wave64 vote exchanges for eligible single-wave kernels. Empty by default. |
 | `MARTINI_PASSES_PER_BUFFER` | Set an explicit pass limit instead of automatic overlap splitting. The 384-pass ceiling still applies. |
 | `MARTINI_BVH_BUILDER=1` | Enable the guest's structure builders and software intersection routines. Run pipeline discovery with this setting before relying on a saved plan. Upload caching and chunk reuse default to on in this mode. |
 | `MARTINI_DESCRIPTOR_REUSE` | Reuse repeated buffer lookups by default (`1`). Use `verify` to compare with fresh bindings or `0` to disable. |
+| `MARTINI_KEEP_HEAP_TABLES=1` | Under memory pressure, release idle replicas and cached address mappings in stages. Keep the published table only when measured allocation returns below the existing admission limit. |
 | `MARTINI_RT_PROBE=1` | Compare native Metal ray intersections against a CPU reference for an isolated sample of guest geometry. Leaves game lighting and traversal unchanged. |
 | `MARTINI_CACHE_UPLOADS` | Reuse live Metal buffer registrations for matching upload ranges across commands. On by default. Setting `0` can expose stale reads between aliases. |
+| `MARTINI_INFLIGHT_UPLOADS=1` | After eviction, reuse a still-live Metal buffer for the exact registered range while the guest reservation remains valid. The lookup holds weak references and leaves the 512 MiB cache budget unchanged. Off by default. |
+| `MARTINI_UPLOAD_BIP=1` | Requires `MARTINI_INFLIGHT_UPLOADS=1`. Test bimodal insertion when a scan exceeds the cache. Most new registrations enter at the eviction end. A hit promotes them. |
+| `MARTINI_TRACE_COMMAND_SCHEDULE=1` | Add a Metal scheduling callback to each submitted command to help investigate timeouts. Disable this when comparing frame times. |
 | `MARTINI_UPLOAD_CHUNKS` | Allow wider registrations for direct upload views. Requires caching and defaults to on with the BVH builder. Turning either setting off with the builder can exceed the Metal working set. |
 | `MARTINI_METAL_RT=1` | Enable experimental Metal ray query selection. Requires `MARTINI_RAY_QUERIES`. |
 | `MARTINI_RAY_QUERIES=1` | Select all eligible shaders for ray queries, or supply comma-separated shader hash prefixes instead of `1`. |
@@ -165,6 +172,12 @@ Use an existing pipeline plan collected with normal depth. The renderer applies 
 ### Checking buffer bindings
 
 With `MARTINI_DESCRIPTOR_REUSE=verify` and `MARTINI_SUBMIT_TIMING=1`, inspect each `submit timing` line. The renderer decodes each cache hit (`decoded_hits`) again and checks the shared buffer, bounds, format and write metadata for every reused span. For uploads split across VM regions it checks the mapping against a fresh view. Require `span_hits == checked_bindings`, `split_hits == checked_splits` and `refused == 0`. Any mismatch invalidates the run. The renderer still scans descriptor snapshots for changes.
+
+To investigate a table rebuild, match the `memory admission` command number to the following `table rebuild` and `submit timing` lines. A reset can expire the published buffer table even when `unchanged_slots` equals `scanned_slots`. With **Keep heap tables** enabled, `table bypass` identifies an older snapshot that gets a separate destination. Check `space_bytes` for newly registered guest address ranges. For upload buffers, `registered_bytes` and `evicted_bytes` count registration traffic, which can include the same memory many times. `in_flight_hits` counts exact matches after eviction.
+
+For `MARTINI_COMPUTE_GRID_BATCH=verify`, leave `MARTINI_EMPTY_DISPATCH` and gate tracing off and keep compute batch gates enabled. Each `Metal grid batch` line reports how many grids were checked and how many were live. Require a positive check count and zero mismatches. Verification runs the original filters for the live dispatches and compares the proposed outputs at command completion. Time the enabled path separately.
+
+On a completion timeout, inspect `Metal unreported` for the queue, serial, label, elapsed time and native status. A native status of `-1` means the weak command reference expired. With scheduling tracing enabled, a zero `scheduled_ns` means no scheduling callback was observed before recovery. Neither condition alone establishes a GPU fault.
 
 ### Checking hardware ray queries
 

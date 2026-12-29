@@ -281,6 +281,10 @@ class MetalBackend {
     void noteFill(uint64_t address, std::string name);
     void encodedFill(id<MTLCommandBuffer> command, uint64_t address);
     void encodeGate(id<MTLComputeCommandEncoder> encoder, uint32_t tag);
+    using GateParams = std::array<uint32_t, 4>;
+    static id<MTLComputePipelineState> recordFilter(id<MTLDevice> device, bool trace);
+    static void gatherGates(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> input,
+                            id<MTLBuffer> output, GateParams* params, size_t count);
     static id<MTLComputePipelineState> dispatchScanner(id<MTLDevice> device);
     uint64_t gateDispatches() const;
     bool tracesFills() const {

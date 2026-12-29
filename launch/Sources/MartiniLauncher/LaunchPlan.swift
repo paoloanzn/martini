@@ -111,6 +111,7 @@ struct FlagGroup: Identifiable {
     }
 
     static let descriptorModes = ["1", "0", "verify"]
+    static let gridModes = ["0", "verify", "1"]
     static let all = [
         FlagGroup(.pipelines, "Pipeline preparation", [
             Flag("AOT", "Explicit ahead-of-time preparation"),
@@ -167,6 +168,8 @@ struct FlagGroup: Identifiable {
         FlagGroup(.graphics, "Compute", [
             Flag("CONCURRENT_COMPUTE", "Concurrent compute", .on),
             Flag("COMPUTE_BATCH_GATES", "Compute batch gates", .on),
+            Flag("COMPUTE_GRID_BATCH", "Batch indirect grids", .choice(["default"] + gridModes)),
+            Flag("COMPUTE_GRID_SPLIT", "Split material grid commands"),
             Flag("EMPTY_DISPATCH", "Skip empty dispatches", .choice(["0", "1", "verify"])),
             Flag("COMPUTE_BUFFER_BARRIERS", "Compute buffer barriers", .on),
             Flag("COMPUTE_NARROW_BARRIERS", "Narrow compute barriers", .choice(["default", "1", "verify"])),
@@ -195,6 +198,7 @@ struct FlagGroup: Identifiable {
             Flag("REDUCE_PS_GUARDS", "Reduce pixel shader guards", .text("Verified materials")),
             Flag("VERIFY_FRAGMENT", "Verify fragment shaders", .text("Shader IDs")),
             Flag("VERIFY_FRAGMENT_COUNT", "Comparisons per shader", .text("1")),
+            Flag("WAVE_VOTES", "Reduce wave vote barriers", .text("Compute shader IDs")),
             Flag("REDUCE_PC_GUARDS", "Reduce non-pixel shader guards"),
             Flag("SHADER_OPT", "Optimization mask", .text("1024")),
             Flag("SHADER_OPT_B", "Alternate mask", .text("Mask")),
@@ -258,6 +262,7 @@ struct FlagGroup: Identifiable {
             Flag("PRETEND_MEMORY_GB", "Simulated memory (GB)", .text("GB")),
             Flag("METAL_RESIDENCY_SETS", "Metal residency sets", .choice(["automatic", "heap", "pool", "0", "1"])),
             Flag("METAL_REQUEST_RESIDENCY", "Request residency"),
+            Flag("KEEP_HEAP_TABLES", "Keep heap tables"),
             Flag("NO_HEAP_RUNS", "Heap runs", .inverted),
             Flag("NO_POOL_BINDINGS", "Pool bindings", .inverted),
             Flag("NO_STITCH_CACHE", "Stitch cache", .inverted),
@@ -273,6 +278,8 @@ struct FlagGroup: Identifiable {
         ]),
         FlagGroup(.memory, "Resources", [
             Flag("CACHE_UPLOADS", "Cache uploads", .on),
+            Flag("INFLIGHT_UPLOADS", "Reuse in-flight uploads"),
+            Flag("UPLOAD_BIP", "Bimodal cache insertion (requires in-flight reuse)"),
             Flag("UPLOAD_CHUNKS", "Upload chunks", .upload),
             Flag("PLACED_SHARE", "Share placed resources"),
             Flag("COVERED_CLEAR", "Covered clear", .on),
@@ -302,6 +309,7 @@ struct FlagGroup: Identifiable {
         FlagGroup(.telemetry, "Timing", [
             Flag("PASS_TIMING", "GPU pass timestamps"),
             Flag("SUBMIT_TIMING", "Submission timing"),
+            Flag("TRACE_COMMAND_SCHEDULE", "Trace command scheduling"),
             Flag("CPU_PHASES", "CPU phases"),
             Flag("IMPORT_TIMES", "Import timings"),
         ]),
@@ -691,6 +699,12 @@ struct LaunchPlan {
     }
 
     private mutating func validateGraphicsOptions() {
+        if let mode = scheme.flags["COMPUTE_GRID_BATCH"], !FlagGroup.gridModes.contains(mode) {
+            issue(.graphics, "Set indirect grid batching to 0, verify or 1.")
+        }
+        if let ids = scheme.flags["WAVE_VOTES"], !ids.isEmpty, !Self.validShaderIDs(ids) {
+            issue(.shaders, "To reduce wave vote barriers, enter comma-separated 16-digit hexadecimal compute shader IDs.")
+        }
         if let value = scheme.flags["REDUCE_PS_GUARDS"], !value.isEmpty,
            value != "0", value != "1", !Self.validShaderIDs(value) {
             issue(.shaders, "For pixel shader guards, enter 0, 1 or comma-separated 16-digit hexadecimal shader IDs.")

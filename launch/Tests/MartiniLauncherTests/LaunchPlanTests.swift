@@ -83,11 +83,52 @@ struct LaunchPlanTests {
         }
     }
 
+    @Test func computeAndHeapOverrides() throws {
+        let f = try Fixture()
+        var s = f.scheme
+        let flags = Dictionary(uniqueKeysWithValues: FlagGroup.flags.map { ($0.id, $0) })
+        let base = try #require(LaunchPlan(s).steps.last)
+        #expect(flags["WAVE_VOTES"]?.kind == .text("Compute shader IDs"))
+        #expect(flags["COMPUTE_GRID_BATCH"]?.kind == .choice(["default", "0", "verify", "1"]))
+        let toggles = ["COMPUTE_GRID_SPLIT", "KEEP_HEAP_TABLES", "INFLIGHT_UPLOADS",
+                       "UPLOAD_BIP", "TRACE_COMMAND_SCHEDULE"]
+        for key in ["WAVE_VOTES", "COMPUTE_GRID_BATCH"] + toggles {
+            #expect(base.environment["MARTINI_" + key] == nil)
+        }
+        for key in toggles {
+            let flag = try #require(flags[key])
+            #expect(flag.kind == .off)
+            #expect(flag.setting(false) == nil)
+            s.flags[key] = flag.setting(true)
+            #expect(s.flags[key] == "1")
+        }
+        s.flags["WAVE_VOTES"] = "191ecaed66eea3b1, 65DE113E23FA4FDD"
+        for mode in ["0", "verify", "1"] {
+            s.flags["COMPUTE_GRID_BATCH"] = mode
+            let plan = LaunchPlan(s)
+            #expect(plan.issues.isEmpty)
+            let step = try #require(plan.steps.last)
+            for (key, value) in s.flags {
+                #expect(step.environment["MARTINI_" + key] == value)
+            }
+        }
+        // The runtime ignores BIP without in-flight reuse. A saved override
+        // must neither block a launch nor silently enable its prerequisite.
+        s.flags = ["UPLOAD_BIP": "1"]
+        let standalone = LaunchPlan(s)
+        #expect(standalone.issues.isEmpty)
+        let command = try #require(standalone.steps.last)
+        #expect(command.environment["MARTINI_UPLOAD_BIP"] == "1")
+        #expect(command.environment["MARTINI_INFLIGHT_UPLOADS"] == nil)
+        s.flags["COMPUTE_GRID_BATCH"] = "other"
+        #expect(LaunchPlan(s).issues.map(\.page) == [.graphics])
+    }
+
     @Test func invalidGraphicsOverrides() throws {
         let f = try Fixture()
         var s = f.scheme
         let id = "1cd9bc634417a981"
-        for key in ["REDUCE_PS_GUARDS", "VERIFY_FRAGMENT"] {
+        for key in ["REDUCE_PS_GUARDS", "VERIFY_FRAGMENT", "WAVE_VOTES"] {
             for invalid in ["2", "1cd9", "0x" + id, id + "0", id + ",", "," + id,
                             id + ",," + id, id + ",0", "1cd9bc634417a98g", "１cd9bc634417a981"] {
                 s.flags = [key: invalid]
@@ -95,8 +136,10 @@ struct LaunchPlanTests {
             }
         }
         for invalid in ["0", "1"] {
-            s.flags = ["VERIFY_FRAGMENT": invalid]
-            #expect(LaunchPlan(s).issues.map(\.page) == [.shaders])
+            for key in ["VERIFY_FRAGMENT", "WAVE_VOTES"] {
+                s.flags = [key: invalid]
+                #expect(LaunchPlan(s).issues.map(\.page) == [.shaders])
+            }
         }
         s.flags = ["VERIFY_FRAGMENT_COUNT": "2"]
         #expect(LaunchPlan(s).issues.map(\.page) == [.shaders])
