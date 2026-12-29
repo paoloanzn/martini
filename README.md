@@ -16,9 +16,21 @@ export MARTINI_TITLE_DATA=/path/to/copied-title-data
 
 Keep `MicrosoftGame.Config` beside the executable. Translate the EXE and each DLL with [`benchmarking/compile_image.sh`](benchmarking/compile_image.sh) `BUILD IMAGE OUTPUT.dylib` outside the checkout. Name DLL translations in lowercase, e.g. `example.dll.dylib`.
 
-## Common feature flags
+## Launch options
 
-Set flags in the shell, e.g. `MARTINI_REPORT_HDR=1 ./run_game.sh`. Use the same output, scale and upscaler settings when translating and launching the EXE.
+Telemetry is off by default. For example, if you translated the EXE with these display settings, launch with HDR reporting and frame interpolation:
+
+```sh
+MARTINI_OUTPUT=1920x1080 MARTINI_RENDER_SCALE=0.6667 MARTINI_UPSCALER=6 \
+MARTINI_REPORT_HDR=1 MARTINI_PRESENT_INTERPOLATION=on \
+  ./run_game.sh --telemetry off
+```
+
+Frame graph capture is independent of `--telemetry`. If you previously exported `MARTINI_FRAME_GRAPH`, prefix the command with `env -u MARTINI_FRAME_GRAPH` to disable capture for that launch only. Otherwise omit the prefix.
+
+### Display and input
+
+Use the same output, scale and upscaler settings when translating and launching the EXE.
 
 | Environment variable | Effect |
 | --- | --- |
@@ -27,11 +39,38 @@ Set flags in the shell, e.g. `MARTINI_REPORT_HDR=1 ./run_game.sh`. Use the same 
 | `MARTINI_UPSCALER` | Upscaler mode: `6` (default), `7`, `9` or `9-check`. |
 | `MARTINI_REPORT_HDR=1` | Report HDR support to the game. |
 | `MARTINI_PRESENT_INTERPOLATION=on` | Enable frame interpolation. |
-| `MARTINI_NO_SHADER_CACHE=1` | Disable the disk shader cache. |
-| `MARTINI_NO_SHADER_PREWARM=1` | Disable shader prewarming. |
+| `MARTINI_MOUSE_LOOK=0` | Disable mouse look. |
+| `MARTINI_MOUSE_LOOK_SENSITIVITY` | Mouse sensitivity, a positive number (default `0.025`). |
 | `MARTINI_KEYS=5:Enter,10:W:2` | Press Enter at 5 seconds, then hold W for 2 seconds at 10 seconds. |
 
-Find additional switches: `git grep -hoE 'MARTINI_[A-Z0-9_]+' -- '*.cpp' '*.h' '*.hpp' '*.mm' | sort -u`.
+### Pipeline preparation and caching
+
+| Environment variable | Effect |
+| --- | --- |
+| `MARTINI_AOT=1` | Request pipeline preparation before guest entry. `run_game.sh` already requests it through `--title-data`. |
+| `MARTINI_CACHE` | Use an existing cache directory instead of the macOS user cache directory. Takes precedence over `MARTINI_CACHE_DIR`. |
+| `MARTINI_PREWARM_WORKERS` | Set the number of shader prewarming workers, capped at the CPU count. Omit for automatic sizing. |
+| `MARTINI_NO_SHADER_PREWARM=1` | Disable shader prewarming. |
+| `MARTINI_NO_SHADER_CACHE=1` | Disable the disk shader cache. |
+| `MARTINI_NO_LIBRARY_CACHE=1` | Disable Martini’s Metal library cache. |
+| `MARTINI_NO_PIPELINE_ARCHIVE=1` | Disable Metal binary pipeline archives. |
+
+### Experimental graphics options
+
+These switches change shader translation or command scheduling. They are not a recommended preset.
+
+| Environment variable | Effect |
+| --- | --- |
+| `MARTINI_REDUCE_PS_GUARDS=1` | Reduce redundant control-flow checks in eligible pixel shaders with at least 128 blocks. Changing this setting can trigger recompilation. |
+| `MARTINI_REDUCE_PC_GUARDS=1` | Apply guard reduction to eligible non-pixel shaders. |
+| `MARTINI_FRAME_OVERLAP=1` | Allow eligible lists of 16 or more passes to split into smaller command buffers. |
+| `MARTINI_PASSES_PER_BUFFER` | Set an explicit pass limit instead of automatic overlap splitting. The 384-pass ceiling still applies. |
+| `MARTINI_METAL_RT=1` | Enable experimental Metal ray query selection. Requires `MARTINI_RAY_QUERIES`. |
+| `MARTINI_RAY_QUERIES=1` | Select all eligible shaders for ray queries, or supply comma-separated shader hash prefixes instead of `1`. |
+
+The current game dispatch path does not supply ready Metal acceleration structures. Even with both ray query flags set, it uses the game's software traversal when available. These flags do **not** force hardware ray tracing.
+
+To find additional internal switches, including diagnostics and test controls, run: `git grep -hoE 'MARTINI_[A-Z0-9_]+' -- '*.cpp' '*.h' '*.hpp' '*.mm' | sort -u`.
 
 ## Inspect telemetry with `frame_graph`
 
