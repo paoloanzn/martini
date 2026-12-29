@@ -1610,16 +1610,6 @@ std::optional<unsigned> positiveNumber(const char* key) {
     }
     return n;
 }
-unsigned poolSize(bool prewarm = false) {
-    auto total = std::max(1u, std::thread::hardware_concurrency());
-    unsigned fast = total;
-    size_t size = sizeof(fast);
-    if (sysctlbyname("hw.perflevel0.physicalcpu", &fast, &size, nullptr, 0) != 0) {
-        fast = total;
-    }
-    auto count = prewarm ? positiveNumber("MARTINI_PREWARM_WORKERS").value_or(0) : 0;
-    return std::min(total, count ? count : std::max(4u, fast) - 2);
-}
 bool screenStages(const Pipeline& pipeline) {
     for (auto& obj : pipeline.shaders) {
         if (!obj) {
@@ -1824,7 +1814,7 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
     std::condition_variable changed;
     FrameBudget budget, graphics;
     std::optional<unsigned> cap = positiveNumber("MARTINI_GRAPHICS_BUDGET_MS");
-    unsigned workers = poolSize(), warmers = poolSize(true), extra = 0, active = 0;
+    unsigned workers, warmers, preparationWorkers, extra = 0, active = 0;
     unsigned aheadWorkers = positiveNumber("MARTINI_COMPUTE_AHEAD").value_or(0);
     size_t open = 0;
     bool behind = false;
@@ -1975,17 +1965,20 @@ struct PipelineCompiler::Pool : std::enable_shared_from_this<Pool> {
         if ([device respondsToSelector:@selector(setShouldMaximizeConcurrentCompilation:)]) {
             device.shouldMaximizeConcurrentCompilation = YES;
         }
-        // Leave the render thread a core. Previously seen compute stages have
-        // a complete key at registration, so they can build during loading.
-        unsigned available = std::max(2u, std::thread::hardware_concurrency()) - 1;
-        aheadWorkers =
-            std::min({aheadWorkers, available,
-                      std::max(1u, unsigned(device.maximumConcurrentCompilationTaskCount))});
-        workers = std::max(workers, aheadWorkers);
-        warmers = std::max(warmers, aheadWorkers);
+        // AOT runs before guest entry. Translation and cache reads can use all
+        // CPU tiers while Metal schedules its own compiler tasks.
+        const unsigned cpus = std::max(1u, std::thread::hardware_concurrency());
+        const unsigned requested = positiveNumber("MARTINI_PREWARM_WORKERS").value_or(0);
+        preparationWorkers = requested ? std::min(requested, cpus) : cpus;
+        // During play leave room for rendering and limit outstanding compiles.
+        const unsigned compilers =
+            std::max(1u, unsigned(device.maximumConcurrentCompilationTaskCount));
+        workers = std::min(std::max(2u, cpus) - 1, compilers);
+        aheadWorkers = std::min(aheadWorkers, workers);
+        warmers = requested ? std::max(preparationWorkers, aheadWorkers) : workers;
         archive.open(device);
         if (diagnostic) {
-            std::fprintf(stderr, "Metal prewarm workers=%u compilers=%zu\n", workers,
+            std::fprintf(stderr, "Metal prewarm workers=%u compilers=%zu\n", warmers,
                          size_t(device.maximumConcurrentCompilationTaskCount));
         }
     }
@@ -2185,14 +2178,16 @@ void PipelineCompiler::Pool::prepare(ShaderCache& shaders, std::atomic_size_t& r
         beginCollection(groups);
         return;
     }
-    std::fprintf(stderr, "Metal AOT preparing %zu variants\n", open);
+    const size_t count = std::min<size_t>(preparationWorkers, groups.size());
+    std::fprintf(stderr, "Metal AOT preparing %zu variants (workers=%zu, Metal limit=%zu)\n", open,
+                 count, size_t(device.maximumConcurrentCompilationTaskCount));
     std::vector<std::jthread> builders;
     total = open;
     remaining = open;
     PreparedLibraries libraries(device, shaders.files.directory);
     auto* cache = libraries.prefix.empty() ? nullptr : &libraries;
     auto nextGroup = groups.begin();
-    for (size_t i = 0; i < std::min<size_t>(workers, groups.size()); ++i) {
+    for (size_t i = 0; i < count; ++i) {
         builders.emplace_back([&] {
             preparingLibraries = cache;
             auto builder = archive.builder();
