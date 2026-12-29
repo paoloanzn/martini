@@ -7544,6 +7544,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                                  unsigned i, std::array<uint32_t, 8>& range) {
             auto& ref = program.buffers[i];
             auto& b = work.bindings;
+            if (i < program.bufferGuards.size() && program.bufferGuards[i].mask) {
+                auto roots = inlineValues(b, program, b.inlineRoot.get());
+                if (!program.bufferGuards[i].accepts(roots.at(ref.index.user))) {
+                    range = {};
+                    return {device.nullPage(), 0};
+                }
+            }
             bool raster = work.kind != ShaderWork::dispatch;
             auto view = !raster         ? resolveBuffer(b, program, ref)
                         : ref.attribute ? attributeBuffer(b, attribute(work, ref.slot))

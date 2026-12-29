@@ -1208,6 +1208,9 @@ class ProgramRecord {
     void field(shader::FixedRead& read) {
         fields(read.slot, read.entry, read.bytes);
     }
+    void field(shader::BufferGuard& guard) {
+        fields(guard.mask, guard.nonzero);
+    }
     void field(shader::TextureReach& reach) {
         fields(reach.slot, reach.word, reach.mask, reach.count, reach.records, reach.stride, reach.offset);
     }
@@ -1223,7 +1226,7 @@ class ProgramRecord {
                p->bufferTable, p->heapBuffers, p->heapBufferWrites, p->globalMemory,
                p->globalWrites, p->heapSamplers, p->imageWords, p->samplerWords, p->heapTextures,
                p->textureReach, p->textureList, p->memoryInputs, p->querySources, p->atomicLocks,
-               p->fixedReads, p->typedUnchecked, p->frameSeconds);
+               p->fixedReads, p->typedUnchecked, p->frameSeconds, p->bufferGuards);
         if (p->querySources.size() > (p->atomicLocks ? 3u : 4u)) {
             throw shader::Error("invalid cached ray structure count");
         }

@@ -231,6 +231,28 @@ MetalProgram translated(std::initializer_list<uint32_t> words,
     std::memcpy(p.code.data(), words.begin(), p.code.size());
     return computeProgram(p, buildValues(p.code, false, 8));
 }
+void testBufferGuards() {
+    // Index the heap with the low bits of s6 only on one arm of (s6 & 64) == 0.
+    const std::vector<RootParameter> roots{{0, 0, 2, 0, 6, 0}, {5, 0, 1, 0, 12, 1}};
+    auto load = [&](uint32_t branch, uint32_t compare) {
+        return translated({0x8704c006, compare, branch, 0x87058f06, 0x8f058505, 0xf4080006,
+                           0x0a000000, 0xbf810000},
+                          roots);
+    };
+    auto zero = load(0xbf840004, 0xbf068004);
+    auto set = load(0xbf850004, 0xbf068004);
+    check(zero.bufferGuards.size() == 1 && set.bufferGuards.size() == 1);
+    for (unsigned word = 0; word < 256; ++word) {
+        check(zero.bufferGuards[0].accepts(word) == !(word & 64));
+        check(set.bufferGuards[0].accepts(word) == bool(word & 64));
+    }
+    check(load(0xbf840004, 0xbf068007).bufferGuards.empty());
+    auto merged =
+        translated({0x8704c006, 0xbf068004, 0xbf840004, 0x87058f06, 0x8f058505, 0xf4080006,
+                    0x0a000000, 0x87058f06, 0x8f058505, 0xf4080006, 0x0a000000, 0xbf810000},
+                   roots);
+    check(merged.buffers.size() == 1 && merged.bufferGuards.empty());
+}
 void testLaneTransfers() {
     // v_writelane_b32 v2,s0,3 followed by a variable-index read must
     // preserve v2 on every other lane, even if EXEC has narrowed.
@@ -1318,6 +1340,7 @@ int main() {
         testGraphicsLayout();
         testDecoder();
         testDescriptorPaths();
+        testBufferGuards();
         testDescriptorData();
         testImageWordAliases();
         testRasterImageWordAliases();

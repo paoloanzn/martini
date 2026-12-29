@@ -110,10 +110,20 @@ struct FixedRead {
     unsigned slot, entry, bytes;
     bool operator==(const FixedRead&) const = default;
 };
+// A buffer whose descriptor load lies on just one edge of a root bit test.
+// A zero mask means the host must always bind the view.
+struct BufferGuard {
+    uint32_t mask = 0;
+    bool nonzero = false;
+    bool accepts(uint32_t word) const {
+        return !mask || bool(word & mask) == nonzero;
+    }
+};
 struct MetalProgram {
     // The encoder and generated MSL must agree on view and format representations.
     static constexpr bool packedBufferFormats = true, heightOneTextures = true;
     std::vector<BufferBinding> buffers;
+    std::vector<BufferGuard> bufferGuards;
     std::vector<ImageBinding> images;
     std::vector<std::array<uint32_t, 4>> samplers;
     std::vector<SamplerIndex> samplerIndices;

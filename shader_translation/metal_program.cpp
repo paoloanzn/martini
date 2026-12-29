@@ -9551,6 +9551,59 @@ struct Compute : DescriptorIndices {
         result.heapBuffers = true;
         return format("heap->entries[min({},heap->header.x)]", heapSlot(d));
     }
+    // A uniform descriptor may be one incoming arm of a later PHI. Only
+    // its original load, not the merged consumer, tells us when it is live.
+    size_t currentBlock = 0;
+    std::array<std::optional<BufferGuard>, 125> rootLoads{};
+    BufferGuard loadGuard(unsigned user) const {
+        const auto& from = values.flow.blocks[currentBlock].predecessors;
+        if (!currentBlock || from.size() != 1) {
+            return {};
+        }
+        const auto& parent = values.flow.blocks[from.front()];
+        if (parent.exit != Block::branch || parent.targets[0] == parent.targets[1]) {
+            return {};
+        }
+        const auto& ops = values.bodies[from.front()].operations;
+        auto branch = ops.back().machine.name();
+        if (branch != "s_cbranch_scc0" && branch != "s_cbranch_scc1") {
+            return {};
+        }
+        // Arithmetic can overwrite SCC between the comparison and the branch.
+        auto scc = lookup(ops.back().reads, condition);
+        auto cmp = std::ranges::find_if(ops, [&](const Operation& op) {
+            return std::ranges::contains(op.writes, scc, &Binding::value);
+        });
+        if (cmp == ops.end() ||
+            (cmp->machine.name() != "s_cmp_eq_u32" && cmp->machine.name() != "s_cmp_eq_i32")) {
+            return {};
+        }
+        auto& src = std::get<ScalarAlu>(cmp->fields).src;
+        auto path = uniformIndex(*cmp, src[0]);
+        if (literalMask(src[1]) != 0 || !path || path->user != user || path->steps.size() != 1 ||
+            path->steps.front().code != DescriptorStep::mask) {
+            return {};
+        }
+        bool taken = parent.targets[0] == currentBlock;
+        return {path->steps.front().value, taken == (branch == "s_cbranch_scc0")};
+    }
+    void finishGuards() {
+        // Group IDs overwrite their SGPRs after root initialization in prepare().
+        unsigned first = (stage.configuration >> 1) & 31u;
+        unsigned end = first + std::popcount((stage.configuration >> 7) & 7u);
+        for (size_t i = 0; i < result.buffers.size(); ++i) {
+            auto& d = result.buffers[i];
+            auto user = d.index.user;
+            if (!d.heap || user >= rootLoads.size() || (user >= first && user < end) ||
+                ((result.writableBuffers >> i) & 1u)) {
+                continue;
+            }
+            if (auto guard = rootLoads[user]; guard && guard->mask) {
+                result.bufferGuards.resize(i + 1);
+                result.bufferGuards[i] = *guard;
+            }
+        }
+    }
     void storeDescriptorRange(const ScalarLoad& f, BufferBinding& d) {
         if (indexed(d)) {
             auto entry = bufferEntry(d);
@@ -9788,6 +9841,11 @@ struct Compute : DescriptorIndices {
             lines += format("heapOffset{}={};\n", key, absoluteOffset(d, relative));
             d = {false, 0, 0, false, false, true, {key}};
             return;
+        }
+        if (d.heap && d.index.user < rootLoads.size()) {
+            // A second load, even a wider one, may reach the same host binding.
+            auto& guard = rootLoads[d.index.user];
+            guard = !guard && f.data.words == 4 ? loadGuard(d.index.user) : BufferGuard{};
         }
         d.offset += f.offset;
     }
@@ -10962,6 +11020,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         }
     }
     void instructions(size_t index) {
+        currentBlock = index;
         const auto& block = values.flow.blocks.at(index);
         auto& ops = values.bodies.at(index).operations;
         if (!block.predecessors.empty()) {
@@ -11407,6 +11466,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         auto dispatchTable = emitBlocks();
         recognizeTexturePlan();
         validateBindings();
+        finishGuards();
         result.source = R"(#include <metal_stdlib>
 using namespace metal;
 )";
