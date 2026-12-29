@@ -223,7 +223,17 @@ static inline Pair256 vector_shuffle(Pair256 first, Pair256 second, unsigned mas
     }
     return result;
 }
+static inline uint32_t vector_byte_signs(Lane128 value) {
+    const uint8x16_t bits = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    uint8x16_t sign = vcltzq_s8(vreinterpretq_s8_u8(vld1q_u8(value.bytes)));
+    uint8x16_t weighted = vandq_u8(sign, bits);
+    return vaddv_u8(vget_low_u8(weighted)) | ((uint32_t)vaddv_u8(vget_high_u8(weighted)) << 8);
+}
 static inline uint32_t vector_signs(Pair256 source, unsigned width, unsigned bytes) {
+    if (width == 1) {
+        return vector_byte_signs(source.low) |
+               (bytes == 32 ? vector_byte_signs(source.high) << 16 : 0);
+    }
     const uint8_t* src = (const uint8_t*)&source;
     uint32_t bits = 0;
     for (unsigned i = 0; i < bytes / width; ++i) {
@@ -506,20 +516,39 @@ static inline Pair256 vector_shuffle_double(Pair256 a, Pair256 b, unsigned mask)
     result.high.q[1] = b.high.q[(mask >> 3) & 1];
     return result;
 }
-static inline Pair256 vector_signed(Pair256 first, Pair256 second, unsigned width, int greater) {
-    for (unsigned i = 0; i < 32; i += width) {
-        uint64_t a = 0, b = 0;
-        memcpy(&a, (uint8_t*)&first + i, width);
-        memcpy(&b, (uint8_t*)&second + i, width);
-        int64_t x = (int64_t)guest_extend(a, width * 8), y = (int64_t)guest_extend(b, width * 8);
-        if (greater) {
-            a = 0ULL - (x > y);
-        } else if (y <= 0) {
-            a = y == 0 ? 0 : 0ULL - a;
-        }
-        memcpy((uint8_t*)&first + i, &a, width);
+enum PackedTest { PACKED_EQUAL, PACKED_GREATER, PACKED_SIGN };
+// Match the two independent 128-bit register banks. XMM operations can drop
+// the second bank, including its inputs, when the result is written back.
+static inline Lane128 vector_packed_compare_lane(Lane128 first, Lane128 second, unsigned width,
+                                                 enum PackedTest op) {
+    // Keep negation unsigned: the most negative lane wraps to itself.
+#define GUEST_PACKED_CASE(widthBytes, signedType, unsignedType)                                    \
+    case widthBytes: {                                                                             \
+        signedType a = __builtin_bit_cast(signedType, first);                                      \
+        signedType b = __builtin_bit_cast(signedType, second);                                     \
+        if (op == PACKED_EQUAL)                                                                    \
+            return __builtin_bit_cast(Lane128, a == b);                                            \
+        if (op == PACKED_GREATER)                                                                  \
+            return __builtin_bit_cast(Lane128, a > b);                                             \
+        unsignedType value = __builtin_bit_cast(unsignedType, a);                                  \
+        unsignedType positive = __builtin_bit_cast(unsignedType, b > 0);                           \
+        unsignedType negative = __builtin_bit_cast(unsignedType, b < 0);                           \
+        return __builtin_bit_cast(Lane128, (value & positive) | (-value & negative));              \
     }
-    return first;
+    switch (width) {
+        GUEST_PACKED_CASE(1, int8x16_t, uint8x16_t)
+        GUEST_PACKED_CASE(2, int16x8_t, uint16x8_t)
+        GUEST_PACKED_CASE(4, int32x4_t, uint32x4_t)
+        GUEST_PACKED_CASE(8, int64x2_t, uint64x2_t)
+    }
+#undef GUEST_PACKED_CASE
+    __builtin_unreachable();
+}
+static inline Pair256 vector_packed_compare(Pair256 a, Pair256 b, unsigned width,
+                                            enum PackedTest op) {
+    Pair256 result = {vector_packed_compare_lane(a.low, b.low, width, op),
+                      vector_packed_compare_lane(a.high, b.high, width, op)};
+    return result;
 }
 static inline double vector_round_to(double input, unsigned op) {
     switch ((op & 4) ? 0 : op & 3) {
@@ -927,14 +956,6 @@ static inline Pair256 vector_test(Pair256 a, Pair256 b, unsigned mask, unsigned 
         int result = width == 4 ? vector_predicate(x->f[j], y->f[j], mask)
                                 : vector_predicate(x->d[j], y->d[j], mask);
         memset(x->bytes + i % 16, result ? 255 : 0, width);
-    }
-    return a;
-}
-static inline Pair256 vector_equal(Pair256 a, Pair256 b, unsigned width) {
-    for (unsigned i = 0; i < 32; i += width) {
-        uint8_t* src = (uint8_t*)&a + i;
-        int same = memcmp(src, (uint8_t*)&b + i, width) == 0;
-        memset(src, same ? 255 : 0, width);
     }
     return a;
 }

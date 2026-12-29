@@ -286,13 +286,13 @@ struct VectorEmitter {
         if (op.starts_with("pbroadcast")) {
             return dest(format("vector_broadcast({},{})", source(1), bytes.at(op.back())));
         }
-        if (op.starts_with("psign") || op.starts_with("pcmpgt")) {
-            return dest(format("vector_signed({},{},{},{})", source(n - 2), source(n - 1),
-                               bytes.at(op.back()), op.starts_with("pcmpgt") ? 1 : 0));
-        }
-        if (op.starts_with("pcmpeq")) {
-            return dest(format("vector_equal({},{},{})", source(n - 2), source(n - 1),
-                               bytes.at(op.back())));
+        static constexpr std::pair<string_view, string_view> tests[] = {
+            {"psign", "PACKED_SIGN"}, {"pcmpgt", "PACKED_GREATER"}, {"pcmpeq", "PACKED_EQUAL"}};
+        for (auto [prefix, test] : tests) {
+            if (op.starts_with(prefix)) {
+                return dest(format("vector_packed_compare({},{},{},{})", source(n - 2),
+                                   source(n - 1), bytes.at(op.back()), test));
+            }
         }
         if (op == "insertps") {
             return dest(format("vector_insert({},{},{})", source(n - 3), source(n - 2),
