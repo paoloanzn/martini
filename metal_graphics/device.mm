@@ -3449,47 +3449,75 @@ fragment Result copy_red(float4 position [[position]],
     // names a covered placement are evidence both pictures are still live.
     struct CoveredHistory {
         using Pair = std::pair<uint64_t, uint64_t>;
-        std::set<Pair> released, allowed;
-        std::deque<Pair> order;
-        void remove(Pair pair) {
-            if (released.erase(pair)) {
-                std::erase(order, pair);
+        using Order = std::list<Pair>;
+        // Both directions name the same overlap. Exemptions are symmetric;
+        // a release and its position in the eviction queue are directional.
+        struct Edge {
+            bool allowed = false;
+            std::optional<Order::iterator> release;
+        };
+        std::map<Pair, Edge> edges;
+        Order order;
+        void remove(Edge& edge) {
+            if (edge.release) {
+                order.erase(*edge.release);
+                edge.release.reset();
             }
         }
         void exempt(uint64_t by, uint64_t old) {
-            remove({by, old});
-            allowed.insert(std::minmax(by, old));
+            auto& edge = edges[{by, old}];
+            remove(edge);
+            edge.allowed = true;
+            edges[{old, by}].allowed = true;
         }
         bool placedOver(uint64_t by, uint64_t old) {
-            if (released.contains({old, by})) {
+            auto it = edges.find({old, by});
+            if (it == edges.end()) {
+                return true;
+            }
+            if (it->second.release) {
                 exempt(old, by);
             }
-            return !allowed.contains(std::minmax(by, old));
+            return !it->second.allowed;
         }
         void record(uint64_t by, uint64_t old) {
-            if (released.emplace(by, old).second) {
-                order.emplace_back(by, old);
+            auto& edge = edges[{by, old}];
+            if (edge.release) {
+                return;
             }
+            edges.try_emplace({old, by});
+            edge.release = order.emplace(order.end(), by, old);
             if (order.size() > 16384) {
-                released.erase(order.front());
-                order.pop_front();
+                auto [a, b] = order.front();
+                auto& first = edges.at({a, b});
+                remove(first);
+                if (!first.allowed && !edges.at({b, a}).release) {
+                    edges.erase({a, b});
+                    edges.erase({b, a});
+                }
             }
         }
         void revived(uint64_t previous) {
-            for (auto it = released.begin(); it != released.end();) {
-                auto [by, address] = *it++;
-                if (address == previous) {
+            for (auto it = edges.lower_bound({previous, 0});
+                 it != edges.end() && it->first.first == previous; ++it) {
+                auto by = it->first.second;
+                if (edges.at({by, previous}).release) {
                     exempt(by, previous);
                 }
             }
         }
         void forget(uint64_t start, uint64_t bytes) {
-            auto in = [&](Pair pair) {
-                return pair.first - start < bytes || pair.second - start < bytes;
-            };
-            std::erase_if(released, in);
-            std::erase_if(allowed, in);
-            std::erase_if(order, in);
+            auto it = edges.lower_bound({start, 0});
+            while (it != edges.end() && it->first.first - start < bytes) {
+                auto [by, old] = it->first;
+                auto other = edges.find({old, by});
+                if (other != it) {
+                    remove(other->second);
+                    edges.erase(other);
+                }
+                remove(it->second);
+                it = edges.erase(it);
+            }
         }
     } history_;
     struct PlacementExtent {
