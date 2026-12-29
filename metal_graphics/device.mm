@@ -904,6 +904,19 @@ struct Payload {
         TextureOrigin origin{};
         uint64_t guestCursor = 0, ownerCursor = 0;
     } alias;
+    // Only the serial lowering thread uses these indices. An alias belongs to
+    // the guest name; a prepared request belongs to its physical owner. Neither
+    // keeps a pointer into a retired command (or retains the guest object).
+    struct TextureRows {
+        uint64_t serial = 0;
+        uint32_t alias = UINT32_MAX, request = UINT32_MAX;
+        TextureRows& forCommand(uint64_t current) {
+            if (serial != current) {
+                *this = {current};
+            }
+            return *this;
+        }
+    } textureRows;
     uint32_t stride = 0;
     std::vector<IndirectArgument> arguments;
     QueryDesc queryDesc{};
@@ -9347,16 +9360,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return v.imageRange().has_value() && !nullImage(v) &&
                    (!v.placed() || (v.words[0] >= 2 && v.words[0] <= 4 && v.placementAddress()));
         }
-        struct NamedOwners {
-            std::vector<NamedTexture> entries;
-            std::unordered_map<Object*, size_t> indices;
-        };
-        void namedTextures(NamedOwners& names, const auto& views) {
+        void namedTextures(std::vector<NamedTexture>& names, const auto& views) {
             // Retry-only views can merge with one another, never with a
             // current request (which wins even if its first mip is coarser).
-            auto start = names.entries.size();
-            names.entries.reserve(start + views.size());
-            names.indices.reserve(start + views.size());
+            auto start = names.size();
+            names.reserve(start + views.size());
             for (const auto& v : views) {
                 if (!namedView(v)) {
                     continue;
@@ -9368,12 +9376,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     continue;
                 }
                 auto owner = textureOwner(obj);
-                auto [it, inserted] = names.indices.try_emplace(owner.get(), names.entries.size());
+                auto& index = owner->data().textureRows.forCommand(serial).request;
                 auto first = owner->data().sampledPlacement && !v.isUav() ? range->first : 0;
-                if (inserted) {
-                    names.entries.push_back({std::move(owner), first, v.isUav()});
-                } else if (it->second >= start) {
-                    auto& named = names.entries[it->second];
+                if (index == UINT32_MAX) {
+                    names.push_back({std::move(owner), first, v.isUav()});
+                    index = names.size() - 1;
+                } else if (index >= start) {
+                    auto& named = names[index];
                     named.first = std::min(named.first, first);
                     named.unordered |= v.isUav();
                 }
@@ -9518,7 +9527,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // named resources through the entire pass, including the last batch.
         void prepareNamedTextures(const DescriptorViews::Selection& selected) {
             takeProbes();
-            NamedOwners names;
+            std::vector<NamedTexture> names;
             namedTextures(names, selected.views | std::views::transform(
                                                       [](auto* v) -> const auto& { return *v; }));
             if (keepPlacedSrv()) {
@@ -9530,7 +9539,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::vector<TextureJob> jobs;
             constexpr uint64_t limit = 256ull << 20;
             uint64_t bytes = 0;
-            for (const auto& name : names.entries) {
+            for (const auto& name : names) {
                 auto job = namedJob(name);
                 if (!job) {
                     continue;
@@ -9631,7 +9640,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return changed;
             }
         };
-        std::map<std::weak_ptr<Object>, TextureAlias, std::owner_less<>> textureAliases{};
+        std::vector<TextureAlias> textureAliases{};
         std::shared_ptr<Object> canonicalTexture(const std::shared_ptr<Object>& obj,
                                                  TextureOrigin origin, const TextureAlias& local) {
             auto bytes = local.bytes;
@@ -9681,13 +9690,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 depthFormat(pixelFormat(data.resource.format))) {
                 return obj;
             }
-            auto existing = textureAliases.find(obj);
-            if (existing != textureAliases.end()) {
-                auto& alias = existing->second;
-                if (!alias.modified(data.address)) {
+            auto& index = obj->data().textureRows.forCommand(serial).alias;
+            if (index != UINT32_MAX) {
+                auto& alias = textureAliases[index];
+                if (alias.owner && !alias.modified(data.address)) {
                     return alias.owner;
                 }
-                textureAliases.erase(existing);
+                alias.owner.reset();
             }
             auto& plan = texturePlan(data.resource);
             const auto& layout = plan.backing(data.resource);
@@ -9699,8 +9708,13 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             alias.ownerCursor = alias.guestCursor;
             auto origin = poolOrigin(poolMaps->ranges, data.address, layout.size);
             alias.owner = canonicalTexture(obj, origin, alias);
-            textureAliases.emplace(obj, alias);
-            return alias.owner;
+            if (index == UINT32_MAX) {
+                textureAliases.push_back(std::move(alias));
+                index = textureAliases.size() - 1;
+            } else {
+                textureAliases[index] = std::move(alias);
+            }
+            return textureAliases[index].owner;
         }
         unsigned droppedMips(Payload& data, unsigned first) {
             std::scoped_lock lock(data.lock);
