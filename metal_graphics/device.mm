@@ -5396,7 +5396,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         std::chrono::nanoseconds validate{}, map{}, bind{}, publish{};
         size_t imageHits = 0, imageViews = 0, sharedImages = 0;
         size_t retainedImages = 0;
-        size_t slotPages = 0;
+        size_t slotPages = 0, inheritedPages = 0;
         size_t scannedSlots = 0, unchangedSlots = 0, recycledBuffers = 0, staticSlots = 0;
         size_t snapshots = 0, tables = 0, candidates = 0, grouped = 0, runs = 0;
         size_t spaceHits = 0, spaceBuilds = 0, reads = 0, live = 0;
@@ -5410,7 +5410,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             "runs={} reused={} cached={} host_views={} "
             "rebased={} images={:.3f}ms image_hits={} image_views={} shared_images={} "
             "retained_images={} "
-            "scanned_slots={} unchanged_slots={} slot_pages={} "
+            "scanned_slots={} unchanged_slots={} slot_pages={} inherited_pages={} "
             "recycled_buffers={} static_slots={} validate={:.3f}ms map={:.3f}ms bind={:.3f}ms "
             "publish={:.3f}ms space_hits={} space_builds={} fast_reads={} reads={}",
             lists, commands, prepNs / 1e6, submitNs / 1e6, (prepNs + submitNs) / 1e6,
@@ -5418,9 +5418,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             heap.grouped, heap.candidates, heap.runs, heap.reused, heap.cached, heap.hostViews,
             heap.rebased, heap.images.count() / 1e6, heap.imageHits, heap.imageViews,
             heap.sharedImages, heap.retainedImages, heap.scannedSlots, heap.unchangedSlots,
-            heap.slotPages, heap.recycledBuffers, heap.staticSlots, heap.validate.count() / 1e6,
-            heap.map.count() / 1e6, heap.bind.count() / 1e6, heap.publish.count() / 1e6,
-            heap.spaceHits, heap.spaceBuilds, heap.live, heap.reads);
+            heap.slotPages, heap.inheritedPages, heap.recycledBuffers, heap.staticSlots,
+            heap.validate.count() / 1e6, heap.map.count() / 1e6, heap.bind.count() / 1e6,
+            heap.publish.count() / 1e6, heap.spaceHits, heap.spaceBuilds, heap.live, heap.reads);
     }
     struct PoolSpan {
         MetalBackend::Buffer allocation;
@@ -10743,6 +10743,26 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::array<bool, (2u << 20) / DescriptorViews::blockSlots> invalidPages{};
         };
         struct PoolBindings {
+            // Exactly one parent generation. Retired GPU tables can outlive either
+            // source, but this lineage must never keep their registrations alive.
+            struct Inheritance {
+                struct Page {
+                    uint64_t revision;
+                    uint16_t base = 0, overlay = 0;
+                };
+                std::weak_ptr<PoolBindings> base, overlay;
+                std::vector<Page> pages;
+                void begin(const DescriptorViews::Mirror& records,
+                           const std::shared_ptr<PoolBindings>& source,
+                           const std::shared_ptr<PoolBindings>& recent) {
+                    base = source;
+                    overlay = recent;
+                    pages.reserve(records.pages.size());
+                    for (const auto& index : records.pages) {
+                        pages.push_back({index->revision});
+                    }
+                }
+            } inherited;
             struct Slot {
                 uint32_t identity = 0, run = 0, write = 0;
             };
@@ -10929,32 +10949,48 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             size_t hits = 0, rebased = 0;
             // Seed a replacement with live, validated layouts. Copy neither command-local
             // upload addresses nor dead runs. Rebuild the page lists in slot order.
-            void carry(const DescriptorViews::Mirror& records, PoolBindings& next) const {
+            void carry(const DescriptorViews::Mirror& records, PoolBindings& next,
+                       bool overlay) const {
                 if (!hits) {
                     return;
                 }
                 std::vector<uint32_t> pools(saved->ranges.size(), UINT32_MAX);
                 std::vector<uint32_t> uploads(saved->uploads.size(), UINT32_MAX);
+                size_t page = 0;
                 records.eachIndex([&](const auto& index) {
+                    auto before = next.populated;
+                    bool complete = true;
                     for (const auto& record : index.slots) {
-                        auto slot = record.first;
-                        auto item = saved->slots[slot];
-                        if (!item.identity || item.identity != record.identity ||
-                            next.slots[slot].identity) {
-                            continue;
+                        complete &= carrySlot(record, next, pools, uploads);
+                    }
+                    if (!next.inherited.pages.empty()) {
+                        auto& proof = next.inherited.pages[page++];
+                        if (!complete) {
+                            proof.revision = 0;
                         }
-                        if (!carryRun(next, item.run, slot, pools, uploads)) {
-                            continue;
-                        }
-                        if (item.write) {
-                            next.pins.writes.push_back(saved->pins.writes[item.write - 1]);
-                            item.write = uint32_t(next.pins.writes.size());
-                        }
-                        next.slots[slot] = item;
-                        next.entries[slot] = saved->entries[slot];
-                        ++next.populated;
+                        (overlay ? proof.overlay : proof.base) = uint16_t(next.populated - before);
                     }
                 });
+            }
+            bool carrySlot(const DescriptorViews::Index::Entry& record, PoolBindings& next,
+                           std::span<uint32_t> pools, std::span<uint32_t> uploads) const {
+                auto slot = record.first;
+                auto item = saved->slots[slot];
+                if (!item.identity || item.identity != record.identity) {
+                    return true;
+                }
+                if (next.slots[slot].identity || !carryRun(next, item.run, slot, pools, uploads)) {
+                    // A replacement or an invalid run breaks the subset proof.
+                    return false;
+                }
+                if (item.write) {
+                    next.pins.writes.push_back(saved->pins.writes[item.write - 1]);
+                    item.write = uint32_t(next.pins.writes.size());
+                }
+                next.slots[slot] = item;
+                next.entries[slot] = saved->entries[slot];
+                ++next.populated;
+                return true;
             }
             bool carryRun(PoolBindings& next, uint32_t& run, uint32_t slot,
                           std::span<uint32_t> pools, std::span<uint32_t> uploads) const {
@@ -11109,9 +11145,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 auto& next = *destination.build;
                 auto fresh = next.populated;
                 if (base.build) {
-                    base.carry(mirror.records, next);
+                    next.inherited.begin(mirror.records, base.saved, recent.saved);
+                    base.carry(mirror.records, next, false);
                 }
-                recent.carry(mirror.records, next);
+                recent.carry(mirror.records, next, true);
                 carried = next.populated - fresh;
             }
             retainBindings(mirror, base, additions, base.build ? carried : 0);
@@ -11251,7 +11288,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     if (!address) {
                         return false;
                     }
-                    if (source.bases[range] != address) {
+                    if (source.bases.empty() || source.bases[range] != address) {
                         entries[slot].address = address;
                         ++reuse.rebased;
                     }
@@ -11326,9 +11363,49 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
             }
         }
+        static bool sameSource(const BoundPages::Source& source,
+                               const std::weak_ptr<PoolBindings>& old) {
+            return !source.bindings.owner_before(old) && !old.owner_before(source.bindings);
+        }
+        // A retired table may have materialized a subset of the matching slots
+        // (e.g. an unavailable upload). Only a complete carry and equal counts
+        // prove it used exactly the same bindings. Fresh entries remain patches.
+        bool validateSource(BoundPages& storage, const std::shared_ptr<PoolBindings>& next) {
+            if (!next || storage.base.bindings.lock() == next) {
+                return bool(next);
+            }
+            const auto& inherited = next->inherited;
+            if (inherited.pages.empty() || inherited.pages.size() != storage.pages.size() ||
+                !sameSource(storage.base, inherited.base)) {
+                return false;
+            }
+            const bool sameOverlay = sameSource(storage.overlay, inherited.overlay);
+            for (size_t i = 0; i < storage.pages.size(); ++i) {
+                auto& page = storage.pages[i];
+                const auto& proof = inherited.pages[i];
+                if (!page.revision || proof.revision != page.revision ||
+                    proof.base != page.base.hits || proof.overlay != page.overlay.hits ||
+                    (proof.overlay && !sameOverlay)) {
+                    page.revision = 0;
+                    continue;
+                }
+                page.base.hits += page.overlay.hits;
+                page.base.uploads.append_range(page.overlay.uploads);
+                page.overlay.clear();
+                for (auto& upload : page.base.uploads) {
+                    upload.range = next->slots[upload.slot].run ^ PoolBindings::uploadBit;
+                }
+                ++heapTimes.inheritedPages;
+            }
+            // Run numbers changed. Force rebase against current addresses, never
+            // use a previous command's addresses in the new numbering scheme.
+            storage.base.bindings = next;
+            storage.base.bases.clear();
+            return true;
+        }
         void mapPages(BoundPages& storage, HeapMirror& mirror, BufferEntry* entries,
                       PoolReuse& reuse, PoolReuse& recent, std::vector<HeapBinding>* batch) {
-            const bool validated = reuse.saved && storage.base.bindings.lock() == reuse.saved;
+            const bool validated = validateSource(storage, reuse.saved);
             const bool sameOverlay =
                 recent.saved && storage.overlay.bindings.lock() == recent.saved;
             const bool sameBases = validated && storage.base.bases == reuse.addresses;
