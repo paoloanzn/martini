@@ -378,35 +378,41 @@ class DescriptorViews {
             }
         }
     }
-    // One encoder, one descriptor registry. Cache immutable values, never a
-    // guest address. The caller has already copied the live tag for this bind.
+    // A command keeps one read lease, not one refcount per descriptor. Values
+    // in the index are immutable. Only erased values need to be retained.
+    using Retired = std::vector<std::unique_ptr<const View>>;
+    // One encoder, one registry. The live token and the erase epoch are
+    // checked at each bind. Earlier results stay readable until this lease
+    // ends, even when another lookup displaces the cache entry.
     struct DecodeCache {
         struct Hit {
             uint64_t epoch = 0;
             uint32_t index = 0, generation = 0;
-            View view{};
+            const View* view = nullptr;
         };
+        std::shared_ptr<Retired> retired;
         std::vector<Hit> hits;
     };
-    std::optional<View> decode(const std::array<uint32_t, 3>& record, DecodeCache& cache) {
+    const View* decode(const std::array<uint32_t, 3>& record, DecodeCache& cache) {
         if (record[0] != tag) {
-            return {};
+            return nullptr;
         }
         if (cache.hits.empty()) {
             cache.hits.resize(128);
         }
         auto& hit = cache.hits[record[1] % cache.hits.size()];
-        if (hit.index == record[1] && hit.generation == record[2] &&
-            hit.epoch == decodeEpoch_.load(std::memory_order_acquire)) {
+        if (hit.index == record[1] && hit.generation == record[2] && hit.epoch == objectEpoch()) {
             return hit.view;
         }
         std::scoped_lock guard(lock_);
-        if (auto* view = lookupLocked(reinterpret_cast<uint64_t>(record.data()))) {
-            hit = {decodeEpoch_.load(std::memory_order_relaxed), record[1], record[2], *view};
-            return hit.view;
+        auto* view = lookupLocked(reinterpret_cast<uint64_t>(record.data()));
+        if (view) {
+            if (!cache.retired) {
+                cache.retired = readLease();
+            }
+            hit = {decodeEpoch_.load(std::memory_order_relaxed), record[1], record[2], view};
         }
-        // A missing generation can become valid later. Never cache misses.
-        return {};
+        return view;
     }
     std::optional<View> lookup(uint64_t at) {
         if (at) {
@@ -420,9 +426,6 @@ class DescriptorViews {
     // A heap can be populated by guest memcpy. Resolve the generation of
     // each live slot under one lock, then drop it before looking up objects.
     using Snapshot = std::vector<std::pair<uint32_t, View>>;
-    // A command keeps one read lease, not one refcount per descriptor. Values
-    // in the index are immutable. Only erased values need to be retained.
-    using Retired = std::vector<std::unique_ptr<const View>>;
     // The caller pins all source records until selection returns. Never take
     // a VM or device lock while holding the registry lock. A null result keeps
     // its position so that source-specific filters can run after unlocking.

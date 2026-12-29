@@ -6829,8 +6829,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return device.readDescriptor(at, record);
         }
         DescriptorViews::DecodeCache decoded{};
-        std::optional<DescriptorViews::View>
-        entryView(uint64_t at, const DescriptorViews::Words* words = nullptr) {
+        std::deque<SlotView> substitutions{};
+        const SlotView* entryView(uint64_t at, const DescriptorViews::Words* words = nullptr) {
             ViewRecord record{};
             if (words) {
                 std::copy_n(words->begin(), record.size(), record.begin());
@@ -6841,7 +6841,11 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (keepPlacedSrv()) {
                 std::scoped_lock guard(device.lock_);
                 if (view) {
-                    device.mirrorPlaced(at, *view);
+                    auto shown = *view;
+                    device.mirrorPlaced(at, shown);
+                    if (shown != *view) {
+                        view = &substitutions.emplace_back(shown);
+                    }
                 } else {
                     device.shownSlots_.erase(at);
                 }
@@ -7568,7 +7572,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         // Scratch belongs to this encoder. Refill for every draw/dispatch,
         // even if the same root table is still bound: guest slots can change.
-        using ImageRecords = std::vector<std::optional<DescriptorViews::View>>;
+        using ImageRecords = std::vector<const SlotView*>;
         ImageRecords stageRecords{}, fragmentRecords{};
         void buffers(auto& enc, const ShaderWork& work, const shader::MetalProgram& program,
                      StageSlot slot) {
@@ -8640,7 +8644,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 gpuWritten(b.raster->depth.resource->data());
             }
         }
-        DescriptorViews::View descriptor(uint64_t at, const shader::BufferBinding& ref) {
+        const SlotView& descriptor(uint64_t at, const shader::BufferBinding& ref) {
             auto view = entryView(at);
             if (!view) {
                 throw shader::Error(std::format("unresolved compute descriptor slot {} offset {}",
@@ -12272,9 +12276,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 records[i] = entryView(at);
                 return nil;
             }
-            auto view = descriptor(at, image.origin);
+            const auto& view = descriptor(at, image.origin);
             if (!records.empty()) {
-                records[i] = view;
+                records[i] = &view;
             }
             auto texture = imageTexture(view, image);
             if (graph) {
