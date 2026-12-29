@@ -821,6 +821,9 @@ struct TextureCharge {
     uint64_t bytes;
     std::shared_ptr<Events> events;
     std::unique_ptr<Allocation> token;
+    // Encoders can overlap. A racing stamp can only cause a redundant retain;
+    // each encoder keeps its own references until actual Metal completion.
+    std::atomic_uint64_t retainedBy = 0;
     TextureCharge(const std::shared_ptr<std::atomic_uint64_t>& counter, uint64_t size,
                   const std::shared_ptr<Events>& telemetry)
         : live(counter), bytes(size), events(telemetry) {
@@ -904,6 +907,7 @@ struct Payload {
         twin.reset();
     }
     uint64_t used = 0, heapRead = 0, backRevision = 0;
+    uint64_t checkedBy = 0; // guarded by lock, like probe
     bool everUnordered = false, evicted = false;
     std::atomic_bool gpuOwned = false;
     bool barrierOwned = false, barrierMapped = false;
@@ -6175,9 +6179,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         void synchronize(Payload& data, DepthTwin::Side side, bool writes) {
             auto& twin = *data.twin;
-            if (data.twinBytes) {
-                usedTextures.insert(data.twinBytes);
-            }
+            retainTexture(data.twinBytes);
             if (twin.needsCopy(side)) {
                 if (!blit) {
                     beginBlit();
@@ -6323,9 +6325,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         void usePrimary(Payload& data, bool writes) {
             std::scoped_lock lock(data.lock);
-            if (data.textureBytes) {
-                usedTextures.insert(data.textureBytes);
-            }
+            retainTexture(data.textureBytes);
             if (data.twin) {
                 synchronize(data, data.twin->primary, writes);
             }
@@ -9023,13 +9023,18 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         // A finer placement can replace the parent while an earlier draw
         // still reads a cached view. Account that allocation until retirement.
-        std::set<std::shared_ptr<TextureCharge>> usedTextures{};
-        std::set<const Payload*> checked{};
-        bool alreadyChecked(Payload& data, unsigned firstShown) {
-            return !checked.emplace(&data).second && data.probe.loaded &&
+        uint64_t serial = ++device.syncSerial_;
+        std::vector<std::shared_ptr<TextureCharge>> usedTextures{};
+        void retainTexture(const std::shared_ptr<TextureCharge>& charge) {
+            if (charge && charge->retainedBy.load(std::memory_order_relaxed) != serial) {
+                usedTextures.push_back(charge);
+                charge->retainedBy.store(serial, std::memory_order_relaxed);
+            }
+        }
+        bool alreadyChecked(Payload& data, unsigned firstShown) const {
+            return std::exchange(data.checkedBy, serial) == serial && data.probe.loaded &&
                    firstShown >= data.probe.first;
         }
-        uint64_t serial = ++device.syncSerial_;
         ProbeRound makeProbeRound() {
             ProbeRound round{serial, device.frame_.load(),
                              device.host_.runtime().console() == GameRuntime::Console::seriesX};
@@ -9047,9 +9052,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 data.heapRead = std::max(data.heapRead, serial);
             }
             data.everUnordered |= unordered;
-            if (data.textureBytes) {
-                usedTextures.insert(data.textureBytes);
-            }
+            retainTexture(data.textureBytes);
         }
         static bool dirtyWatch(const TextureProbe& probe) {
             return probe.watch && probe.watch->dirty.load(std::memory_order_acquire);
@@ -9336,7 +9339,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 probe.uploads != job.next.uploads || probe.first != job.next.first ||
                 probe.forceWhole ||
                 textureWrittenSince(job.next.cursor, data.address, job.layout.size)) {
-                checked.erase(&data);
+                data.checkedBy = 0;
                 probe.forceWhole = true;
                 return;
             }
@@ -9366,8 +9369,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             jobs.clear();
         }
         void retryTexture(Payload& data) {
-            checked.erase(&data);
             std::scoped_lock lock(data.lock);
+            data.checkedBy = 0;
             data.probe.forceWhole = true;
         }
         std::optional<TextureJob> namedJob(const NamedTexture& name) {
@@ -9540,9 +9543,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!source || !blit || data.droppedLevels) {
                 throw shader::Error("incompatible atomic UAV backing");
             }
-            if (data.textureBytes) {
-                usedTextures.insert(data.textureBytes);
-            }
+            retainTexture(data.textureBytes);
             auto probe = data.probe;
             device.allocateTexture(data, format, 0);
             data.probe = probe;
