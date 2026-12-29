@@ -10482,25 +10482,75 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             };
             std::vector<Page> pages;
         };
-        struct ImagePool {
+        struct BoundPages {
+            id<MTLBuffer> data = nil;
+            uint32_t count = 0;
+            std::vector<uint64_t> stamps, bases;
+        };
+        // A burst can need several copies before any of its commands finish.
+        // Both heaps compete for one idle budget. Only storage and its byte
+        // revisions are recycled; owners and residency belong to the command.
+        struct TableReplicas {
+            using Storage =
+                std::variant<std::shared_ptr<ImageStorage>, std::shared_ptr<BoundPages>>;
+            struct Idle {
+                Storage storage;
+                size_t bytes;
+            };
+            explicit TableReplicas(uint64_t budget)
+                : limit(std::min<uint64_t>(budget / 16, 640ull << 20)) {}
             std::mutex lock;
-            std::vector<std::shared_ptr<ImageStorage>> idle;
-            std::shared_ptr<ImageStorage> take(uint32_t count) {
+            std::list<Idle> idle;
+            size_t bytes = 0;
+            const size_t limit;
+            template <class T> std::shared_ptr<T> take(uint32_t count) {
                 std::scoped_lock guard(lock);
-                if (idle.empty() || idle.back()->count != count) {
-                    return std::make_shared<ImageStorage>();
+                for (auto it = idle.begin(); it != idle.end(); ++it) {
+                    auto* slot = std::get_if<std::shared_ptr<T>>(&it->storage);
+                    if (slot && (*slot)->count == count) {
+                        auto storage = std::move(*slot);
+                        bytes -= it->bytes;
+                        idle.erase(it);
+                        return storage;
+                    }
                 }
-                auto reuse = std::move(idle.back());
-                idle.pop_back();
-                return reuse;
+                auto storage = std::make_shared<T>();
+                storage->count = count;
+                return storage;
             }
-            void put(const std::shared_ptr<ImageStorage>& storage) {
-                std::scoped_lock guard(lock);
-                if (idle.size() < 3) {
-                    idle.push_back(storage);
+            template <class T> void put(const std::shared_ptr<T>& storage) {
+                auto size = std::max(storage->data.length, storage->data.allocatedSize);
+                if (!size || size > limit) {
+                    return;
                 }
+                std::list<Idle> retired;
+                std::scoped_lock guard(lock);
+                while (bytes > limit - size) {
+                    bytes -= idle.back().bytes;
+                    retired.splice(retired.end(), idle, std::prev(idle.end()));
+                }
+                bytes += size;
+                idle.push_front({storage, size});
             }
         };
+        template <class T> std::shared_ptr<T> takeReplica(uint32_t count) {
+            auto& pool = device.replicas_;
+            if (!pool) {
+                pool = std::make_shared<TableReplicas>(device.backend_.workingSet());
+            }
+            return pool->take<T>(count);
+        }
+        template <class T> void returnReplica(std::shared_ptr<T> storage) {
+            // Dropping the pool under pressure also revokes returns from old
+            // commands. Their blocks still own the tables until real completion.
+            std::weak_ptr<TableReplicas> target = device.replicas_;
+            [command addCompletedHandler:^(id<MTLCommandBuffer> work) {
+                if (auto pool = target.lock();
+                    pool && work.status == MTLCommandBufferStatusCompleted) {
+                    pool->put(storage);
+                }
+            }];
+        }
         struct HeapTable {
             id<MTLBuffer> data = nil;
             std::shared_ptr<ImageStorage> images;
@@ -11234,29 +11284,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         // The replica's stamps describe bytes only. All live registrations, writes
         // and retry decisions belong to the directory, not a particular GPU copy.
-        struct BoundPages {
-            id<MTLBuffer> data = nil;
-            uint32_t count = 0;
-            std::vector<uint64_t> stamps, bases;
-        };
-        struct BufferPool {
-            std::mutex lock;
-            std::vector<std::shared_ptr<BoundPages>> idle;
-            std::shared_ptr<BoundPages> take(uint32_t count) {
-                std::scoped_lock guard(lock);
-                if (!idle.empty() && idle.back()->count != count) {
-                    idle.clear();
-                }
-                if (!idle.empty()) {
-                    auto pages = std::move(idle.back());
-                    idle.pop_back();
-                    return pages;
-                }
-                auto pages = std::make_shared<BoundPages>();
-                pages->count = count;
-                return pages;
-            }
-        };
         std::shared_ptr<BoundPages> beginBuffers(HeapMirror& mirror, uint32_t count) {
             auto& table = mirror.buffers;
             if (table.data) {
@@ -11264,7 +11291,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             std::shared_ptr<BoundPages> storage;
             if (!mirror.records.pages.empty() && count <= (2u << 20)) {
-                storage = device.bufferPool_->take(count);
+                storage = takeReplica<BoundPages>(count);
             }
             if (storage) {
                 storage->stamps.resize(mirror.records.pages.size());
@@ -11282,18 +11309,6 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return storage;
         }
-        void returnBuffers(std::shared_ptr<BoundPages> storage) {
-            auto pool = device.bufferPool_;
-            [command addCompletedHandler:^(id<MTLCommandBuffer> work) {
-                if (work.status == MTLCommandBufferStatusCompleted) {
-                    std::scoped_lock guard(pool->lock);
-                    if (pool->idle.size() < 3 &&
-                        (pool->idle.empty() || pool->idle.back()->count == storage->count)) {
-                        pool->idle.push_back(storage);
-                    }
-                }
-            }];
-        }
         void bufferTable(HeapMirror& mirror, uint32_t count) {
             if (mirror.allBuffers) {
                 return;
@@ -11305,7 +11320,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 reinterpret_cast<BufferEntry*>(static_cast<uint32_t*>(table.data.contents) + 4);
             fullBufferTable(mirror, count, entries, reusable.get());
             if (reusable) {
-                returnBuffers(std::move(reusable));
+                returnReplica(std::move(reusable));
             }
             mirror.allBuffers = true;
             heapTimes.buffers += SubmissionTimes::stamp() - started;
@@ -11898,11 +11913,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             if (!cache) {
                 return makeWordTable(table, count, true);
             }
-            auto storage = table.images = device.imagePool_->take(count);
+            auto storage = table.images = takeReplica<ImageStorage>(count);
             if (!storage->data) {
                 auto words = makeWordTable(table, count, true);
                 storage->data = table.data;
-                storage->count = count;
                 return words;
             }
             table.data = storage->data;
@@ -12010,12 +12024,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             size_t page = 0;
             records.eachIndex(
                 [&](const auto& index) { updateImagePage(index, pages[page++], patch); });
-            auto pool = device.imagePool_;
-            [command addCompletedHandler:^(id<MTLCommandBuffer> work) {
-                if (work.status == MTLCommandBufferStatusCompleted) {
-                    pool->put(storage);
-                }
-            }];
+            returnReplica(std::move(storage));
         }
         void makeTextureTable(HeapMirror& mirror, uint32_t count) {
             auto started = SubmissionTimes::stamp();
@@ -13021,8 +13030,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return device.dependencies_.encode(command, point);
         }
     };
-    std::shared_ptr<Encoder::BufferPool> bufferPool_ = std::make_shared<Encoder::BufferPool>();
-    std::shared_ptr<Encoder::ImagePool> imagePool_ = std::make_shared<Encoder::ImagePool>();
+    std::shared_ptr<Encoder::TableReplicas> replicas_;
     std::mutex layoutLock_;
     std::vector<std::unique_ptr<Encoder::ImageLayout[]>> imageLayouts_;
     Encoder::ImageLayout* imageLayout(uint32_t slot) {
@@ -14920,8 +14928,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         if (heapBytes < high && fits(backend_.allocatedBytes(), high)) {
             return true;
         }
+        replicas_.reset();
         forgetSpace();
-        if (heapBytes < high) {
+        if (heapBytes < high && !fits(backend_.allocatedBytes(), high)) {
             paceFlights(0, std::chrono::milliseconds(500));
         }
         auto allocated = backend_.allocatedBytes();
