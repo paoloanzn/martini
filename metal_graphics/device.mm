@@ -11029,9 +11029,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 } while (true);
             }
         };
-        // One authoritative page independent of the number and order of in-flight
-        // table replicas. Only successful grouped bindings enter the template.
-        // Transient slots must be resolved again, including nulls due to holes.
+        // Rows identify grouped bindings from the last published table. Patches
+        // are command-local, including nulls due to holes. Never borrow a patch.
         struct BindingPage {
             uint64_t revision = 0, stamp = 0;
             struct Upload {
@@ -11052,7 +11051,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         struct BindingDirectory {
             static constexpr unsigned width = DescriptorViews::blockSlots;
             uint32_t count;
-            std::unique_ptr<BufferEntry[]> entries;
+            // The Metal table itself is read-only to shaders. Borrow its bytes
+            // until the next publication, without keeping idle storage alive.
+            std::weak_ptr<BoundPages> published;
+            std::unique_ptr<BufferEntry[]> scratch;
             std::vector<BindingPage> pages;
             std::vector<BindingRegion> regions;
             std::vector<uint32_t> available;
@@ -11060,8 +11062,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             std::shared_ptr<HeapTable::StablePins> pins;
             uint64_t generation = 0;
             explicit BindingDirectory(uint32_t size)
-                : count(size), entries(std::make_unique_for_overwrite<BufferEntry[]>(size)),
-                  pages((size + width - 1) / width) {}
+                : count(size), pages((size + width - 1) / width) {}
             size_t pageBytes(uint32_t first) const {
                 return sizeof(BufferEntry) * std::min(count - first, width);
             }
@@ -11125,15 +11126,14 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
                 ++page.hits;
             }
-            void save(uint32_t id, const HeapBinding& item, const BufferEntry& entry) {
-                entries[item.index] = entry;
+            void save(uint32_t id, const HeapBinding& item) {
                 link(id, item.index, item.identity,
                      item.descriptor->isUav() ? &item.view : nullptr);
             }
             // Retain a row before dropping its old page's registration references.
             // Position alone is not proof: copies and erasures change the identity.
             bool transfer(const BindingPage& previous, uint32_t slot, uint32_t identity,
-                          HeapMirror& mirror, BufferEntry* target) {
+                          HeapMirror& mirror, const BufferEntry* source, BufferEntry* target) {
                 if (!previous.rows || !identity) {
                     return false;
                 }
@@ -11143,7 +11143,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
                 auto* write = row.write ? &(*previous.writes)[row.write - 1] : nullptr;
                 link(row.region, slot, identity, write);
-                target[slot] = entries[slot];
+                target[slot] = source[slot % width];
                 if (!regions[row.region].buffer) {
                     target[slot].address = bases[row.region];
                 }
@@ -11208,7 +11208,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 bindEntry(mirror, entries, item.index, *item.descriptor, item.view, slice,
                           region.buffer.gpuAddress);
                 if (entries[item.index].address) {
-                    plan.save(best, item, entries[item.index]);
+                    plan.save(best, item);
                     ++heapTimes.reused;
                 }
                 return true;
@@ -11265,7 +11265,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 if (!group) {
                     group = directory->create(run, mapping);
                 }
-                directory->save(*group, item, entries[item.index]);
+                directory->save(*group, item);
                 ++heapTimes.cached;
             }
         }
@@ -11309,6 +11309,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             return storage;
         }
+        static BufferEntry* bufferEntries(id<MTLBuffer> data) {
+            return reinterpret_cast<BufferEntry*>(static_cast<uint32_t*>(data.contents) + 4);
+        }
         void bufferTable(HeapMirror& mirror, uint32_t count) {
             if (mirror.allBuffers) {
                 return;
@@ -11316,9 +11319,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto started = SubmissionTimes::stamp();
             auto& table = mirror.buffers;
             auto reusable = beginBuffers(mirror, count);
-            auto entries =
-                reinterpret_cast<BufferEntry*>(static_cast<uint32_t*>(table.data.contents) + 4);
-            fullBufferTable(mirror, count, entries, reusable.get());
+            fullBufferTable(mirror, count, bufferEntries(table.data), reusable);
             if (reusable) {
                 returnReplica(std::move(reusable));
             }
@@ -11358,13 +11359,24 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         // Unregistered ranges, including missing mappings, are command-local.
         void rebuildPage(BindingDirectory& plan, uint32_t i, const DescriptorViews::Index& index,
-                         HeapMirror& mirror, BufferEntry* entries,
+                         HeapMirror& mirror, BufferEntry* entries, const BufferEntry* published,
                          std::vector<HeapBinding>* batch) {
             auto& page = plan.pages[i];
             auto previous = std::exchange(page, {});
             page.revision = index.revision;
             auto first = i * BindingDirectory::width;
             auto bytes = plan.pageBytes(first);
+            const BufferEntry* source = published + first;
+            // A retired table can be its own successor. Preserve only this
+            // page while clearing holes and transferring unchanged rows.
+            if (previous.rows && published == entries) {
+                if (!plan.scratch) {
+                    plan.scratch =
+                        std::make_unique_for_overwrite<BufferEntry[]>(BindingDirectory::width);
+                }
+                std::memcpy(plan.scratch.get(), source, bytes);
+                source = plan.scratch.get();
+            }
             std::memset(entries + first, 0, bytes);
             for (uint32_t j = 0; j < index.slots.size(); ++j) {
                 auto [slot, identity, view] = index.slots[j];
@@ -11372,28 +11384,22 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     !view->structureLocation()) {
                     continue;
                 }
-                if (plan.transfer(previous, slot, identity, mirror, entries)) {
+                if (plan.transfer(previous, slot, identity, mirror, source, entries)) {
                     ++heapTimes.reused;
                 } else if (mapEntry(mirror, entries, slot, *view, batch, identity)) {
                     page.patches.push_back(uint16_t(j));
                 }
             }
             plan.discard(previous);
-            // Retry entries cannot enter the persistent template, even if a direct
-            // (ungrouped) resolution for this command has already succeeded.
-            std::memcpy(plan.entries.get() + first, entries + first, bytes);
-            for (auto j : page.patches) {
-                plan.entries[index.slots[j].first] = {};
-            }
             ++heapTimes.slotPages;
         }
         void materialize(const BindingDirectory& plan, BoundPages& replica, uint32_t i,
-                         BufferEntry* entries, bool sameBases) {
+                         BufferEntry* entries, const BufferEntry* published, bool sameBases) {
             const auto& page = plan.pages[i];
             bool copy = replica.stamps[i] != page.stamp;
             if (copy) {
                 auto first = i * BindingDirectory::width;
-                std::memcpy(entries + first, plan.entries.get() + first, plan.pageBytes(first));
+                std::memcpy(entries + first, published + first, plan.pageBytes(first));
                 replica.stamps[i] = page.stamp;
                 ++heapTimes.copiedPages;
             } else {
@@ -11409,16 +11415,17 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
         }
         void resolvePages(BindingDirectory& plan, BoundPages& replica, HeapMirror& mirror,
-                          BufferEntry* entries, std::vector<HeapBinding>* batch) {
+                          BufferEntry* entries, const BufferEntry* published,
+                          std::vector<HeapBinding>* batch) {
             const bool sameBases = replica.bases == plan.bases;
             for (uint32_t i = 0; i < plan.pages.size(); ++i) {
                 const auto& index = *mirror.records.pages[i];
                 auto& page = plan.pages[i];
                 if (!page.stamp || !page.revision || page.revision != index.revision) {
-                    rebuildPage(plan, i, index, mirror, entries, batch);
+                    rebuildPage(plan, i, index, mirror, entries, published, batch);
                     continue;
                 }
-                materialize(plan, replica, i, entries, sameBases);
+                materialize(plan, replica, i, entries, published, sameBases);
                 heapTimes.reused += page.hits;
                 if (page.writes) {
                     mirror.borrowedWrites.push_back(page.writes);
@@ -11438,7 +11445,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
                 const auto& index = *mirror.records.pages[i];
                 std::erase_if(page.patches, [&](auto j) {
-                    return plan.entries[index.slots[j].first].address != 0;
+                    return page.rows &&
+                           page.rows[index.slots[j].first % BindingDirectory::width].identity != 0;
                 });
                 replica.stamps[i] = page.stamp = ++device.bindingSerial_;
             }
@@ -11457,29 +11465,43 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
             });
         }
-        void fullBufferTable(HeapMirror& mirror, uint32_t count, BufferEntry* entries,
-                             BoundPages* reusable) {
-            static const bool coalesce = !std::getenv("BAREMETAL_NO_HEAP_RUNS");
+        std::unique_ptr<BindingDirectory>
+        acquireDirectory(HeapMirror& mirror, const std::shared_ptr<BoundPages>& reusable,
+                         bool coalesce, std::shared_ptr<BoundPages>& previous) {
             static const bool cache = !std::getenv("BAREMETAL_NO_POOL_BINDINGS");
+            previous = device.bindings_ ? device.bindings_->published.lock() : nullptr;
+            if (!reusable || !coalesce || !cache || tracingFormats() || keepPlacedSrv() ||
+                mirror.records.size() < 16384 ||
+                mirror.records.objectEpoch != device.views_.objectEpoch()) {
+                // An uncached build overwrites the bytes of its destination, too.
+                if (previous && previous == reusable) {
+                    device.bindings_.reset();
+                }
+                return {};
+            }
+            auto directory = std::move(device.bindings_);
+            if (!previous || directory->count != reusable->count) {
+                previous.reset();
+                directory = std::make_unique<BindingDirectory>(reusable->count);
+            }
+            validateRegions(mirror, *directory);
+            return directory;
+        }
+        void fullBufferTable(HeapMirror& mirror, uint32_t count, BufferEntry* entries,
+                             const std::shared_ptr<BoundPages>& reusable) {
+            static const bool coalesce = !std::getenv("BAREMETAL_NO_HEAP_RUNS");
             auto start = SubmissionTimes::stamp();
             // Publish only after every registration has been validated. A rejected
             // command must not expose a partially rebuilt directory to the next one.
-            std::unique_ptr<BindingDirectory> directory;
-            if (reusable && coalesce && cache && !tracingFormats() && !keepPlacedSrv() &&
-                mirror.records.size() >= 16384 &&
-                mirror.records.objectEpoch == device.views_.objectEpoch()) {
-                directory = std::move(device.bindings_);
-                if (!directory || directory->count != count) {
-                    directory = std::make_unique<BindingDirectory>(count);
-                }
-                validateRegions(mirror, *directory);
-            }
+            std::shared_ptr<BoundPages> previous;
+            auto directory = acquireDirectory(mirror, reusable, coalesce, previous);
             auto validated = SubmissionTimes::stamp();
             std::vector<HeapBinding> batch;
             if (directory) {
-                resolvePages(*directory, *reusable, mirror, entries, &batch);
+                auto* published = previous ? bufferEntries(previous->data) : entries;
+                resolvePages(*directory, *reusable, mirror, entries, published, &batch);
             } else {
-                mapUncached(mirror, count, entries, reusable, coalesce ? &batch : nullptr);
+                mapUncached(mirror, count, entries, reusable.get(), coalesce ? &batch : nullptr);
             }
             auto mapped = SubmissionTimes::stamp();
             if (!batch.empty()) {
@@ -11493,6 +11515,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto bound = SubmissionTimes::stamp();
             if (directory) {
                 publishPages(*directory, *reusable, mirror);
+                directory->published = reusable;
                 device.bindings_ = std::move(directory);
             }
             heapTimes.validate += validated - start;
