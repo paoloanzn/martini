@@ -764,17 +764,21 @@ class DescriptorViews {
         result.imageEntries.reserve(count / 4);
         return false;
     }
-    // The fourth word and inline descriptor are not part of the logical key.
-    // Compare every guest token, even in holes: ordinary stores bypass the watch.
-    struct SlotHead {
-        uint32_t marker, index, generation, padding;
-        uint32_t difference(const SlotHead& other) const {
-            return (marker ^ other.marker) | (index ^ other.index) |
-                   (generation ^ other.generation);
+    // The directory resolves only tagged handles. Ordinary guest stores can
+    // replace them with arbitrary free-list or inline data. All such records
+    // mean empty here; retain the complete index and generation of every tag,
+    // including tags not yet published by the registry.
+    struct Handle {
+        uint32_t index, generation;
+        static Handle read(uint64_t at) {
+            std::array<uint32_t, 3> words;
+            std::memcpy(words.data(), reinterpret_cast<const void*>(at), sizeof(words));
+            return words[0] == tag ? Handle{words[1], words[2]} : Handle{};
         }
+        bool operator==(const Handle&) const = default;
     };
     struct DecodedBlock {
-        std::array<SlotHead, blockSlots> heads;
+        std::array<Handle, blockSlots> handles;
         std::array<uint64_t, blockSlots / 64> live{}, pending{};
         uint16_t invalidUntil = 0;
         uint32_t count = 0;
@@ -794,12 +798,12 @@ class DescriptorViews {
         entry.firstPage = UINT16_MAX;
         entry.endPage = 0;
     }
-    bool resolveHead(const SlotHead& head, uint16_t page, uint64_t bit, uint64_t& live,
-                     uint64_t& pending, bool edited) {
+    bool resolveHandle(const Handle& head, uint16_t page, uint64_t bit, uint64_t& live,
+                       uint64_t& pending, bool edited) {
         bool wasLive = live & bit;
         live &= ~bit;
         pending &= ~bit;
-        if (head.marker != tag || !head.generation) {
+        if (!head.generation) {
             return wasLive;
         }
         if (head.index >= slots_.size()) {
@@ -823,16 +827,16 @@ class DescriptorViews {
     // Capture a small group at a time so even a changed page needs only one
     // guest read. Only changed tokens and registry transitions need resolving.
     template <unsigned N>
-    bool checkHeads(DecodedBlock& block, uint16_t page, uint32_t offset, uint64_t at,
-                    bool invalidated) {
-        std::array<SlotHead, N> incoming;
-        auto* old = block.heads.data() + offset;
+    bool checkHandles(DecodedBlock& block, uint16_t page, uint32_t offset, uint64_t at,
+                      bool invalidated) {
+        std::array<Handle, N> incoming;
+        auto* old = block.handles.data() + offset;
         bool extending = offset + N > block.count;
         uint32_t different = extending;
         for (unsigned i = 0; i < N; ++i) {
-            std::memcpy(&incoming[i], reinterpret_cast<const void*>(at + 32 * i), sizeof(SlotHead));
+            incoming[i] = Handle::read(at + 32 * i);
             if (!extending) {
-                different |= old[i].difference(incoming[i]);
+                different |= old[i] != incoming[i];
             }
         }
         auto& live = block.live[offset / 64];
@@ -846,12 +850,12 @@ class DescriptorViews {
         bool changed = false;
         for (unsigned i = 0; i < N; ++i, bit <<= 1) {
             const auto& head = incoming[i];
-            bool edited = offset + i >= block.count || old[i].difference(head);
+            bool edited = offset + i >= block.count || old[i] != head;
             if (!edited && !(recheck & bit)) {
                 continue;
             }
             old[i] = head;
-            changed |= resolveHead(head, page, bit, live, pending, edited);
+            changed |= resolveHandle(head, page, bit, live, pending, edited);
         }
         return changed;
     }
@@ -869,10 +873,10 @@ class DescriptorViews {
         }
         uint32_t i = 0;
         for (; i + 8 <= run.count; i += 8) {
-            changed |= checkHeads<8>(block, page, i, run.address + 32 * i, invalidated);
+            changed |= checkHandles<8>(block, page, i, run.address + 32 * i, invalidated);
         }
         for (; i < run.count; ++i) {
-            changed |= checkHeads<1>(block, page, i, run.address + 32 * i, invalidated);
+            changed |= checkHandles<1>(block, page, i, run.address + 32 * i, invalidated);
         }
         block.count = run.count;
         return changed;
@@ -896,7 +900,7 @@ class DescriptorViews {
         for (uint32_t word = 0; word < block.live.size(); ++word) {
             for (auto bits = block.live[word]; bits; bits &= bits - 1) {
                 auto i = 64 * word + std::countr_zero(bits);
-                const auto& entry = slots_[block.heads[i].index];
+                const auto& entry = slots_[block.handles[i].index];
                 index->append(page * blockSlots + i, entry.identity, *entry.view, entry.image);
             }
         }
