@@ -89,6 +89,26 @@ void testVertexHalfExports() {
     rows[0].flags = 0;
     check(translate().source.contains("float4 p8 [[user(locn8)]];"));
 }
+void testPixelCoverage(bool wave64) {
+    // v_cmpx_gt_f32 1.0, v0 keeps only the first column. An empty wave takes
+    // the null export, but mixed waves reach the color or depth export.
+    auto masked = [&](uint32_t second) {
+        const uint32_t words[] = {0x7e0802f2, 0x7c2800f2, 0xbf880005, 0xf800000f,
+                                  0x04040404, second,     0x04040404, 0xbf810000,
+                                  0xf8001890, 0,          0xbf810000};
+        auto values =
+            buildValues({reinterpret_cast<const uint8_t*>(words), sizeof(words)}, wave64, 8);
+        auto mask = values.bodies.at(0).operations.at(1).writes.front().value;
+        auto source = metalProgram(Program::ps, values, {}, 1u << 8).source;
+        auto guard = "if(!((t" + std::to_string(mask) + "!=0u)))discard_fragment();";
+        auto first = source.find(guard);
+        check(first != std::string::npos && source.find("out.c0[0]=") < first);
+        return first != source.rfind(guard);
+    };
+    check(masked(0xf800181f));  // MRT1 with valid mask
+    check(masked(0xf8001881));  // MRTZ with valid mask
+    check(!masked(0xf800081f)); // DONE alone does not supply coverage
+}
 void testFlatHalfInputs() {
     // A flat MOV returns the bits of a whole word, not the float value of
     // a converted half. The packed high channel can live on a different row.
@@ -1380,6 +1400,7 @@ int main() {
         testRasterImageWordAliases();
         testLaneTransfers();
         for (bool wave64 : {false, true}) {
+            testPixelCoverage(wave64);
             testFragmentReduction(wave64, 19, "simd_min");
             testFragmentReduction(wave64, 20, "simd_max");
             testFragmentReduction(wave64, 28, "simd_or");

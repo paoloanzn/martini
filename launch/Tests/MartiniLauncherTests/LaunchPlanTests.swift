@@ -49,7 +49,7 @@ struct LaunchPlanTests {
         #expect(mouse.setting(false) == "0")
         for id in ["CACHE_UPLOADS", "UPLOAD_CHUNKS"] {
             let upload = try #require(flags.first { $0.id == id })
-            #expect(!upload.isOn(nil))
+            #expect(upload.isOn(nil) == (id == "CACHE_UPLOADS"))
             #expect(upload.isOn(nil, builder: true))
             #expect(upload.setting(true, builder: true) == nil)
             #expect(upload.setting(false, builder: true) == "0")
@@ -77,12 +77,14 @@ struct LaunchPlanTests {
         #expect(base.steps[0].program == "./run_game.sh")
         #expect(base.steps[0].arguments == ["--unimplemented", "trap", "--telemetry", "off"])
         #expect(base.capture == nil)
+        #expect(base.steps[0].environment["MARTINI_EMPTY_DISPATCH"] == nil)
         s.graph = true
         s.images = "passes"
         s.frameCount = 120
         s.firstFrame = "384"
         s.seconds = "60"
         s.flags = ["OUTPUT": "1920x1080", "RENDER_SCALE": "0.6667", "REDUCE_PS_GUARDS": "1"]
+        s.flags["EMPTY_DISPATCH"] = "verify"
         let graph = LaunchPlan(s, runName: "capture")
         let command = try #require(graph.steps.last)
         #expect(graph.issues.isEmpty)
@@ -91,6 +93,7 @@ struct LaunchPlanTests {
         #expect(command.environment["MARTINI_FRAME_GRAPH_FRAMES"] == "384,120")
         #expect(command.environment["MARTINI_FRAME_GRAPH_IMAGES"] == "passes")
         #expect(command.environment["MARTINI_REDUCE_PS_GUARDS"] == "1")
+        #expect(command.environment["MARTINI_EMPTY_DISPATCH"] == "verify")
         s.telemetry = "deep"
         s.route = true
         s.flags["KEYS"] = "5:Enter"

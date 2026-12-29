@@ -238,6 +238,7 @@ class MetalBackend {
     void noteFill(uint64_t address, std::string name);
     void encodedFill(id<MTLCommandBuffer> command, uint64_t address);
     void encodeGate(id<MTLComputeCommandEncoder> encoder, uint32_t tag);
+    static id<MTLComputePipelineState> dispatchScanner(id<MTLDevice> device);
     uint64_t gateDispatches() const;
     bool tracesFills() const {
         return bool(gateStats_);
@@ -318,6 +319,12 @@ class QueueDependencies {
         // A GPU event cannot protect descriptor and index reads made by
         // the CPU while encoding the consumer.
         bool readsGuest = true;
+        // Optional host-side input produced by an earlier command in this FIFO.
+        // The scheduler may continue draining other queues while it retires.
+        std::function<bool()> ready{};
+        bool canEncode() const {
+            return !ready || ready();
+        }
     };
     void schedule(SubmitJobs& jobs, id<MTLCommandQueue> queue, std::vector<Segment> pieces,
                   const Ticket& unmade = {});

@@ -901,6 +901,25 @@ struct ProcessorTimeline<Costs: View>: View {
 
     private func insights(_ w: ProfileWindow) -> some View {
         List {
+            if !w.dispatchChecks.isEmpty {
+                Section("Dispatch checks · Frame \(String(study.frame))") {
+                    ForEach(DispatchCheck.allCases, id: \.self) { check in
+                        if let count = w.dispatchChecks[check] {
+                            LabeledContent {
+                                Text(count, format: .number).monospacedDigit()
+                            } label: {
+                                if check == .mismatch {
+                                    Label(check.rawValue, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                                } else {
+                                    Text(check.rawValue)
+                                }
+                            }
+                        }
+                    }
+                    Text("Verification compares predicted empty dispatches with measured grids. Skipped passes have no measured grid.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if !w.indirectGrids.isEmpty {
                 Section("Empty indirect grids · Frame \(String(study.frame))") {
                     ForEach(IndirectGrid.Operation.allCases, id: \.self) { operation in

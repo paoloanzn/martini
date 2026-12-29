@@ -276,9 +276,11 @@ struct SchemeEditor: View {
         case (.shaders, "Ray queries"):
             Text("BVH builder enables experimental software traversal. Run pipeline discovery with it enabled first. Metal query selection alone cannot enable hardware traversal.")
         case (.memory, "Resources"):
-            Text("Cache uploads and Upload chunks default to on with BVH builder. Turning either off can exceed the Metal working set.")
+            Text("Cache uploads keeps Metal buffer identities stable across commands. Upload chunks defaults to on with BVH builder. Keep both enabled for software traversal.")
         case (.graphics, "Command buffers"):
             Text("An explicit pass limit takes precedence over automatic frame overlap.")
+        case (.graphics, "Compute"):
+            Text("Skip empty dispatches is experimental. Choose verify to check predictions in Frame Graph, 1 to skip confirmed empty work, or 0 to disable.")
         case (.pipelines, "Pipeline preparation"):
             Text("Title data already requests preparation. Explicit AOT also reserves more archive space on the first run. Leave workers blank to use the available logical CPUs.")
         case (.debug, "Shader data"):

@@ -287,6 +287,79 @@ void testOrderedValueWait(bool ordered) {
     expect(!early && cleared && released,
            "a wait must not consume a stale value before its writer");
 }
+void testDispatchPrefix() {
+    auto device = MTLCreateSystemDefaultDevice();
+    auto pipeline = xbox::MetalBackend::dispatchScanner(device);
+    expect(pipeline != nil, "compile the indirect dispatch scanner");
+    auto queue = [device newCommandQueue];
+    auto run = [&](uint32_t x, uint32_t z) {
+        // Interleave records across two buffers. A live grid at index 3
+        // must preserve even the zero at 4, whose inputs it could rewrite.
+        const uint32_t a[] = {99, x, 1, 1, 4, 1, z, 0, 0, 0};
+        const uint32_t b[] = {1, 0, 1, 0, 2, 1};
+        auto output = [device newBufferWithLength:8 options:MTLResourceStorageModeShared];
+        auto* result = static_cast<uint32_t*>(output.contents);
+        result[0] = 5;
+        result[1] = 0;
+        auto command = [queue commandBuffer];
+        auto enc = [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        [enc setComputePipelineState:pipeline];
+        [enc setBuffer:output offset:0 atIndex:1];
+        auto batch = [&](auto& data, auto offsets) {
+            [enc setBytes:data length:sizeof(data) atIndex:0];
+            [enc setBytes:offsets.data() length:sizeof(offsets) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(offsets.size() / 2, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        };
+        batch(b, std::array<uint32_t, 4>{0, 1, 3, 2});
+        batch(a, std::array<uint32_t, 6>{4, 3, 7, 4, 1, 0});
+        [enc endEncoding];
+        [command commit];
+        [command waitUntilCompleted];
+        expect(command.status == MTLCommandBufferStatusCompleted && result[1] == 5,
+               "account for every input record");
+        return result[0];
+    };
+    expect(run(0, 0) == 5 && run(0, 1) == 3 && run(1, 1) == 0,
+           "stop at the first live dispatch in guest order");
+}
+void testDeferredSegment() {
+    using Dependencies = xbox::QueueDependencies;
+    auto device = MTLCreateSystemDefaultDevice();
+    auto queue = [device newCommandQueue];
+    auto gate = [device newSharedEvent];
+    auto command = [queue commandBuffer];
+    [command encodeWaitForEvent:gate value:1];
+    xbox::SubmitJobs jobs({false});
+    Dependencies dependencies([] { return martini::now(); });
+    std::atomic_uint sequence = 0;
+    auto retired = std::make_shared<std::atomic_bool>(false);
+    xbox::MetalQueue::onRetire(command, ^(id<MTLCommandBuffer> work) {
+        *retired = work && work.status == MTLCommandBufferStatusCompleted;
+    });
+    Dependencies::Segment scan, consumer, other;
+    scan.encode = [&](auto) { return Dependencies::Encoded{.command = command}; };
+    consumer.ready = [retired] { return retired->load(); };
+    consumer.encode = [&](auto) {
+        sequence = sequence * 10 + 2;
+        return Dependencies::Encoded{};
+    };
+    other.encode = [&](auto) {
+        sequence = sequence * 10 + 1;
+        return Dependencies::Encoded{};
+    };
+    dependencies.schedule(jobs, queue, {std::move(scan), std::move(consumer)});
+    dependencies.schedule(jobs, [device newCommandQueue], { std::move(other) });
+    auto before = sequence.load();
+    gate.signaledValue = 1;
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (sequence == 1 && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    dependencies.finish();
+    expect(before == 1 && sequence == 12,
+           "only the dependent queue must wait for a GPU-produced encoding decision");
+}
 void testRemovalDuringEncoding() {
     using Dependencies = xbox::QueueDependencies;
     auto queue = [MTLCreateSystemDefaultDevice() newCommandQueue];
@@ -1271,6 +1344,8 @@ int main(int argc, char** argv) {
             testSubmitJobs();
             testFrameLookahead();
             testRemovalDuringEncoding();
+            testDeferredSegment();
+            testDispatchPrefix();
             testOrderedPacing();
             testPoolRegistrations();
             testNaturalDrain();

@@ -7088,14 +7088,16 @@ struct Emitter : DescriptorIndices {
             lines += "out.coverage=" + read(op, f.src[2]) + ";\n";
         }
     }
-    void nullExport(const Operation& op, const Export& f) {
-        // A final null export still carries coverage for depth-only draws.
-        if (stage != Program::ps || !f.done) {
+    void exportCoverage(const Operation& op, const Export& f) {
+        // Final null exports carry coverage even without an explicit valid mask.
+        if (stage != Program::ps || !(f.vm || (f.target == 9 && f.done))) {
             return;
         }
+        // An EXEC branch tests the whole wave. When some pixels survive,
+        // masked lanes must still discard all color and depth outputs.
         auto active = laneMask(lookup(op.reads, 126));
         if (!active) {
-            throw Error("unresolved null export mask");
+            throw Error("unresolved pixel export mask");
         }
         if (*active != "true") {
             lines += format("if(!({}))discard_fragment();\n", *active);
@@ -7136,8 +7138,9 @@ struct Emitter : DescriptorIndices {
         if (stage == Program::vs && (f.target == 13 || f.target == 14)) {
             return positionDistances(op, f);
         }
+        exportCoverage(op, f);
         if (f.target == 9) {
-            return nullExport(op, f);
+            return;
         }
         if (stage == Program::ps && f.target == 8) {
             return depthExport(op, f);

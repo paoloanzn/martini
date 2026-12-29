@@ -71,6 +71,21 @@ struct InvestigationTests {
         #expect(study.focusedInterval == nil && study.inspectedID == 0)
     }
 
+    @Test func verifiedAndSkippedDispatches() throws {
+        let capture = try CaptureReader.decode(Data(#"""
+        {"event":"pass","pass":1,"frame":9,"type":"compute","label":"dispatch","gpu_empty_prefix":1,"status":"skipped"}
+        {"event":"pass","pass":2,"frame":9,"type":"compute","label":"dispatch","gpu_empty_prefix":1,"status":"completed","metal_groups_x":1,"metal_groups_y":0,"metal_groups_z":1}
+        {"event":"pipeline","pass":2,"indirect":1,"limit":1}
+        {"event":"pass","pass":3,"frame":9,"type":"compute","label":"dispatch","gpu_empty_prefix":1,"status":"completed","metal_groups_x":1,"metal_groups_y":1,"metal_groups_z":1}
+        {"event":"pipeline","pass":3,"indirect":1,"limit":1}
+        {"event":"pass","pass":4,"frame":9,"type":"compute","label":"dispatch","gpu_empty_prefix":1,"status":"refused"}
+        {"event":"pass","pass":5,"frame":10,"type":"compute","label":"dispatch","gpu_empty_prefix":1,"status":"skipped"}
+        """#.utf8), at: URL(fileURLWithPath: "/graph.jsonl"))
+        let window = ProfileWindow(capture, frame: 9, scope: .window(2))
+        #expect(window.dispatchChecks == [.skipped: 1, .verified: 1, .mismatch: 1, .unverified: 1])
+        #expect(window.indirectGrids == [.compute: .init(empty: 1, measured: 2)])
+    }
+
     @Test func measuredIndirectGrids() throws {
         let capture = try CaptureReader.decode(Data(#"""
         {"event":"pass","pass":1,"frame":9,"type":"render","label":"mesh","status":"completed","metal_groups_x":0,"metal_groups_y":1,"metal_groups_z":1}

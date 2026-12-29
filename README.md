@@ -96,9 +96,11 @@ These switches change shader translation or command scheduling. They are not a r
 | `MARTINI_REDUCE_PS_GUARDS=1` | Reduce redundant control-flow checks in eligible pixel shaders with at least 128 blocks. Changing this setting can trigger recompilation. |
 | `MARTINI_REDUCE_PC_GUARDS=1` | Apply guard reduction to eligible non-pixel shaders. |
 | `MARTINI_FRAME_OVERLAP=1` | Allow eligible lists of 16 or more passes to split into smaller command buffers. |
+| `MARTINI_EMPTY_DISPATCH` | Experimental. Use `verify` to check a GPU prediction against the original indirect compute grids, `1` to skip confirmed empty work, or `0` to disable (default). |
 | `MARTINI_PASSES_PER_BUFFER` | Set an explicit pass limit instead of automatic overlap splitting. The 384-pass ceiling still applies. |
 | `MARTINI_BVH_BUILDER=1` | Enable the guest's structure builders and software intersection routines. Run pipeline discovery with this setting before relying on a saved plan. Upload caching and chunk reuse default to on in this mode. |
-| `MARTINI_CACHE_UPLOADS`, `MARTINI_UPLOAD_CHUNKS` | Reuse pinned uploads and allow direct views to share a registration. Chunks require caching. Both default to off without the builder. Setting either to `0` with the builder can exceed the Metal working set. |
+| `MARTINI_CACHE_UPLOADS` | Reuse live Metal buffer registrations for matching upload ranges across commands. On by default. Setting `0` can expose stale reads between aliases. |
+| `MARTINI_UPLOAD_CHUNKS` | Allow wider registrations for direct upload views. Requires caching and defaults to on with the BVH builder. Turning either setting off with the builder can exceed the Metal working set. |
 | `MARTINI_METAL_RT=1` | Enable experimental Metal ray query selection. Requires `MARTINI_RAY_QUERIES`. |
 | `MARTINI_RAY_QUERIES=1` | Select all eligible shaders for ray queries, or supply comma-separated shader hash prefixes instead of `1`. |
 
@@ -126,6 +128,12 @@ Select a frame. Use **Timeline** for command timings, **Graph** to trace passes 
 In **Timeline → Tracks**, choose **With Overlap** and click **Largest Gap**. The inspector separates time with a submitted command pending from time spent encoding with nothing queued and time with neither visible. The arrows beside the selection jump to the commands on either side. **This Frame** hides neighboring frames, so gaps in that view can include other GPU work. A frame's full span can also overlap other frames. Use consecutive presents to measure cadence.
 
 Use **Timeline → Insights** to count empty indirect mesh and compute grids in the selected frame. On recent captures, the inspector shows the Metal grid for completed single-record indirect passes. Its three dimensions come from the GPU after argument filtering and translation. A zero dimension means no threadgroups launched. The host still prepared and encoded the pass. In **Graph**, open the filter menu and choose **Metal Grid → Only Empty Grids** to isolate these passes. **Hide Empty Grids** keeps passes without measurements visible.
+
+If a mesh disappears, compare its **indirect arguments** with the preceding compute writes in the same command. Check the Metal resource ID and the 12-byte grid's offset within the written range. Separate registrations of the same guest pages can yield stale grid values. For a single uncounted mesh draw, Martini reuses the compute writer's buffer when that write covers the entire grid and both registrations still refer to the same live mapping. A later partial write rules out that substitution.
+
+For **Dispatch checks**, select **Scheduling → Compute → Skip empty dispatches** in the launcher. In `verify` mode, Martini encodes every pass and compares the GPU prediction with the resulting grid in the capture. Look for **Verified empty**, **Unexpected live grid** and **Grid unavailable** in **Timeline → Insights**. With `1`, the scheduler waits on that queue for the GPU result and skips confirmed empty work. Skipped passes have no measured Metal grid.
+
+The check looks for runs of at least 128 uncounted, single-record indirect compute dispatches after a barrier or memory write. It stops at the first potentially live dispatch because that shader could rewrite the remaining arguments. Unavailable or expired mappings and late results fall back to normal encoding. Pipeline discovery, per-pass GPU timestamps and detailed resource tracing can disable the check. Keep **Cache uploads** enabled for host-backed arguments. Use light telemetry without graph capture for timing. The extra command boundaries can cost more than the work saved.
 
 For a compute shader with BVH operations, **Ray path** identifies the translated intersection code. A dispatch with a nonempty grid can still branch around that code. To test software traversal in a windowed benchmark, set `MARTINI_BVH_BUILDER=1` on `benchmarking/replay_route.sh`. The first run collects the additional pipelines when the saved plan lacks a builder-enabled discovery receipt. Check the log for zero playback misses and refusals before comparing results.
 

@@ -166,6 +166,7 @@ struct FlagGroup: Identifiable {
         FlagGroup(.graphics, "Compute", [
             Flag("CONCURRENT_COMPUTE", "Concurrent compute", .on),
             Flag("COMPUTE_BATCH_GATES", "Compute batch gates", .on),
+            Flag("EMPTY_DISPATCH", "Skip empty dispatches", .choice(["0", "1", "verify"])),
             Flag("COMPUTE_BUFFER_BARRIERS", "Compute buffer barriers", .on),
             Flag("COMPUTE_NARROW_BARRIERS", "Narrow compute barriers", .choice(["default", "1", "verify"])),
             Flag("COMPUTE_BARRIER_AFTER", "Barrier after programs", .text("Program list")),
@@ -267,7 +268,7 @@ struct FlagGroup: Identifiable {
             Flag("IMAGE_FORMATS", "Image formats", .on),
         ]),
         FlagGroup(.memory, "Resources", [
-            Flag("CACHE_UPLOADS", "Cache uploads", .upload),
+            Flag("CACHE_UPLOADS", "Cache uploads", .on),
             Flag("UPLOAD_CHUNKS", "Upload chunks", .upload),
             Flag("PLACED_SHARE", "Share placed resources"),
             Flag("COVERED_CLEAR", "Covered clear", .on),

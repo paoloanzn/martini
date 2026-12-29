@@ -2534,6 +2534,19 @@ void dispatchRecords(GuestObject root, GuestObject list, GuestObject args, unsig
     list(59 + n, {sig, 1, args.object, 32, args.object, 4});
     list(37, {1, 0, 0});
     list(59 + n, {sig, 1, args.object, 32, args.object, 8});
+    if (n) {
+        // The first submission has an entirely empty run. On replay its
+        // last dispatch becomes live and must replace alpha with zero.
+        check(!list(26, {1, pointer(argument)}), "dispatch argument barrier");
+        for (auto offset : {64, 96}) {
+            guest_store(buffer + offset, 64, 1ull << 32);
+            guest_store(buffer + offset + 8, 32, 1);
+        }
+        for (unsigned i = 0; i < 128; ++i) {
+            list(59 + n, {sig, 1, args.object, 64, 0, 0});
+        }
+        list(59 + n, {sig, 1, args.object, 96, 0, 0});
+    }
     check(!GuestObject{root.host, sig}(2), "recorded signature released");
 }
 void testDispatch(GuestObject root, GuestObject queue, GuestObject fence, unsigned n) {
@@ -2602,9 +2615,13 @@ void testDispatch(GuestObject root, GuestObject queue, GuestObject fence, unsign
     auto backing = t(11);
     std::memcpy(placed + 10, &backing, 8);
     root(71, {pointer(&desc), pointer(placed), pointer(table + 4)});
+    if (n) {
+        guest_store(arguments(11) + 96, 32, 1);
+    }
     queue(10, {1, pointer(&list)});
     check(!queue(14 + n, {fence.object, 49}) && !fence(9, {49, 0}), "repeat texture fence");
-    check(out[0] == 0xff00ff00u && out[7 * 64 + 7] == 0xff00ff00u,
+    auto expected = n ? 0x0000ff00u : 0xff00ff00u;
+    check(out[0] == expected && out[7 * 64 + 7] == expected,
           "updated CPU texture and component mapping through aliased UAV");
     check(!arguments(2) && !l(2) && !a(2) && !t(2) && !dst(2) && !pipeline(2), "compute lifetime");
 }

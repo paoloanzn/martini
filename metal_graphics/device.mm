@@ -1483,6 +1483,9 @@ class GraphicsDevice {
                 compiler_.open(metal_, events_, host_.diagnostic());
                 shaders_.files = compiler_.files();
                 precompileGate();
+                if (emptyDispatchMode() == "1" || emptyDispatchMode() == "verify") {
+                    firstLive_ = MetalBackend::dispatchScanner(metal_);
+                }
             }
         }
     }
@@ -5404,6 +5407,11 @@ fragment Result copy_red(float4 position [[position]],
     std::shared_ptr<GateRing> gates_ = std::make_shared<GateRing>();
     std::mutex indirectLock_;
     id<MTLComputePipelineState> filter_ = nil;
+    static std::string_view emptyDispatchMode() {
+        static const std::string_view mode = std::getenv("MARTINI_EMPTY_DISPATCH") ?: "0";
+        return mode;
+    }
+    id<MTLComputePipelineState> firstLive_ = nil;
     void precompileGate() {
         // Pre-warm once at device creation. A compiler refusal must not keep
         // direct draws from running; report it if an indirect gate is used.
@@ -6022,10 +6030,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
     } uploadCache_;
     static bool cacheUploads(bool grouped) {
-        // Builders also bind many suffixes of the same host upload. Their
-        // validity tokens allow sharing without borrowing a remapped guest VA.
-        static const bool enabled =
-            ProbeRound::enabled("MARTINI_CACHE_UPLOADS", shader::builderRuns());
+        // Metal tracks hazards by resource identity. Separate no-copy buffers
+        // over the same guest pages can let a mesh draw race its producer.
+        static const bool enabled = ProbeRound::enabled("MARTINI_CACHE_UPLOADS", true);
         return grouped || enabled;
     }
     std::optional<RegisteredUpload> registeredUpload(UploadKey key, bool grouped = false) {
@@ -7655,7 +7662,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             return layout[row];
         }
         std::array<uint32_t, 8> shaderRange(const shader::MetalProgram& program, unsigned i,
-                                            const ResolvedBuffer& view, const BufferSlice& slice) {
+                                            const ResolvedBuffer& view, const BufferSlice& slice,
+                                            bool raster) {
             if (graph) {
                 graph->shaderBuffer(slice, view.size, program, i);
             }
@@ -7672,6 +7680,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             }
             if ((program.writableBuffers >> i) & 1u) {
                 bufferWrites.push_back(view);
+                if (!raster && view.size) {
+                    argumentWriters.push_back({view, slice});
+                }
             }
             return range;
         }
@@ -7694,7 +7705,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 view.size = mappedPrefix(view);
             }
             auto src = shaderSlice(view, ref.direct ? &work : nullptr);
-            range = shaderRange(program, i, view, src);
+            range = shaderRange(program, i, view, src, raster);
             if (raster && device.flow_ && device.flow_->remaining &&
                 namedStage(work, device.flow_->dump)) {
                 auto line = std::format(
@@ -7879,12 +7890,59 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             graph->grid(output.buffer, output.offset);
             return output;
         }
+        struct ArgumentWriter {
+            BufferView view;
+            BufferSlice output;
+        };
+        std::vector<ArgumentWriter> argumentWriters{};
+        const RegisteredUpload* liveUpload(const BufferSlice& slice, uint64_t at) const {
+            if (at < slice.offset) {
+                return nullptr;
+            }
+            auto it = pinnedUploads.find({at - slice.offset, slice.buffer.length});
+            if (it == pinnedUploads.end() || it->second.buffer != slice.buffer ||
+                it->second.current.expired()) {
+                return nullptr;
+            }
+            return &it->second;
+        }
+        bool sameUpload(const BufferSlice& a, const BufferSlice& b, uint64_t at) const {
+            // Separate pins remap the same bytes at different host addresses.
+            // Match both guest offsets and the live mapping generation.
+            auto first = liveUpload(a, at);
+            auto second = liveUpload(b, at);
+            return first && second && !first->current.owner_before(second->current) &&
+                   !second->current.owner_before(first->current);
+        }
+        BufferSlice meshArguments(BufferSlice input, uint64_t address) const {
+            // A compute UAV can span several pages while its mesh grid occupies
+            // only twelve bytes. Keep Metal's dependency on that exact writer.
+            constexpr size_t bytes = 3 * sizeof(uint32_t);
+            for (const auto& [view, output] : std::views::reverse(argumentWriters)) {
+                if (address < view.address ? view.address - address >= bytes
+                                           : address - view.address >= view.size) {
+                    continue;
+                }
+                // Never look through a newer partial write to an older writer.
+                if (output.buffer == input.buffer || address < view.address ||
+                    view.size - (address - view.address) < bytes) {
+                    return input;
+                }
+                BufferSlice writer{output.buffer, output.offset + (address - view.address)};
+                return sameUpload(input, writer, address) ? writer : input;
+            }
+            return input;
+        }
         Filter prepareFilter(const ShaderWork& work, unsigned multiplier) {
             const auto& r = work.records;
             auto input = resourceSlice(r.args->data(), r.offset,
                                        uint64_t(r.limit - 1) * r.stride + r.words * 4);
             if (!input.buffer) {
                 throw shader::Error("indirect argument buffer");
+            }
+            if (work.kind == ShaderWork::mesh && r.limit == 1 && !r.counter && r.words == 3 &&
+                r.args->data().address && !r.args->data().buffer) {
+                input = meshArguments(input, r.args->data().address + r.offset);
             }
             auto count = r.counter ? resourceSlice(r.counter->data(), r.countOffset, 4) : input;
             if (!count.buffer) {
@@ -9362,7 +9420,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             TextureProbe next;
             uint64_t writes;
             bool direct;
-            std::vector<uint8_t> snapshot{};
+            std::unique_ptr<uint8_t[]> snapshot{};
             bool changed = false;
             bool error = false;
             UploadPin lease{};
@@ -9395,10 +9453,14 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
                 // Materialize a dense image only for a new upload candidate.
                 // A missing physical run is not proof of an unreadable page.
-                snapshot.resize(layout.size);
+                // A pinned sparse image needs zeros in the gaps. A direct
+                // read fills the whole span, including any unreadable pages.
+                snapshot = source ? std::make_unique<uint8_t[]>(layout.size)
+                                  : std::make_unique_for_overwrite<uint8_t[]>(layout.size);
+                std::span bytes(snapshot.get(), layout.size);
                 if (source) {
                     for (const auto& part : source->pieces) {
-                        std::memcpy(snapshot.data() + part.offset, part.bytes.get(), part.size);
+                        std::memcpy(bytes.data() + part.offset, part.bytes.get(), part.size);
                     }
                     std::atomic_thread_fence(std::memory_order_acq_rel);
                     if (revoked()) {
@@ -9406,9 +9468,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     }
                 }
                 if (!source) {
-                    next.sparse = !TextureProbe::read(address, snapshot, next.sparse);
+                    next.sparse = !TextureProbe::read(address, bytes, next.sparse);
                 }
-                changed = next.compare(desc, layout, address, snapshot, submission, source.get());
+                changed = next.compare(desc, layout, address, bytes, submission, source.get());
             }
         };
         std::shared_ptr<ProbeReads> nextReads{};
@@ -9489,7 +9551,8 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             Interval timer(device.events_.get(), Stage::upload, device.frame_.load());
             probe.loaded = false;
             controlEvent(data, "upload");
-            uploadChanged(data, job.texture, job.layout, job.snapshot, job.direct);
+            uploadChanged(data, job.texture, job.layout, {job.snapshot.get(), job.layout.size},
+                          job.direct);
             noteUpload(data);
             ++probe.uploads;
             probe.targetBaseline = false;
@@ -12890,6 +12953,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             boundWrites.clear();
             byteTarget = nil;
             putOff = false;
+            auto writers = argumentWriters.size();
             try {
                 if (work.kind == ShaderWork::dispatch) {
                     dispatchWork(work);
@@ -12907,6 +12971,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 }
                 return true;
             } catch (const shader::Error& e) {
+                argumentWriters.resize(writers);
                 ++refusedPasses;
                 if (graph) {
                     graph->refuse(e.what());
@@ -12915,7 +12980,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return false;
             }
         }
-        size_t passCount = 0;
+        size_t passCount = 0, verifyEmpty = 0;
         SubmitFailure failure{};
         bool encodePass(const Operation& op) {
             if (meshes.pass) {
@@ -14954,6 +15019,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         auto& op = list[i];
         if (encoder.graph) {
             encoder.graph->begin(op, i, encoder.drawCount);
+            if (i < encoder.verifyEmpty) {
+                encoder.graph->emptyPrefix();
+            }
         }
         auto ok = flow_ && flow_->remaining ? flowPass(encoder, op) : encoder.encodePass(op);
         if (encoder.graph) {
@@ -14975,13 +15043,196 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         return ok || std::holds_alternative<ShaderWork>(op);
     }
+    // Sample one uninterrupted run after its producers, on the same queue.
+    // A live dispatch could rewrite any later argument, so only the leading
+    // zero grids may bypass pipeline lookup, descriptor discovery and encoding.
+    struct DispatchPrefix {
+        ListSlice span;
+        std::shared_ptr<const MappingSnapshot> maps;
+        std::vector<std::weak_ptr<const uint8_t>> leases;
+        std::atomic_bool pending = false;
+        std::chrono::steady_clock::time_point deadline{};
+        std::optional<size_t> empty;
+        explicit DispatchPrefix(ListSlice slice) : span(std::move(slice)) {}
+        static bool candidate(const Operation& op) {
+            auto* work = std::get_if<ShaderWork>(&op);
+            return work && work->kind == ShaderWork::dispatch && work->records.args &&
+                   !work->records.counter && work->records.limit == 1 && work->records.words == 3;
+        }
+        static size_t length(const Recording& list, size_t i, size_t limit) {
+            constexpr size_t minimum = 128, maximum = 256;
+            auto count = std::min({list.size() - i, maximum, limit ? limit : maximum});
+            if (!i || count < minimum || !candidate(list[i]) || !candidate(list[i + minimum - 1])) {
+                return 0;
+            }
+            auto& previous = list[i - 1];
+            auto point = std::get_if<MemoryPoint>(&previous);
+            if (!std::holds_alternative<Barrier>(previous) &&
+                !(point && point->op == MemoryPoint::write)) {
+                return 0;
+            }
+            size_t n = 1;
+            while (n < count && candidate(list[i + n])) {
+                ++n;
+            }
+            return n >= minimum ? n : 0;
+        }
+        struct Source {
+            id<MTLBuffer> buffer;
+            std::vector<std::array<uint32_t, 2>> records;
+        };
+        bool trackSource(Encoder& encoder, const Payload& data, uint64_t offset,
+                         id<MTLBuffer> buffer) {
+            auto at = data.address + offset;
+            if (data.buffer || maps->find(at) || encoder.device.findBuffer(at, 12) == buffer) {
+                return true;
+            }
+            // Use the lease of the actual buffer being scanned. Looking up
+            // the guest address again could acquire a newer mapping.
+            auto& uploads = encoder.pinnedUploads;
+            auto pin = std::ranges::find_if(
+                uploads, [&](const auto& entry) { return entry.second.buffer == buffer; });
+            if (pin == uploads.end() || pin->second.current.expired()) {
+                return false;
+            }
+            leases.push_back(pin->second.current);
+            return true;
+        }
+        bool gather(Encoder& encoder, std::vector<Source>& sources) {
+            uint32_t index = 0;
+            maps = encoder.poolMaps;
+            for (auto& op : span.operations()) {
+                auto& r = std::get<ShaderWork>(op).records;
+                auto& data = r.args->data();
+                auto input = encoder.resourceSlice(data, r.offset, 12);
+                if (!input.buffer || input.offset % 4 || input.offset / 4 > UINT32_MAX) {
+                    return false;
+                }
+                auto source = std::ranges::find(sources, input.buffer, &Source::buffer);
+                if (source == sources.end()) {
+                    if (!trackSource(encoder, data, r.offset, input.buffer)) {
+                        return false;
+                    }
+                    sources.push_back({input.buffer, {}});
+                    source = sources.end() - 1;
+                }
+                source->records.push_back({uint32_t(input.offset / 4), index++});
+            }
+            return true;
+        }
+        id<MTLBuffer> scan(Encoder& encoder) {
+            std::vector<Source> sources;
+            if (!gather(encoder, sources)) {
+                return nil;
+            }
+            auto result = [encoder.device.metal_ newBufferWithLength:8
+                                                             options:MTLResourceStorageModeShared];
+            if (!result) {
+                return nil;
+            }
+            auto count = uint32_t(span.operations().size());
+            auto* words = static_cast<uint32_t*>(result.contents);
+            words[0] = count;
+            words[1] = 0;
+            auto enc = encoder.computeEncoder(false);
+            [enc setComputePipelineState:encoder.device.firstLive_];
+            [enc setBuffer:result offset:0 atIndex:1];
+            for (const auto& source : sources) {
+                auto& offsets = source.records;
+                [enc setBuffer:source.buffer offset:0 atIndex:0];
+                [enc setBytes:offsets.data() length:offsets.size() * sizeof(offsets[0]) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(offsets.size(), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
+            encoder.endCompute();
+            return result;
+        }
+        static void publish(id<MTLCommandBuffer> command, id<MTLBuffer> result,
+                            std::shared_ptr<DispatchPrefix> self) {
+            if (!result) {
+                return;
+            }
+            auto count = self->span.operations().size();
+            self->deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+            self->pending = true;
+            MetalQueue::onRetire(command, ^(id<MTLCommandBuffer> work) {
+                if (work && work.status == MTLCommandBufferStatusCompleted) {
+                    auto* output = static_cast<const uint32_t*>(result.contents);
+                    if (output[1] == count && output[0] <= count) {
+                        self->empty = output[0];
+                    }
+                }
+                self->pending.store(false, std::memory_order_release);
+            });
+        }
+        bool ready() const {
+            // The scan is an optimization, never a guest dependency. Fall
+            // back to normal encoding if the producer cannot retire promptly.
+            return !pending.load(std::memory_order_acquire) ||
+                   std::chrono::steady_clock::now() >= deadline;
+        }
+        bool unchanged(const Encoder& encoder, size_t count) const {
+            if (std::ranges::any_of(leases, [](const auto& lease) { return lease.expired(); })) {
+                return false;
+            }
+            if (maps == encoder.poolMaps) {
+                return true;
+            }
+            for (auto& op : span.operations().first(count)) {
+                auto& r = std::get<ShaderWork>(op).records;
+                auto& data = r.args->data();
+                auto at = data.address + r.offset;
+                if (!data.buffer && (maps->find(at) || encoder.poolMaps->find(at)) &&
+                    !maps->sameBacking(*encoder.poolMaps, at, 12)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        void apply(Encoder& encoder, ListSlice& list, uint64_t frame) const {
+            bool valid =
+                !pending.load(std::memory_order_acquire) && empty && unchanged(encoder, *empty);
+            auto omit = valid ? *empty : 0;
+            bool verify = emptyDispatchMode() == "verify";
+            if (verify || ProbeRound::enabled("MARTINI_SUBMIT_TIMING")) {
+                std::fprintf(
+                    stderr,
+                    "Metal dispatch prefix: frame=%llu first=%zu checked=%zu empty=%zu verify=%d\n",
+                    static_cast<unsigned long long>(frame), span.first,
+                    valid ? span.operations().size() : 0, omit, int(verify));
+            }
+            if (verify) {
+                encoder.verifyEmpty = list.first + omit;
+                return;
+            }
+            if (encoder.graph) {
+                for (auto i = list.first; i < list.first + omit; ++i) {
+                    encoder.graph->begin((*list.list)[i], i, encoder.drawCount);
+                    encoder.graph->emptyPrefix();
+                    encoder.graph->skip("GPU confirmed empty dispatch");
+                    encoder.graph->end(true, false, encoder.drawCount, false);
+                }
+            }
+            list.first += omit;
+            encoder.passCount += omit;
+        }
+    };
     struct ListPiece {
         std::shared_ptr<SubmissionResources> submission;
+        std::shared_ptr<DispatchPrefix> incoming, outgoing;
         size_t ordinal = 0, comparisons = 0, destinations = 0;
         size_t passes = 0;
         std::vector<ListSlice> lists;
         std::vector<MemoryPoint> waits;
         std::vector<QueueDependencies::WriteRange> writes;
+        void prepare(Encoder& encoder, uint64_t frame) {
+            // Keep the same residency decisions as an unfiltered submission.
+            // Even an unused binding can keep a shared texture from eviction.
+            NamedImages{}.prepare(encoder, lists);
+            if (incoming) {
+                incoming->apply(encoder, lists.front(), frame);
+            }
+        }
         static uint64_t address(const std::shared_ptr<Object>& obj, uint64_t offset) {
             if (!obj) {
                 return offset;
@@ -15018,15 +15269,24 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
     };
     static void nextPiece(std::vector<ListPiece>& pieces, const ClosedList& list, size_t first,
-                          size_t end) {
+                          size_t end, size_t prefix = 0) {
         auto& current = pieces.back();
         current.append(list, first, end);
         if (!current.lists.empty()) {
+            if (prefix) {
+                current.outgoing =
+                    std::make_shared<DispatchPrefix>(ListSlice{list, end, end + prefix});
+            }
             pieces.emplace_back();
+            pieces.back().incoming = pieces[pieces.size() - 2].outgoing;
         }
     }
     static bool isPass(const Operation& op) {
         return std::holds_alternative<ShaderWork>(op) || std::holds_alternative<ClearTarget>(op);
+    }
+    bool scanDispatches() const {
+        return firstLive_ && !presenter_->collecting && !traceInputs_ && !traceColors_ && !flow_ &&
+               !tracePasses_ && !targets_ && !backend_.tracesFills() && !backend_.reportsPasses();
     }
     void splitList(std::vector<ListPiece>& pieces, const ClosedList& list) {
         // A submission can concatenate many short lists. Keep the pass budget
@@ -15034,6 +15294,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         // until that command actually retires. Preserve smaller per-list splits.
         constexpr size_t commandLimit = 384;
         auto limit = backend_.passesPerBuffer(std::ranges::count_if(*list, isPass));
+        bool scan = scanDispatches();
         size_t first = 0, used = 0;
         for (size_t i = 0; i < list->size(); ++i) {
             auto& op = (*list)[i];
@@ -15046,8 +15307,10 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 continue;
             }
             bool pass = isPass(op);
-            if (pass && (pieces.back().passes >= commandLimit || (limit && used == limit))) {
-                nextPiece(pieces, list, first, i);
+            auto prefix = scan && pass ? DispatchPrefix::length(*list, i, limit) : 0;
+            if (prefix ||
+                (pass && (pieces.back().passes >= commandLimit || (limit && used == limit)))) {
+                nextPiece(pieces, list, first, i, prefix);
                 first = i;
                 used = 0;
             }
@@ -15064,6 +15327,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                 return false;
             }
         }
+        encoder.verifyEmpty = 0;
         encoder.end();
         return true;
     }
@@ -15279,6 +15543,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             encoder.graph = graph_->begin(frame, queue);
         }
         encoder.submitResources = piece->submission.get();
+        id<MTLBuffer> prefix = nil;
         try {
             // Look up live table records only after all CPU waits have passed.
             // No operation after the next predicate can enter this scan.
@@ -15286,7 +15551,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             encoder.poolMaps = mappingList();
             mapping.end();
             encoder.profile.begin(timing.cpu);
-            NamedImages{}.prepare(encoder, piece->lists);
+            piece->prepare(encoder, frame);
             encoder.profile.enter(CpuProfile::other);
             timing.ready = SubmissionTimes::stamp();
             for (auto& list : piece->lists) {
@@ -15294,6 +15559,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
                     throw shader::Error("Metal guest list encoding failed");
                 }
             }
+            prefix = piece->outgoing ? piece->outgoing->scan(encoder) : nil;
         } catch (const shader::Error& e) {
             encoder.end();
             dependencies_.abandon(command);
@@ -15316,6 +15582,7 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
         }
         backend_.bindHeaps(command, encoder.heaps);
         residency.end();
+        DispatchPrefix::publish(command, prefix, piece->outgoing);
         auto result = submitSegment(encoder, frame);
         if (dependencies_.verifyHeld(queue, waits)) {
             result.verify = inspectHeld(piece->lists);
@@ -15348,6 +15615,9 @@ kernel void selectRecords(device const uint* source [[buffer(0)]],
             auto& segment = segments.emplace_back();
             segment.waits = std::move(piece.waits);
             segment.writes = std::move(piece.writes);
+            if (piece.incoming) {
+                segment.ready = [run = piece.incoming] { return run->ready(); };
+            }
             auto retained = std::make_shared<ListPiece>(std::move(piece));
             segment.encode = [this, owner, retained, frame](WaitPoints points) {
                 return encodePiece(ensureQueue(owner.get()), retained, frame, points);

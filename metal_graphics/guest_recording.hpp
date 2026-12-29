@@ -721,6 +721,9 @@ class GuestRecording {
         void skip(const char* reason) noexcept {
             observe([&](Pass& pass) { pass.result("skipped", reason); });
         }
+        void emptyPrefix() noexcept {
+            observe([](Pass& pass) { pass.number("gpu_empty_prefix", 1); });
+        }
         void refuse(const char* reason) noexcept {
             observe([&](Pass& pass) { pass.result("refused", reason); });
         }

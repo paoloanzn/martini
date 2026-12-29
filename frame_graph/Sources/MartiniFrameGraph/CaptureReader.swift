@@ -58,6 +58,13 @@ struct Pass: Identifiable, Codable, Sendable {
         }
     }
 
+    var dispatchCheck: DispatchCheck? {
+        guard layer == .guest, kind == "compute", label == "dispatch", fields["gpu_empty_prefix"] == "1" else { return nil }
+        if status == "skipped" { return .skipped }
+        guard let grid = indirectGrid else { return .unverified }
+        return grid.isEmpty ? .verified : .mismatch
+    }
+
     var indirectGrid: IndirectGrid? {
         guard layer == .guest, status == "completed", fields["metal_groups_x"] != nil,
               pipeline["indirect"] == "1", pipeline["limit"] == "1" else { return nil }
@@ -74,6 +81,13 @@ struct Pass: Identifiable, Codable, Sendable {
         guard let x = axis("metal_groups_x"), let y = axis("metal_groups_y"), let z = axis("metal_groups_z") else { return nil }
         return IndirectGrid(operation: operation, x: x, y: y, z: z)
     }
+}
+
+enum DispatchCheck: String, CaseIterable, Sendable {
+    case skipped = "Skipped"
+    case verified = "Verified empty"
+    case mismatch = "Unexpected live grid"
+    case unverified = "Grid unavailable"
 }
 
 struct IndirectGrid: Sendable {
@@ -316,7 +330,7 @@ struct CaptureReader {
                     // JSON booleans also bridge to NSNumber, where false looks
                     // like a measured zero. Keep them out of dispatch counts.
                     if event == "pass" {
-                        for key in ["metal_groups_x", "metal_groups_y", "metal_groups_z"] {
+                        for key in ["metal_groups_x", "metal_groups_y", "metal_groups_z", "gpu_empty_prefix"] {
                             if let value = row[key] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() {
                                 fields[key] = value.boolValue ? "true" : "false"
                             }
@@ -734,6 +748,7 @@ struct ProfileWindow: Sendable {
     var gaps: [Int] = []
     var gapDetails: [Int: CommandGap] = [:]
     var indirectGrids: [IndirectGrid.Operation: IndirectGrid.Count] = [:]
+    var dispatchChecks: [DispatchCheck: Int] = [:]
     var links: [Edge] = []
     var chain: [Int] = []
     var findings: [String] = []
@@ -796,6 +811,7 @@ struct ProfileWindow: Sendable {
         // A grid belongs to one guest pass. Keep the denominator on the
         // selected frame even when its timeline includes neighboring work.
         for id in capture.frames[frame]?.ids ?? [] {
+            if let check = capture.passes[id].dispatchCheck { dispatchChecks[check, default: 0] += 1 }
             guard let grid = capture.passes[id].indirectGrid else { continue }
             indirectGrids[grid.operation, default: .init()].measured += 1
             if grid.isEmpty { indirectGrids[grid.operation]?.empty += 1 }

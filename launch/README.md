@@ -167,11 +167,13 @@ Use the reset arrow beside an override, or Control-click a row and choose **Rese
 | --- | --- |
 | Scheduling | Compare submission, batching, compute, barriers, and synchronization. An explicit **Passes per command buffer** value (1–384) takes precedence over automatic overlap. |
 | Shaders | Test optimization, shader translation, specialization, or lighting. **BVH builder** enables experimental software traversal. Run discovery with it enabled first. By default, BVH intersections report misses. **Metal ray query selection** alone cannot enable hardware traversal in the current game path. |
-| Memory | Adjust the texture budget, residency policy, texture scanning, uploads, resource views, and mirroring. **Cache uploads** and **Upload chunks** default to on with **BVH builder**. Keep both enabled for software traversal to avoid duplicate buffer registrations. |
+| Memory | Adjust the texture budget, residency policy, texture scanning, uploads, resource views, and mirroring. **Cache uploads** defaults to on so producers and consumers can share one Metal buffer. **Upload chunks** defaults to on with **BVH builder**. Keep both enabled for software traversal. |
 | Guest | Control asynchronous work, publishing, page allocation, audio, and streaming. **Stream pool** accepts MB or a range such as `1600-2000`. |
 | Tracing | Limit logs to a host subsystem, allocation, pipeline, draw, pass, or resource flow. Enable **Progress** here for **Telemetry → Import timings**. |
 | Debug Options | Isolate draws, collect failed shaders, dump images or audio, and inspect rendering changes. Use separate output paths to avoid reusing files. |
 | Environment | Click **Add Variable** for an experimental `MARTINI_` or `MTL_` setting with no dedicated control. Uncheck a row to retain it without exporting it. Use the minus button to remove it. |
+
+In **Scheduling → Compute**, set **Skip empty dispatches** to `verify` and capture a few gameplay frames. The GPU checks the arguments at the start of long indirect compute runs. Verification keeps the original dispatches and tags predicted empty passes with `gpu_empty_prefix` in the graph JSONL. Open **Timeline → Insights → Dispatch checks** in Martini Frame Graph. Check for unexpected live grids or unavailable measurements. Use `1` to skip that work, or reset the setting to disable the experiment. Measure frame times with **Light** telemetry and graph capture off. Waiting for the GPU result can cost more than the work it saves.
 
 Environment names accept uppercase letters, digits, and underscores after the prefix. Duplicate and reserved names block launch. Values are literal, saved with the scheme, and visible in commands. Keep secrets out of these fields. Runtime overrides do not change the CMake build. Translation receives its own display, job, and seed settings.
 

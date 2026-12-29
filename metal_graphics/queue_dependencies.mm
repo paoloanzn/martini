@@ -1138,6 +1138,37 @@ void MetalBackend::encodedFill(id<MTLCommandBuffer> command, uint64_t address) {
         }];
     }
 }
+id<MTLComputePipelineState> MetalBackend::dispatchScanner(id<MTLDevice> device) {
+    static constexpr auto code = R"metal(
+#include <metal_stdlib>
+using namespace metal;
+// Multiple argument buffers can contribute to one prefix. A zero in any
+// dimension is conclusive only for compute, before the first possible writer.
+kernel void firstLiveDispatch(device const uint* args [[buffer(0)]],
+                              device atomic_uint* result [[buffer(1)]],
+                              constant uint2* records [[buffer(2)]],
+                              uint i [[thread_position_in_grid]]) {
+    uint2 entry = records[i];
+    device const uint* grid = args + entry.x;
+    if (grid[0] && grid[1] && grid[2]) {
+        atomic_fetch_min_explicit(result, entry.y, memory_order_relaxed);
+    }
+    atomic_fetch_add_explicit(result + 1, 1u, memory_order_relaxed);
+}
+)metal";
+    NSError* error = nil;
+    auto library = [device newLibraryWithSource:[NSString stringWithUTF8String:code]
+                                        options:nil
+                                          error:&error];
+    auto function = [library newFunctionWithName:@"firstLiveDispatch"];
+    auto pipeline =
+        function ? [device newComputePipelineStateWithFunction:function error:&error] : nil;
+    if (!pipeline) {
+        std::fprintf(stderr, "Metal dispatch scanner disabled: %s\n",
+                     error.localizedDescription.UTF8String ?: "missing kernel");
+    }
+    return pipeline;
+}
 uint64_t MetalBackend::gateDispatches() const {
     return sets_->gateDispatches.load(std::memory_order_relaxed);
 }
@@ -1826,7 +1857,7 @@ struct QueueDependencies::Lowering {
             }
             // Descriptor reads during encoding precede any GPU wait in the
             // consumer. Leave this FIFO on the CPU and let others advance.
-            if (next.segment->readsGuest && !points.empty()) {
+            if ((next.segment->readsGuest && !points.empty()) || !next.segment->canEncode()) {
                 return false;
             }
             // CPU rewinds must be able to revoke the entire prefix until a
@@ -2803,7 +2834,8 @@ bool QueueDependencies::issueReady(Held& queue) {
         queue.work.pop_front();
         moved = true;
     }
-    if (!queue.work.empty() && queue.work.front().segment && lower_->selectNow()) {
+    auto* next = queue.work.empty() ? nullptr : queue.work.front().segment.get();
+    if (next && next->canEncode() && lower_->selectNow()) {
         lower_->selected = queue.work.front().segment;
     }
     return moved;

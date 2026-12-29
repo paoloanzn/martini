@@ -211,6 +211,10 @@ struct PassInspector: View {
             if let path = pass.fields["trace_path"] { metadata("Trace path", path) }
             if let draws = pass.fields["draws"].flatMap(Int.init) { metadata("Draws", draws.formatted()) }
             if let dispatches = pass.fields["dispatches"].flatMap(Int.init) { metadata("Dispatches", dispatches.formatted()) }
+            if let check = pass.dispatchCheck {
+                metadata("Dispatch check", check.rawValue)
+                    .help("The GPU predicted an empty grid before the first potentially active compute dispatch.")
+            }
             if let grid = pass.indirectGrid {
                 metadata("Metal grid", "\(grid.x) × \(grid.y) × \(grid.z)")
                     .help("Indirect threadgroup counts after validation and translation, in X, Y, Z order.")
