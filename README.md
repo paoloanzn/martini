@@ -120,6 +120,8 @@ These switches change shader translation or command scheduling. They are not a r
 | `MARTINI_INFLIGHT_UPLOADS=1` | After eviction, reuse a still-live Metal buffer for the exact registered range while the guest reservation remains valid. The lookup holds weak references and leaves the 512 MiB cache budget unchanged. Off by default. |
 | `MARTINI_UPLOAD_BIP=1` | Requires `MARTINI_INFLIGHT_UPLOADS=1`. Test bimodal insertion when a scan exceeds the cache. Most new registrations enter at the eviction end. A hit promotes them. |
 | `MARTINI_TRACE_COMPUTE=1` | Log compute shader IDs for each Metal encoder with GPU timestamps in deep telemetry. Off by default. |
+| `MARTINI_ENCODER_STATUS=1` | Request Metal encoder status without tracing every pipeline. On failure, inspect the faulted and affected encoders, last completed encoder and first pending encoder when the driver supplies them. A compute label spans the first and last guest dispatches in that encoder. |
+| `MARTINI_WATCH_DISPATCH=2da4beb386509b77` | Use one exact 16-digit compute shader ID. Bracket each matching dispatch with GPU progress signals and report the last completed and next checkpoint on errors or missing callbacks. This changes encoder boundaries and timing. Disable for benchmarks. |
 | `MARTINI_TRACE_COMMAND_SCHEDULE=1` | Add a Metal scheduling callback to each submitted command to help investigate timeouts. Disable this when comparing frame times. |
 | `MARTINI_UPLOAD_CHUNKS` | Allow wider registrations for direct upload views. Requires caching and defaults to on with the BVH builder. Turning either setting off with the builder can exceed the Metal working set. |
 | `MARTINI_METAL_RT=1` | Enable experimental Metal ray query selection. Requires `MARTINI_RAY_QUERIES`. |

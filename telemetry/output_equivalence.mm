@@ -184,7 +184,10 @@ void testNaturalDrain() {
     auto finished = [device newSharedEvent];
     auto command = [queue commandBuffer];
     [command encodeWaitForEvent:gate value:1];
+    auto before = xbox::MetalQueue::checkpoint(command, "before");
     [command encodeSignalEvent:finished value:1];
+    auto after = xbox::MetalQueue::checkpoint(command, "after");
+    expect(before && before == after && before.signaledValue == 0, "one private progress timeline");
     xbox::MetalQueue::owe(command, finished, 1);
     xbox::MetalQueue::commit(command);
     std::jthread producer([gate] {
@@ -192,6 +195,7 @@ void testNaturalDrain() {
         gate.signaledValue = 1;
     });
     expect(xbox::MetalQueue::drain(), "drain must observe native completion");
+    expect(after.signaledValue == 2, "GPU reached both checkpoints");
     expect(finished.signaledValue == 1, "drain must preserve an in-flight producer's timeline");
 }
 void testIndependentValueEvents(bool readsGuest) {

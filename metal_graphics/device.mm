@@ -1688,8 +1688,15 @@ class GraphicsDevice {
         }
         return sequence;
     }
+    // Keep diagnostics independent of the full pipeline trace, which changes
+    // parallel render encoding and writes every shader name at submission.
+    static bool encoderStatus() {
+        static const bool enabled = ProbeRound::enabled("MARTINI_ENCODER_STATUS");
+        return enabled;
+    }
     id<MTLCommandBuffer> guestCommand(id<MTLCommandQueue> queue) const {
-        if ((!inspectWork_ || !host_.diagnostic()) && !backend_.traceFails(frame_.load(), true)) {
+        if (!encoderStatus() && (!inspectWork_ || !host_.diagnostic()) &&
+            !backend_.traceFails(frame_.load(), true)) {
             return [queue commandBuffer];
         }
         auto desc = [MTLCommandBufferDescriptor new];
@@ -1699,7 +1706,9 @@ class GraphicsDevice {
     void labelWork(id<MTLCommandEncoder> encoder, const Pipeline& pipeline,
                    std::string& labels) const {
         bool trace = backend_.traceFails(frame_.load(), false);
-        if (!trace && !backend_.tracesFills() && (!inspectWork_ || !host_.diagnostic())) {
+        bool renderLabel = encoderStatus() && !pipeline.compute;
+        if (!renderLabel && !trace && !backend_.tracesFills() &&
+            (!inspectWork_ || !host_.diagnostic())) {
             return;
         }
         auto label = [NSMutableString stringWithString:pipeline.compute ? @"compute" : @"render"];
@@ -1721,16 +1730,6 @@ class GraphicsDevice {
             backend_.namePipeline(uint32_t(uintptr_t(&pipeline)), label.UTF8String);
         }
     }
-    static void encoderErrors(NSError* error, const char* command) {
-        for (id<MTLCommandBufferEncoderInfo> item in error
-                 .userInfo[MTLCommandBufferEncoderInfoErrorKey]) {
-            if (item.errorState == MTLCommandEncoderErrorStateFaulted ||
-                item.errorState == MTLCommandEncoderErrorStateAffected) {
-                std::fprintf(stderr, "Metal encoder state=%ld %s (%s)\n", long(item.errorState),
-                             item.label.UTF8String ?: "unlabeled", command);
-            }
-        }
-    }
     void commandFailed(id<MTLCommandBuffer> work) {
         // Even a command discarded during another client's GPU reset has
         // lost its writes. A successful retirement with a failed dependency
@@ -1748,7 +1747,7 @@ class GraphicsDevice {
             auto error = work.error;
             auto label = work.label;
             const char* command = label.UTF8String ?: "unlabeled";
-            encoderErrors(error, command);
+            MetalQueue::encoderErrors(error, command);
             std::fprintf(stderr, "Metal guest command failed %s status=%lu error=%ld %.240s\n",
                          command, (unsigned long)work.status, (long)error.code,
                          work ? (error.localizedDescription.UTF8String ?: "queue dependency")
@@ -6235,8 +6234,33 @@ fragment Result copy_red(float4 position [[position]],
             computeImages |= images;
             return activeCompute;
         }
+        // An encoder may hold multiple payloads. Its last pipeline alone
+        // does not identify a faulting shader. Report the full guest range.
+        struct ComputeRange {
+            size_t first = 0, last = 0;
+            ShaderRef start{}, end{};
+            void record(size_t pass, const ShaderRef& stage) {
+                if (!start) {
+                    first = pass;
+                    start = stage;
+                }
+                last = pass;
+                end = stage;
+            }
+            NSString* label() const {
+                if (!start) {
+                    return @"indirect argument checks";
+                }
+                return [NSString stringWithFormat:@"compute ops=%zu...%zu shaders=%s...%s", first,
+                                                  last, start->hash.c_str(), end->hash.c_str()];
+            }
+        } computeRange{};
         void endCompute() {
             if (activeCompute) {
+                if (encoderStatus()) {
+                    activeCompute.label = computeRange.label();
+                    computeRange = {};
+                }
                 grids.clear();
                 order.finish(activeCompute);
                 activeCompute = nil;
@@ -11260,6 +11284,7 @@ fragment Result copy_red(float4 position [[position]],
                 const std::shared_ptr<uint8_t>* owner;
             };
             std::vector<Missing> missing;
+            size_t required = 0;
             PoolBuffers buffers;
             for (const auto& run : mappings.physical) {
                 for (auto start = run.start; start < run.end;) {
@@ -11268,7 +11293,7 @@ fragment Result copy_red(float4 position [[position]],
                         buffers.emplace(start, std::move(existing));
                     } else {
                         missing.push_back({start, length, run.owner});
-                        heapTimes.spaceBytes += length;
+                        required += length;
                     }
                     start += length;
                 }
@@ -11276,8 +11301,10 @@ fragment Result copy_red(float4 position [[position]],
             // Exact hits are now held by buffers. Release the old map and
             // any unmatched allocations before admitting the missing ranges.
             device.forgetSpace();
-            if (!missing.empty() &&
-                !device.admitMemory(device.frame_.load(), 0, heapTimes.spaceBytes)) {
+            // Timing accumulates across retries. Admission only needs the ranges
+            // that are missing on this attempt.
+            heapTimes.spaceBytes += required;
+            if (!missing.empty() && !device.admitMemory(device.frame_.load(), 0, required)) {
                 throw shader::Error("Metal guest pool working set");
             }
             for (const auto& [first, length, owner] : missing) {
@@ -13613,10 +13640,19 @@ fragment Result copy_red(float4 position [[position]],
             }
             auto groups = computeGroups(work, stage, pipeline);
             auto heap = prepareHeap(work.bindings, program, nullptr, groups);
+            static const std::string_view target(std::getenv("MARTINI_WATCH_DISPATCH") ?: "");
+            bool watch = !target.empty() && stage && stage->hash == target;
+            if (watch) {
+                end();
+                MetalQueue::checkpoint(command, std::format("before-{}-{}", passCount, target));
+            }
             auto batch = computeRecords(work, program, images);
             auto check = preparePackCheck(pipeline, work, stage, images);
             auto enc = computeEncoder(!images.empty() || !program.heapTextures.empty());
             traceCompute(stage);
+            if (encoderStatus() && stage) {
+                computeRange.record(passCount, stage);
+            }
             device.labelWork(enc, *data.program, pipelineLabels);
             [enc setComputePipelineState:computeStateForWork(pipeline, work, stage, images)];
             for (size_t i = 0; i < pipeline.samplers.size(); ++i) {
@@ -13662,7 +13698,10 @@ fragment Result copy_red(float4 position [[position]],
             }
             compareUpscaling(work, stage, program, images);
             publishTwins(true);
-            if (stage && MetalBackend::barrierAfter(stage->hash)) {
+            if (watch) {
+                end();
+                MetalQueue::checkpoint(command, std::format("after-{}-{}", passCount, target));
+            } else if (stage && MetalBackend::barrierAfter(stage->hash)) {
                 endCompute();
             }
         }
@@ -13733,6 +13772,11 @@ fragment Result copy_red(float4 position [[position]],
                 ++refusedPasses;
                 if (graph) {
                     graph->refuse(e.what());
+                }
+                // Ordinary shader refusals are local. Failed memory admission
+                // removes the device, so the rest of this list cannot run.
+                if (device.removed_) {
+                    throw;
                 }
                 refuse(work, e);
                 return false;
@@ -16427,6 +16471,14 @@ fragment Result copy_red(float4 position [[position]],
     }
     Encoded encodePiece(id<MTLCommandQueue> queue, const std::shared_ptr<ListPiece>& piece,
                         uint64_t frame, WaitPoints waits) {
+        // Admission can fail while other pieces of this submission are queued.
+        // Avoid rebuilding the guest address space once the device is lost.
+        if (removed_) {
+            if (graph_) {
+                graph_->abandoned(graph_->begin(frame, queue), piece->lists, "device removed");
+            }
+            return {};
+        }
         paceEncoding(*piece);
         SubmissionTimes timing;
         drainViews();
@@ -16468,6 +16520,9 @@ fragment Result copy_red(float4 position [[position]],
             dependencies_.abandon(command);
             if (encoder.graph) {
                 graph_->abandoned(std::move(encoder.graph), piece->lists, e.what());
+            }
+            if (removed_) {
+                return {};
             }
             return refusedPiece(piece, e.what());
         }

@@ -102,6 +102,8 @@ class MetalQueue {
     static void owe(id<MTLCommandBuffer> command, id<MTLSharedEvent> event, uint64_t value);
     static void oweFill(id<MTLCommandBuffer> command, id<MTLBuffer> buffer, size_t offset,
                         size_t length, uint8_t value);
+    static id<MTLSharedEvent> checkpoint(id<MTLCommandBuffer> command, std::string label);
+    static void encoderErrors(NSError* error, const char* command);
     static size_t recoverLost();
     static bool drain(const std::function<void()>& service = {});
     static void committing(id<MTLCommandBuffer> command);

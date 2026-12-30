@@ -40,6 +40,8 @@ struct MartiniOwedFill {
 };
 @interface MartiniCommandOwed : NSObject {
   @public
+    id<MTLSharedEvent> progress;
+    std::vector<std::string> marks;
     std::vector<MTLCommandBufferHandler> callbacks;
     std::vector<MartiniOwedFill> fills;
     std::vector<std::pair<id<MTLSharedEvent>, uint64_t>> signals;
@@ -86,7 +88,20 @@ struct MetalFlights {
         std::shared_ptr<std::atomic_uint64_t> scheduled;
         // A timeout supplies nil to the host callbacks. Capture the driver's
         // actual state separately, without retaining a command until recovery.
+        void reportProgress(uint64_t serial) const {
+            if (!owed->progress) {
+                return;
+            }
+            auto completed = owed->progress.signaledValue;
+            const auto& marks = owed->marks;
+            std::fprintf(stderr,
+                         "Metal checkpoints: serial=%llu completed=%llu total=%zu last=%s next=%s\n",
+                         serial, completed, marks.size(),
+                         completed && completed <= marks.size() ? marks[completed - 1].c_str() : "-",
+                         completed < marks.size() ? marks[completed].c_str() : "-");
+        }
         void report(uint64_t serial, uint64_t stamp) const {
+            reportProgress(serial);
             id<MTLCommandBuffer> command = native;
             auto status = command ? long(command.status) : -1L;
             auto error = status == MTLCommandBufferStatusError ? command.error : nil;
@@ -98,6 +113,7 @@ struct MetalFlights {
                          serial, queue, identity, since, stamp - since, int(bool(scheduled)),
                          observed, status, long(error.code), label.UTF8String ?: "-",
                          error.localizedDescription.UTF8String ?: "-");
+            MetalQueue::encoderErrors(error, label.UTF8String ?: "-");
         }
         void pay(id<MTLCommandBuffer> command) const {
             // Only a terminal driver report can authorize recovery writes.
@@ -222,6 +238,9 @@ struct MetalFlights {
             ends.emplace_back(serial, end > 0 ? end : double(now()) / 1e9);
         }
         guard.unlock();
+        if (command.status == MTLCommandBufferStatusError) {
+            entry.mapped().reportProgress(serial);
+        }
         entry.mapped().pay(command);
         guard.lock();
         unfinished.erase(serial);
@@ -302,6 +321,45 @@ void MetalQueue::oweFill(id<MTLCommandBuffer> command, id<MTLBuffer> buffer, siz
         length <= buffer.length - offset && buffer.contents) {
         owedBy(command)->fills.push_back({buffer, offset, length, value});
     }
+}
+// Only GPU execution advances this event. Keep it separate from guest
+// signals, which recovery may satisfy on the CPU to unblock dependent work.
+id<MTLSharedEvent> MetalQueue::checkpoint(id<MTLCommandBuffer> command, std::string label) {
+    auto state = owedBy(command);
+    if (!state->progress) {
+        state->progress = [command.device newSharedEvent];
+        if (!state->progress) {
+            return nil;
+        }
+    }
+    state->marks.push_back(std::move(label));
+    [command encodeSignalEvent:state->progress value:state->marks.size()];
+    return state->progress;
+}
+// The driver can report an error before invoking the completion handler.
+// Share encoder evidence between the native and timed-out retirement paths.
+void MetalQueue::encoderErrors(NSError* error, const char* command) {
+    id<MTLCommandBufferEncoderInfo> lastCompleted = nil, firstPending = nil;
+    auto report = [&](id<MTLCommandBufferEncoderInfo> item) {
+        if (item) {
+            std::fprintf(stderr, "Metal encoder state=%ld %s (%s)\n", long(item.errorState),
+                         item.label.UTF8String ?: "unlabeled", command);
+        }
+    };
+    for (id<MTLCommandBufferEncoderInfo> item in error
+             .userInfo[MTLCommandBufferEncoderInfoErrorKey]) {
+        auto state = item.errorState;
+        if (state == MTLCommandEncoderErrorStateFaulted ||
+            state == MTLCommandEncoderErrorStateAffected) {
+            report(item);
+        } else if (state == MTLCommandEncoderErrorStateCompleted) {
+            lastCompleted = item;
+        } else if (state == MTLCommandEncoderErrorStatePending && !firstPending) {
+            firstPending = item;
+        }
+    }
+    report(lastCompleted);
+    report(firstPending);
 }
 size_t MetalQueue::recoverLost() {
     return flights->recover(false);
