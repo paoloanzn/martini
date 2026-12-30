@@ -112,15 +112,14 @@ struct ShaderStats {
     std::unordered_set<std::string> meshLimits_;
 };
 ShaderStats& shaderStats();
-struct RayCount {
-    static constexpr unsigned walks = 8, words = 256, programs = 32;
-    uint32_t rays = 0;
-    uint64_t hits = 0;
-    double share = 0, mean = 0;
+struct RayCount : shader::BvhCounterLayout {
+    uint32_t visits = 0, triangles = 0, boxes = 0, nonempty = 0;
+    uint64_t candidates = 0;
+    double mean = 0;
     std::array<double, 3> at{};
     static RayCount of(std::span<const uint32_t> data);
 };
-void noteRayCounts(std::span<const uint32_t> data);
+void noteRayCounts(std::span<const uint32_t> data, uint64_t frame);
 void registerSecondForm(std::string_view hash);
 void registerSecondForm(std::string_view hash, const shader::MetalProgram& first,
                         const shader::MetalProgram& second,
@@ -150,6 +149,43 @@ struct ComputePipeline;
 struct PipelineShader;
 using ShaderRef = std::shared_ptr<const PipelineShader>;
 using ShaderDigest = std::array<uint8_t, 32>;
+// Some pixel shaders use an offset in a small parameter buffer to select
+// one material in a large SRV. Each pixel chooses one of eight layers.
+// Resolve the texture arrays without enumerating unrelated materials.
+struct MaterialTextures {
+    unsigned bank, parameters;
+    static std::optional<MaterialTextures> match(const ShaderDigest& digest);
+    static constexpr unsigned recordSize = 3840;
+    static constexpr unsigned bankSize = 1280 * recordSize;
+    static constexpr unsigned parameterSize = 48;
+    static constexpr unsigned pointerOffset = 28;
+    static constexpr unsigned textureOffset = 1936;
+    using Entries = std::array<uint32_t, 64>;
+    static_assert(textureOffset + sizeof(Entries) <= recordSize);
+    bool matchesBuffers(const shader::MetalProgram& program) const {
+        return bank < program.buffers.size() && parameters < program.buffers.size() &&
+               program.buffers[bank] == shader::BufferBinding{false, 640, 0} &&
+               program.buffers[parameters] == shader::BufferBinding{false, 224, 1} &&
+               !(program.writableBuffers & ((1ull << bank) | (1ull << parameters)));
+    }
+    static std::optional<uint64_t> address(uint64_t bank, uint64_t size, uint32_t offset) {
+        if (!bank || size != bankSize || offset % recordSize || offset > size - recordSize ||
+            bank > UINT64_MAX - size) {
+            return {};
+        }
+        return bank + offset + textureOffset;
+    }
+    static void visit(const Entries& entries, auto&& add) {
+        for (size_t layer = 0; layer < 8; ++layer) {
+            // Roughness, normal, then the four overlay channels. Adjacent
+            // scalar parameters are not descriptor indices.
+            for (auto channel : {0u, 1u, 32u, 33u, 34u, 35u}) {
+                add(entries[4 * layer + channel] & 0x07ffffffu);
+            }
+        }
+    }
+};
+ShaderDigest computeInterfaceKey(const shader::MetalProgram& program);
 using MetalShader = std::shared_ptr<const shader::MetalProgram>;
 struct LinkedShaders {
     enum Fit { asLinked, reordered, split, tooLarge } fit = asLinked;

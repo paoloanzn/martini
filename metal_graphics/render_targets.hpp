@@ -1,8 +1,11 @@
 #pragma once
 #include "resource_footprints.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -29,6 +32,30 @@ struct SamplerDesc {
     std::optional<uint32_t> compare;
     float lodMin = 0, lodMax = std::numeric_limits<float>::max();
 };
+// CreateSamplerX supplies a secondary LOD bias for material
+// sampling. Apply it only to the Metal sampler. The original guest words
+// remain available to shaders that inspect their descriptors.
+inline float samplerLodBias(const uint32_t* words, bool console, bool comparison,
+                            bool materialBias) {
+    auto bias = std::bit_cast<float>(words[console ? 11 : 4]);
+    if (!std::isfinite(bias)) {
+        return 0.f;
+    }
+    bias = std::clamp(bias, -16.f, 15.999f);
+    if (!console || !materialBias || comparison || words[5] || !words[3] || words[3] > 2 ||
+        words[1] > 3 || words[2] > 3 || !(words[1] || words[2])) {
+        return bias;
+    }
+    auto low = std::bit_cast<float>(words[9]);
+    auto high = std::bit_cast<float>(words[10]);
+    auto secondary = std::bit_cast<float>(words[12]);
+    if (!std::isfinite(low) || !std::isfinite(high) || high <= std::max(0.f, low) ||
+        !std::isfinite(secondary) || secondary >= 0.f) {
+        return bias;
+    }
+    // The secondary field is signed 1.4, then the combined bias is limited by Metal.
+    return std::max(-16.f, bias + std::max(-2.f, secondary));
+}
 // gfx.rs::transfer_need. A partial final block counts as a full storage
 // element, but the last row and the final slice need no trailing padding.
 constexpr std::optional<size_t> transferNeed(Element format, std::array<size_t, 3> dims,

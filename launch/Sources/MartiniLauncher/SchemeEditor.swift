@@ -239,6 +239,7 @@ struct SchemeEditor: View {
                 }.help("MARTINI_FRAME_GRAPH_FRAMES")
                 Picker("Images", selection: $scheme.images) {
                     Text("None").tag("none")
+                    Text("Frame Sequence Only").tag("sequence")
                     Text("Final Frames").tag("frames")
                     Text("Frames and Passes").tag("passes")
                 }.help("MARTINI_FRAME_GRAPH_IMAGES")
@@ -325,9 +326,26 @@ private struct FlagRow: View {
                         values[flag.id] = $0 == options[0] ? nil : $0
                     })) {
                         ForEach(options, id: \.self) { value in
-                            Text(value.first?.isLowercase == true ? value.capitalized : value).tag(value)
+                            if flag.id == "RECONSTRUCTION" {
+                                Text([
+                                    "leonida": "Leonida Temporal",
+                                    "metalfx": "MetalFX Spatial",
+                                    "metalfx-temporal": "MetalFX Temporal"
+                                ][value] ?? "Default").tag(value)
+                            } else {
+                                Text(value.first?.isLowercase == true ? value.capitalized : value).tag(value)
+                            }
                         }
                     }.labelsHidden().fixedSize()
+                case .folder:
+                    Text(raw.map { URL(fileURLWithPath: $0.path).lastPathComponent } ?? "None")
+                        .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        .help(raw ?? "Use translated shaders")
+                    Button("Choose…") {
+                        if let folder = PathRow.choose(flag.label, kind: .folder, current: field.wrappedValue) {
+                            field.wrappedValue = folder
+                        }
+                    }.controlSize(.small).accessibilityLabel("Choose shader pack")
                 case .text(let hint):
                     TextField(flag.label, text: field, prompt: Text(hint)).labelsHidden().multilineTextAlignment(.trailing)
                         .font(.system(.body, design: .monospaced)).frame(minWidth: 90, idealWidth: 190, maxWidth: 250)

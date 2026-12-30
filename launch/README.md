@@ -181,7 +181,31 @@ With **Compute batch gates** enabled, set **Batch indirect grids** (`MARTINI_COM
 
 Environment names accept uppercase letters, digits, and underscores after the prefix. Duplicate and reserved names block launch. Values are literal, saved with the scheme, and visible in commands. Keep secrets out of these fields. Runtime overrides do not change the CMake build. Translation receives its own display, job, and seed settings.
 
+### Load a native Metal shader pack
+
+Under **Shaders → Native Metal**, choose **Shader pack** and select the folder containing `pack.json`. The included [Leonida pack](../shader_packs/README.md) lives in `shader_packs/leonida`. Only select packs you trust. Each pack contains code that runs on the GPU. Use the reset arrow to return to translation. Restart the run after changing the pack.
+
+Look in the console for `shader pack: loaded`, then `shader pack: applied` for each replacement. A loaded pack can have zero matches. Enable **Log compute interfaces** when collecting a manifest for a new build. This adds diagnostic lines to the console. Turn it off when timing a run.
+
+Enable **Verify pack against translation** for a correctness run. The console reports `checking` for selected kernels. Martini runs supported replacements on scratch outputs and keeps the translated result on screen. Check for `shader check` lines with positive byte counts, `completed=1` and `mismatches=0`. A skipped dispatch provides no comparison. Switch verification off before measuring performance or using the native result.
+
+### Inspect material detail
+
+**Resolve layered material textures** follows the garment's material record to find its roughness, normal and overlay maps. It works independently of a shader pack. Turn it off to compare the original descriptor scan in a matching scene. The renderer checks the exact shader and buffer layout before following a record.
+
+On macOS 26 and later, choose **Shaders → Native Metal → Material mip bias → Guest** to test the secondary bias stored in the title's sampler descriptors. This affects filtered textures with mipmaps before lighting. It can reveal finer detail when those texture levels are resident. Check fine patterns in motion for shimmer. Keep reconstruction, the texture budget, the camera and the save constant. Choose **Default** to restore primary bias only. No shader pack is required.
+
+### Compare upscalers
+
+Under **Shaders → Native Metal → Reconstruction**, leave **Default** selected for the original resolve. The other modes are experiments for the 1280 × 720 scene with 1920 × 1080 output. **Leonida Temporal** requires the Leonida folder and replaces the final resolve. **MetalFX Temporal** and **MetalFX Spatial** use Apple's scalers for comparison and retain the original history passes. Turn pack verification off before selecting any of them. A different resolution, shader or resource layout can leave the original in place. Check the console for `Leonida:` or `MetalFX:` messages.
+
+For a motion comparison, set **Telemetry → Frame Graph → Images** to **Frame Sequence Only**. Choose **First Timed Input**, record 64 frames and use the same timed movement in each run. **Final Frames** also saves the full pass and resource graph. Use that mode on a few frames to [audit the reconstruction chain](../shader_packs/README.md#compare-reconstruction). Turn off **Record frame graph** before measuring displayed frame times.
+
 ### Compare material shaders and resource bindings
+
+In **Shaders → Optimization**, enter a comma-separated list of 16-digit compute shader IDs in **Optimize wave control flow** (`MARTINI_WAVE_REGIONS`). Clear the field to restore the default. For example, `f0c91b4d2578f5bf` selects a wave64 material mask kernel for structured branches. The experimental setting `d9978c76c746d809` lets two 32-lane SIMD groups work independently on either side of one shared memory barrier. Martini checks the control flow and keeps the existing scheduler for unsupported layouts.
+
+For **Share upscaler lightness samples** (`MARTINI_TILE_LIGHTNESS`), choose **Verify** and check the console for `lightness check`. Each matching full 1080p dispatch should report `completed=1 taps=18662400 differences=0`. The original result stays on screen during verification. Choose **1** to time the optimized path or **0** to disable it. Other upscalers may never run this shader.
 
 In **Shaders → Optimization**, **Reduce wave vote barriers** (`MARTINI_WAVE_VOTES`) accepts comma-separated compute shader IDs such as `191ecaed66eea3b1,65de113e23fa4fdd`. Each ID must have exactly 16 hexadecimal digits. Eligible wave64 kernels can keep per-lane comparisons local and alternate shared storage for whole-wave votes. Leave the field blank to inherit the runtime setting.
 
@@ -210,6 +234,8 @@ Select **Run Game**, **Probe Entry**, or **Render Test**. Choose a **Capture fol
 | Investigate a stall | **Deep** | `frames.jsonl` with additional command and CPU detail |
 | Inspect guest passes and resources | **Record frame graph** on | `graph.jsonl` for the selected frames |
 | Inspect the Metal test in Xcode | **Render Test**, **Deep**, **Record Metal GPU trace** | `render.gputrace` on supported devices |
+
+To identify costly compute shaders, choose **Deep** and enable **Telemetry → Timing → Log compute shader IDs per GPU sample** (`MARTINI_TRACE_COMPUTE`). On supported devices, match `compute stage` console lines to `gpu_compute` events in `frames.jsonl` using frame, command and sample number (`amount`). Multiple shader IDs can share one duration. Switch back to **Light** and disable the extra logging to compare frame times.
 
 For command timeouts, turn on **Telemetry → Timing → Trace command scheduling** (`MARTINI_TRACE_COMMAND_SCHEDULE`). Look for `Metal unreported` lines with `trace_schedule=1`. A positive `scheduled_ns` shows when the scheduling callback ran. A zero means the callback had not been observed when the report was written. Turn this option off for performance comparisons because it adds a native callback to each tracked command buffer.
 

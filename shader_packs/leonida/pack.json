@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "kernels": [
+    {
+      "shader": "eae3498e6553afa8e895ba28f6ff76c76ed7db26e36a3794455b22a18a1a24a6",
+      "source": "count.metal",
+      "threads": [1024, 1, 1],
+      "buffers": [[1, 0], [1, 96], [0, 1920], [1, 64]],
+      "writable": 8,
+      "formatted": 4
+    },
+    {
+      "shader": "b8f3f7979d6bbc505bb1e74f62f269e1f40826c487b0974f3daddc58524aaa06",
+      "source": "scatter.metal",
+      "threads": [1024, 1, 1],
+      "buffers": [[1, 96], [0, 1920], [1, 0], [1, 64], [1, 32]],
+      "writable": 2,
+      "formatted": 2
+    },
+    {
+      "shader": "0908c3a85098c08ce81d4a1e35fd1dc12dddf8da5a203837dd720f8a2a927459",
+      "source": "atmosphere.metal",
+      "threads": [4, 4, 4],
+      "interface": "065675b412c63ba9ceacb2a85ab6015fe271d6c8375ac1992b559fde7aba708c"
+    },
+    {
+      "shader": "d3e5b737ea7cc1504e86c3a5559d47abc8f4253025e501804723ece0a0607b0b",
+      "source": "volume.metal",
+      "threads": [4, 4, 4],
+      "buffers": [[0, 704], [1, 96], [0, 96], [1, 32], [1, 0], [1, 64]],
+      "writable": 32,
+      "formatted": 44
+    },
+    {
+      "shader": "11bbed94ee7a3243d2af10d6dfac3fb48acde3bdbaf62f169c63ab4abf6a56e0",
+      "source": "reconstruction.metal",
+      "threads": [8, 8, 1],
+      "interface": "0fe4598642a20f245fa9f7f375ab315f1f7bd9372d80a4509332f43dd7f80220"
+    },
+    {
+      "shader": "53bf43a0abccda0eb84f0903857fcdf66f8f3eacd388533fbc9d005913c790f4",
+      "source": "depth_upsample.metal",
+      "threads": [8, 8, 1],
+      "interface": "81f7abe8f0824cc3ccb11a22dc7b0f4c8f39ca5093746f06f57fdd39345c62ec"
+    },
+    {
+      "shader": "07f451a14b13fecb6577db946fc1c97bc3bb6972626516bd3a91448b6435a9f2",
+      "source": "depth_pyramid.metal",
+      "threads": [8, 8, 1],
+      "interface": "b35344e3a0a3023f93842e89f0c3c0050785463e84ca4cf6e7d640f390ebabce"
+    },
+    {
+      "shader": "e535cfd7baac93b8910936f23496b391345d2ece05e5c4bfddee95cdda705900",
+      "source": "reactive_mask.metal",
+      "threads": [8, 8, 1],
+      "interface": "0ac02703cba33627b1fad881b096f88bacc01b4fa142faf76bf7fc340965ed06"
+    },
+    {
+      "shader": "7de0f9db96ddd295fe10748d0bba209b0bf6b4ee04de9345485424ea76795364",
+      "source": "matrix_vector.metal",
+      "threads": [4, 64, 1],
+      "buffers": [[0, 96], [0, 0], [0, 64], [0, 32]],
+      "writable": 8,
+      "formatted": 14
+    },
+    {
+      "shader": "488b12f581b37bfc6ba460e24e1fdb0da859b355daa851ba233cb0642117fcaf",
+      "source": "history_rejection.metal",
+      "threads": [8, 8, 1],
+      "interface": "b63e3e49d6addb685eacf195f51459166cb32b2aeaed4c4899f04030d868742c"
+    },
+    {
+      "shader": "a25ed0e3d4d521ba6c7f00bdcd7ba23f3c396dd23ccff8632a65a5d467d04fd7",
+      "source": "jacobi.metal",
+      "threads": [4, 4, 4],
+      "interface": "30b0a0f695f7228ebf9ed5796034a61e6c971a7d5ea7feab1fee96265fae6126"
+    }
+  ]
+}

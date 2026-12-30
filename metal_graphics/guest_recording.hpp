@@ -33,6 +33,7 @@ class GuestRecording {
     std::atomic_uint64_t first_ = 0;
     uint64_t count_ = 0;
     bool onRoute_ = false;
+    bool sequenceOnly_ = false;
     bool selected(uint64_t frame) const noexcept {
         auto first = first_.load();
         return frame >= first && frame - first < count_;
@@ -1040,7 +1041,10 @@ class GuestRecording {
     }
     using Pending = std::unique_ptr<Batch>;
     Pending begin(uint64_t frame, id<MTLCommandQueue> queue, bool reserve = false) noexcept {
-        if (!selected(frame) || (reserve ? outputFailed_ : stopped_)) {
+        // For reconstruction studies, record the composed frames alone.
+        // Full resource histories can cost tens of MiB per frame.
+        if ((sequenceOnly_ && !reserve) || !selected(frame) ||
+            (reserve ? outputFailed_ : stopped_)) {
             return {};
         }
         try {
@@ -1419,6 +1423,7 @@ class GuestRecording {
         out.write(@{
             @"event" : @"capture",
             @"capture" : NSUUID.UUID.UUIDString,
+            @"sequence_only" : @(sequenceOnly_),
             @"images" : images_ == Images::frames ? @"frames"
             : images_ == Images::passes           ? @"passes"
                                                   : @"off",
@@ -1508,14 +1513,16 @@ class GuestRecording {
             graph->count_ = count;
             auto env = std::getenv("MARTINI_FRAME_GRAPH_IMAGES");
             std::string_view mode(env ?: "");
-            if (mode == "frames" || mode == "passes") {
+            graph->sequenceOnly_ = mode == "sequence";
+            if (graph->sequenceOnly_ || mode == "frames" || mode == "passes") {
                 graph->images_ = mode == "passes" ? Images::passes : Images::frames;
                 graph->composites_ = std::make_shared<Pool>();
                 if (graph->images_ == Images::passes) {
                     graph->attachments_ = std::make_shared<Pool>();
                 }
             } else if (!mode.empty()) {
-                std::fputs("Martini guest graph: images disabled; use frames or passes\n", stderr);
+                std::fputs("Martini guest graph: images disabled, use sequence, frames or passes\n",
+                           stderr);
             }
             graph->writer_ = std::thread(
                 [self = graph.get(), dest = std::string(path)] { self->run(dest.c_str()); });

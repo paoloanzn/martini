@@ -1,6 +1,8 @@
 #include "render_pipeline.hpp"
 
 #include "render_targets.hpp"
+#include "shader_pack.hpp"
+#include "temporal_reconstruction.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
@@ -730,20 +732,52 @@ id<MTLDepthStencilState> depthState(id<MTLDevice> device, const GraphicsSettings
     }
     return [device newDepthStencilStateWithDescriptor:d];
 }
-MTLBlendFactor factor(uint32_t value, bool alpha) {
-    if (value >= 1 && value <= 11) {
-        return MTLBlendFactor(value - 1);
-    }
-    if (value == 15) {
+// D3D12_BLEND leaves 12 and 13 unused. The destination colour and alpha
+// entries also have a different order in Metal. In particular, 16 is the
+// second fragment colour, not an inverted constant blend colour.
+constexpr MTLBlendFactor factor(uint32_t value, bool alpha) {
+    switch (value) {
+    case 1:
+        return MTLBlendFactorZero;
+    case 2:
+        return MTLBlendFactorOne;
+    case 3:
+        return MTLBlendFactorSourceColor;
+    case 4:
+        return MTLBlendFactorOneMinusSourceColor;
+    case 5:
+        return MTLBlendFactorSourceAlpha;
+    case 6:
+        return MTLBlendFactorOneMinusSourceAlpha;
+    case 7:
+        return MTLBlendFactorDestinationAlpha;
+    case 8:
+        return MTLBlendFactorOneMinusDestinationAlpha;
+    case 9:
+        return MTLBlendFactorDestinationColor;
+    case 10:
+        return MTLBlendFactorOneMinusDestinationColor;
+    case 11:
+        return MTLBlendFactorSourceAlphaSaturated;
+    case 14:
         return alpha ? MTLBlendFactorBlendAlpha : MTLBlendFactorBlendColor;
-    }
-    if (value == 16) {
+    case 15:
         return alpha ? MTLBlendFactorOneMinusBlendAlpha : MTLBlendFactorOneMinusBlendColor;
+    case 16:
+        return MTLBlendFactorSource1Color;
+    case 17:
+        return MTLBlendFactorOneMinusSource1Color;
+    case 18:
+        return MTLBlendFactorSource1Alpha;
+    case 19:
+        return MTLBlendFactorOneMinusSource1Alpha;
+    case 20:
+        return MTLBlendFactorBlendAlpha;
+    case 21:
+        return MTLBlendFactorOneMinusBlendAlpha;
+    default:
+        throw Error("unsupported blend factor");
     }
-    if (value >= 17 && value <= 20) {
-        return MTLBlendFactor(value - 2);
-    }
-    throw Error("unsupported blend factor");
 }
 void colorState(MTLRenderPipelineColorAttachmentDescriptor* d, const uint32_t* p) {
     if (p[1]) {
@@ -837,7 +871,7 @@ static void heapFilters(id<MTLDevice> device, MTLSamplerDescriptor* desc, const 
     constexpr unsigned modes[] = {0, 0, 1, 2};
     samplerReduction(device, desc, console ? p[5] : modes[(p[0] >> 7) & 3]);
 }
-static void heapLod(MTLSamplerDescriptor* d, const uint32_t* p, bool console) {
+static void heapLod(MTLSamplerDescriptor* d, const uint32_t* p, bool console, bool comparison) {
     auto bounded = [](uint32_t word, float minimum) {
         return std::min(std::max(minimum, std::bit_cast<float>(word)), FLT_MAX);
     };
@@ -846,8 +880,11 @@ static void heapLod(MTLSamplerDescriptor* d, const uint32_t* p, bool console) {
     // Immediate sampler bias is emitted by the shader translator. Heap bias
     // is supplied at descriptor creation, not compiled into the shader.
     if (@available(macOS 26.0, *)) {
-        auto bias = std::bit_cast<float>(p[console ? 11 : 4]);
-        d.lodBias = std::isfinite(bias) ? std::clamp(bias, -16.f, 15.999f) : 0.f;
+        static const bool materialBias = [] {
+            auto* mode = std::getenv("MARTINI_MATERIAL_LOD");
+            return mode && std::string_view(mode) == "guest";
+        }();
+        d.lodBias = samplerLodBias(p, console, comparison, materialBias);
     }
 }
 static MTLCompareFunction samplerComparison(const uint32_t* p, bool console) {
@@ -866,7 +903,7 @@ id<MTLSamplerState> heapSampler(id<MTLDevice> device, const std::array<uint32_t,
     auto p = words.data();
     d.supportArgumentBuffers = argumentBuffer;
     heapFilters(device, d, p, console);
-    heapLod(d, p, console);
+    heapLod(d, p, console, comparison);
     if (comparison) {
         d.compareFunction = samplerComparison(p, console);
     }
@@ -1185,7 +1222,14 @@ ComputePipeline::ComputePipeline(id<MTLDevice> device, const Pipeline& pipeline,
         throw Error("not a compute pipeline");
     }
     auto first = threadCounts ? stage->nativeThreads() : stage->native();
+    if (!threadCounts && stage->stage == ShaderStage::compute && first &&
+        preparePack(device, pipeline, events, frame, archive, first, *stage)) {
+        return;
+    }
     compile(device, pipeline, events, frame, archive, first);
+    if (packCandidate || reconstruction) {
+        return;
+    }
     try {
         if (auto alternative = stage->nativeSecond(first, threadCounts)) {
             auto other = std::shared_ptr<ComputePipeline>(new ComputePipeline());
@@ -1196,6 +1240,73 @@ ComputePipeline::ComputePipeline(id<MTLDevice> device, const Pipeline& pipeline,
     } catch (const std::exception& e) {
         std::fprintf(stderr, "Metal second form %s refused: %.230s\n", stage->hash.c_str(),
                      e.what());
+    }
+}
+// Cover the first three calls, then sample new grid sizes on later frames.
+// A large in-place matrix can use tens of MiB per comparison. Limit extra
+// readbacks to one per pipeline per frame and eight distinct sizes in total.
+bool ComputePipeline::PackSamples::select(uint64_t frame, std::array<uint32_t, 3> shape) {
+    std::scoped_lock guard(lock);
+    if (attempts >= 3 &&
+        (lastFrame == frame || shapes.size() >= 8 || std::ranges::contains(shapes, shape))) {
+        return false;
+    }
+    if (!std::ranges::contains(shapes, shape)) {
+        shapes.push_back(shape);
+    }
+    ++attempts;
+    lastFrame = frame;
+    return true;
+}
+static bool wantsReconstruction(const PipelineShader& stage) {
+    return stage.digest == TemporalReconstruction::shaderID &&
+           std::string_view(std::getenv("MARTINI_RECONSTRUCTION") ?: "") == "leonida" &&
+           std::string_view(std::getenv("MARTINI_VERIFY_SHADER_PACK") ?: "") != "1";
+}
+// Replace after translation so an on-disk hit exposes the same interface.
+// The Metal library and pipeline archive both see the resulting source.
+bool ComputePipeline::preparePack(id<MTLDevice> device, const Pipeline& pipeline, Events* events,
+                                  uint64_t frame, const PipelineArchive* archive,
+                                  const MetalShader& first, const PipelineShader& stage) {
+    auto threads = computeStage(pipeline).threads;
+    try {
+        // A replacement body would bypass the instrumented node operations.
+        if (first->rayPath == shader::MetalProgram::RayPath::software && stage.rayCounterBase()) {
+            return false;
+        }
+        ShaderPack::report(stage.digest, threads, *first);
+        auto& selected = ShaderPack::selected();
+        if (wantsReconstruction(stage) && selected.size()) {
+            static const auto profile =
+                ShaderPack::reconstruction(std::getenv("MARTINI_SHADER_PACK"));
+            auto candidate = profile.replace(stage.digest, threads, *first);
+            if (candidate) {
+                compile(device, pipeline, events, frame, archive, candidate);
+                reconstruction = state;
+                std::fprintf(stderr, "Leonida: prepared temporal reconstruction body=%s\n",
+                             profile.sourceHash(stage.digest).c_str());
+            }
+            // Also compile the translation for dispatches with unrecognized inputs.
+            return false;
+        }
+        auto native = selected.replace(stage.digest, threads, *first);
+        if (!native) {
+            return false;
+        }
+        auto body = selected.sourceHash(stage.digest);
+        compile(device, pipeline, events, frame, archive, native);
+        bool verify = std::string_view(std::getenv("MARTINI_VERIFY_SHADER_PACK") ?: "") == "1";
+        if (verify) {
+            samples = std::make_unique<PackSamples>();
+            packCandidate = state;
+        }
+        std::fprintf(stderr, "shader pack: %s=%s body=%s\n", verify ? "checking" : "applied",
+                     stage.hash.c_str(), body.c_str());
+        return !verify;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "shader pack: compile failed=%s, using translation: %.240s\n",
+                     stage.hash.c_str(), e.what());
+        return false;
     }
 }
 void ComputePipeline::compile(id<MTLDevice> device, const Pipeline& pipeline, Events* events,
@@ -1241,19 +1352,50 @@ void ComputePipeline::compile(id<MTLDevice> device, const Pipeline& pipeline, Ev
     samplers = staticSamplers(device, *program);
     group = MTLSizeMake(t[0], t[1], t[2]);
 }
-// resources.rs::Blend::second_source. D3D12 stores SRC1 colour/alpha and
-// their inverses in 17..20. A disabled blend must not alter a shared PS.
-static bool secondSource(const uint32_t* blend) {
+// Disabled blending must not alter a shared pixel shader's output layout.
+static constexpr bool secondSource(const uint32_t* blend) {
     if (!blend[0]) {
         return false;
     }
     for (auto index : {2, 3, 5, 6}) {
-        if (blend[index] >= 17 && blend[index] <= 20) {
+        if (blend[index] >= 16 && blend[index] <= 19) {
             return true;
         }
     }
     return false;
 }
+// Stream PSOs use the raw D3D12 enum. The glass pass transmits the
+// background through source 1 using destination factors 16 and 18.
+static_assert(factor(7, false) == MTLBlendFactorDestinationAlpha &&
+              factor(8, false) == MTLBlendFactorOneMinusDestinationAlpha &&
+              factor(9, false) == MTLBlendFactorDestinationColor &&
+              factor(10, false) == MTLBlendFactorOneMinusDestinationColor);
+static_assert(factor(14, false) == MTLBlendFactorBlendColor &&
+              factor(15, false) == MTLBlendFactorOneMinusBlendColor &&
+              factor(14, true) == MTLBlendFactorBlendAlpha &&
+              factor(15, true) == MTLBlendFactorOneMinusBlendAlpha);
+static_assert(factor(16, false) == MTLBlendFactorSource1Color &&
+              factor(17, false) == MTLBlendFactorOneMinusSource1Color &&
+              factor(18, true) == MTLBlendFactorSource1Alpha &&
+              factor(19, true) == MTLBlendFactorOneMinusSource1Alpha);
+static_assert(factor(20, false) == MTLBlendFactorBlendAlpha &&
+              factor(21, false) == MTLBlendFactorOneMinusBlendAlpha);
+static_assert([] {
+    for (auto index : {2, 3, 5, 6}) {
+        for (uint32_t value = 14; value <= 21; ++value) {
+            uint32_t blend[10] = {1, 0, 2, 1, 1, 2, 1, 1, 4, 15};
+            blend[index] = value;
+            if (secondSource(blend) != (value >= 16 && value <= 19)) {
+                return false;
+            }
+            blend[0] = 0;
+            if (secondSource(blend)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}());
 static bool needsDualSource(const GraphicsSettings& settings, bool hint = false) {
     if (hint) {
         return true;
@@ -1394,6 +1536,15 @@ static void translateRaster(id<MTLDevice> device, const Pipeline& pipeline,
         stages[slot] = obj->raster[slot];
     }
 }
+static std::optional<MaterialTextures> materialLayout(const ShaderRef& pixel,
+                                                      const shader::MetalProgram& program) {
+    static const bool follow = std::string_view(std::getenv("MARTINI_MATERIAL_HEAP") ?: "1") == "1";
+    if (!follow || !pixel || program.heapTextures.empty()) {
+        return {};
+    }
+    auto layout = MaterialTextures::match(pixel->digest);
+    return layout && layout->matchesBuffers(program) ? layout : std::nullopt;
+}
 RenderPipeline::RenderPipeline(id<MTLDevice> device, const Pipeline& pipeline, Events* events,
                                uint64_t frame) {
     Interval timer(events, Stage::shader, frame);
@@ -1419,6 +1570,7 @@ RenderPipeline::RenderPipeline(id<MTLDevice> device, const Pipeline& pipeline, E
     if (!linkMesh(device, pipeline, stages_, meshPasses_, linkedPixel_)) {
         translateRaster(device, pipeline, stages_);
     }
+    materials_ = materialLayout(pixel_, stage(true));
     auto missing = stage(true).attributes & ~stage(false).parameters;
     if (missing && pipeline.guessed && vertex_ && vertex_->program().stage == shader::Program::vs) {
         stages_[0] = std::make_shared<RasterStage>(device, vertex_->program(),

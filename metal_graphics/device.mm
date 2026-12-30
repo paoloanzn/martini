@@ -1,4 +1,6 @@
 #include "descriptor_views.hpp"
+#include "metalfx_temporal.hpp"
+#include "metalfx_upscaling.hpp"
 #include "pipeline_shaders.hpp"
 #import "presentation/present_planes.hpp"
 #include "queue_dependencies.hpp"
@@ -10,7 +12,9 @@
 #include "shader_translation/metal_program.hpp"
 #import "telemetry/frame_events.hpp"
 #include "telemetry/process_memory.h"
+#include "temporal_reconstruction.hpp"
 #include "texture_computer.hpp"
+#include "verify_shader_pack.hpp"
 #include "xbox_host/game_runtime.hpp"
 #include "xbox_host/import_dispatch.hpp"
 #include "xbox_host/thread_environment.hpp"
@@ -1258,7 +1262,7 @@ class GraphicsDevice {
     std::array<uint64_t, 24> allocators_{};
     std::array<uint64_t, 160> lists_{}, newLists_{};
     id<MTLDevice> metal_ = nil;
-    id<MTLBuffer> rayCounters_ = nil, atomicLocks_ = nil;
+    id<MTLBuffer> atomicLocks_ = nil;
     std::mutex shaderWordsLock_;
     id<MTLBuffer> shaderWords(id<MTLBuffer> __strong& buffer, NSString* name) {
         std::scoped_lock guard(shaderWordsLock_);
@@ -1275,9 +1279,6 @@ class GraphicsDevice {
     }
     id<MTLBuffer> atomicLocks() {
         return shaderWords(atomicLocks_, @"Martini atomic image locks");
-    }
-    id<MTLBuffer> rayCounters() {
-        return shaderWords(rayCounters_, @"Martini query counters");
     }
     MetalBackend backend_;
     struct RayProbe;
@@ -6149,6 +6150,7 @@ fragment Result copy_red(float4 position [[position]],
             }
             bool concurrent = on("MARTINI_CONCURRENT_COMPUTE");
             bool batchGates = on("MARTINI_COMPUTE_BATCH_GATES");
+            bool gridWriter = ProbeRound::enabled("MARTINI_COMPUTE_GRID_WRITER");
             bool bufferBarriers = concurrent && on("MARTINI_COMPUTE_BUFFER_BARRIERS");
             static std::string_view narrow() {
                 auto flag = std::getenv("MARTINI_COMPUTE_NARROW_BARRIERS");
@@ -6517,6 +6519,7 @@ fragment Result copy_red(float4 position [[position]],
                 return false;
             }
         }
+        MetalFXTemporal::Upload cameraUpload{};
         bool copyBytes(BufferSlice src, BufferSlice dst, uint64_t bytes, uint64_t address) {
             if (!src.buffer || !dst.buffer) {
                 return false;
@@ -6530,6 +6533,10 @@ fragment Result copy_red(float4 position [[position]],
             if (graph) {
                 graph->buffer(0, src, bytes);
                 graph->buffer(1, dst, bytes);
+            }
+            if (device.metalFXTemporal_ && bytes == 208) {
+                cameraUpload.source = {src.buffer, src.offset, bytes};
+                cameraUpload.dest = {dst.buffer, dst.offset, bytes};
             }
             QueueDependencies::noteWrite(command, address, bytes);
             [blit copyFromBuffer:src.buffer
@@ -7934,8 +7941,8 @@ fragment Result copy_red(float4 position [[position]],
             return first && second && !first->current.owner_before(second->current) &&
                    !second->current.owner_before(first->current);
         }
-        BufferSlice meshArguments(BufferSlice input, uint64_t address) const {
-            // A compute UAV can span several pages while its mesh grid occupies
+        BufferSlice writerArguments(BufferSlice input, uint64_t address) const {
+            // A compute UAV can span several pages while its indirect grid occupies
             // only twelve bytes. Keep Metal's dependency on that exact writer.
             constexpr size_t bytes = 3 * sizeof(uint32_t);
             for (const auto& [view, output] : std::views::reverse(argumentWriters)) {
@@ -7953,6 +7960,26 @@ fragment Result copy_red(float4 position [[position]],
             }
             return input;
         }
+        size_t writerCandidates = 0, writerRedirects = 0;
+        void bindGridWriter(const ShaderWork& work, BufferSlice& input) {
+            const bool probe = work.kind == ShaderWork::dispatch && computePolicy().gridWriter;
+            if (work.kind != ShaderWork::mesh && !probe) {
+                return;
+            }
+            const auto& r = work.records;
+            if (r.limit != 1 || r.counter || r.words != 3 || !r.args->data().address ||
+                r.args->data().buffer) {
+                return;
+            }
+            // Only choose the registration. The normal GPU gate still validates
+            // and scales every selected grid, including a zero-sized dispatch.
+            auto writer = writerArguments(input, r.args->data().address + r.offset);
+            if (probe) {
+                ++writerCandidates;
+                writerRedirects += writer.buffer != input.buffer;
+            }
+            input = writer;
+        }
         Filter filterArguments(const ShaderWork& work, unsigned multiplier) {
             const auto& r = work.records;
             auto input = resourceSlice(r.args->data(), r.offset,
@@ -7960,10 +7987,7 @@ fragment Result copy_red(float4 position [[position]],
             if (!input.buffer) {
                 throw shader::Error("indirect argument buffer");
             }
-            if (work.kind == ShaderWork::mesh && r.limit == 1 && !r.counter && r.words == 3 &&
-                r.args->data().address && !r.args->data().buffer) {
-                input = meshArguments(input, r.args->data().address + r.offset);
-            }
+            bindGridWriter(work, input);
             auto count = r.counter ? resourceSlice(r.counter->data(), r.countOffset, 4) : input;
             if (!count.buffer) {
                 throw shader::Error("indirect count buffer");
@@ -9180,7 +9204,7 @@ fragment Result copy_red(float4 position [[position]],
                 device.traceInputs(*this, work, geometry, false);
             }
             auto heap = prepareHeap(b, render.stage(false));
-            auto fragmentHeap = prepareHeap(b, render.stage(true), true);
+            auto fragmentHeap = prepareHeap(b, render.stage(true), &render);
             auto tables = fragmentTables(b, render.stage(true));
             auto paired = nextComparison(render, work, p);
             if (!paired && compatible && canBatch(work) &&
@@ -12317,6 +12341,45 @@ fragment Result copy_red(float4 position [[position]],
                 }
             }
         };
+        void materialTextures(TextureSlots& slots, const HeapMirror& mirror,
+                              const Bindings& bindings, const shader::MetalProgram& program,
+                              MaterialTextures layout) {
+            // Discovery is additive. If a table is temporarily unavailable,
+            // leave the normal shader binding and its diagnostics in charge.
+            auto read = [&](unsigned index) -> std::optional<ResolvedBuffer> {
+                try {
+                    return resolveBuffer(bindings, program, program.buffers[index]);
+                } catch (const shader::Error&) {
+                    return {};
+                }
+            };
+            auto params = read(layout.parameters);
+            uint32_t offset = 0;
+            if (!params || params->size != MaterialTextures::parameterSize || !params->address ||
+                params->address > UINT64_MAX - params->size ||
+                !readSlot(params->address + MaterialTextures::pointerOffset, offset)) {
+                return;
+            }
+            auto bank = read(layout.bank);
+            if (!bank) {
+                return;
+            }
+            auto at = MaterialTextures::address(bank->address, bank->size, offset);
+            MaterialTextures::Entries entries;
+            if (!at || !readSlot(*at, entries)) {
+                return;
+            }
+            auto first = bindings.heaps[0]->data().address;
+            MaterialTextures::visit(entries, [&](uint32_t slot) {
+                if (!slot || slot >= slots.count || slots.indices.contains(slot)) {
+                    return;
+                }
+                auto* view = textureSlot(mirror, first, slot);
+                if (view && !view->isUav() && imageCandidate(*view)) {
+                    slots.add(slot);
+                }
+            });
+        }
         void scanPixelParameters(TextureSlots& slots, const Bindings& bindings,
                                  const shader::MetalProgram& program) {
             for (unsigned i = 0; i < program.buffers.size(); ++i) {
@@ -12593,10 +12656,16 @@ fragment Result copy_red(float4 position [[position]],
             return 10;
         }
         static ImageWords imageWords(const ResourceDesc& desc, const DescriptorViews::View& v,
-                                     uint64_t address) {
+                                     uint64_t address, ImageWords& control) {
             auto type = imageType(desc, v);
             if (!type || desc.dimension < 2 || !desc.width || !desc.height) {
                 return {};
+            }
+            // The low half of guest image descriptor word 4 holds the volume's
+            // level-zero depth minus one. Keep it independent of the UAV slice
+            // window in control.x and of any trimmed Metal allocation.
+            if (type == 10 && desc.dimension == 4 && desc.depth) {
+                control[2] = desc.depth - 1u;
             }
             auto d = v.descriptor();
             uint32_t first = 0, count = v.isUav() ? 1u : mipCount(desc);
@@ -12615,11 +12684,11 @@ fragment Result copy_red(float4 position [[position]],
                     0xfac | ((first & 15) << 12) | ((last & 15) << 16) |
                         (uint32_t(v.isUav()) << 20) | (type << 28)};
         }
-        ImageWords textureWords(const DescriptorViews::View& v) {
+        ImageWords textureWords(const DescriptorViews::View& v, ImageWords& control) {
             if (v.placed()) {
                 ResourceDesc desc{};
                 std::memcpy(&desc, v.words.data(), sizeof(desc));
-                return imageWords(desc, v, v.placementAddress());
+                return imageWords(desc, v, v.placementAddress(), control);
             }
             if (!v.resource || (v.described && v.descriptor()[1] == 1)) {
                 return {};
@@ -12628,7 +12697,7 @@ fragment Result copy_red(float4 position [[position]],
             if (!obj || obj->methods != device.resources_.data()) {
                 return {};
             }
-            return imageWords(obj->data().resource, v, obj->data().address);
+            return imageWords(obj->data().resource, v, obj->data().address, control);
         }
         ImageWords imageControl(const DescriptorViews::View& v) {
             static const auto enabled = [](const char* name) {
@@ -12671,8 +12740,9 @@ fragment Result copy_red(float4 position [[position]],
                 static_cast<uint8_t*>(storage.buffer.contents) + storage.offset);
             auto controls = words + records.size();
             for (auto& view : records) {
-                *words++ = view ? textureWords(*view) : ImageWords{};
-                *controls++ = view ? imageControl(*view) : ImageWords{};
+                auto& control = *controls++;
+                control = view ? imageControl(*view) : ImageWords{};
+                *words++ = view ? textureWords(*view, control) : ImageWords{};
             }
             return storage;
         }
@@ -12772,8 +12842,8 @@ fragment Result copy_red(float4 position [[position]],
                 ++heapTimes.imageHits;
                 return identity;
             }
-            auto words = textureWords(*v);
             auto control = imageControl(*v);
+            auto words = textureWords(*v, control);
             patch.write(slot, words, control);
             if (!layout || (v->placed() && v->minLod())) {
                 return 0;
@@ -12852,8 +12922,9 @@ fragment Result copy_red(float4 position [[position]],
                 fillImageTable(mirror, {words, controls, {}});
             } else {
                 mirror.records.eachImage([&](const auto& entry) {
-                    words[entry.first] = textureWords(*entry.second);
-                    controls[entry.first] = imageControl(*entry.second);
+                    auto& control = controls[entry.first];
+                    control = imageControl(*entry.second);
+                    words[entry.first] = textureWords(*entry.second, control);
                 });
             }
             heapTimes.images += SubmissionTimes::stamp() - started;
@@ -12988,7 +13059,8 @@ fragment Result copy_red(float4 position [[position]],
             return mirror;
         }
         HeapMirror* prepareHeap(const Bindings& bindings, const shader::MetalProgram& program,
-                                bool fragment = false, unsigned groups = UINT32_MAX) {
+                                const RenderPipeline* render = nullptr,
+                                unsigned groups = UINT32_MAX) {
             CpuProfile::Scope timed(profile, CpuProfile::heap);
             if (!program.heapBuffers && program.heapTextures.empty()) {
                 return nullptr;
@@ -13003,7 +13075,10 @@ fragment Result copy_red(float4 position [[position]],
             if (!program.heapTextures.empty()) {
                 {
                     CpuProfile::Scope scan(profile, CpuProfile::discovery);
-                    referencedTextures(slots, mirror, bindings, program, fragment);
+                    referencedTextures(slots, mirror, bindings, program, render != nullptr);
+                    if (render && render->materials()) {
+                        materialTextures(slots, mirror, bindings, program, *render->materials());
+                    }
                 }
                 textureTable(mirror, slots, heap->data().address, program.heapTextures);
                 endBlit();
@@ -13132,7 +13207,8 @@ fragment Result copy_red(float4 position [[position]],
             return storage;
         }
         void computeResources(id<MTLComputeCommandEncoder> enc, const ShaderWork& work,
-                              const shader::MetalProgram& program) {
+                              const shader::MetalProgram& program, bool boundSeparately,
+                              MetalFXTemporal::Upload* upload) {
             CpuProfile::Scope timed(profile, CpuProfile::buffers);
             const auto& bindings = work.bindings;
             if (program.imageWords) {
@@ -13151,6 +13227,9 @@ fragment Result copy_red(float4 position [[position]],
                 // A direct view or a dispatch-count constant can occupy 28.
                 heldCompute.roots.reset();
             }
+            if (boundSeparately) {
+                return;
+            }
             if (program.bufferTable) {
                 auto storage =
                     compactViews(work, program, [&](const auto& group, MTLResourceUsage usage) {
@@ -13163,6 +13242,9 @@ fragment Result copy_red(float4 position [[position]],
             unsigned i = 0;
             for (; i < program.buffers.size(); ++i) {
                 auto src = shaderBuffer(work, program, i, ranges.at(i));
+                if (upload) {
+                    upload->bind(i, {src.buffer, src.offset, ranges.at(i)[1]});
+                }
                 [enc setBuffer:src.buffer offset:0 atIndex:i];
             }
             if (i) {
@@ -13244,13 +13326,61 @@ fragment Result copy_red(float4 position [[position]],
                 ++slot;
             }
         }
-        void bindCounts(id<MTLComputeCommandEncoder> enc, const ShaderRef& stage) {
-            if (!stage || !stage->rayCounterBase()) {
+        void traceCompute(const ShaderRef& stage) const {
+            static const bool enabled = ProbeRound::enabled("MARTINI_TRACE_COMPUTE");
+            if (!enabled || !stage || !samples) {
                 return;
             }
-            auto counters = device.rayCounters();
-            [enc setBuffer:counters offset:0 atIndex:22];
-            noteRayCounts({static_cast<const uint32_t*>(counters.contents), 65536});
+            if (auto sample = samples->computeIndex()) {
+                std::fprintf(stderr, "compute stage: frame=%llu command=%llu sample=%u shader=%s\n",
+                             profile.frame, profile.sequence, sample, stage->hash.c_str());
+            }
+        }
+        void checkLightness(id<MTLComputeCommandEncoder> enc) {
+            auto counters = [command.device newBufferWithLength:12
+                                                        options:MTLResourceStorageModeShared];
+            if (!counters) {
+                throw shader::Error("lightness verification counters");
+            }
+            std::memset(counters.contents, 0, 12);
+            [enc setBuffer:counters offset:0 atIndex:24];
+            auto frame = profile.frame;
+            [command addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                auto* words = static_cast<const uint32_t*>(counters.contents);
+                std::fprintf(
+                    stderr,
+                    "lightness check: frame=%llu completed=%d taps=%u differences=%u fallback=%u\n",
+                    frame, done.status == MTLCommandBufferStatusCompleted, words[0], words[1],
+                    words[2]);
+            }];
+        }
+        // A per-command allocation keeps the CPU reader away from concurrent
+        // GPU writers, including dispatches recorded on other guest queues.
+        id<MTLBuffer> bvhCounts = nil;
+        void bindCounts(id<MTLComputeCommandEncoder> enc, const ShaderRef& stage,
+                        const shader::MetalProgram& program) {
+            if (program.rayPath != shader::MetalProgram::RayPath::software || !stage ||
+                !stage->rayCounterBase()) {
+                return;
+            }
+            if (!bvhCounts) {
+                constexpr size_t bytes = RayCount::capacity * sizeof(uint32_t);
+                auto counters = [command.device newBufferWithLength:bytes
+                                                            options:MTLResourceStorageModeShared];
+                if (!counters) {
+                    throw shader::Error("BVH node counters");
+                }
+                std::memset(counters.contents, 0, bytes);
+                auto frame = profile.frame;
+                [command addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                    if (done.status == MTLCommandBufferStatusCompleted) {
+                        auto data = static_cast<const uint32_t*>(counters.contents);
+                        noteRayCounts({data, RayCount::capacity}, frame);
+                    }
+                }];
+                bvhCounts = counters;
+            }
+            [enc setBuffer:bvhCounts offset:0 atIndex:22];
         }
         struct InputFill {
             std::string hash;
@@ -13361,15 +13491,52 @@ fragment Result copy_red(float4 position [[position]],
             }
             encodeWalk(work, stage, choice.secondLast ? *primary.second : primary);
         }
-        void encodeWalk(const ShaderWork& work, const ShaderRef& stage,
-                        const ComputePipeline& pipeline) {
-            auto& data = work.pipeline->data();
-            const auto& program = *pipeline.translated;
-            twinTables(work.bindings, program, nullptr);
-            auto images = sampledImages(work.bindings, program, stageRecords);
-            if (device.traceInputs_) {
-                device.traceInputs(*this, work, images, false);
+        std::unique_ptr<PackCheck> preparePackCheck(const ComputePipeline& pipeline,
+                                                    const ShaderWork& work, const ShaderRef& stage,
+                                                    const std::vector<id<MTLTexture>>& images) {
+            if (!pipeline.packCandidate ||
+                !pipeline.samples->select(profile.frame,
+                                          {work.args[0], work.args[1], work.args[2]})) {
+                return {};
             }
+            const auto& p = *pipeline.translated;
+            if (work.records.args || !PackCheck::supported(p)) {
+                std::fprintf(stderr, "shader check: skipped=%s unsupported dispatch\n",
+                             stage->hash.c_str());
+                return {};
+            }
+            auto check = std::make_unique<PackCheck>();
+            for (unsigned i = 0; i < p.buffers.size(); ++i) {
+                check->inputs[i] = shaderBuffer(work, p, i, check->ranges[i]).buffer;
+            }
+            check->grid = {work.args[0], work.args[1], work.args[2]};
+            check->ready = check->prepare(p, images);
+            if (check->ready) {
+                beginBlit();
+                check->initialize(blit);
+                endBlit();
+            } else {
+                std::fprintf(stderr, "shader check: skipped=%s unsupported output\n",
+                             stage->hash.c_str());
+            }
+            return check;
+        }
+        static void comparePack(const ComputePipeline& pipeline, id<MTLComputeCommandEncoder> enc,
+                                const ShaderWork& work, const std::vector<id<MTLTexture>>& images,
+                                const PackCheck& check) {
+            auto count = unsigned(pipeline.translated->buffers.size());
+            if (check.ready) {
+                [enc setComputePipelineState:pipeline.packCandidate];
+                check.bind(enc, count, images, true);
+                launchGroups(enc, pipeline, work);
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                [enc setComputePipelineState:pipeline.state];
+            }
+            check.bind(enc, count, images, false);
+        }
+        uint32_t computeGroups(const ShaderWork& work, const ShaderRef& stage,
+                               const ComputePipeline& pipeline) const {
+            auto& program = *pipeline.translated;
             auto groups = work.records.args ? UINT32_MAX : work.args[0];
             if (!work.records.args && (work.args[3] & 0x20)) {
                 groups = (uint64_t(groups) + pipeline.group.width - 1) / pipeline.group.width;
@@ -13382,19 +13549,95 @@ fragment Result copy_red(float4 position [[position]],
                              unsigned(program.globalWrites), groups, work.args[1], work.args[2],
                              unsigned(bool(work.records.args)));
             }
-            auto heap = prepareHeap(work.bindings, program, false, groups);
+            return groups;
+        }
+        void compareUpscaling(const ShaderWork& work, const ShaderRef& stage,
+                              const shader::MetalProgram& program,
+                              const std::vector<id<MTLTexture>>& images) {
+            using T = TemporalReconstruction;
+            if ((!device.metalFX_ && !device.metalFXTemporal_) || !stage ||
+                stage->digest != T::shaderID) {
+                return;
+            }
+            if (!matchesUpscale(*stage, program, work, images)) {
+                static std::once_flag skipped;
+                std::call_once(skipped, [] {
+                    std::fprintf(stderr, "MetalFX: unmatched inputs, retaining translation\n");
+                });
+                return;
+            }
+            end();
+            if (device.metalFXTemporal_) {
+                auto encoded =
+                    device.metalFXTemporal_->encode(command, images, cameraUpload, order);
+                static std::once_flag temporal, rejected;
+                std::call_once(encoded ? temporal : rejected, [encoded] {
+                    std::fprintf(stderr, "MetalFX: %s\n",
+                                 encoded
+                                     ? "encoded temporal, subject to GPU camera and exposure checks"
+                                     : "no matching temporal upload, retaining translation");
+                });
+                return;
+            }
+            auto ok = device.metalFX_->encode(command, images[T::input], images[T::output], order);
+            static std::once_flag applied, failed;
+            std::call_once(ok ? applied : failed, [ok] {
+                std::fprintf(stderr, "MetalFX: %s\n",
+                             ok ? "encoded HDR spatial reference"
+                                : "unavailable, retaining translation");
+            });
+        }
+        static id<MTLComputePipelineState>
+        computeStateForWork(const ComputePipeline& pipeline, const ShaderWork& work,
+                            const ShaderRef& stage, const std::vector<id<MTLTexture>>& images) {
+            if (!pipeline.reconstruction || !stage) {
+                return pipeline.state;
+            }
+            auto match = matchesUpscale(*stage, *pipeline.translated, work, images);
+            static std::once_flag applied, skipped;
+            std::call_once(match ? applied : skipped, [match] {
+                std::fprintf(stderr, "Leonida: %s\n",
+                             match ? "encoded temporal reconstruction"
+                                   : "unmatched inputs, retaining translation");
+            });
+            return match ? pipeline.reconstruction : pipeline.state;
+        }
+        void encodeWalk(const ShaderWork& work, const ShaderRef& stage,
+                        const ComputePipeline& pipeline) {
+            auto& data = work.pipeline->data();
+            const auto& program = *pipeline.translated;
+            twinTables(work.bindings, program, nullptr);
+            auto images = sampledImages(work.bindings, program, stageRecords);
+            if (device.traceInputs_) {
+                device.traceInputs(*this, work, images, false);
+            }
+            auto groups = computeGroups(work, stage, pipeline);
+            auto heap = prepareHeap(work.bindings, program, nullptr, groups);
             auto batch = computeRecords(work, program, images);
+            auto check = preparePackCheck(pipeline, work, stage, images);
             auto enc = computeEncoder(!images.empty() || !program.heapTextures.empty());
+            traceCompute(stage);
             device.labelWork(enc, *data.program, pipelineLabels);
-            [enc setComputePipelineState:pipeline.state];
+            [enc setComputePipelineState:computeStateForWork(pipeline, work, stage, images)];
             for (size_t i = 0; i < pipeline.samplers.size(); ++i) {
                 [enc setSamplerState:pipeline.samplers[i] atIndex:i];
             }
             samplerHeap(work.bindings, program, [&](id<MTLSamplerState> state, unsigned i) {
                 [enc setSamplerState:state atIndex:i];
             });
-            computeResources(enc, work, program);
-            bindCounts(enc, stage);
+            auto upload = device.metalFXTemporal_ && stage &&
+                                  stage->digest == TemporalReconstruction::shaderID
+                              ? &cameraUpload
+                              : nullptr;
+            if (upload) {
+                upload->gain = {};
+                upload->camera = {};
+            }
+            computeResources(enc, work, program, bool(check), upload);
+            bindCounts(enc, stage, program);
+            if (program.checksLightness) {
+                checkLightness(enc);
+            }
             if (program.atomicLocks) {
                 [enc setBuffer:device.atomicLocks() offset:0 atIndex:21];
             }
@@ -13404,11 +13647,20 @@ fragment Result copy_red(float4 position [[position]],
             for (size_t i = 0; i < images.size(); ++i) {
                 [enc setTexture:images[i] atIndex:i];
             }
+            if (check) {
+                comparePack(pipeline, enc, work, images, *check);
+            }
             debugFill(work);
             DetailSpan dispatch(profile.sink, Activity::dispatch, profile.frame, profile.sequence,
                                 std::max(1u, batch.count));
             launchBatch(enc, pipeline, work, batch);
             dispatch.end();
+            if (check && check->ready) {
+                beginBlit();
+                check->finish(command, blit, profile.frame, stage->hash);
+                endBlit();
+            }
+            compareUpscaling(work, stage, program, images);
             publishTwins(true);
             if (stage && MetalBackend::barrierAfter(stage->hash)) {
                 endCompute();
@@ -13537,6 +13789,12 @@ fragment Result copy_red(float4 position [[position]],
         }
         void reportSubmission() {
             reportGrids();
+            if (writerCandidates) {
+                std::fprintf(stderr,
+                             "Metal grid writer: candidates=%zu redirects=%zu gates=%zu %s\n",
+                             writerCandidates, writerRedirects, gateDispatches,
+                             command.label.UTF8String ?: "-");
+            }
             if (!pipelineLabels.empty()) {
                 std::fprintf(stderr, "Metal pipelines: %s %s\n", command.label.UTF8String ?: "-",
                              pipelineLabels.c_str());
@@ -15433,6 +15691,16 @@ fragment Result copy_red(float4 position [[position]],
         }
         std::fprintf(stderr, "%s\n", note.c_str());
     }
+    std::unique_ptr<MetalFXTemporal> metalFXTemporal_ =
+        std::string_view(std::getenv("MARTINI_RECONSTRUCTION") ?: "") == "metalfx-temporal" &&
+                std::string_view(std::getenv("MARTINI_VERIFY_SHADER_PACK") ?: "") != "1"
+            ? std::make_unique<MetalFXTemporal>()
+            : nullptr;
+    std::unique_ptr<MetalFXUpscaling> metalFX_ =
+        std::string_view(std::getenv("MARTINI_RECONSTRUCTION") ?: "") == "metalfx" &&
+                std::string_view(std::getenv("MARTINI_VERIFY_SHADER_PACK") ?: "") != "1"
+            ? std::make_unique<MetalFXUpscaling>()
+            : nullptr;
     const char* traceInputs_ = std::getenv("MARTINI_TRACE_INPUTS");
     void traceInputs(Encoder& encoder, const ShaderWork& work,
                      const std::vector<id<MTLTexture>>& images, bool fragment) {

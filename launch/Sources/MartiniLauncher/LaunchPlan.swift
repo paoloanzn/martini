@@ -66,7 +66,7 @@ enum Page: String, CaseIterable {
 struct Flag: Identifiable {
     // Presence switches must be removed, not exported with an arbitrary false value.
     enum Kind: Equatable {
-        case off, on, inverted, upload, text(String), choice([String])
+        case off, on, inverted, upload, folder, text(String), choice([String])
     }
     let id: String
     let label: String
@@ -111,7 +111,7 @@ struct FlagGroup: Identifiable {
     }
 
     static let descriptorModes = ["1", "0", "verify"]
-    static let gridModes = ["0", "verify", "1"]
+    static let verificationModes = ["0", "verify", "1"]
     static let all = [
         FlagGroup(.pipelines, "Pipeline preparation", [
             Flag("AOT", "Explicit ahead-of-time preparation"),
@@ -168,7 +168,8 @@ struct FlagGroup: Identifiable {
         FlagGroup(.graphics, "Compute", [
             Flag("CONCURRENT_COMPUTE", "Concurrent compute", .on),
             Flag("COMPUTE_BATCH_GATES", "Compute batch gates", .on),
-            Flag("COMPUTE_GRID_BATCH", "Batch indirect grids", .choice(["default"] + gridModes)),
+            Flag("COMPUTE_GRID_BATCH", "Batch indirect grids", .choice(["default"] + verificationModes)),
+            Flag("COMPUTE_GRID_WRITER", "Reuse indirect grid writer"),
             Flag("COMPUTE_GRID_SPLIT", "Split material grid commands"),
             Flag("EMPTY_DISPATCH", "Skip empty dispatches", .choice(["0", "1", "verify"])),
             Flag("COMPUTE_BUFFER_BARRIERS", "Compute buffer barriers", .on),
@@ -194,11 +195,21 @@ struct FlagGroup: Identifiable {
             Flag("FILMS_EACH_SUBMISSION", "Films each submission"),
             Flag("SCAN_TARGETS", "Scan targets"),
         ]),
+        FlagGroup(.shaders, "Native Metal", [
+            Flag("SHADER_PACK", "Shader pack", .folder),
+            Flag("VERIFY_SHADER_PACK", "Verify pack against translation"),
+            Flag("SHADER_INTERFACES", "Log compute interfaces"),
+            Flag("MATERIAL_HEAP", "Resolve layered material textures", .on),
+            Flag("MATERIAL_LOD", "Material mip bias", .choice(["default", "guest"])),
+            Flag("RECONSTRUCTION", "Reconstruction", .choice(["default", "leonida", "metalfx", "metalfx-temporal"])),
+        ]),
         FlagGroup(.shaders, "Optimization", [
             Flag("REDUCE_PS_GUARDS", "Reduce pixel shader guards", .text("Verified materials")),
             Flag("VERIFY_FRAGMENT", "Verify fragment shaders", .text("Shader IDs")),
             Flag("VERIFY_FRAGMENT_COUNT", "Comparisons per shader", .text("1")),
+            Flag("WAVE_REGIONS", "Optimize wave control flow", .text("Compute shader IDs")),
             Flag("WAVE_VOTES", "Reduce wave vote barriers", .text("Compute shader IDs")),
+            Flag("TILE_LIGHTNESS", "Share upscaler lightness samples", .choice(["default"] + verificationModes)),
             Flag("REDUCE_PC_GUARDS", "Reduce non-pixel shader guards"),
             Flag("SHADER_OPT", "Optimization mask", .text("1024")),
             Flag("SHADER_OPT_B", "Alternate mask", .text("Mask")),
@@ -209,7 +220,7 @@ struct FlagGroup: Identifiable {
             Flag("RT_PROBE", "Probe native ray intersections"),
             Flag("METAL_RT", "Metal ray query selection"),
             Flag("RAY_QUERIES", "Eligible shaders", .text("1 or hash prefixes")),
-            Flag("RAY_COUNT", "Count rays for shaders", .text("Prefixes")),
+            Flag("RAY_COUNT", "Count software BVH node tests", .text("Shader prefixes")),
             Flag("RAY_QUERY_REACH", "Ray query reach", .text("Distance")),
             Flag("METAL_RT_TOP_REFIT", "Top-level refit limit", .text("Limit")),
             Flag("BVH_BUILDER", "BVH builder"),
@@ -310,6 +321,7 @@ struct FlagGroup: Identifiable {
             Flag("PASS_TIMING", "GPU pass timestamps"),
             Flag("SUBMIT_TIMING", "Submission timing"),
             Flag("TRACE_COMMAND_SCHEDULE", "Trace command scheduling"),
+            Flag("TRACE_COMPUTE", "Log compute shader IDs per GPU sample"),
             Flag("CPU_PHASES", "CPU phases"),
             Flag("IMPORT_TIMES", "Import timings"),
         ]),
@@ -699,8 +711,36 @@ struct LaunchPlan {
     }
 
     private mutating func validateGraphicsOptions() {
-        if let mode = scheme.flags["COMPUTE_GRID_BATCH"], !FlagGroup.gridModes.contains(mode) {
+        if scheme.flags["VERIFY_SHADER_PACK"] == "1", scheme.flags["SHADER_PACK", default: ""].isEmpty {
+            issue(.shaders, "Choose a shader pack to verify.")
+        }
+        if let folder = scheme.flags["SHADER_PACK"], !folder.isEmpty,
+           !exists(URL(fileURLWithPath: folder.path).appendingPathComponent("pack.json").path, directory: false) {
+            issue(.shaders, "Choose a shader pack folder containing pack.json.")
+        }
+        if let mode = scheme.flags["MATERIAL_LOD"], !["default", "guest"].contains(mode) {
+            issue(.shaders, "Choose Default or Guest for material mip bias.")
+        }
+        if let mode = scheme.flags["RECONSTRUCTION"], mode != "default" {
+            if !["leonida", "metalfx", "metalfx-temporal"].contains(mode) {
+                issue(.shaders, "Choose a supported reconstruction mode.")
+            } else if scheme.flags["VERIFY_SHADER_PACK"] == "1" {
+                issue(.shaders, "Reset reconstruction to Default before verifying a shader pack.")
+            } else if mode == "leonida" {
+                let folder = scheme.flags["SHADER_PACK", default: ""]
+                if folder.isEmpty || !exists(URL(fileURLWithPath: folder.path).appendingPathComponent("temporal.json").path, directory: false) {
+                    issue(.shaders, "Choose a shader pack with a temporal.json reconstruction manifest.")
+                }
+            }
+        }
+        if let mode = scheme.flags["COMPUTE_GRID_BATCH"], !FlagGroup.verificationModes.contains(mode) {
             issue(.graphics, "Set indirect grid batching to 0, verify or 1.")
+        }
+        if let mode = scheme.flags["TILE_LIGHTNESS"], !FlagGroup.verificationModes.contains(mode) {
+            issue(.shaders, "Set upscaler lightness sharing to 0, verify or 1.")
+        }
+        if let ids = scheme.flags["WAVE_REGIONS"], !ids.isEmpty, !Self.validShaderIDs(ids) {
+            issue(.shaders, "For wave control flow, enter comma-separated 16-digit hexadecimal compute shader IDs.")
         }
         if let ids = scheme.flags["WAVE_VOTES"], !ids.isEmpty, !Self.validShaderIDs(ids) {
             issue(.shaders, "To reduce wave vote barriers, enter comma-separated 16-digit hexadecimal compute shader IDs.")
@@ -748,7 +788,7 @@ struct LaunchPlan {
             let files = scheme.captureFiles
             for (key, value) in scheme.flags where !value.isEmpty && files[key] == nil {
                 if !scheme.needsGuest && (["KEYS", "LIVE_AFTER_KEYS"].contains(key) || FlagGroup.translationKeys.contains(key)) { continue }
-                env["MARTINI_" + key] = value
+                env["MARTINI_" + key] = key == "SHADER_PACK" ? value.path : value
             }
             if !scheme.cache.isEmpty {
                 require(\.cache, "Existing cache folder", folder: true, page: .pipelines)

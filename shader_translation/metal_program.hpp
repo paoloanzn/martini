@@ -132,6 +132,8 @@ struct MetalProgram {
     std::string source;
     // Only the in-memory fragment comparison carries a second implementation.
     std::string referenceSource;
+    // In-memory verification programs never enter the translation cache.
+    bool checksLightness = false;
     unsigned groupsPerDispatch = 1;
     uint16_t comparisonSamplers = 0;
     bool quadSampleMask = false;
@@ -217,6 +219,14 @@ bool earlyDepthEnabled();
 using RasterWidths = std::array<unsigned, 32>;
 MetalProgram computeProgram(const Program& stage, const RegisterValues& values,
                             const RasterWidths* link = nullptr);
+// Optional per-command software BVH instrumentation. Each static instruction
+// gets one row. The last row includes any excess sites. Distances use four
+// buckets per exponent starting at 2^-10, with saturated end buckets.
+struct BvhCounterLayout {
+    static constexpr unsigned programs = 32, sites = 16, words = 128;
+    static constexpr unsigned stride = sites * words, capacity = programs * stride;
+    static constexpr unsigned histogram = 4, firstBucket = (127 - 10) << 2;
+};
 // Shader options are per translation: compiling B must not change A or other workers.
 struct ComputeOptions {
     uint32_t additional = 0;
@@ -224,6 +234,11 @@ struct ComputeOptions {
     bool builder = false;
     bool secondUnchecked = false;
     bool waveVotes = false;
+    bool waveRegions = false;
+    // The pipeline must validate the full shader digest before enabling this
+    // operation. The local matcher checks execution and binding variants.
+    bool tileLightness = false;
+    bool verifyLightness = false;
 };
 MetalProgram computeProgram(const Program& stage, const RegisterValues& values,
                             const RasterWidths* link, ComputeOptions options);

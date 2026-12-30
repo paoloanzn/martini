@@ -89,10 +89,12 @@ struct LaunchPlanTests {
         let flags = Dictionary(uniqueKeysWithValues: FlagGroup.flags.map { ($0.id, $0) })
         let base = try #require(LaunchPlan(s).steps.last)
         #expect(flags["WAVE_VOTES"]?.kind == .text("Compute shader IDs"))
+        #expect(flags["WAVE_REGIONS"]?.kind == .text("Compute shader IDs"))
         #expect(flags["COMPUTE_GRID_BATCH"]?.kind == .choice(["default", "0", "verify", "1"]))
-        let toggles = ["COMPUTE_GRID_SPLIT", "KEEP_HEAP_TABLES", "INFLIGHT_UPLOADS",
-                       "UPLOAD_BIP", "TRACE_COMMAND_SCHEDULE"]
-        for key in ["WAVE_VOTES", "COMPUTE_GRID_BATCH"] + toggles {
+        #expect(flags["TILE_LIGHTNESS"]?.kind == .choice(["default", "0", "verify", "1"]))
+        let toggles = ["COMPUTE_GRID_WRITER", "COMPUTE_GRID_SPLIT", "KEEP_HEAP_TABLES", "INFLIGHT_UPLOADS",
+                       "UPLOAD_BIP", "TRACE_COMMAND_SCHEDULE", "TRACE_COMPUTE", "SHADER_INTERFACES"]
+        for key in ["WAVE_VOTES", "WAVE_REGIONS", "COMPUTE_GRID_BATCH", "TILE_LIGHTNESS"] + toggles {
             #expect(base.environment["MARTINI_" + key] == nil)
         }
         for key in toggles {
@@ -103,8 +105,10 @@ struct LaunchPlanTests {
             #expect(s.flags[key] == "1")
         }
         s.flags["WAVE_VOTES"] = "191ecaed66eea3b1, 65DE113E23FA4FDD"
+        s.flags["WAVE_REGIONS"] = "f0c91b4d2578f5bf, 4FB416369FC50B6E"
         for mode in ["0", "verify", "1"] {
             s.flags["COMPUTE_GRID_BATCH"] = mode
+            s.flags["TILE_LIGHTNESS"] = mode
             let plan = LaunchPlan(s)
             #expect(plan.issues.isEmpty)
             let step = try #require(plan.steps.last)
@@ -120,15 +124,77 @@ struct LaunchPlanTests {
         let command = try #require(standalone.steps.last)
         #expect(command.environment["MARTINI_UPLOAD_BIP"] == "1")
         #expect(command.environment["MARTINI_INFLIGHT_UPLOADS"] == nil)
-        s.flags["COMPUTE_GRID_BATCH"] = "other"
+        s.flags = ["TILE_LIGHTNESS": "bad"]
+        #expect(LaunchPlan(s).issues.map(\.page) == [.shaders])
+        s.flags = ["COMPUTE_GRID_BATCH": "other"]
         #expect(LaunchPlan(s).issues.map(\.page) == [.graphics])
+    }
+
+    @Test func nativeShaderPack() throws {
+        let f = try Fixture()
+        var s = f.scheme
+        #expect(FlagGroup.flags.first { $0.id == "SHADER_PACK" }?.kind == .folder)
+        #expect(LaunchPlan(s).steps.last?.environment["MARTINI_SHADER_PACK"] == nil)
+        s.flags["VERIFY_SHADER_PACK"] = "1"
+        #expect(LaunchPlan(s).issues.map(\.page) == [.shaders])
+        s.flags["SHADER_PACK"] = f.root.path
+        #expect(LaunchPlan(s).issues.map(\.page) == [.shaders])
+        try Data("{}".utf8).write(to: f.root.appendingPathComponent("pack.json"))
+        let plan = LaunchPlan(s)
+        #expect(plan.issues.isEmpty)
+        #expect(plan.steps.last?.environment["MARTINI_SHADER_PACK"] == f.root.path)
+        #expect(plan.steps.last?.environment["MARTINI_VERIFY_SHADER_PACK"] == "1")
+    }
+
+    @Test func materialTextureBindings() throws {
+        let f = try Fixture()
+        var s = f.scheme
+        let flag = try #require(FlagGroup.flags.first { $0.id == "MATERIAL_HEAP" })
+        #expect(flag.isOn(nil))
+        #expect(LaunchPlan(s).steps.last?.environment["MARTINI_MATERIAL_HEAP"] == nil)
+        s.flags[flag.id] = flag.setting(false)
+        #expect(LaunchPlan(s).steps.last?.environment["MARTINI_MATERIAL_HEAP"] == "0")
+        s.flags[flag.id] = flag.setting(true)
+        #expect(s.flags[flag.id] == nil)
+    }
+
+    @Test func materialMipBias() throws {
+        let f = try Fixture()
+        var s = f.scheme
+        #expect(LaunchPlan(s).steps.last?.environment["MARTINI_MATERIAL_LOD"] == nil)
+        s.flags = ["MATERIAL_LOD": "guest"]
+        #expect(LaunchPlan(s).issues.isEmpty)
+        #expect(LaunchPlan(s).steps.last?.environment["MARTINI_MATERIAL_LOD"] == "guest")
+        s.flags = ["MATERIAL_LOD": "-2"]
+        #expect(LaunchPlan(s).issues.map(\.page) == [.shaders])
+    }
+
+    @Test func reconstructionExperiments() throws {
+        let f = try Fixture()
+        var s = f.scheme
+        #expect(LaunchPlan(s).steps.last?.environment["MARTINI_RECONSTRUCTION"] == nil)
+        for mode in ["metalfx", "metalfx-temporal"] {
+            s.flags = ["RECONSTRUCTION": mode]
+            #expect(LaunchPlan(s).issues.isEmpty)
+            #expect(LaunchPlan(s).steps.last?.environment["MARTINI_RECONSTRUCTION"] == mode)
+        }
+        s.flags = ["RECONSTRUCTION": "leonida"]
+        #expect(LaunchPlan(s).issues.map(\.page) == [.shaders])
+        s.flags["SHADER_PACK"] = f.root.path
+        for manifest in ["pack.json", "temporal.json"] {
+            try Data("{}".utf8).write(to: f.root.appendingPathComponent(manifest))
+        }
+        #expect(LaunchPlan(s).issues.isEmpty)
+        #expect(LaunchPlan(s).steps.last?.environment["MARTINI_RECONSTRUCTION"] == "leonida")
+        s.flags["VERIFY_SHADER_PACK"] = "1"
+        #expect(LaunchPlan(s).issues.map(\.page) == [.shaders])
     }
 
     @Test func invalidGraphicsOverrides() throws {
         let f = try Fixture()
         var s = f.scheme
         let id = "1cd9bc634417a981"
-        for key in ["REDUCE_PS_GUARDS", "VERIFY_FRAGMENT", "WAVE_VOTES"] {
+        for key in ["REDUCE_PS_GUARDS", "VERIFY_FRAGMENT", "WAVE_VOTES", "WAVE_REGIONS"] {
             for invalid in ["2", "1cd9", "0x" + id, id + "0", id + ",", "," + id,
                             id + ",," + id, id + ",0", "1cd9bc634417a98g", "１cd9bc634417a981"] {
                 s.flags = [key: invalid]
@@ -136,7 +202,7 @@ struct LaunchPlanTests {
             }
         }
         for invalid in ["0", "1"] {
-            for key in ["VERIFY_FRAGMENT", "WAVE_VOTES"] {
+            for key in ["VERIFY_FRAGMENT", "WAVE_VOTES", "WAVE_REGIONS"] {
                 s.flags = [key: invalid]
                 #expect(LaunchPlan(s).issues.map(\.page) == [.shaders])
             }
@@ -189,6 +255,9 @@ struct LaunchPlanTests {
         #expect(command.environment["MARTINI_FRAME_GRAPH"] == f.root.path + "/capture/graph.jsonl")
         #expect(command.environment["MARTINI_FRAME_GRAPH_FRAMES"] == "384,120")
         #expect(command.environment["MARTINI_FRAME_GRAPH_IMAGES"] == "passes")
+        s.images = "sequence"
+        #expect(LaunchPlan(s).steps.last?.environment["MARTINI_FRAME_GRAPH_IMAGES"] == "sequence")
+        s.images = "passes"
         #expect(command.environment["MARTINI_REDUCE_PS_GUARDS"] == "1")
         #expect(command.environment["MARTINI_EMPTY_DISPATCH"] == "verify")
         s.telemetry = "deep"

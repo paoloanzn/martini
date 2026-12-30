@@ -129,6 +129,36 @@ void testFlatHalfInputs() {
     input.flags = 1;
     check(translate().source.contains("float4 p9 [[user(locn9), flat]];"));
 }
+void testRasterSavedMaskReuse() {
+    // s18:s19 hold saved EXEC on the bypass and two buffer words on the
+    // other path. The shift and AND after the join must see the actual words.
+    uint32_t words[] = {0xf4080504, 0xfa000000, 0xf420060a, 0xfa000000, 0xbe92047e, 0xbf068018,
+                        0xbf850002, 0xf424048a, 0xfa0003a0, 0x8f128512, 0x87138113, 0x7e080213,
+                        0x7e0a0212, 0xf800080f, 0x04050405, 0xbf810000};
+    auto translate = [&](bool mixed) {
+        auto ssa = buildValues({reinterpret_cast<const uint8_t*>(words), sizeof(words)}, true, 48);
+        RootParameter table{3, 0, 1, 0, 8, 0};
+        auto source = metalProgram(Program::ps, ssa, {&table, 1}).source;
+        auto& joins = ssa.bodies.at(2).merges;
+        check(joins.size() == 2 && joins[0].result.reg == 18 && joins[1].result.reg == 19);
+        auto lo = std::to_string(joins[0].result.value);
+        auto hi = std::to_string(joins[1].result.value);
+        if (mixed) {
+            check(source.contains("edge" + lo + "=maskBits"));
+            check(source.contains("edge" + hi + "=0u;"));
+            check(source.contains("(t" + lo + "<<(5u&31u))"));
+            check(source.contains("(t" + hi + "&1u)"));
+        } else {
+            check(source.contains("(maskBits" + lo + "<<(5u&31u))"));
+            check(source.contains("(0u&1u)"));
+        }
+    };
+    translate(true);
+    // Two actual predicates still merge as a lane mask.
+    words[7] = 0xbe9204c1;
+    words[8] = 0xbf800000;
+    translate(false);
+}
 void testExposureInterval() {
     // A two-dword CBV read at 0x3a0. Replace only the high dword with the
     // measured step and leave the stock translation free of the extra root.
@@ -240,6 +270,39 @@ void testDescriptorPaths() {
     check(ix.evaluate(28, read) == 37 * 32);
     check(ix.evaluate(0xfffffffcu, read) == 5 * 32);
 }
+void testBvhCounters(Program p) {
+    using Layout = BvhCounterLayout;
+    // The highest valid base must fit even when several instructions share
+    // the final overflow row. The instruction writes back to its node VGPR.
+    std::vector<uint32_t> words;
+    for (unsigned i = 0; i <= Layout::sites; ++i) {
+        words.insert(words.end(), {0xf1980f01, 0});
+    }
+    words.push_back(0xbf810000);
+    p.code.resize(words.size() * sizeof(uint32_t));
+    std::memcpy(p.code.data(), words.data(), p.code.size());
+    auto values = buildValues(p.code, false, 16);
+    auto emit = [&](unsigned base) {
+        return computeProgram(p, values, nullptr, {.rayCounters = base}).source;
+    };
+    constexpr unsigned base = Layout::capacity - Layout::stride;
+    auto source = emit(base);
+    check(source.contains("bvhCounts [[buffer(22)]]") == builderRuns());
+    if (!builderRuns()) {
+        check(!source.contains("countBvhNode"));
+        return;
+    }
+    auto row = [](unsigned at) { return "countBvhNode(bvhCounts+" + std::to_string(at) + "u,"; };
+    auto start = source.find("bvhIntersect(memoryMap");
+    auto first = source.find(row(base));
+    auto last = row(Layout::capacity - Layout::words);
+    auto tail = source.find(last);
+    check(start < first && first < source.find("v[0]=hit[0]", start));
+    check(tail != std::string::npos && source.find(last, tail + 1) != std::string::npos);
+    check(!source.contains(row(Layout::capacity)));
+    rejects([&] { emit(1); }, "invalid BVH counter offset");
+    rejects([&] { emit(Layout::capacity); }, "invalid BVH counter offset");
+}
 void testRayPath() {
     // One image_bvh_intersect_ray with overlapping input and result registers.
     uint32_t words[] = {0xf1980f01, 0, 0xbf810000};
@@ -253,6 +316,8 @@ void testRayPath() {
     auto result = computeProgram(p, buildValues(p.code, false, 16));
     using RayPath = MetalProgram::RayPath;
     check(result.querySources.empty());
+    check(!result.source.contains("bvhCounts"));
+    testBvhCounters(p);
     check((result.rayPath == RayPath::software) == builderRuns());
     check(result.source.contains("bvhIntersect(memoryMap") == builderRuns());
     if (!builderRuns()) {
@@ -556,6 +621,24 @@ void testSamplingOperands() {
     check(layer.source.contains("/float(tex0.get_width())") &&
           !layer.source.contains("/float(tex0.get_height())") &&
           layer.source.contains("toUnsigned(rint(as_type<float>(v[1])))"));
+    // An immediate sampler supplies -0.5 even when image_sample has no bias operand.
+    auto tiled = [](uint32_t op, uint32_t filter) {
+        uint32_t words[]{0xf40c0404, 0xfa000000, 0xbe980380, 0xbe9903ff, 0x00c00000, 0xbe9a03ff,
+                         filter,     0xbe9b0380, op,         0x00c40400, 0xbf810000};
+        Program p{};
+        p.stage = Program::cs;
+        p.waveSize = 32;
+        p.vectorRegisters = 8;
+        p.threads = {8, 4, 1};
+        p.roots = {{3, 0, 1, 0, 8, 0}};
+        p.code.resize(sizeof(words));
+        std::memcpy(p.code.data(), words, sizeof(words));
+        return computeProgram(p, buildValues(p.code, false, 8)).source;
+    };
+    check(tiled(0xf0800108, 0x18503f80).contains("exp2(-0.50000000f)"));
+    check(tiled(0xf0940108, 0x18503f80).contains("+(-0.50000000f)"));
+    check(!tiled(0xf0800108, 0x18500000).contains("exp2(-0.50000000f)"));
+    check(!tiled(0xf09c0108, 0x18503f80).contains("exp2(-0.50000000f)"));
 }
 void testRawBufferOperations() {
     auto buffer = [](uint32_t operation, uint32_t operand = 0x80020400u) {
@@ -725,6 +808,8 @@ void testLaneLoads() {
     for (auto& sample : {waterfall(wave32, 32), waterfall(wave64, 64)}) {
         check(!sample.globalMemory && sample.heapSamplers && sample.heapTextures.size() == 1);
         check(sample.heapImageWords && sample.source.contains("textureHeap->header.y"));
+        check(sample.source.contains("textureHeap->header.z") &&
+              sample.source.contains("textureHeap->header.x)].z;"));
         check(sample.constants.size() == 2 && sample.source.contains("descriptorAt") &&
               sample.source.contains("==~0u?~0u:"));
     }
@@ -821,6 +906,11 @@ void testDescriptorData() {
     check(image.imageWords && !image.samplerWords && image.images.size() == 1);
     check(image.images[0].metadataOnly);
     check(image.source.contains("imageWords [[buffer(23)]]") && image.source.contains("0x400000u"));
+    // A numeric read of s20 (descriptor word 4) selects the volume
+    // extent from the control table, even without a sampled image.
+    auto depth = translated({0xf40c0404, 0xfa000000, 0x87018314, 0xbf810000}, roots);
+    check(depth.imageWords && depth.images.size() == 1 && depth.images[0].metadataOnly);
+    check(depth.source.contains("s[20]=imageWords[viewCount+0u].z;"));
     auto sampler = translated({0xf4080407, 0xfa000030, 0x87018311, 0xbf810000}, roots);
     check(sampler.samplerWords && sampler.heapSamplers && !sampler.imageWords);
     check(sampler.source.contains("samplerHeap [[buffer(25)]]") &&
@@ -856,7 +946,9 @@ void testRasterImageWordAliases() {
     // Reload it on either side of the sample to vary the discovery order.
     auto pixel = [](bool wordsFirst, uint32_t sample) {
         std::vector<uint32_t> code;
-        auto metadata = [&] { code.insert(code.end(), {0xf40c0404, 0xfa000120, 0x87018315}); };
+        auto metadata = [&] {
+            code.insert(code.end(), {0xf40c0404, 0xfa000120, 0x87018315, 0x87028314});
+        };
         if (wordsFirst) {
             metadata();
         }
@@ -883,8 +975,10 @@ void testRasterImageWordAliases() {
         check(placeholder.origin.slot == 1 && placeholder.origin.offset == 288);
         check(placeholder.metadataOnly && placeholder.origin == texture.origin);
         check(!texture.metadataOnly && texture.dimension == 2);
-        check(volume.source.contains(first ? "tex1.sample(" : "tex0.sample("));
-        check(volume.source.contains(first ? "imageWords[0]" : "imageWords[1]"));
+        auto slot = std::to_string(!first);
+        check(volume.source.contains("tex" + std::to_string(first) + ".sample("));
+        check(volume.source.contains("imageWords[" + slot + "]"));
+        check(volume.source.contains("imageWords[viewCount+" + slot + "u].z"));
     }
 }
 void testDecoder() {
@@ -996,6 +1090,85 @@ void testBlockLoops() {
     check(reordered.contains("if(pc==1u)"));
     check(reordered.contains("if(pc==3u)") != reduceGuards());
 }
+void testLightnessFallback() {
+    // The upscaler dimensions alone cannot identify its tap computation.
+    Program p{};
+    p.stage = Program::cs;
+    p.waveSize = 32;
+    p.vectorRegisters = 8;
+    p.threads = {8, 8, 1};
+    uint32_t words[] = {0x7d8800a0, 0x02020080, 0xbf810000};
+    p.code.resize(sizeof(words));
+    std::memcpy(p.code.data(), words, sizeof(words));
+    auto graph = buildValues(p.code, false, 8);
+    ComputeOptions options;
+    options.tileLightness = true;
+    auto reference = computeProgram(p, graph).source;
+    check(!reference.contains("tapCache"));
+    check(computeProgram(p, graph, nullptr, options).source == reference);
+}
+void testWaveRegions() {
+    // EXEC/VCC decisions remain wave-wide even when both SIMD groups enter
+    // structured code. A loop can exit through either half's comparison.
+    std::vector<uint32_t> words(40, 0xbf820000u);
+    words[1] = 0x7d8800a0u;
+    words[2] = 0xbf860001u;
+    words[4] = 0xbf87fffcu;
+    words.back() = 0xbf810000u;
+    auto translate = [&](bool regions, unsigned count, unsigned lds) {
+        Program p{};
+        p.stage = Program::cs;
+        p.waveSize = 64;
+        p.vectorRegisters = 8;
+        p.threads = {count, 1, 1};
+        p.configuration = lds << 15;
+        p.code.resize(words.size() * 4);
+        std::memcpy(p.code.data(), words.data(), p.code.size());
+        ComputeOptions options;
+        options.waveRegions = regions;
+        return computeProgram(p, buildValues(p.code, true, 8), nullptr, options).source;
+    };
+    auto region = translate(true, 64, 0);
+    check(region.contains("}while(pc==1u);") && !region.contains("switch(pc)"));
+    check(region.contains("s[106]|s[107]") && region.contains("threadgroup_barrier("));
+    check(translate(false, 64, 0).contains("switch(pc)"));
+    // Shared storage and multiple guest waves require the resume scheduler.
+    auto scheduled = translate(true, 128, 1);
+    check(scheduled.contains("switch(pc)") && scheduled == translate(false, 128, 1));
+    words.resize(513, 0xbf820000u);
+    words[39] = 0xbf820000u;
+    words.back() = 0xbf810000u;
+    check(translate(true, 64, 0) == translate(false, 64, 0));
+}
+void testWavePhases() {
+    constexpr uint32_t barrier = 0xbf8a0000, end = 0xbf810000, branch = 0xbf840001;
+    auto translate = [](std::vector<uint32_t> words, bool enabled, unsigned threads = 64) {
+        Program p{};
+        p.stage = Program::cs;
+        p.waveSize = 32;
+        p.vectorRegisters = 8;
+        p.threads = {threads, 1, 1};
+        p.configuration = 1u << 15;
+        p.code.resize(words.size() * 4);
+        std::memcpy(p.code.data(), words.data(), p.code.size());
+        ComputeOptions options;
+        options.waveRegions = enabled;
+        return computeProgram(p, buildValues(p.code, false, 8), nullptr, options).source;
+    };
+    auto split = translate({barrier, end}, true);
+    check(split.contains("phase<2u") && !split.contains("states[wave]"));
+    check(split.find("threadgroup_barrier(") == split.rfind("threadgroup_barrier(") &&
+          split.contains("threadgroup_barrier("));
+    check(!translate({barrier, end}, false).contains("phase<2u"));
+    check(!translate({barrier, end}, true, 63).contains("phase<2u"));
+    // One branch skips the barrier, a backedge revisits it, or a second
+    // barrier is needed. All three must keep the original wave scheduler.
+    for (const auto& words : {std::vector{0xbf068080u, branch, barrier, end},
+                              std::vector{0xbf820000u, barrier, 0xbf068080u, 0xbf84fffdu, end},
+                              std::vector{barrier, barrier, end}}) {
+        check(translate(words, true) == translate(words, false));
+    }
+}
 void testGuardFallback() {
     // Thirty-three nested loops exceed the reduction depth limit. The
     // original guards must survive intact, even with reduction enabled.
@@ -1028,6 +1201,12 @@ void testGuardFallback() {
     auto fallback = computeProgram(p, buildValues(p.code, false, 8)).source;
     check(fallback.contains("uint pc=0;while(true){switch(pc)"));
     check(fallback.contains("case 33u:{"));
+    p.waveSize = 64;
+    p.threads = {64, 1, 1};
+    ComputeOptions options;
+    options.waveRegions = true;
+    auto wide = buildValues(p.code, true, 8);
+    check(computeProgram(p, wide, nullptr, options).source == computeProgram(p, wide).source);
     check(text.contains("}while(pc==1u);\nif(pc==67u)"));
     check(text.contains("if(pc==511u){\nreturn;"));
 }
@@ -1515,6 +1694,7 @@ int main() {
         testImplicitTable();
         testMemoryInputs();
         testRawDescriptor();
+        testRasterSavedMaskReuse();
         testExposureInterval();
         testLoopBindings();
         testNextRecordBindings();
@@ -1527,6 +1707,9 @@ int main() {
         testCompactRegisters();
         testBlockLoops();
         testActiveGroups();
+        testLightnessFallback();
+        testWaveRegions();
+        testWavePhases();
         testGuardFallback();
         testPixelExitLayout();
         testRegisterValues();

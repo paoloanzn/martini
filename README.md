@@ -100,7 +100,16 @@ These switches change shader translation or command scheduling. They are not a r
 | `MARTINI_FRAME_OVERLAP=1` | Allow eligible lists of 16 or more passes to split into smaller command buffers. |
 | `MARTINI_EMPTY_DISPATCH` | Experimental. Use `verify` to check a GPU prediction against the original indirect compute grids, `1` to skip confirmed empty work, or `0` to disable (default). |
 | `MARTINI_COMPUTE_GRID_BATCH` | Use `verify` to compare grouped indirect argument checks with the original GPU filters, or `1` to consume the grouped results. Each payload retains its own pipeline and dispatch. Defaults to `0`. |
+| `MARTINI_COMPUTE_GRID_WRITER=1` | Experimental. Reuse the most recent complete compute writer's registration for a single indirect grid when both views still map the same guest memory. Keep normal argument filtering. |
 | `MARTINI_COMPUTE_GRID_SPLIT=1` | Put the recognized late material dispatch chain in a separate command buffer. A Metal event orders the two pieces. Off by default. |
+| `MARTINI_MATERIAL_HEAP=0` | Disable [layered material discovery](shader_packs/README.md#layered-materials) on recognized pixel shaders for a comparison. The normal texture scan still runs. |
+| `MARTINI_MATERIAL_LOD=guest` | On macOS 26 or later, include the console sampler's negative secondary bias when selecting texture mip levels. Experimental. Does not change the texture budget or geometry LOD. |
+| `MARTINI_RECONSTRUCTION` | Experimental [reconstruction modes](shader_packs/README.md#compare-reconstruction) for the observed 1280 × 720 to 1920 × 1080 pass. Choose `leonida` with the pack or `metalfx` / `metalfx-temporal` for MetalFX comparisons. Unset by default. |
+| `MARTINI_SHADER_PACK` | Path to a trusted [native Metal pack](shader_packs/README.md). Leave unset to use translated kernels. |
+| `MARTINI_VERIFY_SHADER_PACK=1` | Compare selected native kernels with the translation on live inputs. Keep the translated output on screen. |
+| `MARTINI_SHADER_INTERFACES=1` | Print eligible compute interfaces to the console during pipeline creation. |
+| `MARTINI_WAVE_REGIONS` | Comma-separated 16-digit compute shader IDs. Try structured control flow for a single wave64 or a single barrier between waves of 32 lanes. Empty by default. |
+| `MARTINI_TILE_LIGHTNESS` | Share repeated lightness calculations in the temporal upscaler. Use `verify` to check the original output, `1` to use the tile or `0` for the original. Off by default. |
 | `MARTINI_WAVE_VOTES` | Comma-separated 16-digit compute shader IDs. Test fewer wave64 vote exchanges for eligible single-wave kernels. Empty by default. |
 | `MARTINI_PASSES_PER_BUFFER` | Set an explicit pass limit instead of automatic overlap splitting. The 384-pass ceiling still applies. |
 | `MARTINI_BVH_BUILDER=1` | Enable the guest's structure builders and software intersection routines. Run pipeline discovery with this setting before relying on a saved plan. Upload caching and chunk reuse default to on in this mode. |
@@ -110,12 +119,16 @@ These switches change shader translation or command scheduling. They are not a r
 | `MARTINI_CACHE_UPLOADS` | Reuse live Metal buffer registrations for matching upload ranges across commands. On by default. Setting `0` can expose stale reads between aliases. |
 | `MARTINI_INFLIGHT_UPLOADS=1` | After eviction, reuse a still-live Metal buffer for the exact registered range while the guest reservation remains valid. The lookup holds weak references and leaves the 512 MiB cache budget unchanged. Off by default. |
 | `MARTINI_UPLOAD_BIP=1` | Requires `MARTINI_INFLIGHT_UPLOADS=1`. Test bimodal insertion when a scan exceeds the cache. Most new registrations enter at the eviction end. A hit promotes them. |
+| `MARTINI_TRACE_COMPUTE=1` | Log compute shader IDs for each Metal encoder with GPU timestamps in deep telemetry. Off by default. |
 | `MARTINI_TRACE_COMMAND_SCHEDULE=1` | Add a Metal scheduling callback to each submitted command to help investigate timeouts. Disable this when comparing frame times. |
 | `MARTINI_UPLOAD_CHUNKS` | Allow wider registrations for direct upload views. Requires caching and defaults to on with the BVH builder. Turning either setting off with the builder can exceed the Metal working set. |
 | `MARTINI_METAL_RT=1` | Enable experimental Metal ray query selection. Requires `MARTINI_RAY_QUERIES`. |
+| `MARTINI_RAY_COUNT` | Comma-separated compute shader IDs for software BVH instrumentation. Requires `MARTINI_BVH_BUILDER=1`. Leave empty when measuring frame times. |
 | `MARTINI_RAY_QUERIES=1` | Select all eligible shaders for ray queries, or supply comma-separated shader hash prefixes instead of `1`. |
 
 With the builder off (the default), translated BVH intersection instructions return misses without reading geometry. The game dispatch path has no ready Metal acceleration structures. Selecting Metal ray queries alone cannot enable hardware traversal. The frame graph's `compute_walks` field counts compute layouts recorded for a pass, not rays or hits.
+
+With software traversal enabled, `MARTINI_RAY_COUNT=0873f80dd84a3c5c,f22a76fcb967ee59` reports completed GPU work per command and shader site. Sum rows with the same frame and shader for totals. `BVH nodes` reports node visits, nonempty box tests, triangle tests and provisional intersections. The approximate distance histogram is in ray parameter units. A ray may visit many nodes, and the shader can still discard a candidate. A missing row does not establish that the scene contains no rays.
 
 To find additional internal switches, including diagnostics and test controls, run: `git grep -hoE 'MARTINI_[A-Z0-9_]+' -- '*.cpp' '*.h' '*.hpp' '*.mm' | sort -u`.
 
@@ -146,7 +159,21 @@ For **Dispatch checks**, select **Scheduling → Compute → Skip empty dispatch
 
 The check looks for runs of at least 128 uncounted, single-record indirect compute dispatches after a barrier or memory write. It stops at the first potentially live dispatch because that shader could rewrite the remaining arguments. Unavailable or expired mappings and late results fall back to normal encoding. Pipeline discovery, per-pass GPU timestamps and detailed resource tracing can disable the check. Keep **Cache uploads** enabled for host-backed arguments. Use light telemetry without graph capture for timing. The extra command boundaries can cost more than the work saved.
 
-`MARTINI_FRAME_GRAPH_FRAMES` takes `FIRST[,COUNT]` (up to 120 frames). For a scripted drive, use `route,5` to record five frames starting with the next frame after the first timed input. This avoids guessing how many frames loading will take. Use `frames` for final images only or omit `MARTINI_FRAME_GRAPH_IMAGES` to skip readbacks. For timing runs, omit all three graph flags and use `--telemetry light --jsonl PATH`.
+`MARTINI_FRAME_GRAPH_FRAMES` takes `FIRST[,COUNT]` (up to 120 frames). For a scripted drive, use `route,5` to record five frames starting with the next frame after the first timed input. This avoids guessing how many frames loading will take. Use `sequence` for just the presentation passes and their final images, `frames` for the full graph with final images, or omit `MARTINI_FRAME_GRAPH_IMAGES` to skip readbacks. For timing runs, omit all three graph flags and use `--telemetry light --jsonl PATH`.
+
+### Native shader packs
+
+Choose **Shaders → Native Metal → Shader pack** in Martini Launcher, or set `MARTINI_SHADER_PACK="$PWD/shader_packs/leonida"` when running the game from this folder. [Leonida](shader_packs/README.md) is opt-in. It replaces selected compute kernels while retaining the original bindings and dispatch order. Use the [inspection tool](shader_packs/inspect.py) to match observed interfaces to a pack and analyze costs across captures.
+
+### Measuring compute shaders
+
+Use deep telemetry with `MARTINI_TRACE_COMPUTE=1` to identify expensive kernels on devices with stage timestamps. Match each `compute stage` line to a `gpu_compute` interval by frame, command and sample number (the interval’s `amount`). Several dispatches can share a sample. Count its duration once and keep the whole group together. Disable tracing and use light telemetry to compare displayed frame intervals over the same route.
+
+`MARTINI_WAVE_REGIONS=f0c91b4d2578f5bf,a64f464c720ebaed,4fb416369fc50b6e` selects three kernels for a control flow experiment. It targets compute kernels with one wave64 and 32–511 basic blocks. Both SIMD groups still follow the same scalar branches. If the generated control flow cannot represent every original edge, translation keeps the program counter loop. A valid graph does not establish image parity. Check the same scene and watch the Metal completion log before expanding a selection.
+
+`MARTINI_WAVE_REGIONS=d9978c76c746d809` tests a separate path for multiple waves of 32 lanes. The translator checks that all paths to an exit cross the same barrier exactly once. Shared memory writes must precede that barrier and reads must follow it. Eligible SIMD groups execute independently within each phase, using shuffles for first-lane reads. The existing scheduler handles unsupported control flow, partial waves, atomics and other shared memory patterns. This experiment is off by default.
+
+`MARTINI_TILE_LIGHTNESS=verify` keeps the original upscaler result and compares the bit patterns of all nine lightness samples per output pixel. Look for `lightness check` lines with `completed=1`, positive `taps` and `differences=0`. A full 1920 × 1080 dispatch checks 18,662,400 values. `fallback` counts samples whose source coordinates exceeded the shared tile. No log means no comparison. Use `1` in a separate run to measure the shared calculation. It preserves jitter and edge coordinates and requires the exact shader digest, resource layout and full threadgroups.
 
 ### Comparing pixel shaders
 

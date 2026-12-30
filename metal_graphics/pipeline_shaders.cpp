@@ -435,7 +435,7 @@ struct RayPrograms {
             return {};
         }
         auto index = unsigned(it - counted.begin()) + (alternating && software ? own : 0);
-        return index * RayCount::walks * RayCount::words;
+        return index * RayCount::stride;
     }
 };
 const RayPrograms& rayPrograms() {
@@ -795,21 +795,23 @@ RayCount RayCount::of(std::span<const uint32_t> data) {
         throw shader::Error("invalid ray counter size");
     }
     RayCount count;
-    count.rays = data[0];
-    auto edge = [](unsigned k) {
-        return double(std::bit_cast<float>((((127u - 10u) << 2) + k) << 21));
+    count.visits = data[0];
+    count.triangles = data[1];
+    count.boxes = data[2];
+    count.nonempty = data[3];
+    auto edge = [](unsigned k) { return double(std::bit_cast<float>((firstBucket + k) << 21)); };
+    auto distance = [&](unsigned i) {
+        return (edge(i - histogram) + edge(i - histogram + 1)) * 0.5;
     };
-    auto distance = [&](unsigned i) { return (edge(i - 2) + edge(i - 1)) * 0.5; };
-    for (unsigned i = 2; i < words; ++i) {
-        count.hits += data[i];
+    for (unsigned i = histogram; i < words; ++i) {
+        count.candidates += data[i];
         count.mean += distance(i) * data[i];
     }
-    count.mean /= std::max<uint64_t>(1, count.hits);
-    count.share = double(count.hits) / std::max(1u, count.rays);
+    count.mean /= std::max<uint64_t>(1, count.candidates);
     constexpr unsigned percentile[] = {10, 50, 90};
-    for (unsigned j = 0; j < count.at.size() && count.hits; ++j) {
-        auto left = (count.hits * percentile[j] + 99) / 100;
-        for (unsigned i = 2; i < words; ++i) {
+    for (unsigned j = 0; j < count.at.size() && count.candidates; ++j) {
+        auto left = (count.candidates * percentile[j] + 99) / 100;
+        for (unsigned i = histogram; i < words; ++i) {
             if (left <= data[i]) {
                 count.at[j] = distance(i);
                 break;
@@ -819,54 +821,27 @@ RayCount RayCount::of(std::span<const uint32_t> data) {
     }
     return count;
 }
-void noteRayCounts(std::span<const uint32_t> data) {
+void noteRayCounts(std::span<const uint32_t> data, uint64_t frame) {
     const auto& programs = rayPrograms();
-    if (programs.counted.empty()) {
-        return;
-    }
-    using Clock = std::chrono::steady_clock;
-    static std::mutex lock;
-    std::unique_lock guard(lock, std::try_to_lock);
-    if (!guard) {
-        return;
-    }
-    static auto last = Clock::now();
-    auto now = Clock::now();
-    if (now - last < std::chrono::seconds(5)) {
-        return;
-    }
-    auto n = (programs.counted.size() + (programs.alternating ? RayPrograms::own : 0)) *
-             RayCount::walks * RayCount::words;
-    if (data.size() < n) {
-        return;
-    }
-    last = now;
-    static std::vector<uint32_t> before(n);
-    const volatile uint32_t* gpu = data.data();
-    for (size_t offset = 0; offset < n; offset += RayCount::words) {
-        std::array<uint32_t, RayCount::words> delta;
-        for (unsigned i = 0; i < RayCount::words; ++i) {
-            uint32_t value = gpu[offset + i];
-            delta[i] = value - std::exchange(before[offset + i], value);
-        }
-        if (!delta[0]) {
+    for (size_t offset = 0; offset + RayCount::words <= data.size(); offset += RayCount::words) {
+        if (!data[offset]) {
             continue;
         }
-        auto walk = offset / RayCount::words, place = walk / RayCount::walks;
-        bool own = programs.alternating && place >= RayPrograms::own;
-        if (own) {
+        auto site = (offset % RayCount::stride) / RayCount::words;
+        auto place = offset / RayCount::stride;
+        if (programs.alternating && place >= RayPrograms::own) {
             place -= RayPrograms::own;
         }
         if (place >= programs.counted.size()) {
             continue;
         }
-        auto c = RayCount::of(delta);
+        auto c = RayCount::of(data.subspan(offset, RayCount::words));
         std::fprintf(stderr,
-                     "ray count %s walk=%zu own=%d rays=%u hits=%llu share=%g mean=%g p10=%g "
-                     "p50=%g p90=%g\n",
-                     programs.counted[place].c_str(), walk % RayCount::walks, int(own), c.rays,
-                     static_cast<unsigned long long>(c.hits), c.share, c.mean, c.at[0], c.at[1],
-                     c.at[2]);
+                     "BVH nodes: frame=%llu shader=%s site=%zu%s visits=%u boxes=%u nonempty=%u "
+                     "triangles=%u candidates=%llu approx_t_mean=%g p10=%g p50=%g p90=%g\n",
+                     frame, programs.counted[place].c_str(), site,
+                     site == RayCount::sites - 1 ? "+" : "", c.visits, c.boxes, c.nonempty,
+                     c.triangles, c.candidates, c.mean, c.at[0], c.at[1], c.at[2]);
     }
 }
 namespace {
@@ -1299,16 +1274,39 @@ FragmentMode fragmentMode(const PipelineShader& stage) {
     return std::ranges::contains(reduced, stage.hash) ? FragmentMode::reduced
                                                       : FragmentMode::configured;
 }
+// This primitive uses a particular upscaler's exposure and lightness equations.
+// A new title revision needs a fresh proof, even if its register layout matches.
+enum class LightnessMode { off, verify, tiled };
+LightnessMode lightnessMode(const PipelineShader& stage) {
+    static const auto setting = option("MARTINI_TILE_LIGHTNESS");
+    constexpr ShaderDigest upscaler{0x22, 0xf4, 0x97, 0x12, 0x93, 0xb8, 0xfd, 0xcc,
+                                    0x8a, 0xa4, 0xa0, 0x9b, 0xc7, 0x6f, 0xc6, 0x1b,
+                                    0x86, 0x02, 0x1b, 0x9c, 0x10, 0x47, 0x22, 0x45,
+                                    0x1e, 0x26, 0xdb, 0xca, 0xc7, 0xce, 0x1d, 0x7d};
+    if (stage.stage != ShaderStage::compute || stage.digest != upscaler) {
+        return LightnessMode::off;
+    }
+    if (setting == "verify") {
+        return LightnessMode::verify;
+    }
+    return setting == "1" ? LightnessMode::tiled : LightnessMode::off;
+}
 bool waveVotes(const PipelineShader& stage) {
     static const auto selected = optionList(option("MARTINI_WAVE_VOTES"));
+    return stage.stage == ShaderStage::compute && std::ranges::contains(selected, stage.hash);
+}
+bool waveRegions(const PipelineShader& stage) {
+    static const auto selected = optionList(option("MARTINI_WAVE_REGIONS"));
     return stage.stage == ShaderStage::compute && std::ranges::contains(selected, stage.hash);
 }
 fs::path cacheFile(const RetainedShaders& files, const PipelineShader& stage, std::string_view form,
                    const PipelineShader* pixel = nullptr) {
     auto mode = fragmentMode(pixel ? *pixel : stage);
+    auto lightness = lightnessMode(stage);
     // Reference sources are deliberately transient. A normal cache record
     // contains only one program and cannot satisfy a comparison.
-    if (files.directory.empty() || mode == FragmentMode::verify) {
+    if (files.directory.empty() || mode == FragmentMode::verify ||
+        lightness == LightnessMode::verify) {
         return {};
     }
     auto settings = std::format(
@@ -1318,11 +1316,20 @@ fs::path cacheFile(const RetainedShaders& files, const PipelineShader& stage, st
     std::format_to(std::back_inserter(settings), ":{}:{}:{}",
                    stage.rayCounterBase().value_or(UINT32_MAX), option("MARTINI_SHADER_OPT"),
                    option("MARTINI_SHADER_OPT_B"));
+    if (stage.rayCounterBase()) {
+        settings += ":bvh-node-counters-1";
+    }
     if (mode == FragmentMode::reduced) {
         settings += ":reduced-ps";
     }
+    if (lightness == LightnessMode::tiled) {
+        settings += ":tile-lightness";
+    }
     if (waveVotes(stage)) {
         settings += ":wave-votes";
+    }
+    if (waveRegions(stage)) {
+        settings += ":wave-regions";
     }
     if (frameSecondsAt(pixel ? *pixel : stage)) {
         settings += ":frame-seconds";
@@ -1430,11 +1437,19 @@ std::vector<uint8_t> bindingRecord(const shader::MetalProgram& program) {
     return data;
 }
 shader::MetalProgram emitStage(const PipelineShader& owner, shader::RasterWidths* link = nullptr,
-                               shader::ComputeOptions options = {}) {
+                               shader::ComputeOptions options = {}, bool threadCounts = false) {
     const auto& stage = owner.program();
     auto values = shader::buildValues(stage.code, stage.waveSize == 64, stage.vectorRegisters);
     if (stage.stage == shader::Program::cs || stage.stage == shader::Program::ms) {
+        // threadForm can mask lanes at the dispatch edge. The cooperative
+        // tile requires every producer lane to have read the exposure.
+        if (!threadCounts) {
+            auto lightness = lightnessMode(owner);
+            options.tileLightness = lightness != LightnessMode::off;
+            options.verifyLightness = lightness == LightnessMode::verify;
+        }
         options.waveVotes = waveVotes(owner);
+        options.waveRegions = waveRegions(owner);
         return shader::computeProgram(stage, values, link, options);
     }
     if (stage.stage != shader::Program::vs && stage.stage != shader::Program::ps) {
@@ -1469,6 +1484,42 @@ shader::MetalProgram emitStage(const PipelineShader& owner, shader::RasterWidths
     return original;
 }
 } // namespace
+std::optional<MaterialTextures> MaterialTextures::match(const ShaderDigest& digest) {
+    // Match the complete shader, including its root signature. Buffer
+    // positions and material fields are specific to these pixel programs.
+    struct Profile {
+        ShaderDigest key;
+        MaterialTextures slots;
+    };
+    static constexpr Profile profiles[] = {
+        {{0x94, 0xd2, 0x81, 0x15, 0x1c, 0xa5, 0x8b, 0x4f, 0xfc, 0xcf, 0x2c,
+          0xec, 0x90, 0xb3, 0xbe, 0x4f, 0xa9, 0x5e, 0x6b, 0xa8, 0x98, 0xf4,
+          0x81, 0x18, 0xf3, 0xda, 0x34, 0xbe, 0x8d, 0x4a, 0xb4, 0xe5},
+         {0, 4}},
+        {{0x81, 0x8a, 0x9a, 0x0e, 0xc6, 0xa5, 0x3a, 0xbb, 0xb3, 0xc7, 0xa0,
+          0x25, 0x6b, 0x7c, 0xc3, 0xfa, 0xcd, 0x36, 0x61, 0x84, 0x5e, 0x18,
+          0x62, 0x55, 0x77, 0x43, 0x59, 0x85, 0xa4, 0x93, 0x6f, 0xcb},
+         {0, 4}},
+    };
+    for (const auto& profile : profiles) {
+        if (profile.key == digest) {
+            return profile.slots;
+        }
+    }
+    return {};
+}
+ShaderDigest computeInterfaceKey(const shader::MetalProgram& program) {
+    // The argument record describes host-side bindings. Include the MSL signature
+    // as well, so changes to names, access qualifiers or Metal slots require review.
+    auto data = bindingRecord(program);
+    auto start = program.source.find("kernel void guest_compute(");
+    auto end = program.source.find('{', start);
+    if (end == std::string::npos) {
+        throw shader::Error("missing compute entry");
+    }
+    data.insert(data.end(), program.source.data() + start, program.source.data() + end);
+    return shaderDigest(data);
+}
 bool PipelineShader::reducedPixelFlow() const {
     auto mode = fragmentMode(*this);
     return mode == FragmentMode::reduced ||
@@ -1746,7 +1797,7 @@ void threadForm(shader::MetalProgram& result, const shader::Program& stage) {
 LinkedShaders makeForm(const PipelineShader& owner, const ShaderForm& form) {
     auto& program = owner.program();
     auto result = std::make_shared<shader::MetalProgram>(
-        emitStage(owner, nullptr, {0, owner.rayCounterBase(), owner.builder}));
+        emitStage(owner, nullptr, {0, owner.rayCounterBase(), owner.builder}, form.threadCounts));
     if (form.integer) {
         integerTargets(*result, form.integer);
     }
@@ -1851,7 +1902,8 @@ MetalShader PipelineShader::nativeSecond(const MetalShader& first, bool threadCo
         own ? std::format("own:{}", threadCounts) : std::format("second:{}:{}", bits, threadCounts);
     loadTranslation(slot, cacheFile(files_, *this, form), [&] {
         auto translated = std::make_shared<shader::MetalProgram>(emitStage(
-            *this, nullptr, {additional, rayCounterBase(), builder, !own && (bits & 0x80000000u)}));
+            *this, nullptr, {additional, rayCounterBase(), builder, !own && (bits & 0x80000000u)},
+            threadCounts));
         if (threadCounts) {
             threadForm(*translated, program());
         }

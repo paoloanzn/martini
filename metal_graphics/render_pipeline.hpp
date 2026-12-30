@@ -54,11 +54,24 @@ struct ComputePipeline {
     std::vector<id<MTLSamplerState>> samplers;
     MTLSize group{};
     std::shared_ptr<ComputePipeline> second;
+    id<MTLComputePipelineState> packCandidate = nil;
+    id<MTLComputePipelineState> reconstruction = nil;
+    struct PackSamples {
+        std::mutex lock;
+        unsigned attempts = 0;
+        uint64_t lastFrame = 0;
+        std::vector<std::array<uint32_t, 3>> shapes;
+        bool select(uint64_t frame, std::array<uint32_t, 3> shape);
+    };
+    std::unique_ptr<PackSamples> samples;
     ComputePipeline(id<MTLDevice> device, const Pipeline& pipeline, Events* events, uint64_t frame,
                     const PipelineArchive* archive = nullptr, bool threadCounts = false);
 
   private:
     ComputePipeline() = default;
+    bool preparePack(id<MTLDevice> device, const Pipeline& pipeline, Events* events, uint64_t frame,
+                     const PipelineArchive* archive, const MetalShader& first,
+                     const PipelineShader& stage);
     void compile(id<MTLDevice> device, const Pipeline& pipeline, Events* events, uint64_t frame,
                  const PipelineArchive* archive, const MetalShader& program);
 };
@@ -80,6 +93,7 @@ class RenderPipeline {
     std::array<std::shared_ptr<const RasterStage>, 2> stages_;
     std::vector<std::shared_ptr<const RasterStage>> meshPasses_;
     ShaderRef vertex_, pixel_;
+    std::optional<MaterialTextures> materials_;
     MetalShader linkedPixel_;
     void compileRaster(States& states, id<MTLDevice> device, MTLRenderPipelineDescriptor* d,
                        const RasterStage* pixel, const PipelineArchive* archive) const;
@@ -91,6 +105,9 @@ class RenderPipeline {
     bool guessed_ = false;
 
   public:
+    const auto& materials() const {
+        return materials_;
+    }
     unsigned meshThreads() const;
     const shader::MetalProgram& stage(bool fragment) const;
     RenderPipeline(id<MTLDevice> device, const Pipeline& pipeline, Events* events, uint64_t frame);

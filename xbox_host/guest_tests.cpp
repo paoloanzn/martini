@@ -1221,6 +1221,83 @@ void testFrameClock(GuestObject root) {
               stats[0] == 0x10000 && stats[2] == token && stats[3] && stats[7] == 0x1000,
           "event statistics bounded output");
 }
+void testMaterialTextures() {
+    using Layout = xbox::MaterialTextures;
+    constexpr uint64_t start = 0x100000000ull;
+    constexpr auto size = Layout::bankSize;
+    check(Layout::address(start, size, 15360) == start + 15360 + 1936 &&
+              Layout::address(start, size, size - 3840) == start + size - 3840 + 1936,
+          "resolve a material record from the parameter byte offset");
+    check(!Layout::address(start, size, size) && !Layout::address(start, size, 1) &&
+              !Layout::address(start, size - 1, 0) && !Layout::address(0, size, 0) &&
+              !Layout::address(UINT64_MAX - size + 1, size, 0),
+          "ignore an invalid material bank or offset");
+    Layout::Entries entries{};
+    entries.fill(34);
+    entries[0] = 0xf8000000u | 35822;
+    entries[1] = 35783;
+    entries[2] = entries[3] = 999;
+    entries.back() = 35951;
+    std::vector<uint32_t> slots;
+    Layout::visit(entries, [&](uint32_t slot) { slots.push_back(slot); });
+    check(slots.size() == 48 && slots[0] == 35822 && slots[1] == 35783 && slots.back() == 35951 &&
+              std::ranges::count(slots, 34u) == 45,
+          "select only texture channels from all eight layers");
+    xbox::ShaderDigest key{0x94, 0xd2, 0x81, 0x15, 0x1c, 0xa5, 0x8b, 0x4f, 0xfc, 0xcf, 0x2c,
+                           0xec, 0x90, 0xb3, 0xbe, 0x4f, 0xa9, 0x5e, 0x6b, 0xa8, 0x98, 0xf4,
+                           0x81, 0x18, 0xf3, 0xda, 0x34, 0xbe, 0x8d, 0x4a, 0xb4, 0xe5};
+    auto match = Layout::match(key);
+    check(match && match->bank == 0 && match->parameters == 4, "known material texture layout");
+    shader::MetalProgram program{};
+    program.buffers.resize(5);
+    program.buffers[0] = {false, 640, 0};
+    program.buffers[4] = {false, 224, 1};
+    check(match->matchesBuffers(program), "verify material buffer roots");
+    program.writableBuffers = 1u << 4;
+    check(!match->matchesBuffers(program), "reject writable material offsets");
+    program.writableBuffers = 0;
+    program.buffers[4].offset += 32;
+    check(!match->matchesBuffers(program), "reject different material roots");
+    key.back() ^= 1;
+    check(!Layout::match(key), "reject a matching prefix with a different digest");
+    xbox::ShaderDigest hat{0x81, 0x8a, 0x9a, 0x0e, 0xc6, 0xa5, 0x3a, 0xbb, 0xb3, 0xc7, 0xa0,
+                           0x25, 0x6b, 0x7c, 0xc3, 0xfa, 0xcd, 0x36, 0x61, 0x84, 0x5e, 0x18,
+                           0x62, 0x55, 0x77, 0x43, 0x59, 0x85, 0xa4, 0x93, 0x6f, 0xcb};
+    match = Layout::match(hat);
+    check(match && match->bank == 0 && match->parameters == 4, "hat material texture layout");
+    hat.back() ^= 1;
+    check(!Layout::match(hat), "reject an unknown hat shader variant");
+}
+void testMaterialLodBias() {
+    std::array<uint32_t, 27> words{};
+    words[1] = words[2] = 3;
+    words[3] = 2;
+    words[10] = std::bit_cast<uint32_t>(12.f);
+    words[12] = 0xbfc00000; // Captured material sampler, secondary bias -1.5.
+    words[13] = 4;
+    words[16] = 1;
+    auto captured = words;
+    auto bias = [&] { return xbox::samplerLodBias(words.data(), true, false, true); };
+    check(bias() == -1.5f && words == captured, "use the material bias without changing metadata");
+    check(xbox::samplerLodBias(words.data(), true, false, false) == 0.f &&
+              xbox::samplerLodBias(words.data(), true, true, true) == 0.f,
+          "default and comparison samplers retain primary bias");
+    words[4] = std::bit_cast<uint32_t>(0.5f);
+    check(xbox::samplerLodBias(words.data(), false, false, true) == 0.5f,
+          "standard sampler word 12 is not a bias");
+    words[11] = std::bit_cast<uint32_t>(0.25f);
+    check(bias() == -1.25f, "combine material and primary bias once");
+    words[11] = std::bit_cast<uint32_t>(-15.f);
+    check(bias() == -16.f, "combined bias respects Metal limits");
+    constexpr std::pair<unsigned, unsigned> invalid[] = {
+        {5, 1},           {3, 0},  {3, 3},           {1, 4},          {10, 0},
+        {11, 0x7fc00000}, {12, 0}, {12, 0x7fc00000}, {12, 0x3f800000}};
+    for (auto [slot, value] : invalid) {
+        words = captured;
+        words[slot] = value;
+        check(bias() == 0.f, "ineligible material sampler preserves primary bias");
+    }
+}
 void testDescriptorHandoff() {
     using Views = xbox::DescriptorViews;
     Views::Handoff pending;
@@ -4748,6 +4825,8 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--metal-queue") {
             testFirstBindBudget();
+            testMaterialTextures();
+            testMaterialLodBias();
             testDescriptorHandoff();
             testMetalQueue(false);
             testMetalQueue(true);
@@ -4781,6 +4860,8 @@ int main(int argc, char** argv) {
         testUnwind();
         testHandlers();
         testExit();
+        testMaterialTextures();
+        testMaterialLodBias();
         testDescriptorHandoff();
         testBufferDecodes();
         testBufferRetirement();

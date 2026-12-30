@@ -1404,6 +1404,11 @@ unsigned staticSampler(MetalProgram& result, const std::unordered_map<Value, uin
     result.samplers.push_back(words);
     return result.samplers.size() - 1;
 }
+// Dynamic samplers carry their bias in the Metal descriptor.
+float samplerBias(const MetalProgram& result, unsigned slot) {
+    return slot < result.samplers.size() ? StaticSampler::fromWords(result.samplers[slot]).bias
+                                         : 0.f;
+}
 string samplerArguments(const MetalProgram& result, bool annotated = true, bool namesOnly = false) {
     string signature;
     auto append = [&](size_t i) {
@@ -3998,24 +4003,27 @@ uint2 volumeBounds(uint word,uint depth){
         images.push_back(image);
         return images.size() - 1;
     }
-    static string metadataExpr(const string& record, unsigned word) {
-        if (word == 5) {
-            return format("(0x400000u|(({0}.w>>20u)&1u)|(((({0}.w>>16u)-({0}.w>>12u))&15u)<<4u))",
-                          record);
-        }
-        if (word == 3) {
-            return format("({}.w&~0x100000u)", record);
-        }
-        if (word >= 4) {
-            return "0u";
-        }
-        return format("{}[{}]", record, word);
-    }
     // Metadata and controls are separate uint4 arrays for both direct and
     // indexed views. A dynamic slot outside the heap resolves to the same
     // null record as its GPU resource ID.
     struct ImageInfo {
         string words, control;
+        string metadata(unsigned word) const {
+            if (word == 4) {
+                return control + ".z";
+            }
+            if (word == 5) {
+                return format(
+                    "(0x400000u|(({0}.w>>20u)&1u)|(((({0}.w>>16u)-({0}.w>>12u))&15u)<<4u))", words);
+            }
+            if (word == 3) {
+                return format("({}.w&~0x100000u)", words);
+            }
+            if (word >= 4) {
+                return "0u";
+            }
+            return format("{}[{}]", words, word);
+        }
         string level(const string& lod) const {
             if (control.empty()) {
                 return lod;
@@ -4694,6 +4702,15 @@ struct Emitter : DescriptorIndices {
         counters[phi.result.value] = {x, limits.at(x)};
         indices[phi.result.value] = {129 + phi.result.value};
     }
+    std::unordered_set<Value> scalarLoads;
+    void recordScalarLoads(const Operation& op) {
+        if (std::holds_alternative<ScalarLoad>(op.fields) &&
+            op.machine.name().starts_with("s_buffer_load_dword")) {
+            for (auto out : op.writes) {
+                scalarLoads.insert(out.value);
+            }
+        }
+    }
     void loopCounters() {
         for (auto& block : values.bodies) {
             for (auto& phi : block.merges) {
@@ -4703,6 +4720,7 @@ struct Emitter : DescriptorIndices {
         for (auto& block : values.bodies) {
             for (auto& op : block.operations) {
                 inspectCounter(op);
+                recordScalarLoads(op);
             }
         }
         for (auto& block : values.bodies) {
@@ -4739,6 +4757,15 @@ struct Emitter : DescriptorIndices {
         // Read all sources first: two loop-carried values may exchange registers.
         for (auto& phi : values.bodies.at(to).merges) {
             auto v = phi.arguments.at(index);
+            // A scalar register may contain a saved predicate on the bypass
+            // path and a buffer word on another. Keep the join numeric, and
+            // materialize the predicate bits only on the edge that owns them.
+            if (phi.result.reg < 106 && laneMask(v) &&
+                std::ranges::any_of(
+                    phi.arguments, [&](auto id) { return scalarLoads.contains(id); })) {
+                lines += format("uint edge{}={};\n", phi.result.value, maskNumber(v));
+                continue;
+            }
             lines +=
                 format("uint edge{}={};\n", phi.result.value, descriptorEdge(phi.result.value, v));
             if (laneMask(v)) {
@@ -6104,8 +6131,7 @@ struct Emitter : DescriptorIndices {
         if (!wordReads.contains(id)) {
             return;
         }
-        if (word >= 4 && word != 5) {
-            // descriptor.rs::image_words reserves words 4, 6 and 7.
+        if (word >= 6) {
             define(id, "0u");
             numericWords.insert(id);
             return;
@@ -6114,7 +6140,7 @@ struct Emitter : DescriptorIndices {
         ImageBinding binding{
             {false, base, d.slot, d.direct, false, d.heap, d.index}, 1, false, true};
         auto ix = textureOffsets.find(d.index.user);
-        string expr;
+        ImageInfo info;
         if (d.heap && ix != textureOffsets.end()) {
             binding.origin.index = {};
             if (!std::ranges::contains(result.heapTextures, binding)) {
@@ -6122,13 +6148,13 @@ struct Emitter : DescriptorIndices {
             }
             auto at = format("(({}+{}u)>>5u)", ix->second, base);
             result.heapImageWords = true;
-            expr = heapWords("textureHeap", at);
+            info = viewInfo(result, 0, at);
         } else {
             result.imageWords = true;
             binding.metadataOnly = true;
-            expr = format("imageWords[{}]", bindImage(result.images, binding, 128));
+            info = viewInfo(result, bindImage(result.images, binding, 128));
         }
-        define(id, metadataExpr(expr, word));
+        define(id, info.metadata(word));
         numericWords.insert(id);
     }
     std::unordered_set<Value> numericWords;
@@ -6339,7 +6365,7 @@ struct Emitter : DescriptorIndices {
         } else {
             auto slot = imageSampler(op, f, result, literals, lines);
             smp = format("smp{}", slot);
-            bias = samplerBias(slot);
+            bias = samplerBias(result, slot);
         }
         if (comparisonSample(n)) {
             return compareDepth(op, f, tex, smp, kind, [&](Operand src) { return read(op, src); });
@@ -6350,10 +6376,6 @@ struct Emitter : DescriptorIndices {
         }
         return format("{}.sample({},{}{})", tex, smp, sampleCoords(op, f, kind, tex),
                       sampleLevel(op, f, kind, bias, tex, loopView(d)) + sampleOffset(op, f));
-    }
-    float samplerBias(unsigned slot) const {
-        return slot < result.samplers.size() ? StaticSampler::fromWords(result.samplers[slot]).bias
-                                             : 0.f;
     }
     string sampleLevel(const Operation& op, const ImageAccess& f, unsigned kind, float bias,
                        const string& tex, const ImageInfo& info) const {
@@ -6390,7 +6412,8 @@ struct Emitter : DescriptorIndices {
                           tex, slot, coords);
         }
         auto info = explicitLevel(n) ? viewInfo(result, tex) : ImageInfo{};
-        auto modifier = sampleLevel(op, f, kind, samplerBias(slot), format("tex{}", tex), info);
+        auto modifier =
+            sampleLevel(op, f, kind, samplerBias(result, slot), format("tex{}", tex), info);
         return format("tex{}.sample(smp{},{}{}{})", tex, slot, coords, modifier,
                       sampleOffset(op, f));
     }
@@ -7689,10 +7712,143 @@ struct BlockRegisters {
         return tables + "};\n";
     }
 };
+// The entry block of the selected temporal upscaler applies the same
+// 94-node color expression to nine neighboring input texels. Its two
+// exposure factors are constant across the group. Gather the actual
+// coordinates so jitter and edge clamping keep their original rounding.
+struct LightnessTile {
+    using Axis = std::array<unsigned, 3>;
+    Axis xs{}, ys{};
+    std::array<const Operation*, 9> taps{};
+    unsigned inputs = 0, outputs = 0, next = 0;
+    bool image(const ImageAccess& f) {
+        if (inputs >= taps.size() || f.dim != 1 || f.dmask != 15 || f.a16 || f.d16 ||
+            f.addr[0].kind != Operand::vector || f.addr[1].kind != Operand::vector) {
+            return false;
+        }
+        const unsigned row = inputs / 3, column = inputs % 3;
+        if (!column) {
+            xs[row] = f.addr[0].value;
+        }
+        if (!row) {
+            ys[column] = f.addr[1].value;
+        }
+        ++inputs;
+        return xs[row] == f.addr[0].value && ys[column] == f.addr[1].value;
+    }
+    bool observe(const Operation& op) {
+        if (auto* f = std::get_if<ImageAccess>(&op.fields);
+            f && f->resource.kind == Operand::scalar && f->resource.value == 64) {
+            return op.machine.name() == "image_load" && image(*f);
+        }
+        if (auto* f = std::get_if<VectorAlu>(&op.fields);
+            f && op.machine.name() == "v_mul_legacy_f32" && f->src[0].kind == Operand::literal &&
+            f->src[0].value == 0x3c23d70a) {
+            if (outputs >= inputs || f->dst.kind != Operand::vector) {
+                return false;
+            }
+            taps[outputs++] = &op;
+        }
+        return true;
+    }
+    bool match(const Program& program, const RegisterValues& graph) {
+        if (program.stage != Program::cs || program.waveSize != 32 ||
+            program.threads != std::array<uint32_t, 3>{8, 8, 1} || graph.bodies.empty()) {
+            return false;
+        }
+        for (auto& op : graph.bodies.front().operations) {
+            if (!observe(op)) {
+                return false;
+            }
+        }
+        return outputs == taps.size();
+    }
+    static string axis(const Axis& a) {
+        return format("uint3(v[{}],v[{}],v[{}])", a[0], a[1], a[2]);
+    }
+    string setup() const {
+        return format("uint3 tileX={},tileY={};\n", axis(xs), axis(ys)) + R"(
+uint2 nearTap=uint2(min(tileX.x,min(tileX.y,tileX.z)),min(tileY.x,min(tileY.y,tileY.z)));
+uint2 farTap=uint2(max(tileX.x,max(tileX.y,tileX.z)),max(tileY.x,max(tileY.y,tileY.z)));
+uint4 box=uint4(simd_min(nearTap),simd_max(farTap));
+if((tid&31u)==0u)tapBounds[tid>>5]=box;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+uint2 tapBase=min(tapBounds[0].xy,tapBounds[1].xy);
+uint2 tapEnd=max(tapBounds[0].zw,tapBounds[1].zw);
+uint2 tapSpan=tapEnd-tapBase;
+bool tapFits=all(tapSpan<10u);
+uint2 tapSize=tapSpan+1u;
+if(tapFits)for(uint tapAt=tid;tapAt<tapSize.x*tapSize.y;tapAt+=64u){
+    uint2 coord=tapBase+uint2(tapAt%tapSize.x,tapAt/tapSize.x);
+    tapCache[tapAt]=tapLightness(tex1.read(coord),v[4],s[82]);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+)";
+    }
+    string expression() {
+        auto slot = next++;
+        auto coord = format("uint2(tileX[{}],tileY[{}])", slot / 3, slot % 3);
+        return format("tapFits?tapCache[({0}.y-tapBase.y)*tapSize.x+({0}.x-tapBase.x)]"
+                      ":tapLightness(tex1.read({0}),v[4],s[82])",
+                      coord);
+    }
+    static constexpr Name shader = R"(
+float tapMultiply(float x,float y){
+    return (x==0.f||y==0.f)?0.f:x*y;
+}
+float tapChannel(float value,float white,float slope){
+    float scaled=tapMultiply(white,value);
+    return 0.00885600038f<scaled
+        ?precise::exp2(tapMultiply(0.333333343f,precise::log2(fabs(scaled))))
+        :fma(slope,value,0.137931034f);
+}
+// Reproduce the title's atan polynomial and quadrant selection, including zero.
+float tapHue(float a,float b){
+    float ratio=tapMultiply(b,1.f/a);
+    bool steep=!(fabs(ratio)<=1.f);
+    float t=steep?1.f/fabs(ratio):fabs(ratio);
+    float t2=t*t;
+    float p=fma(0.0208350997f,t2,-0.0851330012f);
+    p=fma(p,t2,0.180141002f);
+    p=fma(p,t2,-0.330299497f);
+    p=fma(p,t2,0.999866009f);
+    float angle=steep?fma(-t,p,1.57079637f):t*p;
+    if(!(0.f<=ratio))angle=-angle;
+    if(a<0.f&&b>=0.f)angle=3.14159274f+angle;
+    if(a<0.f&&b<0.f)angle=-3.14159274f+angle;
+    if(a==0.f&&b<0.f)angle=-1.57079637f;
+    if(a==0.f&&b>=0.f)angle=1.57079637f;
+    float degrees=0.f<=angle?tapMultiply(57.2957764f,angle):fma(57.2957764f,angle,360.f);
+    float shift=degrees-90.f;
+    float turns=fma(0.00138888881f,shift,-trunc(tapMultiply(0.00138888881f,shift)));
+    return fma(0.115999997f,fabs(precise::sin(6.283185307179586f*turns)),0.0850000009f);
+}
+// RGB to XYZ to L*a*b*, then a chroma correction to perceptual lightness.
+uint tapLightness(float4 pixel,uint exposure,uint scale){
+    float3 rgb;
+    for(uint i=0;i<3;i++)
+        rgb[i]=tapMultiply(fmax(0.f,tapMultiply(as_type<float>(scale),pixel[i])),
+                           as_type<float>(exposure));
+    float3 xyz=float3(tapMultiply(0.412456393f,rgb.r),tapMultiply(0.212672904f,rgb.r),
+                      tapMultiply(0.0193339009f,rgb.r));
+    xyz=fma(float3(0.357576102f,0.715152204f,0.119191997f),rgb.g,xyz);
+    xyz=fma(float3(0.180437505f,0.0721750036f,0.950304091f),rgb.b,xyz);
+    float x=tapChannel(xyz.x,1.05218852f,8.19339180f);
+    float y=tapChannel(xyz.y,1.f,7.78700018f);
+    float z=tapChannel(xyz.z,0.918442369f,7.15191078f);
+    float a=tapMultiply(500.f,x-y);
+    float b=tapMultiply(200.f,y-z);
+    float chroma=precise::sqrt(fma(b,b,tapMultiply(a,a)));
+    float adjusted=tapMultiply(fmax(0.f,fma(-2.9f,y,2.9f)),chroma);
+    return as_type<uint>(tapMultiply(0.01f,fma(adjusted,tapHue(a,b),fma(116.f,y,-16.f))));
+}
+)";
+};
 // A conditional GFX branch tests the mask for the whole wave. In particular a
 // wave64 program must not take two different edges on the two Apple SIMD groups.
 struct Compute : DescriptorIndices {
     ComputeOptions options{};
+    unsigned bvhSites = 0;
     bool separateProducts = false;
     const Program& stage;
     const RegisterValues& values;
@@ -7756,6 +7912,7 @@ struct Compute : DescriptorIndices {
     // instructions. Internal ballots exchange data only within their own wave.
     unsigned resume = 0, waves = 1;
     bool scheduled = false;
+    bool phased = false;
     bool borrowShared = false;
     void pause(bool guest) {
         auto next = resume++;
@@ -7840,6 +7997,11 @@ struct Compute : DescriptorIndices {
         return body + guestBarrier() + "if(finished)break;if(blocked)waiting=false;}\n";
     }
     string scheduler() const {
+        if (phased) {
+            // Both SIMD groups finish the same phase before entering the
+            // barrier, even when they take different numbers of loop trips.
+            return "default:done=true;break;}}if(phase==0u){" + guestBarrier() + "}}\n";
+        }
         if (borrowShared) {
             return sharedScheduler();
         }
@@ -8183,7 +8345,7 @@ struct Compute : DescriptorIndices {
     void broadcastWord(const string& dst, const string& src) {
         // Keep the large-kernel lowering separate. Changing its exchanges
         // also forces Metal to re-optimize very large register arrays.
-        if (stage.stage == Program::cs && stage.waveSize == 32 && !scheduled &&
+        if (stage.stage == Program::cs && stage.waveSize == 32 && (!scheduled || phased) &&
             values.bodies.size() < 512) {
             // The guest EXEC mask is independent of Metal's active lanes.
             // Shuffle before predication so the selected lane participates.
@@ -10014,8 +10176,9 @@ struct Compute : DescriptorIndices {
         }
         auto record = laneRecord(fetch.role);
         for (unsigned k = 0; k < f.dst.words; k++) {
-            auto expr = fetch.role == 1 ? metadataExpr(record, fetch.word + k)
-                                        : format("{}[{}]", record, k + fetch.word);
+            auto expr = fetch.role == 1
+                            ? viewInfo(result, 0, "(descriptorAt>>5u)").metadata(fetch.word + k)
+                            : format("{}[{}]", record, k + fetch.word);
             lines += format("{}={};\n", operand(f.dst, k), expr);
         }
         lines += "}\n";
@@ -10279,18 +10442,18 @@ struct Compute : DescriptorIndices {
     void storeImageWord(const ScalarLoad& f, BufferBinding source, unsigned k) {
         source.offset += 32 * (k / 8);
         ImageBinding image{source, 1, false, true};
-        string record;
+        ImageInfo info;
         if (indexed(source)) {
             image.origin.index = {};
             binding(result.heapTextures, image);
             result.heapImageWords = true;
-            record = heapWords("textureHeap", heapSlot(source));
+            info = viewInfo(result, 0, heapSlot(source));
         } else {
             result.imageWords = true;
             image.metadataOnly = true;
-            record = format("imageWords[{}]", imageSlot(image));
+            info = viewInfo(result, imageSlot(image));
         }
-        store(f.data, metadataExpr(record, k % 8), k);
+        store(f.data, info.metadata(k % 8), k);
     }
     // A second form may leave a constant, in-table span to the dispatch
     // check. Keep indirect and far reads guarded in MSL, including short
@@ -10507,6 +10670,17 @@ struct Compute : DescriptorIndices {
         auto xy = format("uint2({},{})", word(0), word(1));
         return f.dim == 5 ? xy + "," + word(2) : xy;
     }
+    void scaleQuadGradient(unsigned id, unsigned samp, string bias) {
+        // A synthesized gradient bypasses implicit LOD calculation. Apply the
+        // immediate sampler bias once, in addition to the instruction bias.
+        if (auto delta = samplerBias(result, samp); delta != 0.f) {
+            bias = !bias.empty() ? format("({})+({:.8f}f)", bias, delta) : format("{:.8f}f", delta);
+        }
+        if (!bias.empty()) {
+            lines +=
+                format("float scale{0}=exp2({1});dx{0}*=scale{0};dy{0}*=scale{0};\n", id, bias);
+        }
+    }
     string quadSample(const Operation& op, const ImageAccess& f, unsigned tex,
                       const string& coords) {
         auto [width, height, depth] = stage.threads;
@@ -10537,10 +10711,7 @@ struct Compute : DescriptorIndices {
                         "float2 dx{0}=simd_shuffle(uv{0},ushort(tile{0}|1u))-origin{0};\n"
                         "float2 dy{0}=simd_shuffle(uv{0},ushort(tile{0}|{2}u))-origin{0};\n",
                         id, 31u & ~(width | 1u), width);
-        if (biased) {
-            lines +=
-                format("float scale{0}=exp2({1});dx{0}*=scale{0};dy{0}*=scale{0};\n", id, bias);
-        }
+        scaleQuadGradient(id, samp, bias);
         return format("tex{0}.sample(smp{1},uv{2},gradient2d(dx{2},dy{2}){3})", tex, samp, id,
                       offset);
     }
@@ -10842,6 +11013,44 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
     return bvhBoxes(w,kind,extent,origin,inv);
 }
 )";
+    // Each opcode returns a single node test. The title still decides which
+    // triangles to accept and how far to traverse. Count before aliased VGPRs
+    // are overwritten, and only in lanes that actually executed the opcode.
+    void countNode(const ImageAccess& f, unsigned extent) {
+        if (!options.rayCounters) {
+            return;
+        }
+        using Layout = BvhCounterLayout;
+        auto base = *options.rayCounters;
+        if (base > Layout::capacity - Layout::stride || base % Layout::stride) {
+            throw Error("invalid BVH counter offset");
+        }
+        auto site = std::min(bvhSites++, Layout::sites - 1);
+        lines += format("countBvhNode(bvhCounts+{}u,{}&7u,{},hit);\n", base + site * Layout::words,
+                        component(f, 0, false), component(f, extent, true));
+    }
+    static string bvhProbe() {
+        using Layout = BvhCounterLayout;
+        return format(R"(
+void countBvhNode(device atomic_uint* row,uint kind,float extent,uint4 hit){{
+    atomic_fetch_add_explicit(row,1u,memory_order_relaxed);
+    if(kind<4u){{
+        atomic_fetch_add_explicit(row+1,1u,memory_order_relaxed);
+        float t=as_type<float>(hit.x)/as_type<float>(hit.y);
+        if(t>=0.0f&&t<=extent&&isfinite(t)){{
+            uint key=as_type<uint>(abs(t))>>21u;
+            uint bucket=min(max(key,{0}u)-{0}u,{1}u);
+            atomic_fetch_add_explicit(row+{2}u+bucket,1u,memory_order_relaxed);
+        }}
+    }}else if(kind<6u){{
+        atomic_fetch_add_explicit(row+2,1u,memory_order_relaxed);
+        if(any(hit!=~0u))atomic_fetch_add_explicit(row+3,1u,memory_order_relaxed);
+    }}
+}}
+)",
+                      Layout::firstBucket, Layout::words - Layout::histogram - 1,
+                      Layout::histogram);
+    }
     void emptyNode(const ImageAccess& f, bool wide) {
         result.rayPath = nativeOptions().shadow ? MetalProgram::RayPath::synthetic
                                                 : MetalProgram::RayPath::emptyNode;
@@ -10885,6 +11094,7 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
                         operand(f.resource), operand(f.resource, 1), component(f, 0, false),
                         wide ? component(f, 1, false) : "0u", component(f, start, true),
                         vector(start + 1), vector(start + 4), vector(start + 7));
+        countNode(f, start);
         writeNode(f);
     }
     void emit(const Operation& op, ImageAccess f) {
@@ -11094,7 +11304,54 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
     }
     static constexpr Name deviceFence =
         "atomic_thread_fence(mem_flags::mem_device,memory_order_seq_cst,thread_scope_device);\n";
+    std::optional<LightnessTile> lightness;
+    void compareLightness(const Operation& op, LightnessTile& tile) {
+        const auto& f = std::get<VectorAlu>(op.fields);
+        if (!tile.next) {
+            lines += "uint tapDifferences=0u;\n";
+        }
+        // Keep the original result for the rest of the dispatch. The
+        // alternative is only observed by the diagnostic counters.
+        lines += "{uint alternative=" + tile.expression() + ";\n";
+        emit(op, f);
+        lines += "tapDifferences+=uint(alternative!=" + operand(f.dst) + ");}\n";
+        if (tile.next == tile.taps.size()) {
+            lines += R"(
+uint differenceCount=simd_sum(tapDifferences);
+if((tid&31u)==0u){
+    atomic_fetch_add_explicit(tapChecks,288u,memory_order_relaxed);
+    if(differenceCount)atomic_fetch_add_explicit(tapChecks+1,differenceCount,memory_order_relaxed);
+    if(!tapFits)atomic_fetch_add_explicit(tapChecks+2,288u,memory_order_relaxed);
+}
+)";
+            result.checksLightness = true;
+        }
+    }
+    bool useLightness(const Operation& op) {
+        auto& tile = *lightness;
+        if (tile.next >= tile.taps.size() || tile.taps[tile.next] != &op) {
+            return false;
+        }
+        if (!tile.next) {
+            // The input is a read-only 2D color texture. Other specialization
+            // paths may change the binding layout. Keep the original in that case.
+            if (result.images.size() < 2 ||
+                result.images[1] != ImageBinding{{false, 224, 1}, 1, false}) {
+                return false;
+            }
+            lines += tile.setup();
+        }
+        if (options.verifyLightness) {
+            compareLightness(op, tile);
+        } else {
+            store(std::get<VectorAlu>(op.fields).dst, tile.expression());
+        }
+        return true;
+    }
     void emitOperation(const Operation& op) {
+        if (lightness && useLightness(op)) {
+            return;
+        }
         // Builder waves can be divergent. Use a memory fence, not a group
         // rendezvous, around their atomic accesses and before coherent loads.
         bool builder = options.builder && nativeOptions().builder;
@@ -11299,6 +11556,12 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         return {};
     }
     void appendBufferParameters(string& signature) const {
+        if (result.checksLightness) {
+            if (result.bufferTable || result.buffers.size() > 24) {
+                throw Error("lightness comparison buffer slot");
+            }
+            signature += ",device atomic_uint* tapChecks [[buffer(24)]]";
+        }
         if (result.imageWords) {
             signature += ",device const uint4* imageWords [[buffer(23)]]";
         }
@@ -11355,6 +11618,9 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
                                  "groupSize [[threads_per_threadgroup]]";
         if (result.atomicLocks) {
             signature += ",device atomic_uint* atomicLocks [[buffer(21)]]";
+        }
+        if (bvhSites) {
+            signature += ",device atomic_uint* bvhCounts [[buffer(22)]]";
         }
         appendBufferParameters(signature);
         appendImageParameters(signature);
@@ -11470,7 +11736,17 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
             lines +=
                 "uint halfWave=0u;uint valid=count-(tid&~31u);s[126]=~0u>>(32u-min(32u,valid));";
         }
+        prepareLightness();
         beginWaves();
+    }
+    void prepareLightness() {
+        if (options.tileLightness && result.groupsPerDispatch == 1) {
+            LightnessTile tile;
+            if (tile.match(stage, values)) {
+                lightness = tile;
+                lines += "threadgroup uint tapCache[100];threadgroup uint4 tapBounds[2];\n";
+            }
+        }
     }
     bool independentWaves() const {
         // A 32-lane wave fits one SIMD group. Without a guest barrier or
@@ -11495,6 +11771,77 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         }
         return true;
     }
+    // Prove that the only workgroup exchange is a single transition from
+    // LDS producers to consumers. Explore the two sides independently. A
+    // second visit to the barrier or any path around it rejects the split.
+    bool validPhaseBlock(size_t index, bool& reading) const {
+        for (const auto& op : values.bodies[index].operations) {
+            auto n = op.machine.name();
+            if (n == "s_barrier") {
+                if (reading) {
+                    return false;
+                }
+                reading = true;
+            } else if (std::holds_alternative<DataShare>(op.fields)) {
+                if (!n.starts_with(reading ? "ds_read" : "ds_write")) {
+                    return false;
+                }
+            } else if (n.contains("atomic") || n == "v_readlane_b32" || n == "v_writelane_b32") {
+                return false;
+            }
+        }
+        return true;
+    }
+    bool singleBarrier() const {
+        if (!options.waveRegions || stage.stage != Program::cs || stage.waveSize != 32 ||
+            lanes % 32 || values.bodies.size() >= 512 || borrowShared) {
+            return false;
+        }
+        auto count = [](const Body& body) {
+            return std::ranges::count_if(
+                body.operations, [](const auto& op) { return op.machine.name() == "s_barrier"; });
+        };
+        size_t barriers = 0;
+        for (const auto& body : values.bodies) {
+            barriers += count(body);
+        }
+        if (barriers != 1) {
+            return false;
+        }
+        std::vector<std::pair<size_t, bool>> pending{{0, false}};
+        std::vector<uint8_t> seen(values.bodies.size());
+        bool reachedEnd = false;
+        while (!pending.empty()) {
+            auto [index, reading] = pending.back();
+            pending.pop_back();
+            if (seen[index] & (1u << reading)) {
+                continue;
+            }
+            seen[index] |= 1u << reading;
+            const auto& block = values.flow.blocks[index];
+            if (!validPhaseBlock(index, reading) || block.exit == Block::indirect ||
+                (block.exit == Block::end && !reading)) {
+                return false;
+            }
+            reachedEnd |= block.exit == Block::end;
+            for (auto next : block.successors()) {
+                pending.emplace_back(next, reading);
+            }
+        }
+        return reachedEnd;
+    }
+    void beginIndependentWaves() {
+        auto blocks = values.bodies.size();
+        // A single guest wave has no scheduler resume labels. Both halves of a
+        // wave64 follow the same scalar branch, including across ballot barriers.
+        // Keep compacted kernels on their existing case and register tables.
+        bool region = options.waveRegions && stage.waveSize == 64 && waves == 1 && blocks < 512;
+        if (stage.stage == Program::cs && (stage.waveSize == 32 || region) && blocks >= 32 &&
+            blocks < 4096) {
+            loops.plan(values.flow, stage.stage);
+        }
+        lines += loops ? "uint pc=0;" : "uint pc=0;while(true){";
+    }
     void beginWaves() {
         resume = values.bodies.size();
         waves = result.groupsPerDispatch == 1 ? (lanes + stage.waveSize - 1) / stage.waveSize : 1;
@@ -11509,16 +11856,15 @@ uint4 bvhIntersect(device const GuestSpan* spans,uint2 desc,uint2 node,float ext
         }
         lines += format("const uint waveSize={}u,waveCount={}u,wave=(tid/waveSize)%waveCount;",
                         stage.waveSize, waves);
-        if (scheduled) {
+        phased = scheduled && singleBarrier();
+        if (phased) {
+            lines += "bool done=false;uint pc=0;for(uint phase=0u;phase<2u;++phase){"
+                     "bool waiting=false;while(!waiting&&!done){switch(pc){\n";
+        } else if (scheduled) {
             lines += "bool done=false,waiting=false;uint "
                      "pc=0;while(true){if(!waiting&&!done){switch(pc){\n";
         } else {
-            auto blocks = values.bodies.size();
-            if (stage.stage == Program::cs && stage.waveSize == 32 && blocks >= 32 &&
-                blocks < 4096) {
-                loops.plan(values.flow, stage.stage);
-            }
-            lines += loops ? "uint pc=0;" : "uint pc=0;while(true){";
+            beginIndependentWaves();
         }
     }
     void allocateShared() {
@@ -11592,6 +11938,9 @@ using namespace metal;
         if (result.rayPath == MetalProgram::RayPath::software) {
             result.source += bvhNodes;
         }
+        if (bvhSites) {
+            result.source += bvhProbe();
+        }
         result.source += codeTable(stage.code);
         if (result.fixedReads && !result.fixedReads->empty()) {
             result.source += R"(
@@ -11625,6 +11974,9 @@ uint fixed32(device const uchar* p,uint4 r,ulong a){
         validateBindings();
         finishGuards();
         emitPreamble();
+        if (lightness && lightness->next) {
+            result.source += LightnessTile::shader;
+        }
         result.source += dispatchTable + parameters() + bufferAliases(result) + heapLocals + lines;
         if (scheduled) {
             result.source += scheduler();

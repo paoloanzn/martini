@@ -279,6 +279,11 @@ class StageSamples {
     MTLRenderPassDescriptor* render(MTLRenderPassDescriptor* pass);
     MTLComputePassDescriptor* compute(MTLDispatchType type);
     MTLBlitPassDescriptor* blit();
+    // One-based index exported as the GPU interval's amount. Several
+    // dispatches can belong to one encoder. Never attribute overflow to its predecessor.
+    unsigned computeIndex() const {
+        return !missing && used && stages[used - 1] == Activity::gpuCompute ? used : 0;
+    }
     void finish(Events& events, id<MTLCommandBuffer> work, Tick frame, Tick sequence) const;
 
   private:

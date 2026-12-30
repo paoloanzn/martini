@@ -53,6 +53,8 @@ target_link_libraries(frame-events PUBLIC "-framework Metal" "-framework MetalFX
     "-framework QuartzCore" "-framework AppKit")
 add_executable(martini launch/Sources/MartiniLauncher/command_line.mm)
 target_link_libraries(martini PRIVATE frame-events dxbc xbox-host)
+add_executable(reconstruction-quality telemetry/reconstruction_quality.mm)
+target_link_libraries(reconstruction-quality PRIVATE "-framework Foundation" "-framework ImageIO" "-framework CoreGraphics")
 add_executable(summarize telemetry/summarize.cpp)
 set_source_files_properties(telemetry/summarize.cpp PROPERTIES LANGUAGE OBJCXX)
 target_link_libraries(summarize PRIVATE "-framework Foundation")
@@ -78,7 +80,7 @@ add_library(xbox-host STATIC xbox_host/pe_image.cpp xbox_host/import_dispatch.cp
     xbox_host/game_input.mm
     xbox_host/direct_storage.cpp
     xbox_host/window_messages.cpp
-    metal_graphics/render_targets.mm metal_graphics/render_pipeline.mm metal_graphics/queue_dependencies.mm metal_graphics/texture_computer.cpp metal_graphics/texture_address.cpp metal_graphics/pipeline_shaders.cpp metal_graphics/root_signature.cpp metal_graphics/resource_footprints.cpp metal_graphics/device.mm
+    metal_graphics/render_targets.mm metal_graphics/render_pipeline.mm metal_graphics/queue_dependencies.mm metal_graphics/texture_computer.cpp metal_graphics/texture_address.cpp metal_graphics/pipeline_shaders.cpp metal_graphics/shader_pack.cpp metal_graphics/root_signature.cpp metal_graphics/resource_footprints.cpp metal_graphics/device.mm
     xbox_host/threadpool_callbacks.cpp
     xbox_host/spatial_audio.cpp
     xbox_host/audio_processor.cpp
@@ -102,8 +104,9 @@ target_link_options(xbox-host INTERFACE "LINKER:-sectcreate,__TEXT,__bcpack,${BC
 set_property(TARGET xbox-host APPEND PROPERTY INTERFACE_LINK_DEPENDS "${BCPACK_TABLES}")
 # Retained shader containers use the same short BLAKE3 names as the native loader.
 find_library(LLVM_SUPPORT LLVMSupport HINTS "${LLVM_BIN}/../lib" REQUIRED)
+find_library(LLVM_DEMANGLE LLVMDemangle HINTS "${LLVM_BIN}/../lib" REQUIRED)
 find_path(LLVM_C_INCLUDE llvm-c/blake3.h HINTS "${LLVM_BIN}/../include" REQUIRED)
-set_property(SOURCE metal_graphics/pipeline_shaders.cpp APPEND PROPERTY COMPILE_OPTIONS "-isystem${LLVM_C_INCLUDE}")
+set_property(SOURCE metal_graphics/pipeline_shaders.cpp metal_graphics/shader_pack.cpp APPEND PROPERTY COMPILE_OPTIONS "-isystem${LLVM_C_INCLUDE}")
 # Keep captured pipeline descriptions across translator revisions, but never
 # reuse a translation (including a cached refusal) from an older emitter.
 get_target_property(msl_sources dxbc SOURCES)
@@ -119,7 +122,7 @@ endforeach()
 string(SHA256 msl_key "${msl_key}")
 set_property(SOURCE metal_graphics/pipeline_shaders.cpp APPEND PROPERTY COMPILE_DEFINITIONS
     MARTINI_MSL_ID="${msl_key}")
-target_link_libraries(xbox-host PRIVATE ${LLVM_SUPPORT})
+target_link_libraries(xbox-host PRIVATE ${LLVM_SUPPORT} ${LLVM_DEMANGLE})
 target_include_directories(xbox-host SYSTEM PUBLIC ${OPUS_INCLUDE})
 target_link_libraries(xbox-host PUBLIC ${OPUS} dxbc "-framework GameController" "-framework CoreHaptics" "-framework Accelerate" "-framework AudioToolbox" ${FFI} ZLIB::ZLIB frame-events)
 add_library(cpu-translation STATIC cpu_translation/discover_functions.cpp cpu_translation/lift_to_c.cpp)
@@ -159,6 +162,18 @@ if(BUILD_TESTING)
     add_executable(game-save-tests xbox_host/game_save_tests.cpp ${CMAKE_BINARY_DIR}/translated_fixtures.c)
     target_link_libraries(game-save-tests PRIVATE xbox-host)
     add_test(NAME game-saves COMMAND game-save-tests)
+    add_executable(shader-pack-tests metal_graphics/shader_pack_tests.cpp)
+    target_link_libraries(shader-pack-tests PRIVATE xbox-host)
+    add_test(NAME shader-pack COMMAND shader-pack-tests ${PROJECT_SOURCE_DIR}/shader_packs/leonida)
+    add_executable(leonida-tests metal_graphics/leonida_tests.mm)
+    target_link_libraries(leonida-tests PRIVATE "-framework Metal" "-framework Foundation")
+    add_test(NAME leonida COMMAND leonida-tests ${PROJECT_SOURCE_DIR}/shader_packs/leonida)
+    set_tests_properties(leonida PROPERTIES RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+    add_test(NAME inspect-shader-pack COMMAND python3 ${PROJECT_SOURCE_DIR}/shader_packs/test_inspect.py)
+    add_executable(metalfx-tests metal_graphics/metalfx_tests.mm)
+    target_link_libraries(metalfx-tests PRIVATE xbox-host)
+    add_test(NAME metalfx COMMAND metalfx-tests)
+    set_tests_properties(metalfx PROPERTIES RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
     add_executable(dxbc-tests shader_translation/dxbc_tests.cpp)
     target_link_libraries(dxbc-tests PRIVATE dxbc)
     add_executable(output-equivalence telemetry/output_equivalence.mm metal_graphics/queue_dependencies.mm)
@@ -166,6 +181,7 @@ if(BUILD_TESTING)
     add_test(NAME dxbc COMMAND dxbc-tests)
     add_test(NAME telemetry COMMAND output-equivalence)
     set_tests_properties(telemetry PROPERTIES RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+    add_test(NAME reconstruction-quality COMMAND reconstruction-quality --self-test)
     add_test(NAME statistics COMMAND summarize --self-test)
     add_test(NAME comparison COMMAND compare-sweeps --self-test)
     add_test(NAME objc-limit COMMAND objc-method-complexity --self-test)

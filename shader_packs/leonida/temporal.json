@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "kernels": [
+    {
+      "shader": "22f4971293b8fdcc8aa4a09bc76fc61b86021b9c104722451e26dbcac7ce1d7d",
+      "source": "temporal.metal",
+      "threads": [8, 8, 1],
+      "interface": "12288d2d291563618f1cace64d4e6229718ddc187b275cd06acee35c1d5fd086"
+    }
+  ]
+}

@@ -19,6 +19,13 @@ NSWindow* create_metal_window(id<MTLDevice> device, CGSize size) {
     CAMetalLayer* layer = [CAMetalLayer layer];
     layer.device = device;
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    // The guest already encodes SDR pixels. Tag them for display conversion
+    // without applying the sRGB transfer function again on Metal writes.
+    CGColorSpaceRef colors = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (colors) {
+        layer.colorspace = colors;
+        CGColorSpaceRelease(colors);
+    }
     layer.frame = view.bounds;
     layer.drawableSize = size;
     layer.displaySyncEnabled = YES;
